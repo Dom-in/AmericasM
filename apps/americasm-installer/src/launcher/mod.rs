@@ -2503,6 +2503,11 @@ impl State {
                     self.copy(&d, "Server address");
                 }
             }
+            Id::CopyJoinLink => {
+                if let Some(d) = self.detail.clone() {
+                    self.copy(&americasm_installer::deeplink::build_join_link(&d), "Join link");
+                }
+            }
             Id::Join => {
                 if let Some(d) = self.detail.clone() {
                     self.connect(&d);

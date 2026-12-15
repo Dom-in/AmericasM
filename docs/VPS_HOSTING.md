@@ -6,8 +6,8 @@ No addresses or secrets are in this file: put your own in the places marked `<â€
 
 ## Listing a server on another host
 
-Set `visibility = "public"` (or `"public-whitelisted"`) and provide your own public
-game address in `server.toml`. Replace the example IPv4 address with yours.
+New servers are listed by default (`visibility = "public"`). Set `visibility = "private"`
+to keep a server off the list. To be listed, provide your own public game address in `server.toml`. Replace the example IPv4 address with yours.
 
 ```toml
 [visibility]

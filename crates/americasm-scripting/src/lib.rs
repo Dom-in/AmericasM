@@ -14,6 +14,7 @@ pub mod convars;
 pub mod db;
 pub mod docs;
 pub mod draw;
+pub mod error_hint;
 pub mod host;
 pub mod instance_world_api;
 pub mod kvp;
@@ -53,9 +54,9 @@ pub use db::{
 };
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{
-    AppearancePatch, CapabilityPolicy, ClientWorldOp, CoalescedBagQueue,
+    AppearancePatch, CapabilityPolicy, ClientWorldOp, CoalescedBagQueue, DiscordPresenceOp,
     DEFAULT_DEFERRAL_TIMEOUT_MS, DeferralAction, DeferralKind, EntityOrphanMode, InMemoryHostApi,
-    LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES, MAX_MARKERS_PER_RESOURCE,
+    LoadingScreenOp, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_LOADING_SCREEN_OPS, MAX_HUD_TEXT_BYTES, MAX_MARKERS_PER_RESOURCE,
     MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES, MAX_WORLD_TEXTS_PER_RESOURCE,
     NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent, OwnedWeapon,
     RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
@@ -287,17 +288,22 @@ pub enum ScriptError {
     InvalidPayload(String),
     #[error("sandbox violation: {0}")]
     SandboxViolation(String),
-    #[error("permission denied: {0}")]
+    #[error(
+        "permission denied: {}. Hint: {}",
+        .0,
+        error_hint::hint("permission denied").unwrap_or_default()
+    )]
     PermissionDenied(String),
     #[error(
-        "script watchdog aborted runaway execution in '{resource}' ({elapsed_us} us > {budget_us} us)"
+        "script watchdog aborted runaway execution in '{resource}' ({elapsed_us} us > {budget_us} us). Hint: {}",
+        error_hint::hint("watchdog").unwrap_or_default()
     )]
     WatchdogTimeout {
         resource: String,
         elapsed_us: u64,
         budget_us: u64,
     },
-    #[error("script runtime error in '{resource}': {message}")]
+    #[error("script runtime error in '{resource}': {}", error_hint::explain(.message))]
     Runtime { resource: String, message: String },
 }
 
@@ -508,6 +514,15 @@ pub trait ScriptHostApi: Send + Sync {
     /// Draws one of the local player's own weapons or handheld items (0 = empty hands).
     fn select_weapon(&self, _resource: &str, _item: u32) -> Result<bool, ScriptError> {
         Ok(false)
+    }
+
+    /// Changes the local player's Discord Rich Presence (client scripts only).
+    fn set_discord_presence(
+        &self,
+        _resource: &str,
+        _op: host::DiscordPresenceOp,
+    ) -> Result<(), ScriptError> {
+        Ok(())
     }
 
     /// Submits a shop-gated clothing/barber appearance update (`ReliableMsg::ShopAppearance`).
@@ -1276,6 +1291,16 @@ pub trait ScriptHostApi: Send + Sync {
     /// Sends a bounded JSON payload from client Lua to `resource`'s mounted NUI frame
     /// (`SendNUIMessage`, gated by `ResourceCapability::Nui`).
     fn send_nui_message(&self, _resource: &str, _payload_json: &str) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Passes a client script's message or shutdown to the server's loading screen page
+    /// (`SendLoadingScreenMessage`, `ShutdownLoadingScreenNui`).
+    fn loading_screen_op(
+        &self,
+        _resource: &str,
+        _op: LoadingScreenOp,
+    ) -> Result<(), ScriptError> {
         Ok(())
     }
 

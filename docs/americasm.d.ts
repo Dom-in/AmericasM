@@ -13,6 +13,13 @@ declare const GlobalState: AmericasmStateBag;
 
 declare const source: number;
 
+/** A position or direction: `{ x, y, z }`. */
+interface vector3 {
+x: number;
+y: number;
+z: number;
+}
+
 /** Prints to the server console (or the F8 console on clients). */
 declare function print(...args: any[]): void;
 
@@ -148,6 +155,8 @@ interface AmericasmExports_americasm_compat_fivem {
   GetPlayerPed(playerId?: number): number;
   /** Returns an ordered list of currently connected player IDs tracked by the compat adapter. */
   GetPlayers(): number[];
+  /** Plate text in the vehicle's veh:plate state bag, or an empty string. */
+  GetVehicleNumberPlateText(netId: number): string;
   /** Evaluates native AmericasM ACE permission for a player ID and permission object. */
   IsAceAllowed(src: number, object: string): boolean;
   /** Returns true if the specified entity handle is dead. */
@@ -170,6 +179,8 @@ interface AmericasmExports_americasm_compat_fivem {
   SetGameType(name: string): boolean;
   /** Sets the server mapname ServerInfo ConVar. */
   SetMapName(name: string): boolean;
+  /** Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag. */
+  SetVehicleNumberPlateText(netId: number, text: string): boolean;
 }
 
 /** Opt-in ESX-style and QBCore-style bridge for converted FiveM resources: getSharedObject / GetCoreObject, xPlayer / Player money, accounts, jobs, items, metadata, server callbacks, usable items, commands, notifications, player events and locales. Uses americasm-economy and americasm-inventory when they run; works on its own otherwise. Converted resources that depend on es_extended or qb-core import it automatically. (v1.0.0) */
@@ -496,6 +507,12 @@ interface AmericasmExports_americasm_vehicles {
 
 /** Proximity (Whisper/Normal/Shout) & Radio Frequency Voice HUD synchronized via State Bags and Flat Industrial NUI (v2.0.0) */
 interface AmericasmExports_americasm_voice_ui {
+  /** Answers the call ringing for src; both parties then hear each other at any distance. */
+  AcceptCall(src: number): Record<string, any>;
+  /** Hangs up or rejects src's call for both parties. */
+  EndCall(src: number): Record<string, any>;
+  /** Returns src's call: { state = idle | ringing | active, peer, outgoing }. See [BUILTIN_VOICE.md](BUILTIN_VOICE.md). */
+  GetCall(src: number): Record<string, any>;
   /** Returns a player's server-authoritative voice range & radio frequency. */
   GetPlayerVoiceState(src: number): Record<string, any> | null;
   /** Returns local proximity range, confirmation/lock state, radio frequency, and actual TX state. */
@@ -510,6 +527,8 @@ interface AmericasmExports_americasm_voice_ui {
   SetPlayerRangeLocked(src: number, locked: boolean, rangeId?: string, reason?: string): Record<string, any>;
   /** Updates the HUD TX indicator from actual transmitted audio rather than raw key state. */
   SetVoiceTxState(active: boolean): boolean;
+  /** Rings callee from caller (one-to-one phone call; no audio until answered). */
+  StartCall(caller: number, callee: number): Record<string, any>;
 }
 
 /** Weapon wheel for any game mode: hold Tab, point at a weapon or gadget, let go to draw it (or tap Tab and click). The centre puts your hands away. Lists only what you own, each with an icon. (v1.0.0) */
@@ -700,6 +719,8 @@ interface AmericasmExports_asx_inventory {
   GetItemCount(invId: string, item: string): number;
   /** Item definitions. */
   GetItems(): Record<string, any>;
+  /** Props set down from the pockets (all, or one character's): id, owner, item, position, heading, bucket and prop. */
+  GetPlaced(citizenid?: string): Record<string, any>;
   /** True while the inventory screen is open. */
   IsOpen(): boolean;
   /** Lets the player see and move items in the container until they close it. With at = { x, y, z, reach } it also closes once they walk away from that spot. */
@@ -1383,6 +1404,50 @@ declare function GetWorldWeather(): string | null;
 declare function IsPauseMenuActive(): boolean;
 
 /**
+ * [client] Sets the Discord application whose name and art assets the player's Rich Presence shows, and turns the presence on. Pass large ids as a string or an integer, not a float. Players can turn presence off with AMERICASM_DISCORD_PRESENCE=0; Streamer Mode hides everything scripts set.
+ * @param appId Discord application id (digits).
+ */
+declare function SetDiscordAppId(appId: string | number): boolean;
+
+/**
+ * [client] Sets the first line of the player's Discord Rich Presence. The server name stays on the second line.
+ * @param text Text to show; empty clears it.
+ */
+declare function SetRichPresence(text: string): boolean;
+
+/**
+ * [client] Sets the large image, by its key in the application's Rich Presence art assets (or an https image URL).
+ * @param key Art asset key; empty clears it.
+ */
+declare function SetDiscordRichPresenceAsset(key: string): boolean;
+
+/**
+ * [client] Sets the large image's hover text.
+ * @param text Text to show; empty clears it.
+ */
+declare function SetDiscordRichPresenceAssetText(text: string): boolean;
+
+/**
+ * [client] Sets the small image, by its art asset key (or an https image URL).
+ * @param key Art asset key; empty clears it.
+ */
+declare function SetDiscordRichPresenceAssetSmall(key: string): boolean;
+
+/**
+ * [client] Sets the small image's hover text.
+ * @param text Text to show; empty clears it.
+ */
+declare function SetDiscordRichPresenceAssetSmallText(text: string): boolean;
+
+/**
+ * [client] Sets button 0 or 1 of the presence. The URL must start with https:// or americasm://; a <scheme>://connect/<address> join link becomes americasm://connect/<address>. An empty label removes the button. Script buttons replace the built-in Join Server button.
+ * @param index 0 or 1.
+ * @param label Button text, up to 32 characters.
+ * @param url Where the button leads.
+ */
+declare function SetDiscordRichPresenceAction(index: number, label: string, url: string): boolean;
+
+/**
  * [server] Assigns a player to an instanced routing bucket (dimension ID; default 0). Players only sync snapshots, vehicles, proximity voice, and entity ownership with peers in the same bucket.
  * @param playerId Target PlayerId.
  * @param bucket Routing bucket / dimension ID (0 = default shared world).
@@ -1627,6 +1692,17 @@ declare function RemoveStateBagChangeHandler(cookie: number): boolean;
  * @param message Lua table serialized to JSON or pre-encoded JSON object/array string.
  */
 declare function SendNUIMessage(message: Record<string, any> | string): boolean;
+
+/**
+ * [client] Sends a JSON message (table or JSON object/array string, <= 64 KiB) to the server's loading screen page (a resource's `[nui].loadscreen`) while it is up. Any client resource may call it.
+ * @param message Lua table serialized to JSON or pre-encoded JSON object/array string.
+ */
+declare function SendLoadingScreenMessage(message: Record<string, any> | string): boolean;
+
+/**
+ * [client] Lets a loading screen page with `loadscreen_manual_shutdown = true` close. It closes once the player is in the world; without this call it closes two minutes after that.
+ */
+declare function ShutdownLoadingScreenNui(): void;
 
 /**
  * [client] Acquires or releases the exclusive WebView2 NUI focus lease and OS cursor visibility (auto-released if the resource stops, restarts, or quarantines; unblockable Shift+Esc always releases).
@@ -2054,21 +2130,21 @@ declare function GetFrameCount(): number;
  * @param x2, y2, z2 Second point.
  * @param useZ Count height.
  */
-declare function GetDistanceBetweenCoords(x1, y1, z1: number, x2, y2, z2: number, useZ: boolean): number;
+declare function GetDistanceBetweenCoords(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, useZ: boolean): number;
 
 /**
  * [shared] 3D distance between two points.
  * @param x1, y1, z1 First point.
  * @param x2, y2, z2 Second point.
  */
-declare function Vdist(x1, y1, z1: number, x2, y2, z2: number): number;
+declare function Vdist(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number): number;
 
 /**
  * [shared] Squared 3D distance (no square root: compare with a squared range).
  * @param x1, y1, z1 First point.
  * @param x2, y2, z2 Second point.
  */
-declare function Vdist2(x1, y1, z1: number, x2, y2, z2: number): number;
+declare function Vdist2(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number): number;
 
 /**
  * [shared] Heading in degrees (0..360, 0 = north/+Y, counter-clockwise like entity headings) of the direction `(dx, dy)`.
@@ -2083,12 +2159,12 @@ declare function GetHeadingFromVector_2d(dx: number, dy: number): number;
 declare function GetGameTimer(): number;
 
 /**
- * [client] Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs.
+ * [client] Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs. Returns the DUI id, or nil.
  * @param url nui://<resource>/<path> or an https://americasm-nui.local/ URL.
  * @param width Page width in CSS pixels (1..2048).
  * @param height Page height in CSS pixels (1..2048).
  */
-declare function CreateDui(url: string, width: number, height: number): number | nil (DUI id);
+declare function CreateDui(url: string, width: number, height: number): number | null;
 
 /**
  * [client] Removes a DUI of this resource. A stopped resource's DUIs are removed too.
@@ -2151,9 +2227,20 @@ declare function DrawSprite(txd: string, name: string, x: number, y: number, wid
 /**
  * [client] Shows a DUI on a surface in the world until cleared: four corners (top-left, top-right, bottom-right, bottom-left), projected with the live camera every tick. Drawn over the world (no depth test yet).
  * @param dui DUI id from CreateDui.
- * @param x1, y1, z1 ... x4, y4, z4 The 12 corner coordinates.
+ * @param x1 Top-left corner X.
+ * @param y1 Top-left corner Y.
+ * @param z1 Top-left corner Z.
+ * @param x2 Top-right corner X.
+ * @param y2 Top-right corner Y.
+ * @param z2 Top-right corner Z.
+ * @param x3 Bottom-right corner X.
+ * @param y3 Bottom-right corner Y.
+ * @param z3 Bottom-right corner Z.
+ * @param x4 Bottom-left corner X.
+ * @param y4 Bottom-left corner Y.
+ * @param z4 Bottom-left corner Z.
  */
-declare function SetDuiWorldQuad(dui: number, x1, y1, z1 ... x4, y4, z4: number): boolean;
+declare function SetDuiWorldQuad(dui: number, x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, x3: number, y3: number, z3: number, x4: number, y4: number, z4: number): boolean;
 
 /**
  * [client] Stops showing a DUI on its world quad.
@@ -2347,4 +2434,63 @@ declare function DoesNativeExist(hash: number | string): boolean;
  * [client] How many game natives InvokeNative can call (0 until the table is built, a moment after start).
  */
 declare function GetNativeCount(): number;
+
+/** Events the engine raises, by name, with their handler signatures. */
+interface AmericasmBuiltinEvents {
+  /** [shared] A resource started (this one included). */
+  onResourceStart: (resourceName: string) => void;
+  /** [shared] A resource is stopping. Clean up here. */
+  onResourceStop: (resourceName: string) => void;
+  /** [client] A resource started on this client. */
+  onClientResourceStart: (resourceName: string) => void;
+  /** [client] A resource stopped on this client. */
+  onClientResourceStop: (resourceName: string) => void;
+  /** [server] A player is connecting. Use deferrals (defer, update, done) to hold or refuse them; `source` is their id. Cancellable. */
+  playerConnecting: (name: string, setKickReason: (reason: string) => void, deferrals: Record<string, any>) => void;
+  /** [server] A player has fully joined. */
+  playerJoining: (source: number, name: string) => void;
+  /** [server] A player left or was kicked. */
+  playerDropped: (source: number, reason: string) => void;
+  /** [server] The server confirmed a player death. */
+  playerDied: (victimId: number, killerId: number, weaponHash: number, x: number, y: number, z: number) => void;
+  /** [server] A player hit another player. Cancel to block the damage. Cancellable. */
+  OnWeaponDamage: (attacker: number, victim: number, weaponHash: number, damage: number, hitBone: number) => void;
+  /** [server] FiveM-shaped form of OnWeaponDamage for converted resources. Cancellable. */
+  weaponDamageEvent: (sender: number, data: Record<string, any>) => void;
+  /** [server] A client wants to create an entity. Cancel to refuse it. Cancellable. */
+  OnEntityCreating: (source: number, entityType: string, modelHash: number, x: number, y: number, z: number) => void;
+  /** [server] A client caused an explosion. Cancel to stop it. Cancellable. */
+  explosionEvent: (sender: number, data: Record<string, any>) => void;
+  /** [server] Anti-cheat flagged a player. */
+  OnSuspiciousAction: (source: number, category: string, details: string, strikes: number) => void;
+  /** [server] A player is about to drop a weapon. Cancel to keep it in their hands. Cancellable. */
+  OnWeaponDrop: (source: number, data: Record<string, any>) => void;
+  /** [server] A weapon was dropped on the ground. */
+  weaponDropped: (source: number, data: Record<string, any>) => void;
+  /** [server] A player is about to pick up a weapon. Cancel to refuse it. Cancellable. */
+  OnWeaponPickup: (source: number, data: Record<string, any>) => void;
+  /** [server] A weapon was picked up. */
+  weaponPickedUp: (source: number, data: Record<string, any>) => void;
+  /** [server] A player fired. `data` is { source, weaponHash, x, y, z, hit, victimId, count }, coalesced to about 10 per second per player. */
+  "americasm:shotFired": (source: number, data: Record<string, any>) => void;
+  /** [server] A resource's settings were changed in the panel. */
+  onResourceConfigChanged: (resourceName: string, values: Record<string, any>) => void;
+  /** [server] A player hit a server ped of this resource (needs the ped_damage capability). */
+  pedDamaged: (netId: number, attacker: number, weaponHash: number, damage: number, remaining: number, lethal: boolean) => void;
+  /** [server] A server ped of this resource died. */
+  pedDied: (netId: number, killer: number, weaponHash: number) => void;
+  /** [server] A WebSocket opened by this resource connected. */
+  onWebSocketOpen: (id: number) => void;
+  /** [server] A message arrived on one of this resource's WebSockets. */
+  onWebSocketMessage: (id: number, data: string, isBinary: boolean) => void;
+  /** [server] A WebSocket of this resource failed. */
+  onWebSocketError: (id: number, message: string) => void;
+  /** [server] A WebSocket of this resource closed (1006 when the link dropped). */
+  onWebSocketClose: (id: number, code: number, reason: string) => void;
+  /** [client] The player changed a row in one of this resource's settings tabs. */
+  "americasm:settingChanged": (tab: string, row: string, value: any) => void;
+}
+
+/** Listens for a built-in event with typed arguments. */
+declare function AddEventHandler<K extends keyof AmericasmBuiltinEvents>(eventName: K, handler: AmericasmBuiltinEvents[K]): void;
 

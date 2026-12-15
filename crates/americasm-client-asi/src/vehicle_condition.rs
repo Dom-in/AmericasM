@@ -32,17 +32,30 @@ pub unsafe fn read_sample(veh: NativeGuid) -> Option<ConditionSample> {
     sample.burnout =
         unsafe { invoke_sync_optional(nh::IS_VEHICLE_IN_BURNOUT, &mut args) }.map(|r| r.as_bool());
     let mut args = nh::args_get_vehicle_health_01(veh);
-    sample.body_health = normalize(
-        unsafe { invoke_sync_optional(nh::GET_VEHICLE_BODY_HEALTH, &mut args) }?.as_f32(),
-    );
+    let body_raw =
+        unsafe { invoke_sync_optional(nh::GET_VEHICLE_BODY_HEALTH, &mut args) }?.as_f32();
     let mut args = nh::args_get_vehicle_health_01(veh);
-    sample.engine_health = normalize(
-        unsafe { invoke_sync_optional(nh::GET_VEHICLE_ENGINE_HEALTH, &mut args) }?.as_f32(),
-    );
+    let engine_raw =
+        unsafe { invoke_sync_optional(nh::GET_VEHICLE_ENGINE_HEALTH, &mut args) }?.as_f32();
     let mut args = nh::args_get_vehicle_health_01(veh);
-    sample.petrol_health =
+    let petrol_raw =
         unsafe { invoke_sync_optional(nh::GET_VEHICLE_PETROL_TANK_HEALTH, &mut args) }
-            .map(|r| normalize(r.as_f32()));
+            .map(|r| r.as_f32());
+    // The setters must use the scale the getters show, or a dented copy is put at about 0.
+    for raw in [Some(body_raw), Some(engine_raw), petrol_raw].into_iter().flatten() {
+        if let Some(thousand) = nh::note_vehicle_health_raw(raw) {
+            crate::diag_log::log(
+                "vehicle_health_scale",
+                &format!(
+                    "scale={} raw={raw:.3} body={body_raw:.3} engine={engine_raw:.3}",
+                    if thousand { "1000" } else { "1" }
+                ),
+            );
+        }
+    }
+    sample.body_health = normalize(body_raw);
+    sample.engine_health = normalize(engine_raw);
+    sample.petrol_health = petrol_raw.map(normalize);
     for i in 0..PART_SLOTS {
         let bit = 1u8 << i;
         let mut args = nh::args_is_vehicle_door_query(veh, i);

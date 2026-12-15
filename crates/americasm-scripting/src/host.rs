@@ -136,6 +136,19 @@ pub struct NuiOutboundMessage {
     pub payload_json: String,
 }
 
+/// A client script's request for the server's loading screen page (a resource's
+/// `[nui].loadscreen`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LoadingScreenOp {
+    /// `SendLoadingScreenMessage(json)`: a JSON object or array for the page.
+    Message(String),
+    /// `ShutdownLoadingScreenNui()`: a page with `loadscreen_manual_shutdown` may close.
+    Shutdown,
+}
+
+/// Most loading screen requests kept between two client ticks.
+pub const MAX_LOADING_SCREEN_OPS: usize = 64;
+
 /// Focus/cursor mutation queued by client Lua `SetNuiFocus(hasFocus, hasCursor)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NuiFocusUpdate {
@@ -361,6 +374,27 @@ pub enum ClientWorldOp {
     SelectWeapon {
         item: u32,
     },
+    /// A change to the player's Discord Rich Presence (`SetRichPresence` and friends).
+    DiscordPresence(DiscordPresenceOp),
+}
+
+/// One Discord Rich Presence change from a client script. The client checks lengths and URLs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiscordPresenceOp {
+    /// `SetDiscordAppId`: the Discord application whose name and images the presence shows.
+    AppId(String),
+    /// `SetRichPresence`: the presence's first line of text.
+    Text(String),
+    /// `SetDiscordRichPresenceAsset`: the large image's key in the application's art assets.
+    LargeImage(String),
+    /// `SetDiscordRichPresenceAssetText`: the large image's hover text.
+    LargeText(String),
+    /// `SetDiscordRichPresenceAssetSmall`: the small image's key.
+    SmallImage(String),
+    /// `SetDiscordRichPresenceAssetSmallText`: the small image's hover text.
+    SmallText(String),
+    /// `SetDiscordRichPresenceAction`: button 0 or 1. An empty label removes it.
+    Button { index: u8, label: String, url: String },
 }
 
 /// Optional metadata supplied to server Lua `SpawnWorldProp(modelHash, x, y, z, heading, opts)`.
@@ -951,6 +985,7 @@ struct HostState {
     server_callbacks: BTreeMap<String, String>,
     nui_callbacks: BTreeMap<String, String>,
     nui_messages: Vec<NuiOutboundMessage>,
+    loading_screen_ops: Vec<(String, LoadingScreenOp)>,
     nui_focus_updates: Vec<NuiFocusUpdate>,
     nui_keep_input_updates: Vec<NuiFocusKeepInputUpdate>,
     state_bag_watchers: BTreeMap<u64, String>,
@@ -1060,6 +1095,7 @@ impl InMemoryHostApi {
                 server_callbacks: BTreeMap::new(),
                 nui_callbacks: BTreeMap::new(),
                 nui_messages: Vec::new(),
+                loading_screen_ops: Vec::new(),
                 nui_focus_updates: Vec::new(),
                 nui_keep_input_updates: Vec::new(),
                 state_bag_watchers: BTreeMap::new(),
@@ -1176,6 +1212,11 @@ impl InMemoryHostApi {
     }
 
     /// Drains queued outbound `SendNUIMessage` payloads emitted by client Lua scripts.
+    /// Loading screen requests from client scripts, oldest first: `(resource, op)`.
+    pub fn drain_loading_screen_ops(&self) -> Vec<(String, LoadingScreenOp)> {
+        std::mem::take(&mut self.inner.lock().expect("host lock").loading_screen_ops)
+    }
+
     pub fn drain_nui_messages(&self) -> Vec<NuiOutboundMessage> {
         std::mem::take(&mut self.inner.lock().expect("host lock").nui_messages)
     }
@@ -2163,6 +2204,18 @@ impl ScriptHostApi for InMemoryHostApi {
                 .push(ClientWorldOp::SelectWeapon { item });
         }
         Ok(true)
+    }
+
+    fn set_discord_presence(
+        &self,
+        _resource: &str,
+        op: DiscordPresenceOp,
+    ) -> Result<(), ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.client_world_ops.len() < 128 {
+            st.client_world_ops.push(ClientWorldOp::DiscordPresence(op));
+        }
+        Ok(())
     }
 
     fn submit_shop_appearance(
@@ -3476,6 +3529,24 @@ impl ScriptHostApi for InMemoryHostApi {
             .ownership
             .register(resource, OwnedKind::NuiCallback(trimmed.to_owned()));
         Ok(handle)
+    }
+
+    fn loading_screen_op(&self, resource: &str, op: LoadingScreenOp) -> Result<(), ScriptError> {
+        if let LoadingScreenOp::Message(json) = &op {
+            let t = json.trim();
+            let shaped = (t.starts_with('{') && t.ends_with('}'))
+                || (t.starts_with('[') && t.ends_with(']'));
+            if !shaped || json.len() > MAX_NUI_JSON_BYTES || json.contains('\0') {
+                return Err(ScriptError::InvalidPayload(
+                    "SendLoadingScreenMessage takes a JSON object or array".to_owned(),
+                ));
+            }
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.loading_screen_ops.len() < MAX_LOADING_SCREEN_OPS {
+            st.loading_screen_ops.push((resource.to_owned(), op));
+        }
+        Ok(())
     }
 
     fn send_nui_message(&self, resource: &str, payload_json: &str) -> Result<(), ScriptError> {

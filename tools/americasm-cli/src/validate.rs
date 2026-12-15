@@ -34,6 +34,29 @@ impl ValidationReport {
     pub fn is_ok(&self) -> bool {
         self.errors.is_empty()
     }
+
+    /// Machine-readable summary (hand-rolled JSON, no serde).
+    pub fn to_json(&self) -> String {
+        let list = |v: &[String]| {
+            let items: Vec<String> = v
+                .iter()
+                .map(|s| format!("\"{}\"", crate::stress::json_escape(s)))
+                .collect();
+            format!("[{}]", items.join(","))
+        };
+        format!(
+            "{{\"ok\":{},\"resources_checked\":{},\"lua_files_checked\":{},\"nui_files_checked\":{},\"errors\":{},\"warnings\":{},\"conflicts\":{{\"resources_scanned\":{},\"scripts_scanned\":{},\"diagnostics\":{}}}}}",
+            self.is_ok(),
+            self.resources_checked,
+            self.lua_files_checked,
+            self.nui_files_checked,
+            list(&self.errors),
+            list(&self.warnings),
+            self.conflict_report.resources_scanned,
+            self.conflict_report.scripts_scanned,
+            self.conflict_report.diagnostics.len()
+        )
+    }
 }
 
 /// Validates either a single resource directory (containing `resource.toml`) or a collection

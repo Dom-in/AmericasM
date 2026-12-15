@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -11,6 +15,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  node-runtime:
+    name: Node runtime (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22 is the oldest Node that Node resources accept; 26 is the current LTS.
+        node: ["22", "26"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Test the Node runtime
+        # Fails instead of skipping when Node is missing or too old.
+        env:
+          AMERICASM_NODE_TESTS: "1"
+        run: cargo test --locked -p americasm-script-node
+
   windows-workspace:
     name: Windows (x86_64 full workspace + resources)
     runs-on: windows-latest
@@ -132,6 +161,9 @@ jobs:
           -p americasm-pcap
           -p americasm-bench
           -- --test-threads=1
+      - name: Generated API docs and editor types are up to date
+        if: runner.os == 'Linux'
+        run: sh tools/gen-api.sh --check
       - name: Validate bundled 29-resource V2 RP pack & check conflicts
         run: |
           cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- validate resources

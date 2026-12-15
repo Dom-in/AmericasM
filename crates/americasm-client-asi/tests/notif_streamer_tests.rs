@@ -842,9 +842,9 @@ fn f07_redacts_server_addresses_ips_invite_tokens_and_personal_ids_with_instant_
     assert!(redacted.contains(REDACTED_IDENTITY_LABEL));
 
     // Windows user profile path redaction.
-    let path_line = r"Saved config to C:\Users\LucasPrivate\AppData\Local\AmericasM\keybinds.json";
+    let path_line = r"Saved config to C:\Users\JamieOwens\AppData\Local\AmericasM\keybinds.json";
     let redacted_path = ctrl.redact_freeform_text(path_line);
-    assert!(!redacted_path.contains("LucasPrivate"), "OS username leaked: {redacted_path}");
+    assert!(!redacted_path.contains("JamieOwens"), "OS username leaked: {redacted_path}");
 
     // Instant restoration when disabled: 100% original strings returned immediately.
     ctrl.set_enabled(false);

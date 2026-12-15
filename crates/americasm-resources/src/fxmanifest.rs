@@ -1060,7 +1060,7 @@ pub fn convert_fxmanifest(
     } else {
         if js_count > 0 {
             notes.push(format!(
-                "{js_count} JavaScript script(s) next to Lua scripts: one resource runs one runtime here, so split the JS files into their own resource"
+                "{js_count} JavaScript script(s) next to Lua scripts: server JS runs with Node.js once the server owner lists '{resource_name}' in allow_node_resources; client scripts must be Lua"
             ));
         }
         None
@@ -1252,11 +1252,8 @@ pub fn convert_fxmanifest(
     manifest.nui.files = files;
     if manifest.nui.page.is_some() || manifest.nui.loadscreen.is_some() {
         manifest.capabilities.nui = true;
-        manifest.nui.layer = if manifest.nui.page.is_none() {
-            NuiLayer::Loading
-        } else {
-            NuiLayer::Modal
-        };
+        // A loading screen always shows on the loading layer; `layer` is the page's.
+        manifest.nui.layer = NuiLayer::Modal;
         manifest.nui.cursor_allowed = true;
     }
 

@@ -337,7 +337,7 @@ fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
         if size == 0 {
             return Ok(Some(out));
         }
-        if out.len() + size > HTTP_FETCH_MAX_RESPONSE_BYTES {
+        if size > HTTP_FETCH_MAX_RESPONSE_BYTES - out.len() {
             return Err(format!(
                 "response body is larger than {HTTP_FETCH_MAX_RESPONSE_BYTES} bytes"
             ));
@@ -388,6 +388,11 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    #[test]
+    fn a_huge_chunk_size_after_a_chunk_is_an_error_not_a_panic() {
+        assert!(decode_chunked(b"1\r\nA\r\nffffffffffffffff\r\nX").is_err());
+    }
 
     fn allow_all(_: IpAddr) -> bool {
         false

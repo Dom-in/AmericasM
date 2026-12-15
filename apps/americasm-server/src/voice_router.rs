@@ -438,10 +438,12 @@ impl VoiceRouter {
             out.push(partner);
         }
 
-        // Voice targets hear proximity voice at any distance, in any bucket.
+        // Voice targets hear proximity voice at any distance, but only within the speaker's bucket
+        // (a client picks its own targets, so they must not cross instances).
         if let Some(targets) = self.voice_targets.get(&speaker_id) {
-            for &(lid, _, _) in listeners {
-                if targets.contains(&lid)
+            for &(lid, _, l_bucket) in listeners {
+                if l_bucket == speaker_bucket
+                    && targets.contains(&lid)
                     && !self.is_listener_muting(lid, speaker_id)
                     && !out.contains(&lid)
                 {
@@ -461,11 +463,7 @@ impl VoiceRouter {
         let max_dist = range.max_distance_m();
         let max_dist_sq = max_dist * max_dist;
         for &(lid, lpos_opt, l_bucket) in listeners {
-            if lid == speaker_id
-                || l_bucket != speaker_bucket
-                || self.is_listener_muting(lid, speaker_id)
-                || out.contains(&lid)
-            {
+            if lid == speaker_id || l_bucket != speaker_bucket {
                 continue;
             }
             let Some(lpos) = lpos_opt else {
@@ -475,7 +473,11 @@ impl VoiceRouter {
             let dy = lpos[1] - spos[1];
             let dz = lpos[2] - spos[2];
             let dist_sq = dx * dx + dy * dy + dz * dz;
-            if dist_sq <= max_dist_sq {
+            // Range test first: the mute hash lookup and `out` scan only run for in-range peers.
+            if dist_sq <= max_dist_sq
+                && !self.is_listener_muting(lid, speaker_id)
+                && !out.contains(&lid)
+            {
                 out.push(lid);
             }
         }
@@ -592,11 +594,11 @@ mod tests {
             radio_freq: 0,
             data: vec![1; 60],
         };
-        // 2 is near, 3 is far in another bucket, 4 is far with no known position.
+        // 2 is near, 3 is far in the same bucket, 4 has no known position.
         let listeners = [
             (PlayerId(1), Some([0.0; 3]), 0),
             (PlayerId(2), Some([5.0, 0.0, 0.0]), 0),
-            (PlayerId(3), Some([900.0, 0.0, 0.0]), 7),
+            (PlayerId(3), Some([900.0, 0.0, 0.0]), 0),
             (PlayerId(4), None, 0),
         ];
         let mut out = Vec::new();
@@ -653,6 +655,40 @@ mod tests {
         let many: Vec<PlayerId> = (10..200).map(PlayerId).collect();
         router.set_voice_targets(PlayerId(1), &many);
         assert_eq!(router.voice_targets(PlayerId(1)).len(), MAX_VOICE_TARGETS);
+    }
+
+    #[test]
+    fn voice_targets_never_cross_buckets() {
+        let mut router = VoiceRouter::default();
+        let frame = VoiceFrame {
+            speaker_id: PlayerId(1),
+            seq: 1,
+            codec_id: 0,
+            sample_rate: 48_000,
+            channels: 1,
+            range: VoiceRange::Normal,
+            radio_freq: 0,
+            data: vec![1; 60],
+        };
+        let listeners = [
+            (PlayerId(1), Some([0.0; 3]), 0),
+            (PlayerId(2), Some([900.0, 0.0, 0.0]), 1),
+            (PlayerId(3), Some([900.0, 0.0, 0.0]), 0),
+        ];
+        router.set_voice_targets(PlayerId(1), &[PlayerId(2), PlayerId(3)]);
+        let mut out = Vec::new();
+        router
+            .route_recipients_in_bucket_into(
+                PlayerId(1),
+                Some([0.0; 3]),
+                0,
+                &frame,
+                &listeners,
+                Instant::now(),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out, [PlayerId(3)]);
     }
 
     #[test]

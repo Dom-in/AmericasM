@@ -15,8 +15,6 @@ client = ["client/main.lua"]
 
 [nui]
 page = "ui/loading.html"
-loadscreen = "ui/loading.html"
-loadscreen_manual_shutdown = false
 layer = "loading"
 cursor_allowed = true
 privacy = "safe"

@@ -302,6 +302,9 @@ fn asset_check_validates_dds_wav_rejects_pe_smuggling_and_vram_overflow() {
     assert_eq!(ok_rep.passed_count(), 2);
     assert_eq!(ok_rep.failed_count(), 0);
     assert_eq!(ok_rep.total_vram_bytes, 131_072); // 512x512 BC1 = (128*128)*8 bytes
+    let js = ok_rep.to_json();
+    assert!(js.contains("\"passed\":2,\"failed\":0"), "{js}");
+    assert!(js.contains("\"total_vram_bytes\":131072"), "{js}");
 
     // 2. Smuggled PE-as-DDS must fail!
     let smuggle_dir = tmp.join("smuggle_stream");
@@ -449,5 +452,32 @@ fn scaffold_ts_template_references_dts_and_validates_cleanly() {
     assert_eq!(test_rep.server_leaked_handles, 0);
     assert_eq!(test_rep.client_leaked_handles, 0);
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn validate_json_reports_errors_and_exit_code() {
+    let tmp = unique_tmp_dir("validate_json");
+    fs::create_dir_all(&tmp).expect("mkdir");
+    let res = scaffold_resource("json-bad-nui", TemplateKind::Nui, &tmp).expect("scaffold");
+    fs::write(
+        res.root_dir.join("ui/index.html"),
+        "<!DOCTYPE html><html><body><script>alert(1)</script></body></html>",
+    )
+    .expect("write html");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_americasm-cli"))
+        .arg("validate")
+        .arg(&res.root_dir)
+        .arg("--resources-dir")
+        .arg(workspace_resources_dir())
+        .arg("--json")
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(1));
+    let s = String::from_utf8(out.stdout).expect("utf8");
+    assert!(s.starts_with('{') && s.trim_end().ends_with('}'), "{s}");
+    assert!(s.contains("\"ok\":false"), "{s}");
+    assert!(s.contains("\"resources_checked\":1"), "{s}");
+    assert!(s.contains("NUI CSP violation"), "{s}");
     let _ = fs::remove_dir_all(&tmp);
 }

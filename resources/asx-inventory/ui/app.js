@@ -79,7 +79,8 @@
       if (s) {
         cell.classList.add("filled");
         cell.tabIndex = 0;
-        cell.setAttribute("aria-label", s.label + ", " + s.count);
+        cell.setAttribute("aria-label", s.label + ", " + s.count + (s.spoiled ? ", gone off" : ""));
+        if (s.spoiled) cell.classList.add("spoiled");
         cell.appendChild(iconGlyph(s.item, s.icon));
         if (s.count > 1) cell.appendChild(el("span", "count", "x" + s.count));
         cell.appendChild(el("span", "label", s.label));
@@ -122,10 +123,28 @@
     }
     const lines = [s.count + " × " + kg(s.weight) + " = " + kg(s.weight * s.count)];
     if (s.metadata && s.metadata.serial) lines.push("Serial " + s.metadata.serial);
+    const fresh = freshness(s, sel.inv);
+    if (fresh) lines.push(fresh);
     $("detail-meta").textContent = lines.join(" · ");
     const canUse = s.usable && sel.inv === state.player.id;
     $("detail-use").disabled = !canUse;
     $("detail-use").classList.toggle("hidden", !s.usable);
+  }
+
+  // How long food keeps, against the server clock the inventory was sent with.
+  function freshness(s, inv) {
+    if (s.spoiled) return "Gone off";
+    const expires = s.metadata && Number(s.metadata.expires);
+    if (!expires) return null;
+    const source = state.player && state.player.id === inv ? state.player : state.other;
+    const now = source && Number(source.now) ? Number(source.now) : Date.now() / 1000;
+    const left = Math.max(0, Math.round((expires - now) / 60));
+    if (left < 1) return "Goes off any moment";
+    const h = Math.floor(left / 60), m = left % 60;
+    const parts = [];
+    if (h > 0) parts.push(h + " h");
+    if (m > 0 || h === 0) parts.push(m + " min");
+    return "Keeps " + parts.join(" ");
   }
 
   function amountFor(s, half) {

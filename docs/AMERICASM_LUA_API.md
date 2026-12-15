@@ -808,9 +808,9 @@ print(GetFrameCount())
 
 ## DUI
 
-### `CreateDui(url: string, width: integer, height: integer) -> integer|nil (DUI id)` (`client`)
+### `CreateDui(url: string, width: integer, height: integer) -> integer?` (`client`)
 
-Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs.
+Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs. Returns the DUI id, or nil.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -928,14 +928,25 @@ Shows a DUI texture for this tick as a 2D sprite: centre and size in 0..1 of the
 DrawSprite('my_tv', 'screen', 0.8, 0.2, 0.3, 0.3, 0.0, 255, 255, 255, 255)
 ```
 
-### `SetDuiWorldQuad(dui: integer, x1, y1, z1 ... x4, y4, z4: number) -> boolean` (`client`)
+### `SetDuiWorldQuad(dui: integer, x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, x3: number, y3: number, z3: number, x4: number, y4: number, z4: number) -> boolean` (`client`)
 
 Shows a DUI on a surface in the world until cleared: four corners (top-left, top-right, bottom-right, bottom-left), projected with the live camera every tick. Drawn over the world (no depth test yet).
 
 | Parameter | Type | Description |
 |---|---|---|
 | `dui` | `integer` | DUI id from CreateDui. |
-| `x1, y1, z1 ... x4, y4, z4` | `number` | The 12 corner coordinates. |
+| `x1` | `number` | Top-left corner X. |
+| `y1` | `number` | Top-left corner Y. |
+| `z1` | `number` | Top-left corner Z. |
+| `x2` | `number` | Top-right corner X. |
+| `y2` | `number` | Top-right corner Y. |
+| `z2` | `number` | Top-right corner Z. |
+| `x3` | `number` | Bottom-right corner X. |
+| `y3` | `number` | Bottom-right corner Y. |
+| `z3` | `number` | Bottom-right corner Z. |
+| `x4` | `number` | Bottom-left corner X. |
+| `y4` | `number` | Bottom-left corner Y. |
+| `z4` | `number` | Bottom-left corner Z. |
 
 ```lua
 SetDuiWorldQuad(dui, x-2, y, z+3, x+2, y, z+3, x+2, y, z+0.75, x-2, y, z+0.75)
@@ -1004,6 +1015,94 @@ Runs a list of MySQL-dialect statements as one transaction on the server databas
 
 ```lua
 MySqlTransaction({ { 'UPDATE users SET money = money - ? WHERE id = ?', { 50, a } }, { 'UPDATE users SET money = money + ? WHERE id = ?', { 50, b } } })
+```
+
+## Discord
+
+### `SetDiscordAppId(appId: string|integer) -> boolean` (`client`)
+
+Sets the Discord application whose name and art assets the player's Rich Presence shows, and turns the presence on. Pass large ids as a string or an integer, not a float. Players can turn presence off with AMERICASM_DISCORD_PRESENCE=0; Streamer Mode hides everything scripts set.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `appId` | `string|integer` | Discord application id (digits). |
+
+```lua
+SetDiscordAppId("1181000000000000001")
+```
+
+### `SetRichPresence(text: string) -> boolean` (`client`)
+
+Sets the first line of the player's Discord Rich Presence. The server name stays on the second line.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `text` | `string` | Text to show; empty clears it. |
+
+```lua
+SetRichPresence(GetPlayerName(PlayerId()))
+```
+
+### `SetDiscordRichPresenceAsset(key: string) -> boolean` (`client`)
+
+Sets the large image, by its key in the application's Rich Presence art assets (or an https image URL).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | Art asset key; empty clears it. |
+
+```lua
+SetDiscordRichPresenceAsset("logo")
+```
+
+### `SetDiscordRichPresenceAssetText(text: string) -> boolean` (`client`)
+
+Sets the large image's hover text.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `text` | `string` | Text to show; empty clears it. |
+
+```lua
+SetDiscordRichPresenceAssetText("Coastal Roleplay")
+```
+
+### `SetDiscordRichPresenceAssetSmall(key: string) -> boolean` (`client`)
+
+Sets the small image, by its art asset key (or an https image URL).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | Art asset key; empty clears it. |
+
+```lua
+SetDiscordRichPresenceAssetSmall("badge")
+```
+
+### `SetDiscordRichPresenceAssetSmallText(text: string) -> boolean` (`client`)
+
+Sets the small image's hover text.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `text` | `string` | Text to show; empty clears it. |
+
+```lua
+SetDiscordRichPresenceAssetSmallText("On duty")
+```
+
+### `SetDiscordRichPresenceAction(index: integer, label: string, url: string) -> boolean` (`client`)
+
+Sets button 0 or 1 of the presence. The URL must start with https:// or americasm://; a <scheme>://connect/<address> join link becomes americasm://connect/<address>. An empty label removes the button. Script buttons replace the built-in Join Server button.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `index` | `integer` | 0 or 1. |
+| `label` | `string` | Button text, up to 32 characters. |
+| `url` | `string` | Where the button leads. |
+
+```lua
+SetDiscordRichPresenceAction(0, "Join", "americasm://connect/play.example.com:30120")
 ```
 
 ## Drawing
@@ -1715,6 +1814,26 @@ Sends a bounded JSON message (table or JSON object string, <= 64 KiB) to this re
 
 ```lua
 SendNUIMessage({ type = 'hud:update', speed = 64 })
+```
+
+### `SendLoadingScreenMessage(message: table|string) -> boolean` (`client`)
+
+Sends a JSON message (table or JSON object/array string, <= 64 KiB) to the server's loading screen page (a resource's `[nui].loadscreen`) while it is up. Any client resource may call it.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `message` | `table|string` | Lua table serialized to JSON or pre-encoded JSON object/array string. |
+
+```lua
+SendLoadingScreenMessage({ tip = 'Press F8 for the console.' })
+```
+
+### `ShutdownLoadingScreenNui() -> nil` (`client`)
+
+Lets a loading screen page with `loadscreen_manual_shutdown = true` close. It closes once the player is in the world; without this call it closes two minutes after that.
+
+```lua
+AddEventHandler('cta:client:onPlayerSpawned', function() ShutdownLoadingScreenNui() end)
 ```
 
 ### `SetNuiFocus(hasFocus: boolean, hasCursor: boolean) -> nil` (`client`)
@@ -2950,6 +3069,8 @@ Opt-in clean-room FiveM-style compatibility layer: json, vector3, promise, Citiz
 | `exports["americasm-compat-fivem"].OnPlayerConnecting` | `(handler: function)` | `boolean` | Registers a playerConnecting handler with normalized deferrals (defer/update/done). |
 | `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's export inside pcall and returns (ok, resultOrError). |
 | `exports["americasm-compat-fivem"].SelfTest` | `()` | `table` | Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }. |
+| `exports["americasm-compat-fivem"].GetVehicleNumberPlateText` | `(netId: integer)` | `string` | Plate text in the vehicle's veh:plate state bag, or an empty string. |
+| `exports["americasm-compat-fivem"].SetVehicleNumberPlateText` | `(netId: integer, text: string)` | `boolean` | Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag. |
 
 #### Client Exports
 
@@ -2960,6 +3081,7 @@ Opt-in clean-room FiveM-style compatibility layer: json, vector3, promise, Citiz
 | `exports["americasm-compat-fivem"].IsPedDeadOrDying` | `(ped: integer, checkMelee?: boolean)` | `boolean` | Returns true if the specified ped handle is dead or dying. |
 | `exports["americasm-compat-fivem"].IsPlayerDead` | `(playerId?: integer)` | `boolean` | Returns true if the specified player (-1 or omitted for local player) is dead. |
 | `exports["americasm-compat-fivem"].DrawMarker` | `(markerType: integer, x: number, y: number, z: number, ...: any)` | `nil` | FiveM-style per-frame DrawMarker: shows a world marker while it keeps being drawn. |
+| `exports["americasm-compat-fivem"].GetVehicleNumberPlateText` | `(vehicle: integer)` | `string` | Plate text the server set for this vehicle handle, or an empty string. |
 | `exports["americasm-compat-fivem"].DrawnMarkerCount` | `()` | `integer` | Number of markers DrawMarker is currently showing for this resource. |
 | `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's client export inside pcall and returns (ok, resultOrError). |
 | `exports["americasm-compat-fivem"].SelfTest` | `()` | `table` | Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }. |
@@ -3333,7 +3455,7 @@ Proximity (Whisper/Normal/Shout) & Radio Frequency Voice HUD synchronized via St
 | `exports["americasm-voice-ui"].StartCall` | `(caller: integer, callee: integer)` | `table` | Rings callee from caller (one-to-one phone call; no audio until answered). |
 | `exports["americasm-voice-ui"].AcceptCall` | `(src: integer)` | `table` | Answers the call ringing for src; both parties then hear each other at any distance. |
 | `exports["americasm-voice-ui"].EndCall` | `(src: integer)` | `table` | Hangs up or rejects src's call for both parties. |
-| `exports["americasm-voice-ui"].GetCall` | `(src: integer)` | `table` | Returns src's call: `{ state = idle \| ringing \| active, peer, outgoing }`. See [BUILTIN_VOICE.md](BUILTIN_VOICE.md). |
+| `exports["americasm-voice-ui"].GetCall` | `(src: integer)` | `table` | Returns src's call: { state = idle \| ringing \| active, peer, outgoing }. See [BUILTIN_VOICE.md](BUILTIN_VOICE.md). |
 
 #### Client Exports
 
@@ -3523,6 +3645,7 @@ ASX slot and weight inventory: pockets, hotbar, stashes, trunks, gloveboxes and 
 | `exports["asx-inventory"].ArmedWeapons` | `(playerId: integer)` | `integer[]` | Game weapon hashes this player holds because the item is in their pockets. |
 | `exports["asx-inventory"].OpenPockets` | `(src: integer, target: integer, reach?: number)` | `table` | Opens a nearby player's pockets to src (a search); closes when they move apart. The caller decides whether the search is allowed. |
 | `exports["asx-inventory"].PlayerInventoryId` | `(src: integer)` | `string?` | The loaded character's pockets id. |
+| `exports["asx-inventory"].GetPlaced` | `(citizenid?: string)` | `table` | Props set down from the pockets (all, or one character's): id, owner, item, position, heading, bucket and prop. |
 
 #### Client Exports
 

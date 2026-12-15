@@ -15,6 +15,7 @@
 mod blip_lua;
 mod hash_literals;
 mod natives_lua;
+mod discord_lua;
 mod ped_audio_lua;
 pub use natives_lua::{
     EntityHandles, NativeArg, NativeHost, NativeLookup, NativeResult, pack_args, slot_f32,
@@ -103,9 +104,10 @@ const EVENT_HTTP_RESPONSE: &str = "__am:http_response";
 /// Lua registry table holding a resource's waiting `PerformHttpRequest` callbacks by id.
 const HTTP_CALLBACKS_REGISTRY: &str = "__am_http_callbacks";
 
-/// Maximum events queued in one VM execution turn while at least one of them is for clients.
-/// A resource that splits a large value into parts sends one event per part (a 1 MiB value is
-/// about 1,500 parts), and the server paces client events instead of sending them in one burst.
+/// Maximum events queued in one VM execution turn while at least one of them goes over the
+/// network: to clients (server VM) or to the server (client VM). A resource that splits a large
+/// value into parts sends one event per part (a 1 MiB value is about 1,500 parts), and the
+/// sending transport paces them instead of sending them in one burst.
 const MAX_PENDING_CLIENT_EVENTS: usize = 8192;
 
 /// Hard cap on concurrent cooperative threads (`CreateThread` + pending `SetTimeout`) per resource VM.
@@ -453,6 +455,7 @@ struct BridgeState {
     server_callback_regs: Vec<(Arc<str>, String)>,
     nui_callback_regs: Vec<(Arc<str>, String)>,
     nui_messages: Vec<(Arc<str>, String)>,
+    loading_screen_ops: Vec<(Arc<str>, americasm_scripting::LoadingScreenOp)>,
     nui_focus_ops: Vec<(Arc<str>, bool, bool)>,
     nui_keep_input_ops: Vec<(Arc<str>, bool)>,
     bag_watcher_ops: Vec<BagWatcherOp>,
@@ -543,6 +546,7 @@ impl Default for BridgeState {
             server_callback_regs: Vec::new(),
             nui_callback_regs: Vec::new(),
             nui_messages: Vec::new(),
+            loading_screen_ops: Vec::new(),
             nui_focus_ops: Vec::new(),
             nui_keep_input_ops: Vec::new(),
             bag_watcher_ops: Vec::new(),
@@ -796,7 +800,11 @@ impl BridgeState {
     /// and [`Self::flush_to_host`] logs a warning: a script that sends too much in one call must
     /// not lose events without a trace. Returns whether the event was queued.
     fn queue_event(&mut self, ev: OutboundEvent) -> bool {
-        let limit = if matches!(ev, OutboundEvent::Client { .. }) {
+        // In a client VM, `Server` events are `TriggerServerEvent` and friends: network events.
+        let limit = if matches!(
+            ev,
+            OutboundEvent::Client { .. } | OutboundEvent::Server { .. }
+        ) {
             MAX_PENDING_CLIENT_EVENTS
         } else {
             MAX_PENDING_OPS
@@ -848,6 +856,7 @@ impl BridgeState {
             && self.server_callback_regs.is_empty()
             && self.nui_callback_regs.is_empty()
             && self.nui_messages.is_empty()
+            && self.loading_screen_ops.is_empty()
             && self.nui_focus_ops.is_empty()
             && self.nui_keep_input_ops.is_empty()
             && self.bag_watcher_ops.is_empty()
@@ -950,6 +959,9 @@ impl BridgeState {
                 }
                 ClientWorldOp::SelectWeapon { item } => {
                     let _ = host.select_weapon(&res, item)?;
+                }
+                ClientWorldOp::DiscordPresence(op) => {
+                    host.set_discord_presence(&res, op)?;
                 }
             }
         }
@@ -1166,6 +1178,9 @@ impl BridgeState {
         for (res, payload_json) in self.nui_messages.drain(..) {
             host.send_nui_message(&res, &payload_json)?;
         }
+        for (res, op) in self.loading_screen_ops.drain(..) {
+            host.loading_screen_op(&res, op)?;
+        }
         for (res, has_focus, has_cursor) in self.nui_focus_ops.drain(..) {
             host.set_nui_focus(&res, has_focus, has_cursor)?;
         }
@@ -1256,6 +1271,8 @@ impl BridgeState {
         self.nui_callback_regs
             .retain(|(res, _)| res.as_ref() != name);
         self.nui_messages.retain(|(res, _)| res.as_ref() != name);
+        self.loading_screen_ops
+            .retain(|(res, _)| res.as_ref() != name);
         self.nui_focus_ops
             .retain(|(res, _, _)| res.as_ref() != name);
         self.nui_keep_input_ops
@@ -1441,6 +1458,8 @@ pub trait AssemblyLoader: Send + Sync {
 pub struct LuaScriptRuntime {
     side: ScriptSide,
     assembly_loader: Option<Arc<dyn AssemblyLoader>>,
+    /// Runs a server resource's JavaScript files with Node.js (same trait, `.js` paths).
+    node_loader: Option<Arc<dyn AssemblyLoader>>,
     config: LuaSandboxConfig,
     vms: SharedVmMap,
     quarantined: Mutex<HashMap<String, ResourceMetrics>>,
@@ -1464,6 +1483,7 @@ impl LuaScriptRuntime {
         Self {
             side,
             assembly_loader: None,
+            node_loader: None,
             config,
             vms: Arc::new(Mutex::new(BTreeMap::new())),
             quarantined: Mutex::new(HashMap::new()),
@@ -1529,6 +1549,13 @@ impl LuaScriptRuntime {
     /// (the default) refuses such resources.
     pub fn set_assembly_loader(&mut self, loader: Option<Arc<dyn AssemblyLoader>>) {
         self.assembly_loader = loader;
+    }
+
+    /// Lets server resources list JavaScript files (`.js`, `.mjs`, `.cjs`) among their server
+    /// scripts, run with Node.js by `loader` over the resource's Lua API; `None` (the default)
+    /// refuses such resources.
+    pub fn set_node_loader(&mut self, loader: Option<Arc<dyn AssemblyLoader>>) {
+        self.node_loader = loader;
     }
 
     /// Attaches (or clears) a host SQLite [`DbBridge`] for server-side `DbQuery` / `DbExecute`.
@@ -3596,6 +3623,8 @@ impl LuaScriptRuntime {
             self.install_dui(&globals, lua, &res_arc)?;
             // 8d. Every game native by hash: `InvokeNative` and friends.
             self.install_natives(&globals, lua)?;
+            // 8e. Discord Rich Presence: `SetDiscordAppId`, `SetRichPresence` and friends.
+            self.install_discord_presence(&globals, lua, &res_arc)?;
         }
         // 8c. The world clock and weather: `SetWorldTime`, `SetWorldWeather`, `FreezeWorldTime`
         //     (server only), `GetWorldTime`, `GetWorldWeather` (both sides).
@@ -7044,6 +7073,53 @@ impl LuaScriptRuntime {
                     })?,
                 )?;
             }
+            // The server's loading screen page (a resource's `[nui].loadscreen`): any client
+            // script may message it or let a manual-shutdown page close, as it may not own it.
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SendLoadingScreenMessage",
+                    lua.create_function(move |_, payload: Value| {
+                        let json = match payload {
+                            Value::String(s) => s.to_str()?.trim().to_owned(),
+                            other => lua_to_script_value(other, 0)?
+                                .to_json()
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?,
+                        };
+                        let shaped = (json.starts_with('{') && json.ends_with('}'))
+                            || (json.starts_with('[') && json.ends_with(']'));
+                        if !shaped || json.len() > americasm_scripting::MAX_NUI_JSON_BYTES {
+                            return Err(mlua::Error::RuntimeError(
+                                "SendLoadingScreenMessage takes a table or a JSON object/array string"
+                                    .to_owned(),
+                            ));
+                        }
+                        let mut br = bridge.lock_recover();
+                        if br.loading_screen_ops.len() >= americasm_scripting::MAX_LOADING_SCREEN_OPS {
+                            return Ok(false);
+                        }
+                        br.loading_screen_ops.push((
+                            Arc::clone(&res),
+                            americasm_scripting::LoadingScreenOp::Message(json),
+                        ));
+                        Ok(true)
+                    })?,
+                )?;
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                let shutdown = lua.create_function(move |_, ()| {
+                    let mut br = bridge.lock_recover();
+                    if br.loading_screen_ops.len() < americasm_scripting::MAX_LOADING_SCREEN_OPS {
+                        br.loading_screen_ops.push((
+                            Arc::clone(&res),
+                            americasm_scripting::LoadingScreenOp::Shutdown,
+                        ));
+                    }
+                    Ok(())
+                })?;
+                globals.set("ShutdownLoadingScreenNui", shutdown)?;
+            }
             {
                 let res = Arc::clone(&res_arc);
                 let bridge = self.bridge.clone();
@@ -7967,41 +8043,48 @@ impl LuaScriptRuntime {
             }
         }
         let effective_args: &[ScriptValue] = validated_positional.as_deref().unwrap_or(&ev.args);
-        let typed_payload_sv: Option<ScriptValue> = if ev.source.is_some() {
-            if let Some(named) = validated_named {
-                Some(ScriptValue::Map(named))
-            } else if ev.args.len() == 1
-                && let ScriptValue::Map(m) = &ev.args[0]
-                && m.contains_key(TYPED_EVENT_ENVELOPE_VERSION_KEY)
-                && let Some(ScriptValue::Map(fields)) = m.get(TYPED_EVENT_ENVELOPE_FIELDS_KEY)
-            {
-                Some(ScriptValue::Map(fields.clone()))
-            } else if let Some((_, spec)) = self.typed_events.get(&ev.name) {
-                let mut fields = BTreeMap::new();
-                for (i, fspec) in spec.args.iter().enumerate() {
-                    if let Some(val) = effective_args.get(i)
-                        && !matches!(val, ScriptValue::Null)
-                    {
-                        fields.insert(fspec.name.clone(), val.clone());
-                    }
-                }
-                Some(ScriptValue::Map(fields))
-            } else if effective_args.len() == 1
-                && matches!(effective_args[0], ScriptValue::Map(_))
-            {
-                Some(effective_args[0].clone())
-            } else {
-                Some(ScriptValue::Map(BTreeMap::new()))
-            }
-        } else {
-            None
-        };
         {
             let mut br = self.bridge.lock_recover();
             br.sync_from_host(host);
             br.event_canceled = false;
         }
         self.collect_vms_into_scratch();
+        // Built lazily (first VM with a typed handler): cloning the payload map per network event
+        // was wasted work when no resource registered a typed handler.
+        let build_typed_payload =
+            |validated_named: Option<BTreeMap<String, ScriptValue>>| -> Option<ScriptValue> {
+                if ev.source.is_some() {
+                    if let Some(named) = validated_named {
+                        Some(ScriptValue::Map(named))
+                    } else if ev.args.len() == 1
+                        && let ScriptValue::Map(m) = &ev.args[0]
+                        && m.contains_key(TYPED_EVENT_ENVELOPE_VERSION_KEY)
+                        && let Some(ScriptValue::Map(fields)) =
+                            m.get(TYPED_EVENT_ENVELOPE_FIELDS_KEY)
+                    {
+                        Some(ScriptValue::Map(fields.clone()))
+                    } else if let Some((_, spec)) = self.typed_events.get(&ev.name) {
+                        let mut fields = BTreeMap::new();
+                        for (i, fspec) in spec.args.iter().enumerate() {
+                            if let Some(val) = effective_args.get(i)
+                                && !matches!(val, ScriptValue::Null)
+                            {
+                                fields.insert(fspec.name.clone(), val.clone());
+                            }
+                        }
+                        Some(ScriptValue::Map(fields))
+                    } else if effective_args.len() == 1
+                        && matches!(effective_args[0], ScriptValue::Map(_))
+                    {
+                        Some(effective_args[0].clone())
+                    } else {
+                        Some(ScriptValue::Map(BTreeMap::new()))
+                    }
+                } else {
+                    None
+                }
+            };
+        let mut typed_payload_cache: Option<Option<ScriptValue>> = None;
 
         let is_network = ev.source.is_some();
         let source_int = match ev.source {
@@ -8100,6 +8183,9 @@ impl LuaScriptRuntime {
                 continue;
             }
 
+            if typed_payload_cache.is_none() && !matches!(typed_funcs, EventFuncs::None) {
+                typed_payload_cache = Some(build_typed_payload(validated_named.take()));
+            }
             if vm.last_source != Some(source_int) {
                 let _ = vm.lua.globals().set("source", source_int);
                 vm.last_source = Some(source_int);
@@ -8157,8 +8243,9 @@ impl LuaScriptRuntime {
 
             let side = self.side;
             let call_one_typed = |vm: &mut ResourceVm, func: Function| -> Result<(), ScriptError> {
-                let payload_val = typed_payload_sv
+                let payload_val = typed_payload_cache
                     .as_ref()
+                    .and_then(Option::as_ref)
                     .map(|sv| script_to_lua_value(&vm.lua, sv))
                     .transpose()
                     .map_err(|e| ScriptError::Runtime {
@@ -8458,26 +8545,42 @@ impl ScriptRuntime for LuaScriptRuntime {
             }
         }
 
-        // Compiled assemblies (C#) run after the Lua scripts, over the same state.
+        // Compiled assemblies (C#), then JavaScript for Node.js, run after the Lua scripts, over
+        // the same state.
         let mut assemblies = None;
         if self.side == ScriptSide::Server {
-            let dlls = res.server_assemblies()?;
-            if !dlls.is_empty() {
-                let loaded = match &self.assembly_loader {
+            let mut kept_all: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+            let hosted = [
+                (
+                    res.server_assemblies()?,
+                    &self.assembly_loader,
+                    "compiled assemblies (C#), which this server does not run",
+                ),
+                (
+                    res.server_node_scripts()?,
+                    &self.node_loader,
+                    "JavaScript server scripts for Node.js, which this server does not run \
+                     (list the resource in allow_node_resources to run them)",
+                ),
+            ];
+            for (files, loader, refused) in hosted {
+                if files.is_empty() {
+                    continue;
+                }
+                let loaded = match loader {
                     Some(loader) => {
                         let _guard = watchdog.arm(Some(load_budget));
-                        loader.load(&name, &res.root_dir, &lua, &dlls)
+                        loader.load(&name, &res.root_dir, &lua, &files)
                     }
-                    None => Err(format!(
-                        "{} lists compiled assemblies (C#), which this server does not run",
-                        dlls.len()
-                    )),
+                    None => Err(format!("{} {refused}", files.len())),
                 };
                 match loaded {
-                    Ok(kept) => assemblies = Some(kept),
+                    Ok(kept) => kept_all.push(kept),
                     Err(message) => {
+                        // What already started (C#) stops first.
+                        drop(std::mem::take(&mut kept_all));
                         // Roll back every command, event, export, callback, ACE rule, and queued
-                        // side effect registered by `server/main.lua` before the `.dll` failed
+                        // side effect registered by `server/main.lua` before the `.dll`/`.js` failed
                         // (matching `5657575` transactional rollback; closes PR53-04).
                         {
                             let mut reg = local_reg.lock_recover();
@@ -8503,6 +8606,9 @@ impl ScriptRuntime for LuaScriptRuntime {
                         });
                     }
                 }
+            }
+            if !kept_all.is_empty() {
+                assemblies = Some(Box::new(kept_all) as Box<dyn std::any::Any + Send>);
             }
         }
 
@@ -10476,8 +10582,8 @@ mod queue_event_tests {
         for i in 0..2_000 {
             assert!(br.queue_event(client_part(i)), "part {i} is queued");
         }
-        // Other events keep the old per-call limit.
-        assert!(!br.queue_event(OutboundEvent::Server {
+        // Local events keep the old per-call limit.
+        assert!(!br.queue_event(OutboundEvent::Local {
             resource: "bigpush".to_owned(),
             name: "done".to_owned(),
             args: Vec::new(),
@@ -10508,5 +10614,25 @@ mod queue_event_tests {
                 "parts keep their order"
             );
         }
+    }
+
+    /// A client script that splits a value sends one `TriggerServerEvent` per part, like a
+    /// server resource does with client events.
+    #[test]
+    fn server_bound_parts_from_a_client_script_share_the_network_limit() {
+        let mut br = BridgeState::default();
+        for i in 0..MAX_PENDING_CLIENT_EVENTS as i64 {
+            assert!(br.queue_event(OutboundEvent::Server {
+                resource: "bigsend".to_owned(),
+                name: "up:part".to_owned(),
+                args: vec![ScriptValue::Int(i)],
+            }));
+        }
+        assert!(!br.queue_event(OutboundEvent::Server {
+            resource: "bigsend".to_owned(),
+            name: "up:part".to_owned(),
+            args: Vec::new(),
+        }));
+        assert_eq!(br.dropped_events, 1);
     }
 }

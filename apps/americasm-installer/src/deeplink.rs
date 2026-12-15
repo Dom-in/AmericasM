@@ -54,6 +54,17 @@ impl ConnectTarget {
     }
 }
 
+/// Builds `americasm://connect/<endpoint>`, bracketing bare IPv6 literals (`::1:port` is not parsed here,
+/// so a bare IPv6 with no port is bracketed whole; `[v6]:port` is passed through).
+pub fn build_join_link(endpoint: &str) -> String {
+    let e = endpoint.trim();
+    if !e.starts_with('[') && e.matches(':').count() > 1 {
+        format!("americasm://connect/[{e}]")
+    } else {
+        format!("americasm://connect/{e}")
+    }
+}
+
 /// Strictly parses an `americasm://connect/<host>[:<port>]` deep-link URI.
 ///
 /// Security guarantees:
@@ -326,4 +337,22 @@ pub fn register_americasm_url_protocol_hkcu(setup_exe: &Path) -> io::Result<()> 
     let _ = build_hkcu_protocol_spec(setup_exe)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod join_link_tests {
+    use super::*;
+
+    #[test]
+    fn join_link_round_trips() {
+        for (ep, host, port) in [
+            ("1.2.3.4:7777", "1.2.3.4", 7777),
+            ("play.example.com:8000", "play.example.com", 8000),
+            ("[::1]:7777", "::1", 7777),
+        ] {
+            let t = parse_americasm_deep_link(&build_join_link(ep)).unwrap();
+            assert_eq!((t.host.as_str(), t.port), (host, port));
+        }
+        assert_eq!(parse_americasm_deep_link(&build_join_link("::1")).unwrap().host, "::1");
+    }
 }

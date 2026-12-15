@@ -497,6 +497,22 @@ pub fn args_get_vehicle_max_passengers(veh: NativeGuid) -> NativeCallArgs {
     a
 }
 
+/// Lock status for [`args_set_vehicle_doors_locked`]: anyone may open the doors.
+pub const VEHICLE_LOCK_UNLOCKED: i32 = 1;
+/// Lock status for [`args_set_vehicle_doors_locked`]: the doors stay shut.
+pub const VEHICLE_LOCK_LOCKED: i32 = 2;
+
+/// Builds args for `SET_VEHICLE_DOORS_LOCKED(veh, lock_status)`.
+pub fn args_set_vehicle_doors_locked(veh: NativeGuid, locked: bool) -> NativeCallArgs {
+    let mut a = NativeCallArgs::new();
+    a.push_guid(veh).push_i32(if locked {
+        VEHICLE_LOCK_LOCKED
+    } else {
+        VEHICLE_LOCK_UNLOCKED
+    });
+    a
+}
+
 /// Builds args for `IS_VEHICLE_SEAT_FREE(veh, seat_index) -> bool`.
 pub fn args_is_vehicle_seat_free(veh: NativeGuid, seat_index: i32) -> NativeCallArgs {
     let mut a = NativeCallArgs::with_returns(1);
@@ -515,13 +531,63 @@ pub fn args_set_ped_into_vehicle(
     a
 }
 
-/// Builds args for `SET_VEHICLE_BODY_HEALTH` / `SET_VEHICLE_ENGINE_HEALTH` (`health_01` clamped `0.0..=1.0`).
-pub fn args_set_vehicle_health_01(veh: NativeGuid, health_01: f32) -> NativeCallArgs {
+/// The car health natives' scale, learned from what the getters return (issue #143).
+/// `0`: not seen yet (taken as `0.0..=1.0`), `1`: `0.0..=1.0`, `2`: `0.0..=1000.0`.
+static VEHICLE_HEALTH_SCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// A getter's raw value above this can only come from the `0..=1000` scale.
+const VEHICLE_HEALTH_THOUSAND_MIN: f32 = 1.5;
+
+/// The scale one raw getter value shows: `Some(true)` for `0..=1000`, `Some(false)` for a
+/// whole car on `0..=1`, `None` when the value can't tell (a hurt car reads the same on both).
+pub fn vehicle_health_scale_of(raw: f32) -> Option<bool> {
+    if !raw.is_finite() {
+        None
+    } else if raw > VEHICLE_HEALTH_THOUSAND_MIN {
+        Some(true)
+    } else if (raw - 1.0).abs() < 1e-4 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Notes a raw `GET_VEHICLE_*_HEALTH` value. Returns the scale when this value is the first to
+/// show it (`true`: `0..=1000`). The `0..=1000` scale, once seen, is kept.
+pub fn note_vehicle_health_raw(raw: f32) -> Option<bool> {
+    use std::sync::atomic::Ordering;
+    let thousand = vehicle_health_scale_of(raw)?;
+    let want = if thousand { 2 } else { 1 };
+    let prev = VEHICLE_HEALTH_SCALE.load(Ordering::Relaxed);
+    if prev == 2 || prev == want {
+        return None;
+    }
+    VEHICLE_HEALTH_SCALE.store(want, Ordering::Relaxed);
+    Some(thousand)
+}
+
+/// True once a getter has shown the `0..=1000` scale.
+pub fn vehicle_health_is_thousand_scale() -> bool {
+    VEHICLE_HEALTH_SCALE.load(std::sync::atomic::Ordering::Relaxed) == 2
+}
+
+/// The value a car health setter takes for `health_01` (`0.0..=1.0`, clamped; not finite is
+/// whole) on the given scale. A `0..=1` value given to a `0..=1000` setter leaves the car at
+/// about 0: its engine then burns out in seconds (issue #143).
+pub fn vehicle_health_native_value(health_01: f32, thousand: bool) -> f32 {
     let h = if health_01.is_finite() {
         health_01.clamp(0.0, 1.0)
     } else {
         1.0
     };
+    if thousand { h * 1000.0 } else { h }
+}
+
+/// Builds args for `SET_VEHICLE_BODY_HEALTH` / `SET_VEHICLE_ENGINE_HEALTH` /
+/// `SET_VEHICLE_PETROL_TANK_HEALTH` (`health_01` clamped `0.0..=1.0`, then put on the scale the
+/// getters have shown).
+pub fn args_set_vehicle_health_01(veh: NativeGuid, health_01: f32) -> NativeCallArgs {
+    let h = vehicle_health_native_value(health_01, vehicle_health_is_thousand_scale());
     let mut a = NativeCallArgs::new();
     a.push_guid(veh).push_f32(h);
     a
@@ -946,6 +1012,16 @@ mod tests {
         assert_eq!(f32::from_bits(hp.as_slice()[2] as u32), 1.0);
         let hp_nan = args_set_vehicle_health_01(veh, f32::NAN);
         assert_eq!(f32::from_bits(hp_nan.as_slice()[2] as u32), 1.0);
+
+        assert_eq!(vehicle_health_native_value(0.6, false), 0.6);
+        assert_eq!(vehicle_health_native_value(0.6, true), 600.0);
+        assert_eq!(vehicle_health_native_value(1.5, true), 1000.0);
+        assert_eq!(vehicle_health_native_value(f32::NAN, true), 1000.0);
+        assert_eq!(vehicle_health_scale_of(1000.0), Some(true));
+        assert_eq!(vehicle_health_scale_of(640.0), Some(true));
+        assert_eq!(vehicle_health_scale_of(1.0), Some(false));
+        assert_eq!(vehicle_health_scale_of(0.6), None);
+        assert_eq!(vehicle_health_scale_of(f32::NAN), None);
 
         let bullet = args_shoot_single_bullet_ignore_entity(
             NativeVec3::new(1.0, 2.0, 3.0),

@@ -48,6 +48,9 @@ enum Commands {
         /// Optional additional resources directory used to resolve external dependencies & @dep imports.
         #[arg(long)]
         resources_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output (same exit codes as text mode).
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Detect resource conflicts (commands, keybinds, callbacks, exports, deps, names, NUI) with CI exit codes.
     Conflicts {
@@ -90,6 +93,9 @@ enum Commands {
         /// Server directory (defaults to current directory).
         #[arg(default_value = ".")]
         server_dir: PathBuf,
+        /// Print a machine-readable JSON report on stdout (exit code unchanged).
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Convert FiveM-style fxmanifest.lua / __resource.lua resources into resource.toml.
     ImportFivem {
@@ -170,6 +176,9 @@ enum Commands {
         /// Maximum cumulative streaming VRAM budget in MiB (defaults to 256 MiB).
         #[arg(long)]
         max_vram_mb: Option<u64>,
+        /// Print a machine-readable JSON report on stdout (exit code unchanged).
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Watch a local resource directory (<150ms detection) and trigger zero-reconnect hot-reload via Admin REST.
     Dev {
@@ -422,10 +431,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Commands::Doctor { server_dir } => {
+        Commands::Doctor { server_dir, json } => {
             let checks = americasm_cli::doctor::run_server_doctor(&server_dir);
-            for c in &checks {
-                println!("{c}");
+            if json {
+                println!("{}", americasm_cli::doctor::checks_to_json(&checks));
+            } else {
+                for c in &checks {
+                    println!("{c}");
+                }
             }
             if americasm_cli::doctor::checks_have_failures(&checks) {
                 ExitCode::FAILURE
@@ -467,7 +480,16 @@ fn main() -> ExitCode {
         Commands::Validate {
             path,
             resources_dir,
+            json,
         } => match validate_path(&path, resources_dir.as_deref()) {
+            Ok(report) if json => {
+                println!("{}", report.to_json());
+                if report.is_ok() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
             Ok(report) => {
                 for warning in &report.warnings {
                     eprintln!("WARN: {warning}");
@@ -680,7 +702,19 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Commands::AssetCheck { path, max_vram_mb } => match check_assets(&path, max_vram_mb) {
+        Commands::AssetCheck {
+            path,
+            max_vram_mb,
+            json,
+        } => match check_assets(&path, max_vram_mb) {
+            Ok(report) if json => {
+                println!("{}", report.to_json());
+                if report.all_passed() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
             Ok(report) => {
                 println!(
                     "Asset check '{}' ({}): {}/{} passed, total estimated VRAM = {:.2} MiB / {} MiB",

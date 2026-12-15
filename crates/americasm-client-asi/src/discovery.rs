@@ -407,6 +407,8 @@ pub struct ResolvedCombatVehicleSync {
     pub set_user_radio_control_enabled: Option<usize>,
     /// `fn(level: i32)`: the most wanted stars a player can get. The engine sets 6 on each start.
     pub set_max_wanted_level: Option<usize>,
+    /// The game's door map (all doors by door hash); see `open_interiors`.
+    pub door_system_map: Option<usize>,
     /// `fn(ped, level: i32, u8, u8, u8)`: a ped's wanted level; level 0 clears it.
     pub ped_set_wanted_level: Option<usize>,
     /// Global `camGameplayDirector*`; its u32 at `+0xA7C` counts ms without input before the idle zoom.
@@ -581,6 +583,7 @@ impl ResolvedCombatVehicleSync {
             veh_set_radio_enabled: get(&["veh_set_radio_enabled"]),
             set_user_radio_control_enabled: get(&["set_user_radio_control_enabled"]),
             set_max_wanted_level: get(&["set_max_wanted_level"]),
+            door_system_map: get(&["door_system_map"]),
             ped_set_wanted_level: get(&["ped_set_wanted_level"]),
             g_gameplay_camera_director: get(&["g_gameplay_camera_director"]),
             ped_get_anim_comp: get(&["ped_get_anim_comp"]),
@@ -1192,6 +1195,10 @@ pub struct ResolvedSaveFreeBoot {
     pub g_default_spawn_pos: Option<usize>,
     pub g_session_started: Option<usize>,
     pub g_game_mode_manager: Option<usize>,
+    /// The game's queue of jobs that hold a ped (a ring of 0xa8-byte jobs; u16 read and write
+    /// indices at +0x668 and +0x66c). A ped destroyed while a job for it is queued crashes the
+    /// worker that runs the job.
+    pub g_ped_job_queue: Option<usize>,
     // Target 6: Empty data-mp\ Boot Bypass & 3D World Render Unlock (15/15 PE-verified 1/1).
     pub boot_profile_fastskip_site: Option<usize>,
     pub boot_profile_gate_site: Option<usize>,
@@ -1275,6 +1282,7 @@ impl ResolvedSaveFreeBoot {
             g_default_spawn_pos: get("g_default_spawn_pos"),
             g_session_started: get("g_session_started"),
             g_game_mode_manager: get("g_game_mode_manager"),
+            g_ped_job_queue: get("g_ped_job_queue"),
             boot_profile_fastskip_site: get("boot_profile_fastskip_site"),
             boot_profile_gate_site: get("boot_profile_gate_site"),
             boot_storage_alert_check_site: get("boot_storage_alert_check_site"),
@@ -1313,9 +1321,9 @@ impl ResolvedSaveFreeBoot {
         Self::from_symbol_map(&map)
     }
 
-    /// Counts how many of the 72 Save-Free Boot symbols resolved cleanly.
+    /// Counts how many of the 73 Save-Free Boot symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 72] = [
+        let opts: [Option<usize>; 73] = [
             self.scr_thread_run_call_site,
             self.scr_thread_run,
             self.scr_vm_context_run_vt17,
@@ -1359,6 +1367,7 @@ impl ResolvedSaveFreeBoot {
             self.g_default_spawn_pos,
             self.g_session_started,
             self.g_game_mode_manager,
+            self.g_ped_job_queue,
             self.boot_profile_fastskip_site,
             self.boot_profile_gate_site,
             self.boot_storage_alert_check_site,

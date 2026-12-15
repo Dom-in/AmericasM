@@ -29,7 +29,8 @@ pub use self::remote_ped::{
     PED_SENDER_JUMP_FLAGS, PedHeightAction, PedHeightFollow, ped_guard_slot_names, resolve_on_foot_ground_z,
 };
 use self::remote_ped::{
-    PED_GUARD_EVERY, PED_HEIGHT_WRITE_EPS_M, RemoteEmoteTracker, engine_walk_step, recent_takeoff,
+    PED_GUARD_EVERY, PED_HEIGHT_WRITE_EPS_M, RemoteEmoteTracker, engine_walk_step,
+    is_stranded_simplified_ped, recent_takeoff,
 };
 pub use self::sp_suppression::{
     CAR_DRIVE_ANG_VEL_MAX_ERR_RAD, CAR_DRIVE_GAP_GAIN, CAR_DRIVE_WARP_DIST_M,
@@ -510,6 +511,14 @@ fn hold_parked_pose(live_pos: [f32; 3], st: &VehicleState, local_player: Option<
         .iter()
         .any(|&(seat, pid)| seat == 0 && pid.is_valid() && Some(pid) != local_player)
         && dist_sq_3d(live_pos, st.pos) <= 10.0 * 10.0
+}
+
+/// The applied flags a street car is tracked with when it becomes a server car. The game may
+/// have locked it (a parked car you would break into), and flags are only written when they
+/// change: starting with the lock bit the other way round makes the first pass write the
+/// server's lock state, so the car opens unless a script locked it (#139).
+pub const fn bound_car_first_flags(server_flags: u16) -> u16 {
+    (server_flags & vehicle_flags::LOCKED) ^ vehicle_flags::LOCKED
 }
 
 /// Whether a local street car stood still since the last sweep (`prev` = its spot then).
@@ -3204,6 +3213,47 @@ pub fn is_local_model_swap_cooling_down(last_swap_at: Option<Instant>, now: Inst
     last_swap_at.is_some_and(|t| now.saturating_duration_since(t) < LOCAL_MODEL_SWAP_COOLDOWN)
 }
 
+/// Longest the local model swap waits for the game's ped job queue to drain. A queue that never
+/// empties must not stop the swap for good.
+pub const SWAP_PED_JOBS_WAIT_MAX: Duration = Duration::from_millis(2000);
+/// Read index of the ped job ring, in the queue's owner (`g_ped_job_queue`).
+const PED_JOB_READ_IDX_OFF: usize = 0x668;
+/// Write index of the ped job ring.
+const PED_JOB_WRITE_IDX_OFF: usize = 0x66c;
+
+/// Whether the swap holds the old ped for now: jobs are queued (`pending`), and it has not waited
+/// [`SWAP_PED_JOBS_WAIT_MAX`] yet. An unknown queue (`None`) never holds it.
+pub fn swap_waits_for_ped_jobs(
+    pending: Option<bool>,
+    waiting_since: Option<Instant>,
+    now: Instant,
+) -> bool {
+    pending == Some(true)
+        && waiting_since
+            .is_none_or(|since| now.saturating_duration_since(since) < SWAP_PED_JOBS_WAIT_MAX)
+}
+
+/// Whether the game's ped job queue holds jobs (its read and write indices differ), or `None`
+/// when it cannot be read on this build.
+///
+/// # Safety
+/// `title` must describe the mapped title module.
+unsafe fn ped_jobs_pending(title: &DiscoveredTitle) -> Option<bool> {
+    let rva = title.save_free_boot.g_ped_job_queue?;
+    let queue = read_usize_safe(title.base + rva).map(|p| untag_ptr(p as u64))?;
+    if queue < MIN_USER_ADDR || !is_readable_range(queue + PED_JOB_READ_IDX_OFF, 8) {
+        return None;
+    }
+    // SAFETY: the 8 bytes holding both indices were checked readable above.
+    let (read, write) = unsafe {
+        (
+            ((queue + PED_JOB_READ_IDX_OFF) as *const u16).read_unaligned(),
+            ((queue + PED_JOB_WRITE_IDX_OFF) as *const u16).read_unaligned(),
+        )
+    };
+    Some(read != write)
+}
+
 /// A `/veh` car the server announced for the local player (see [`own_vehicle_spot`]).
 struct OwnVehPlace {
     announced: [f32; 3],
@@ -3352,6 +3402,8 @@ pub struct StandaloneWorldSync {
     pending_local_swap: Option<PendingLocalModelSwap>,
     stale_local_reqs: Vec<PedModelRequestBuf>,
     last_local_swap_at: Option<Instant>,
+    /// Since when the local model swap waits for the game's ped job queue to drain.
+    swap_jobs_wait_since: Option<Instant>,
     env: EnvSyncState,
     /// Desired authoritative world door states deduplicated by `door_hash` (S09).
     desired_doors: BTreeMap<u32, DoorState>,
@@ -5059,6 +5111,27 @@ impl StandaloneWorldSync {
         if is_local_model_swap_cooling_down(self.last_local_swap_at, now) {
             self.pending_local_swap = Some(swap);
             return false;
+        }
+
+        // Step 3c: A job for the old ped still queued would run on a worker after the ped is
+        // gone and crash it (null read at +0x9c, three runs out of four on 2026-12-15).
+        let pending = unsafe { ped_jobs_pending(&title) };
+        if swap_waits_for_ped_jobs(pending, self.swap_jobs_wait_since, now) {
+            if self.swap_jobs_wait_since.is_none() {
+                self.swap_jobs_wait_since = Some(now);
+            }
+            self.pending_local_swap = Some(swap);
+            return false;
+        }
+        if let Some(since) = self.swap_jobs_wait_since.take() {
+            crate::diag_log::log(
+                "local_swap_jobs_wait",
+                &format!(
+                    "waited_ms={} still_pending={}",
+                    now.saturating_duration_since(since).as_millis(),
+                    pending == Some(true)
+                ),
+            );
         }
 
         let local_player_addr = title.base + title.resolved.local_player;
@@ -7299,6 +7372,7 @@ impl StandaloneWorldSync {
                     !is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
                         || (st.ped_model != 0 && av.ped_model != st.ped_model)
                         || av.outfit != self.remote_outfits.get(&pid).copied().unwrap_or(0)
+                        || is_stranded_avatar(pid, av, st.pos, local_pos, now)
                 }
                 None => true,
             };
@@ -9145,7 +9219,7 @@ impl StandaloneWorldSync {
                 last_pos: st.pos,
                 last_rot_quat: quat_normalize(st.rot_quat),
                 interp,
-                last_flags: 0,
+                last_flags: bound_car_first_flags(st.flags),
                 steer_seen: false,
                 inputs: crate::vehicle_inputs::RemoteInputs::default(),
                 last_plate: String::new(),
@@ -9444,6 +9518,31 @@ impl LandingGuard {
         }
     }
 
+    /// The guard for a new landing at `pos`. A landing on the spot a hold still watches keeps
+    /// the hold and the spot's height: the player can already have sunk below it. A story
+    /// move undone onto the sunken position put a 3 s guard in place of the boot spawn's hold,
+    /// and the player fell through the hill seconds after it ended (2026-12-15).
+    pub fn relanded(&self, pos: [f32; 3], heading: f32, now: Instant) -> Self {
+        let held_left = self.hold_for.and_then(|hold| {
+            hold.checked_sub(now.saturating_duration_since(self.started))
+                .filter(|left| !left.is_zero())
+        });
+        let on_spot = dist_sq_2d(self.target, pos)
+            <= americasm_proto::BOOT_SPAWN_RADIUS_M * americasm_proto::BOOT_SPAWN_RADIUS_M;
+        match held_left {
+            Some(left) if on_spot && pos.iter().all(|v| v.is_finite()) => Self {
+                put_backs: self.put_backs,
+                ..Self::holding(
+                    [pos[0], pos[1], pos[2].max(self.target[2])],
+                    heading,
+                    now,
+                    left,
+                )
+            },
+            _ => Self::new(pos, heading, now),
+        }
+    }
+
     /// Evaluate a landing from the live player position.
     pub fn step_at(&mut self, pos: [f32; 3], ground_z: Option<f32>, now: Instant) -> LandingAction {
         if self.hold_for.is_some() && !americasm_proto::near_boot_spawn(pos) {
@@ -9478,7 +9577,15 @@ impl LandingGuard {
             return LandingAction::GiveUp;
         }
         // Ground above the spot is a roof or a floor over it: the spot itself is the floor.
-        let floor = ground_z.map_or(self.target[2], |g| g.min(self.target[2]));
+        // A held spot is the spawn's known ground, so it is the floor even when the engine
+        // finds ground far below it: that is the terrain under collision that has not streamed
+        // in yet (2026-12-15: ground found at z ~20 under the motel's 66.8, and the player
+        // stood inside the hill until it gave way).
+        let floor = if self.hold_for.is_some() {
+            self.target[2]
+        } else {
+            ground_z.map_or(self.target[2], |g| g.min(self.target[2]))
+        };
         // Allow small changes in standing height and suspension. A put-back
         // starts a fresh observation, even if the next floor is lower still.
         if ped_z >= floor - 0.1 || self.stable_since.is_none() {
@@ -11552,6 +11659,38 @@ unsafe fn engine_set_veh_pos(
         0.0,
     ]);
     unsafe { f(veh as *mut u8, &v, 1, 1, u8::from(warp)) };
+}
+
+/// A remote body left far away without its guard components while its player is near us
+/// ([`is_stranded_simplified_ped`]). Logs `remote_ped_stranded` when it is.
+fn is_stranded_avatar(
+    pid: PlayerId,
+    av: &RemoteAvatar,
+    net_pos: [f32; 3],
+    local_pos: [f32; 3],
+    now: Instant,
+) -> bool {
+    if av.missing_comps == 0 {
+        return false;
+    }
+    let body = read_entity_pos(av.ped_ptr);
+    let age = now.saturating_duration_since(av.spawned_at);
+    let stranded = is_stranded_simplified_ped(av.missing_comps, age, body, net_pos, local_pos);
+    if stranded {
+        crate::diag_log::log(
+            "remote_ped_stranded",
+            &format!(
+                "pid={} handle=0x{:08x} missing=[{}] body={} net={} local={}",
+                pid.raw(),
+                av.handle,
+                ped_guard_slot_names(av.missing_comps),
+                fmt_pos(body),
+                fmt_pos(Some(net_pos)),
+                fmt_pos(Some(local_pos)),
+            ),
+        );
+    }
+    stranded
 }
 
 /// Most entities of each kind one F9 capture logs.
@@ -14427,23 +14566,42 @@ unsafe fn engine_apply_vehicle_visuals(
                 };
             }
         }
-        if (flags_diff & vehicle_flags::LOCKED) != 0
-            && let Some(rva) = cv.veh_set_door_locked
-        {
-            type SetLockFn = unsafe extern "C" fn(*mut u8, u8);
-            let f: SetLockFn = unsafe { std::mem::transmute(base + rva) };
-            unsafe {
-                f(
-                    rv.veh_ptr as *mut u8,
-                    u8::from((eff_flags & vehicle_flags::LOCKED) != 0),
-                );
+        let mut lock_pending = false;
+        if (flags_diff & vehicle_flags::LOCKED) != 0 {
+            let locked = (eff_flags & vehicle_flags::LOCKED) != 0;
+            if let Some(rva) = cv.veh_set_door_locked {
+                type SetLockFn = unsafe extern "C" fn(*mut u8, u8);
+                let f: SetLockFn = unsafe { std::mem::transmute(base + rva) };
+                unsafe { f(rv.veh_ptr as *mut u8, u8::from(locked)) };
+            } else {
+                // No signature for the direct call on this build: the native locks and unlocks
+                // the doors. A car with no script handle yet is retried on the next tick.
+                let applied = unsafe { entity_ptr_to_native_guid(base, cv, rv.veh_ptr) }
+                    .and_then(|veh_guid| {
+                        let mut args =
+                            crate::native_hashes::args_set_vehicle_doors_locked(veh_guid, locked);
+                        // SAFETY: live tracked car on the main script thread.
+                        unsafe {
+                            crate::native_invoker::invoke_sync_optional(
+                                crate::native_hashes::SET_VEHICLE_DOORS_LOCKED,
+                                &mut args,
+                            )
+                        }
+                    })
+                    .is_some();
+                lock_pending = !applied;
             }
         }
-        rv.last_flags = if lights_pending {
+        let mut applied_flags = if lights_pending {
             (eff_flags & !lights_mask) | (rv.last_flags & lights_mask)
         } else {
             eff_flags
         };
+        if lock_pending {
+            applied_flags =
+                (applied_flags & !vehicle_flags::LOCKED) | (rv.last_flags & vehicle_flags::LOCKED);
+        }
+        rv.last_flags = applied_flags;
     }
 
     // 2. Front-wheel angle, written on every frame so it follows the driver's wheels.
@@ -14805,6 +14963,10 @@ pub const REL_GROUP_PLAYER_HASH: u32 = 0x6F07_83F5;
 
 /// Pure decision helper preventing near-tier physics `Drive` from fighting an unconditional hard
 /// matrix write, and avoiding double-warp writes on `Warp`.
+///
+/// A car resting close to its target is not written either: a driver sitting in a still car
+/// sends a pose that wobbles with the engine and suspension, and writing each wobble over the
+/// local body made the car shake on everyone else's screen (#137).
 #[inline]
 pub const fn should_skip_hard_matrix_write(
     drive_cmd: Option<&NearVehicleDriveCmd>,
@@ -14813,7 +14975,10 @@ pub const fn should_skip_hard_matrix_write(
     if warp {
         return false;
     }
-    matches!(drive_cmd, Some(NearVehicleDriveCmd::Drive { .. }))
+    matches!(
+        drive_cmd,
+        Some(NearVehicleDriveCmd::Drive { .. } | NearVehicleDriveCmd::Rest { settled: true, .. })
+    )
 }
 
 /// Applies an authoritative [`RemotePedPvpPlan`] to a live remote player ped using `.pdata`-indexed
@@ -17767,6 +17932,26 @@ mod layout_tests {
     }
 
     #[test]
+    fn the_local_swap_waits_for_queued_ped_jobs_but_not_for_ever() {
+        let t0 = Instant::now();
+        // Jobs queued: hold the old ped, from the first tick until the limit.
+        assert!(swap_waits_for_ped_jobs(Some(true), None, t0));
+        assert!(swap_waits_for_ped_jobs(
+            Some(true),
+            Some(t0),
+            t0 + SWAP_PED_JOBS_WAIT_MAX - Duration::from_millis(1)
+        ));
+        assert!(!swap_waits_for_ped_jobs(
+            Some(true),
+            Some(t0),
+            t0 + SWAP_PED_JOBS_WAIT_MAX
+        ));
+        // An empty queue, or one this build cannot read, never holds the swap.
+        assert!(!swap_waits_for_ped_jobs(Some(false), Some(t0), t0));
+        assert!(!swap_waits_for_ped_jobs(None, None, t0));
+    }
+
+    #[test]
     fn a_fall_through_the_world_after_a_teleport_is_put_back() {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
@@ -17819,6 +18004,44 @@ mod layout_tests {
         // Without a fallback, standing higher is left alone (a server spot on a slope).
         let mut plain = LandingGuard::new([0.0, 0.0, 30.0], 0.0, t0);
         assert_eq!(plain.step(36.0, Some(35.0), at(100)), LandingAction::Wait);
+    }
+
+    #[test]
+    fn a_landing_on_the_held_spawn_keeps_the_hold_and_its_height() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let spot = [-5352.7, 3491.5, 66.8];
+        let hold = LandingGuard::holding(spot, 0.0, t0, SPAWN_LANDING_HOLD);
+        // The engine finds ground far under the spot (collision not in yet): still a fall.
+        let mut held = hold;
+        assert_eq!(held.step(21.0, Some(20.0), at(100)), LandingAction::PutBack);
+        // A story move undone onto the sunken spot keeps the hold, at the spot's height.
+        let mut again = hold.relanded([-5352.7, 3491.5, 20.4], 0.0, at(500));
+        assert_eq!(again.target, spot);
+        assert_eq!(
+            again.hold_for,
+            Some(SPAWN_LANDING_HOLD - Duration::from_millis(500))
+        );
+        assert_eq!(
+            again.step(20.4, Some(20.0), at(600)),
+            LandingAction::PutBack
+        );
+        // Standing on the spot is not "landed" before the hold ends.
+        assert_eq!(again.step(66.8, Some(20.0), at(4_000)), LandingAction::Wait);
+        assert_eq!(
+            again.step(66.8, Some(65.7), at(30_000)),
+            LandingAction::Done
+        );
+        // Somewhere else, or after the hold: a plain guard, as before.
+        let away = hold.relanded([0.0, 0.0, 30.0], 0.0, at(500));
+        assert_eq!(away.hold_for, None);
+        assert_eq!(away.target, [0.0, 0.0, 30.0]);
+        let late = hold.relanded([-5352.7, 3491.5, 20.4], 0.0, at(31_000));
+        assert_eq!(late.hold_for, None);
+        // A plain guard is replaced as before, wherever the new landing is.
+        let plain =
+            LandingGuard::new(spot, 0.0, t0).relanded([-5352.7, 3491.5, 20.4], 0.0, at(500));
+        assert_eq!(plain.target, [-5352.7, 3491.5, 20.4]);
     }
 
     #[test]
@@ -20964,6 +21187,19 @@ mod layout_tests {
     }
 
     #[test]
+    fn a_bound_street_car_gets_the_servers_lock_written_once() {
+        let lights = vehicle_flags::HEADLIGHTS;
+        // Unlocked on the server: the first pass sees a lock change and writes "unlocked".
+        let first = bound_car_first_flags(lights);
+        assert_ne!(first ^ lights, 0);
+        assert_eq!((first ^ lights) & vehicle_flags::LOCKED, vehicle_flags::LOCKED);
+        // Locked on the server: the first pass writes "locked".
+        let locked = lights | vehicle_flags::LOCKED;
+        let first = bound_car_first_flags(locked);
+        assert_eq!((first ^ locked) & vehicle_flags::LOCKED, vehicle_flags::LOCKED);
+    }
+
+    #[test]
     fn effective_vehicle_visual_flags_merges_veh_locked_state_bag_over_flags() {
         let base = vehicle_flags::HEADLIGHTS;
         // Absent bag preserves flags verbatim.
@@ -23244,6 +23480,21 @@ mod layout_tests {
         assert!(!should_skip_hard_matrix_write(Some(&drive), true));
         assert!(!should_skip_hard_matrix_write(
             Some(&NearVehicleDriveCmd::OutOfNearTier),
+            false
+        ));
+        // A car resting on its spot is held by its own physics; one resting farther off, or
+        // pushed off it (a warp), is still written.
+        let settled = NearVehicleDriveCmd::Rest {
+            blocked: false,
+            settled: true,
+        };
+        assert!(should_skip_hard_matrix_write(Some(&settled), false));
+        assert!(!should_skip_hard_matrix_write(Some(&settled), true));
+        assert!(!should_skip_hard_matrix_write(
+            Some(&NearVehicleDriveCmd::Rest {
+                blocked: false,
+                settled: false
+            }),
             false
         ));
         assert!(!should_skip_hard_matrix_write(

@@ -61,6 +61,39 @@ pub const PED_GUARD_SLOTS: [(usize, &str); 6] = [
 /// How often (ticks) each remote ped's guard components are checked.
 pub(crate) const PED_GUARD_EVERY: u64 = 15;
 
+/// A body missing guard components is rebuilt once its player is this close to us (m) ...
+pub(crate) const STRANDED_PED_NEAR_M: f32 = 100.0;
+/// ... while the body stands this far from the player's network position (m) ...
+pub(crate) const STRANDED_PED_OFF_M: f32 = 40.0;
+/// ... and the body is at least this old, so a body that keeps losing them is not rebuilt every tick.
+pub(crate) const STRANDED_PED_MIN_AGE: Duration = Duration::from_secs(5);
+
+/// Whether a remote body that lacks guard components should be removed and spawned again.
+///
+/// The engine strips those components from far, simplified peds, and no engine call is made on a
+/// ped that lacks them, so nothing moves it. When its player comes back near us, the body is still
+/// where it was simplified, far away, so the components never come back: we see the player's
+/// nametag with no body (issue #113), and a car the player drives shows with nobody in it (#112).
+/// Removing it lets the normal spawn path build a new body at the player's position.
+pub(crate) fn is_stranded_simplified_ped(
+    missing_comps: u8,
+    age: Duration,
+    engine_pos: Option<[f32; 3]>,
+    net_pos: [f32; 3],
+    local_pos: [f32; 3],
+) -> bool {
+    let dist = |a: [f32; 3], b: [f32; 3]| {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    };
+    let Some(engine_pos) = engine_pos else {
+        return false;
+    };
+    missing_comps != 0
+        && age >= STRANDED_PED_MIN_AGE
+        && dist(net_pos, local_pos) <= STRANDED_PED_NEAR_M
+        && dist(engine_pos, net_pos) >= STRANDED_PED_OFF_M
+}
+
 /// Bounded queue depth for pending `AnimSync` play/stop commands.
 pub(crate) const MAX_PENDING_ANIMS: usize = 256;
 
@@ -619,6 +652,28 @@ impl RemoteEmoteTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simplified_body_left_far_away_is_rebuilt_when_its_player_comes_near() {
+        let me = [0.0, 0.0, 30.0];
+        let near = [5.0, 0.0, 30.0];
+        let left_behind = [250.0, 0.0, 30.0];
+        let old = Duration::from_secs(60);
+        let check = is_stranded_simplified_ped;
+        // The reported case: nametag next to us, body 245 m away where it was simplified.
+        assert!(check(1 << 2, old, Some(left_behind), near, me));
+        // A body with all its components is moved by the normal path.
+        assert!(!check(0, old, Some(left_behind), near, me));
+        // Player still far away: the simplified body is expected, leave it.
+        assert!(!check(1, old, Some(left_behind), [240.0, 0.0, 30.0], me));
+        // Body already where the player is: nothing to fix.
+        assert!(!check(1, old, Some([8.0, 0.0, 30.0]), near, me));
+        // Just spawned: give it time, so a body that keeps losing components is not rebuilt every tick.
+        let young = Duration::from_secs(1);
+        assert!(!check(1, young, Some(left_behind), near, me));
+        // Unreadable engine position: do nothing.
+        assert!(!check(1, old, None, near, me));
+    }
 
     #[test]
     fn explicit_jump_does_not_add_a_second_arc_or_rearm_on_a_stale_flag() {

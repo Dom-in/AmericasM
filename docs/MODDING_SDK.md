@@ -47,6 +47,7 @@ Each resource runs in its own Lua 5.4 VM. These are the defaults in `crates/amer
 - The sandbox accepts Lua source text. It removes `io`, `package`, `debug`, `dofile`, `loadfile`, `load`, `require`, `collectgarbage`, `os.execute`, `os.remove`, `os.getenv` and `os.exit`. You can still call `os.time()` and `os.clock()`.
 - The default memory limit is 16 MiB per VM. The CPU watchdog warns at 0.5 ms per tick and interrupts a script when it detects that the script has exceeded 2 ms. Lua uses generational garbage collection with a 16 KiB step per tick.
 - Use `RegisterNetEvent` and `AddEventHandler` to listen for events. Send events locally with `TriggerEvent`, to the server with `TriggerServerEvent` or to a client with `TriggerClientEvent`.
+- Keep values a client sends to the server small: under about 16 KiB in total. The server accepts at most 12 events a second from each client (24 at once), so the client sends script events at most 8 a second and queues the rest. A larger value split into parts still arrives in order, but slowly (1 MiB takes about 3 minutes), and F8 says so. For large data, keep it on the server and let the client send only small requests or changes.
 - To share a function, register it with `exports("fn", fn)`. Another resource can call it with `exports["other_res"]:fn(...)`.
 - For commands and controls, see `RegisterCommand` and `RegisterKeyMapping`. To share values, use `GlobalState.key`, `GetStateBag` or `SetStateBag`. The runtime combines changes each tick and skips unchanged values.
 - The API reference also covers `GetPlayersCount`, `GetPlayerCoords`, `GetShopZones` and `OnTick`.
@@ -69,6 +70,49 @@ Send callbacks with `parent.postMessage({ callback, reqId, payload }, "https://a
 
 WebView2 renders on a separate DirectComposition surface. Under Proton or Wine, the client can draw some interface elements itself if WebView2 is unavailable. Test custom menus on the platform you plan to use.
 
+### Loading screen
+
+The client's own loading screen covers resolving the address, connecting, signing in and downloading the server's resources. After that, while the world loads and the player spawns, a server can show its own page. Name it `loadscreen` in `[nui]` and list it in `files`:
+
+```toml
+[capabilities]
+nui = true
+
+[nui]
+loadscreen = "ui/loading.html"
+loadscreen_manual_shutdown = true   # optional: stay up until a client script says so
+files = ["ui/loading.html", "ui/loading.css", "ui/loading.js"]
+```
+
+Without a server page, the client's plain loading screen stays until the player is in the world. One resource's page shows per server: the first running resource that declares one. `americasm-cli conflicts` reports two.
+
+The page closes about a second after the player is in the world. With `loadscreen_manual_shutdown = true` it stays until a client script calls `ShutdownLoadingScreenNui()`, at most two more minutes, so a spawn or character screen can finish first. If the resource also has a `page`, that page replaces the loading page when it closes.
+
+The page gets the join's progress as `message` events, when it changes and once a second:
+
+```js
+window.addEventListener("message", (e) => {
+  const d = e.data;
+  if (d.type === "americasm:loading") {
+    // d.stage: "resources" | "world" | "spawn" | "done"; d.text; d.fraction (0..1);
+    // d.elapsed (seconds); d.done
+  }
+  if (d.eventName === "loadProgress") {
+    // d.loadFraction (0..1), the shape many existing loading screens already read
+  }
+});
+```
+
+Client scripts can send the page anything with `SendLoadingScreenMessage(table)` (or a JSON string). It arrives as a `message` event too:
+
+```lua
+SendLoadingScreenMessage({ tip = "Press F8 for the console." })
+-- americasm-spawnmanager sends this once it has placed the player.
+AddEventHandler("cta:client:onPlayerSpawned", function()
+    ShutdownLoadingScreenNui()
+end)
+```
+
 ---
 
 ## 4. Stream custom content
@@ -76,3 +120,58 @@ WebView2 renders on a separate DirectComposition surface. Under Proton or Wine, 
 The client downloads resources over HTTP and stores them by BLAKE3 hash in `data-mp\resource-cache\<blake3>`. The cache drops the least recently used files first. The `high` and `standard` profiles have suggested budgets of 512 MiB and 192 MiB respectively.
 - Use game-compatible files for vehicles (`.zft`, `.zvr`), clothing (`.zdd`, `.zmt`, `.zld`), maps (`.zmap`, `.ztyp`, `.zbn`, `.znv`, `.zdr`), textures (`.ztd`, `.ttpf`) and audio (`.awc`, `.rel`, `.oac`). The packager recognizes older formats such as `.yft` and `.ytd`, but the client skips them until you convert them.
 - Leave custom shaders and binaries out of the bundle. The loader rejects `.fxc`, `.cso`, `.dxil`, `.hlsl`, `.pso`, `.spv`, `.dll` and `.exe`.
+
+---
+
+## 5. Run server JavaScript on Node (opt-in)
+
+By default, JavaScript resources run in the built-in sandboxed JavaScript runtime. A server owner can instead run a resource's server JavaScript on real Node.js 22 or newer, with npm packages and Node's own modules (`fs`, `http`, `crypto`, `fetch`, and so on).
+
+**Warning:** Node.js is not sandboxed. A Node resource can read and write any file, reach any address and start programs as the server's user. The Lua watchdog cannot stop it. Turn it on only for resources you trust.
+
+Turn it on per resource in `server.toml`:
+
+```toml
+[capabilities]
+allow_node_resources = ["my-node-mode"]
+node_path = ""          # empty = "node" on the PATH
+```
+
+List `.js`, `.mjs` or `.cjs` files among the server (or shared) scripts. A resource can mix Lua and JavaScript. Both share one set of events, exports and natives:
+
+```toml
+[resource]
+name = "my-node-mode"
+version = "0.1.0"
+runtime = "node"        # optional; "js" resources in allow_node_resources run on Node too
+
+[scripts]
+server = ["server/main.lua", "server/main.js"]
+client = ["client/main.lua"]   # clients run Lua only
+```
+
+The script API follows FiveM's server JavaScript:
+
+```js
+const { randomUUID } = require('crypto');   // Node modules and npm packages work
+
+onNet('shop:buy', (item) => {
+  const player = source;
+  console.log(`${GetPlayerName(player)} bought ${item}`);
+  emitNet('shop:bought', player, item, randomUUID());
+});
+
+on('playerDropped', (reason) => console.log(`left: ${reason}`));
+exports('price', (item) => 100);              // Lua: exports['my-node-mode']:price(item)
+const balance = exports.bank.balance(1);      // another resource's export
+RegisterCommand('hello', (src, args) => emitNet('chat:addMessage', src, { args: ['hi'] }), false);
+setTick(async () => { await Wait(1000); });
+```
+
+- `on`/`AddEventHandler`, `onNet`/`RegisterNetEvent`, `emit`/`TriggerEvent`, `emitNet`/`TriggerClientEvent`, `exports`, `setTick`/`clearTick`, `Wait`/`Delay` and the global `source` work as in FiveM. Every other server function from the [Lua API](./AMERICASM_LUA_API.md) is a global with the same name (`GetPlayerName`, `DropPlayer`, `PerformHttpRequest`, ...). A Lua function with several results gives an array.
+- npm: put a `package.json` in the resource folder. On first start the server runs `npm ci` (or `npm install`) with `--omit=dev` if `node_modules` is missing. `require` resolves from the resource folder.
+- Each Node resource runs in its own `node` process, which stops when the resource stops. Files in one resource share one global scope, as in FiveM. `.mjs` files load as ES modules.
+- `console.log` writes to the server console with the resource name. Uncaught errors are logged and do not stop the server.
+- Calls into the server from a timer, an HTTP reply or a promise are answered on the resource's next tick, so a burst of calls costs one tick. Calls inside an event handler or export are answered at once.
+- To use `exports.oxmysql` from JavaScript, add `server = ["@americasm-mysql/lib/MySQL.lua"]` under `[imports]` and `db = true` under `[capabilities]`, then use the callback forms (`exports.oxmysql.query(sql, params, cb)`).
+- Only the resource's script files are checked against the manifest's hashes. Node loads the rest (npm packages, files it `require`s) from disk as they are.

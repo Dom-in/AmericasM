@@ -2500,6 +2500,14 @@ pub struct AsiRuntime {
     /// V3.0 opt-in Discord Rich Presence IPC client (strictly Streamer-Mode redacted).
     discord_ipc: Option<crate::discord_ipc::DiscordIpcClient>,
     discord_last_update: Option<Instant>,
+    /// The application id `discord_ipc` connected with.
+    discord_ipc_app_id: String,
+    /// Rich Presence the server's client scripts set; cleared when the session ends.
+    discord_script: Option<crate::discord_ipc::ScriptPresence>,
+    /// `SetDiscordAppId` from the server's client scripts; cleared when the session ends.
+    discord_script_app_id: Option<String>,
+    /// A script changed the presence since it was last sent.
+    discord_presence_dirty: bool,
     /// Deduplicates processed graceful `ServerRestarting` notices by `(token_nonce, countdown_s)`.
     last_restart_notice_key: Option<([u8; 16], u16)>,
     /// Signed V3.0 priority reconnect token preserved across graceful-restart disconnect for
@@ -2731,7 +2739,10 @@ impl AsiRuntime {
         if self.local_downed && self.downed_anchor.is_some() {
             self.downed_anchor = Some((pos, heading));
         }
-        self.landing_guard = Some(crate::world_sync::LandingGuard::new(pos, heading, now));
+        self.landing_guard = Some(match &self.landing_guard {
+            Some(guard) => guard.relanded(pos, heading, now),
+            None => crate::world_sync::LandingGuard::new(pos, heading, now),
+        });
     }
 
     fn downed_drift_correction(&self, pos: [f32; 3]) -> Option<([f32; 3], f32)> {
@@ -3210,6 +3221,9 @@ impl AsiRuntime {
         if let Some(ref mut ipc) = self.discord_ipc {
             let _ = ipc.clear_presence();
         }
+        self.discord_script = None;
+        self.discord_script_app_id = None;
+        self.discord_presence_dirty = false;
     }
 
     /// Swaps in a freshly connected transport. A session still running on the old one is ended
@@ -3472,6 +3486,10 @@ impl AsiRuntime {
             session_switch: crate::session_switch::SessionSwitchCoordinator::new(),
             discord_ipc: None,
             discord_last_update: None,
+            discord_ipc_app_id: String::new(),
+            discord_script: None,
+            discord_script_app_id: None,
+            discord_presence_dirty: false,
             last_restart_notice_key: None,
             pending_reconnect_priority_token: None,
         }
@@ -5988,13 +6006,42 @@ fn show_script_lines(lines: Vec<(String, String)>) {
     }
 }
 
+/// Client script events to the server are paced under the server's event budget. Tells the
+/// player in F8 when a script queues more than leaves in a few seconds, and when events are
+/// dropped because too much is waiting, instead of letting the server drop them silently.
+fn report_script_event_pacing(rt: &mut AsiRuntime) {
+    static BACKLOG_REPORTED: AtomicBool = AtomicBool::new(false);
+    let dropped = rt.transport.take_script_events_dropped();
+    if dropped > 0 {
+        let line = format!(
+            "[script] {dropped} event(s) to the server were dropped: more than 16 MiB was waiting to be sent"
+        );
+        crate::diag_log::log("script", &line);
+        crate::overlay_d3d12::push_console_log(line);
+    }
+    let (events, bytes) = rt.transport.script_event_backlog();
+    let secs = events as f64 / americasm_proto::client::SCRIPT_EVENTS_PER_SEC;
+    if events == 0 {
+        BACKLOG_REPORTED.store(false, Ordering::Relaxed);
+    } else if secs > 5.0 && !BACKLOG_REPORTED.swap(true, Ordering::Relaxed) {
+        let line = format!(
+            "[script] {events} event(s) ({} KiB) to the server are queued and arrive over about {:.0} s; keep client to server values under about 16 KiB",
+            bytes.div_ceil(1024),
+            secs.ceil()
+        );
+        crate::diag_log::log("script", &line);
+        crate::overlay_d3d12::push_console_log(line);
+    }
+}
+
 fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
     if !flush.logs.is_empty() {
         show_script_lines(flush.logs);
     }
     for (name, payload) in flush.server_events {
-        let _ = rt.transport.send_net_event(&name, &payload);
+        let _ = rt.transport.send_script_event(&name, &payload);
     }
+    report_script_event_pacing(rt);
     for (target, key, value, replicated) in flush.state_bag_writes {
         let _ = rt.transport.set_state_bag(target, key, value, replicated);
     }
@@ -6064,6 +6111,14 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
                 if listed {
                     rt.pending_local_weapon = Some(item);
                 }
+            }
+            ClientWorldOp::DiscordPresence(op) => {
+                if let americasm_scripting::DiscordPresenceOp::AppId(id) = &op {
+                    rt.discord_script_app_id = Some(id.clone());
+                } else {
+                    rt.discord_script.get_or_insert_with(Default::default).apply(&op);
+                }
+                rt.discord_presence_dirty = true;
             }
         }
     }
@@ -6886,6 +6941,11 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             ready
         };
     }
+    if rt.transport.status() == ConnectionStatus::Connected {
+        let stage = loading_screen_stage(rt);
+        rt.resources
+            .tick_loading_screen(stage, rt.entered_world_notified, Instant::now());
+    }
     // Entering the world needs the game thread: remote peds, vehicles and the local player are
     // all driven from the script tick. Distinguish Vodka/AMD cold shader compilation before title
     // attach (`AwaitingTitleAttach`) and before `scrThread::CreateThread` fires (PR #45) from a
@@ -7025,6 +7085,21 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             crate::boot_guard::mark(crate::boot_guard::Stage::InWorld);
         }
         flush_pending_console_commands(rt);
+    }
+}
+
+/// Where the join is, for the server's loading page.
+fn loading_screen_stage(rt: &AsiRuntime) -> crate::loadscreen::Stage {
+    use crate::join_gate::JoinStep;
+    use crate::loadscreen::Stage;
+    match rt.join_last_step {
+        Some(JoinStep::LoadingWorld) => Stage::World,
+        Some(JoinStep::Enter) => Stage::Spawn,
+        _ => Stage::Resources(
+            crate::client_resources::live_sync_progress()
+                .filter(|p| p.bytes_total > 0)
+                .map(|p| p.bytes_done as f32 / p.bytes_total as f32),
+        ),
     }
 }
 
@@ -7364,6 +7439,20 @@ fn run_script_tick_inner(paused: bool) {
         && compute_local_ped_slot(ped_pool_global, local_ped).is_some();
     LOCAL_PED_FOR_FIRE.store(if in_play { local_ped } else { 0 }, Ordering::Relaxed);
     crate::story_guard::set_local_ped(if rt.world_ready && in_play { local_ped } else { 0 });
+    if rt.world_ready
+        && in_play
+        && crate::story_guard::local_ref_needed(local_ped)
+        // SAFETY: client tick on the game's script thread, with the live local ped.
+        && let Some(guid) = unsafe {
+            crate::world_sync::entity_ptr_to_native_guid(
+                title.base,
+                &title.combat_veh_sync,
+                local_ped,
+            )
+        }
+    {
+        crate::story_guard::set_local_ref(local_ped, guid.0);
+    }
     if !rt.world_ready {
         let occ = if in_play {
             ped_pool_occupied_count(ped_pool_global)
@@ -7622,6 +7711,13 @@ fn run_script_tick_inner(paused: bool) {
     } else {
         (None, None)
     };
+    crate::story_guard::set_local_seated(
+        !in_play
+            || local_veh_ptr.is_some()
+            || local_state
+                .as_ref()
+                .is_none_or(|lp| (lp.flags & player_flags::IN_VEHICLE) != 0),
+    );
     tick_mark(line!());
     // The server's highlight and focus mode switches, on the player's own character.
     if rt.world_ready && in_play {
@@ -7637,6 +7733,17 @@ fn run_script_tick_inner(paused: bool) {
                 )
             });
         }
+    }
+    tick_mark(line!());
+    // Story-locked doors (motel rooms and the like) open unless the server keeps them locked.
+    if rt.world_ready
+        && in_play
+        && let Some(rva) = title.combat_veh_sync.door_system_map
+    {
+        let want_open = !rt.config.switches.disable_open_interiors;
+        // SAFETY: inside the client tick on the game's script thread; the address comes from
+        // the verified door map signature.
+        unsafe { crate::open_interiors::tick(title.base + rva, want_open, now) };
     }
     tick_mark(line!());
     // Test only: off unless AMERICASM_ABILITY_PROBE is set.
@@ -8996,6 +9103,21 @@ fn run_script_tick_inner(paused: bool) {
             let ours = crate::story_moves::own_move_to(pos, now);
             match rt.move_keeper.step(pos, local_veh_ptr.is_some(), ours, now) {
                 crate::story_moves::Step::Fine | crate::story_moves::Step::Ours { .. } => {}
+                crate::story_moves::Step::Foreign { back_to, .. }
+                    if crate::story_moves::is_rescue(back_to, pos, unsafe {
+                        // SAFETY: main script tick thread with a valid `title`.
+                        StandaloneWorldSync::engine_ground_z(title, back_to[0], back_to[1])
+                    }) =>
+                {
+                    rt.move_keeper.accept(pos, local_veh_ptr.is_some(), now);
+                    crate::diag_log::log(
+                        "story_move_rescue",
+                        &format!(
+                            "kept=[{:.1},{:.1},{:.1}] from=[{:.1},{:.1},{:.1}]",
+                            pos[0], pos[1], pos[2], back_to[0], back_to[1], back_to[2]
+                        ),
+                    );
+                }
                 crate::story_moves::Step::Foreign {
                     back_to,
                     dist,
@@ -10781,17 +10903,33 @@ fn run_script_tick_inner(paused: bool) {
             crate::perf_stats::record_world_sync(wsync_started.elapsed());
             // V3.0 entity spawn ACK: keep early-join ACKs buffered until `EVENT_LMP3_ACK` completes.
             let _ = flush_pending_spawn_acks_if_ready(rt_ref);
-            // Opt-in Discord Rich Presence IPC (strictly rate-limited & Streamer-Mode redacted).
-            if let Some(app_id) = discord_app_id()
-                && rt_ref
-                    .discord_last_update
-                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(15))
+            // Discord Rich Presence IPC (strictly rate-limited & Streamer-Mode redacted). On when
+            // the player sets `AMERICASM_DISCORD_APP_ID` or a server script calls
+            // `SetDiscordAppId`; `AMERICASM_DISCORD_PRESENCE=0` turns it off.
+            if discord_presence_due(
+                rt_ref.discord_last_update,
+                rt_ref.discord_presence_dirty,
+                now,
+            ) && let Some(app_id) = presence_app_id(
+                discord_presence_allowed(),
+                rt_ref.discord_script_app_id.as_deref(),
+                discord_app_id(),
+            )
+            .map(str::to_owned)
             {
                 rt_ref.discord_last_update = Some(now);
+                rt_ref.discord_presence_dirty = false;
+                // Another application id needs a new handshake.
+                if rt_ref.discord_ipc_app_id != app_id
+                    && let Some(mut old) = rt_ref.discord_ipc.take()
+                {
+                    let _ = old.clear_presence();
+                }
                 if rt_ref.discord_ipc.is_none()
-                    && let Ok(client) = crate::discord_ipc::DiscordIpcClient::connect(app_id)
+                    && let Ok(client) = crate::discord_ipc::DiscordIpcClient::connect(&app_id)
                 {
                     rt_ref.discord_ipc = Some(client);
+                    rt_ref.discord_ipc_app_id = app_id;
                 }
                 if let Some(ref mut ipc) = rt_ref.discord_ipc {
                     let sum = rt_ref.transport.summary();
@@ -10806,6 +10944,7 @@ fn run_script_tick_inner(paused: bool) {
                         join_url: None,
                         started_unix: None,
                         streamer_mode: crate::overlay_d3d12::is_streamer_mode_enabled(),
+                        script: rt_ref.discord_script.clone(),
                     };
                     if ipc.update_presence(&input).is_err() {
                         rt_ref.discord_ipc = None;
@@ -11697,6 +11836,40 @@ fn poll_local_combat_input() -> (bool, bool) {
     (false, false)
 }
 
+/// Regular presence refresh; Discord allows 5 updates in 20 s.
+const DISCORD_PRESENCE_REFRESH: Duration = Duration::from_secs(15);
+/// Soonest a script's change is sent after the last update.
+const DISCORD_PRESENCE_MIN_GAP: Duration = Duration::from_secs(4);
+
+/// Whether the presence should be sent now: every 15 s, or 4 s after the last one when a script
+/// changed it.
+fn discord_presence_due(last: Option<Instant>, dirty: bool, now: Instant) -> bool {
+    last.is_none_or(|t| {
+        let since = now.saturating_duration_since(t);
+        since >= DISCORD_PRESENCE_REFRESH || (dirty && since >= DISCORD_PRESENCE_MIN_GAP)
+    })
+}
+
+/// The Discord application to show: the server script's (its images belong to it), else the
+/// player's own, unless the player turned presence off.
+fn presence_app_id<'a>(
+    allowed: bool,
+    script: Option<&'a str>,
+    player: Option<&'a str>,
+) -> Option<&'a str> {
+    allowed.then(|| script.or(player)).flatten()
+}
+
+/// `AMERICASM_DISCORD_PRESENCE=0` (or `off`, `false`) turns Discord presence off, read once.
+fn discord_presence_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        std::env::var("AMERICASM_DISCORD_PRESENCE").map_or(true, |v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
 /// `AMERICASM_DISCORD_APP_ID`, read once: the script tick asks every frame, and an environment
 /// lookup takes the process environment lock and allocates.
 fn discord_app_id() -> Option<&'static str> {
@@ -12235,6 +12408,20 @@ fn needs_returning_player_model_swap(
 mod tests {
     use super::*;
     use std::net::UdpSocket;
+
+    #[test]
+    fn discord_presence_uses_the_script_app_and_respects_opt_out_and_rate() {
+        assert_eq!(presence_app_id(true, Some("111"), Some("222")), Some("111"));
+        assert_eq!(presence_app_id(true, None, Some("222")), Some("222"));
+        assert_eq!(presence_app_id(true, None, None), None);
+        assert_eq!(presence_app_id(false, Some("111"), Some("222")), None);
+        let t0 = Instant::now();
+        assert!(discord_presence_due(None, false, t0));
+        assert!(!discord_presence_due(Some(t0), true, t0 + Duration::from_secs(3)));
+        assert!(discord_presence_due(Some(t0), true, t0 + Duration::from_secs(4)));
+        assert!(!discord_presence_due(Some(t0), false, t0 + Duration::from_secs(14)));
+        assert!(discord_presence_due(Some(t0), false, t0 + Duration::from_secs(15)));
+    }
 
     #[test]
     fn rider_label_and_voice_follow_the_body_in_the_displayed_car() {

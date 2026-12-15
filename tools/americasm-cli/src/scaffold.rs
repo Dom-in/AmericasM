@@ -100,7 +100,7 @@ tags = ["freeroam", "cross-play"]
 
 [visibility]
 # "private" (Direct Connect / LAN), "public", or "public-whitelisted".
-visibility = "private"
+visibility = "public"
 whitelist_enabled = false
 whitelist_ids = []
 
@@ -164,6 +164,7 @@ rules = []
 allow_http_resources = []
 allow_ace_mutate_resources = ["americasm-permissions"]
 allow_csharp_resources = []
+allow_node_resources = []
 
 [characters]
 game_characters = true

@@ -32,7 +32,7 @@ Clock and weather, seat requests and jacking, cars handed to a new driver, parke
 
 ## Blocked
 
-Fuel level: no fuel native is known in this game build, so neither reading nor setting the in-game fuel is possible yet. Scripts can keep fuel per car in an entity state bag in the meantime.
+Fuel level sync: client scripts can now read and set a car's fuel (`GetVehicleFuelLevel`, `SetVehicleFuelLevel`, `SetVehicleMinFuelLevel`, in percent), but the level is not synced between players. Each client's copy of a car keeps its own tank. A script that wants one shared value should keep it in an entity state bag and set it on every client.
 
 
 Siren sound, horn and indicators: no native for them is known in this game build. That needs reverse engineering first.
@@ -126,6 +126,6 @@ In one run a player's position was thrown between two places 790 m apart about 7
 |---|---|---|---|
 | 13 | FiveM `explosionEvent(sender, ev)` server hook, cancellable. | Explosions now pass through the server, so scripts can see and veto them. | Done on the branch. |
 | 14 | FiveM `weaponDamageEvent(sender, data)` server hook. | Every validated hit also goes to it after `OnWeaponDamage`; CancelEvent in either cancels. | Done on the branch. |
-| 15 | pma-voice runs unchanged. | The compat layer gives scripts the Mumble voice functions. Voice targets go to the server, which sends the speaker's voice to those players at any distance. Volume overrides and submixes become direct listening in the voice engine, with the radio filter for radio submixes. Talking state comes from the client. Channels, listened channels and proximity need nothing, because our server routes by distance and bucket. pma-voice's `/muteply` (a JavaScript file) does not run. | Done. Needs the in-game check (steps 12–15). |
+| 15 | pma-voice runs unchanged. | The compat layer gives scripts the Mumble voice functions. Voice targets go to the server, which sends the speaker's voice to those players at any distance, but only those in the speaker's own routing bucket. Volume overrides and submixes become direct listening in the voice engine, with the radio filter for radio submixes. Talking state comes from the client. Channels, listened channels and proximity need nothing, because our server routes by distance and bucket. pma-voice's `/muteply` (a JavaScript file) does not run. | Done. Needs the in-game check (steps 12–15). |
 | 16 | Client scripts can call about 2,100 game natives by FiveM-style name. | A generated table of names, hashes and argument types for this game build (`tools/gen_named_natives.py`), turned into globals by the compat layer. Hand-written shims and AmericasM functions keep their names. Entity arguments work for handles natives return, the local player and the car they are in. | Done (credited in THIRD_PARTY_NOTICES.md). Needs an in-game check. |
 | 17 | A network bench: N simulated players over lan/good/bad/awful network profiles, reporting what players would see (position error, late frames), with a fixed seed so two options can be compared. | Runs the real server with no socket and protocol clients on a simulated network. | Queued; useful for checking 10 and 11. |

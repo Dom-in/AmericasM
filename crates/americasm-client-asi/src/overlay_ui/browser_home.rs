@@ -127,8 +127,8 @@ impl StandaloneOverlayUi {
             cx + inset,
             hy,
             left_max_w,
-            "Enter the City",
-            FONT,
+            super::splash::splash_line(),
+            OverlayFont::Display,
             title_px,
             700,
             COL_TEXT_CRISP,
@@ -227,7 +227,7 @@ impl StandaloneOverlayUi {
             top,
             bot,
             Some(COL_PAUSE_BRAND_GREEN_DARK),
-            Some([0xFF, 0xFF, 0xFF, 0x26]),
+            None,
         );
         let (tw, th) = canvas.text_size(label, FONT, 15, 600);
         let content_w = 18 + 8 + tw;

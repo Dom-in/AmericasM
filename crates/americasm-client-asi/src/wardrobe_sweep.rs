@@ -183,7 +183,11 @@ pub fn wants_face_zoom(item: &WardrobeItem) -> bool {
         | WardrobeSlot::Eyebrows => true,
         WardrobeSlot::Accessory => matches!(
             item.sub_category,
-            "Hats & Caps" | "Glasses" | "Headphones & Earbuds" | "Necklaces & Chains"
+            "Hats & Caps"
+                | "Glasses"
+                | "Headphones & Earbuds"
+                | "Necklaces & Chains"
+                | "Earrings & Piercings"
         ),
         _ => false,
     }
@@ -464,6 +468,19 @@ mod tests {
             .iter()
             .all(|e| matches!(e.item.sub_category, "Glasses" | "Hats & Caps")));
         assert!(entries.iter().any(|e| e.item.sub_category == "Glasses"));
+    }
+
+    #[test]
+    fn sub_filter_aims_at_earrings_for_both_bodies() {
+        let req = parse_request("slots=accessory\nsub=Earrings & Piercings");
+        let male = build_entries(&req, WardrobeGender::Male);
+        let female = build_entries(&req, WardrobeGender::Female);
+        assert_eq!((male.len(), female.len()), (13, 38));
+        assert!(
+            male.iter()
+                .chain(&female)
+                .all(|e| e.item.sub_category == "Earrings & Piercings" && wants_face_zoom(e.item))
+        );
     }
 
     #[test]

@@ -519,6 +519,12 @@ function Compat.GetEntityModel(entity)
     return st and (math.tointeger(st.model) or 0) or 0
 end
 
+--- `GetVehicleNumberPlateText(vehicle)`: the plate the server set in `veh:plate`, or "".
+function Compat.GetVehicleNumberPlateText(vehicle)
+    local net = Compat.VehicleNetId(vehicle)
+    return net and Compat.PlateForNetId(net) or ""
+end
+
 function Compat.IsEntityAVehicle(entity)
     return Compat.VehicleState(entity) ~= nil
 end
@@ -1067,6 +1073,90 @@ local function clockPart(index, fallback)
     return math.tointeger(parts[index]) or fallback
 end
 
+--- `TriggerLatentEvent(name, bytesPerSecond, ...)`: a local event, triggered at once.
+function Compat.TriggerLatentEvent(eventName, _bytesPerSecond, ...)
+    if type(TriggerEvent) ~= "function" then
+        return false
+    end
+    TriggerEvent(eventName, ...)
+    return true
+end
+
+--- `SendNuiMessage(jsonString)`: the string form of `SendNUIMessage`.
+function Compat.SendNuiMessage(message)
+    if type(SendNUIMessage) ~= "function" or type(message) ~= "string" then
+        return false
+    end
+    return SendNUIMessage(message)
+end
+
+-- Screen fades: a black box drawn over the whole screen, every frame while it shows.
+local fade = { alpha = 0.0, from = 0.0, to = 0.0, start = 0, ms = 0, drawing = false }
+
+local function fadeNow()
+    return tonumber(Compat.GetGameTimer()) or 0
+end
+
+--- Fade alpha (0 clear .. 1 black) at time `now`.
+function Compat.FadeAlphaAt(now)
+    if fade.ms <= 0 then
+        return fade.to
+    end
+    local t = math.min(math.max((now - fade.start) / fade.ms, 0.0), 1.0)
+    return fade.from + (fade.to - fade.from) * t
+end
+
+local function startFade(target, duration)
+    local now = fadeNow()
+    fade.from = Compat.FadeAlphaAt(now)
+    fade.to = target
+    fade.start = now
+    fade.ms = math.max(math.tointeger(tonumber(duration) or 0) or 0, 0)
+    fade.alpha = fade.from
+    if fade.drawing or type(DrawRect) ~= "function" then
+        return
+    end
+    fade.drawing = true
+    Compat.CreateThread(function()
+        while true do
+            fade.alpha = Compat.FadeAlphaAt(fadeNow())
+            if fade.alpha <= 0.0 and fade.to <= 0.0 then
+                break
+            end
+            DrawRect(0.5, 0.5, 1.0, 1.0, 0, 0, 0, math.floor(fade.alpha * 255 + 0.5))
+            Compat.Wait(0)
+        end
+        fade.drawing = false
+    end)
+end
+
+--- `DoScreenFadeOut(ms)` / `DoScreenFadeIn(ms)`.
+function Compat.DoScreenFadeOut(duration)
+    startFade(1.0, duration)
+end
+
+function Compat.DoScreenFadeIn(duration)
+    startFade(0.0, duration)
+end
+
+function Compat.IsScreenFadedOut()
+    return Compat.FadeAlphaAt(fadeNow()) >= 1.0
+end
+
+function Compat.IsScreenFadedIn()
+    return Compat.FadeAlphaAt(fadeNow()) <= 0.0
+end
+
+function Compat.IsScreenFadingOut()
+    local a = Compat.FadeAlphaAt(fadeNow())
+    return fade.to >= 1.0 and a < 1.0
+end
+
+function Compat.IsScreenFadingIn()
+    local a = Compat.FadeAlphaAt(fadeNow())
+    return fade.to <= 0.0 and a > 0.0
+end
+
 -- Register non-destructive client global aliases for Compat.InstallGlobals()
 Compat._registerSideInstaller(function(installIfMissing)
     local added = {}
@@ -1099,6 +1189,8 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "GetEntitySpeed", Compat.GetEntitySpeed },
         { "GetEntityModel", Compat.GetEntityModel },
         { "IsEntityAVehicle", Compat.IsEntityAVehicle },
+        { "GetVehicleNumberPlateText", Compat.GetVehicleNumberPlateText },
+        { "SetVehicleNumberPlateText", Compat.UnsupportedStub("SetVehicleNumberPlateText", nil, "set plates from a server script (SetVehicleNumberPlateText there, or SpawnServerVehicle's plate option)") },
         { "IsEntityAPed", Compat.IsEntityAPed },
         { "NetworkGetNetworkIdFromEntity", Compat.NetworkGetNetworkIdFromEntity },
         { "NetworkGetEntityFromNetworkId", Compat.NetworkGetEntityFromNetworkId },
@@ -1112,6 +1204,16 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "NetworkGetPlayerIndexFromPed", function(ped) return math.tointeger(tonumber(ped)) or -1 end },
         { "ExecuteCommand", Compat.ExecuteCommandClient },
         { "TriggerLatentServerEvent", Compat.TriggerLatentServerEvent },
+        { "TriggerLatentEvent", Compat.TriggerLatentEvent },
+        { "SendNuiMessage", Compat.SendNuiMessage },
+        -- Client scripts only run once the player is in the session.
+        { "NetworkIsSessionStarted", function() return true end },
+        { "DoScreenFadeOut", Compat.DoScreenFadeOut },
+        { "DoScreenFadeIn", Compat.DoScreenFadeIn },
+        { "IsScreenFadedOut", Compat.IsScreenFadedOut },
+        { "IsScreenFadedIn", Compat.IsScreenFadedIn },
+        { "IsScreenFadingOut", Compat.IsScreenFadingOut },
+        { "IsScreenFadingIn", Compat.IsScreenFadingIn },
         { "TaskPlayAnim", Compat.TaskPlayAnim },
         { "SetPlayerModel", Compat.SetPlayerModelClient },
         { "SetPedComponentVariation", Compat.SetPedComponentVariationClient },
@@ -1688,6 +1790,32 @@ Compat._registerSideInstaller(function(installIfMissing)
             return math.deg(camPitch() or 0.0)
         end,
     }
+    -- Fuel is a percent (0..100) for scripts; the game keeps a level per tank and works in fractions.
+    local petrol = Compat.MakeNamedNative(0x9D3825FF88C2ACF0, "0", "eFF")
+    local setPetrol = Compat.MakeNamedNative(0x27AF2B2CB362AC7B, "0", "ef")
+    local setMinPetrol = Compat.MakeNamedNative(0x6B5AE56CDDA2D72A, "0", "ef")
+    local function fraction(percent)
+        local f = (tonumber(percent) or 0.0) / 100.0
+        if f ~= f or f < 0.0 then
+            return 0.0
+        end
+        return math.min(f, 1.0)
+    end
+    camShims.GetVehicleFuelLevel = function(vehicle)
+        local cap, level = petrol(vehicle)
+        cap, level = tonumber(cap) or 0.0, tonumber(level) or 0.0
+        if cap <= 0.0 then
+            return 0.0
+        end
+        return math.max(0.0, math.min(100.0, level / cap * 100.0))
+    end
+    camShims.SetVehicleFuelLevel = function(vehicle, level)
+        setPetrol(vehicle, fraction(level))
+    end
+    -- Keeps the tank from going below this percent: 100 is infinite fuel, 0 turns it off.
+    camShims.SetVehicleMinFuelLevel = function(vehicle, level)
+        setMinPetrol(vehicle, fraction(level))
+    end
     local count = 0
     local list = Compat._namedNatives or {}
     -- Each global is a small closure over its index; codes are parsed on first call.
@@ -1726,6 +1854,7 @@ if type(exports) == "function" or type(exports) == "table" then
     exports("IsPlayerDead", Compat.IsPlayerDead)
     exports("DrawMarker", Compat.DrawMarker)
     exports("DrawnMarkerCount", Compat.DrawnMarkerCount)
+    exports("GetVehicleNumberPlateText", Compat.GetVehicleNumberPlateText)
     exports("FindOwnedWeapon", Compat.FindOwnedWeapon)
     exports("WeaponGroupArmedFlags", Compat.WeaponGroupArmedFlags)
     exports("MotionStep", Compat.MotionStep)

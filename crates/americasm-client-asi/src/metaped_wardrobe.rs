@@ -3619,6 +3619,35 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    /// Earrings and piercings come after every older Accessory piece, so the list positions that
+    /// saved looks and older clients use do not move, and the Creator's arrows reach them.
+    #[test]
+    fn earrings_follow_every_older_accessory_and_are_reachable() {
+        for gender in [WardrobeGender::Male, WardrobeGender::Female] {
+            let acc = items_for_slot_and_gender(WardrobeSlot::Accessory, gender);
+            let first = acc
+                .iter()
+                .position(|i| i.sub_category == "Earrings & Piercings")
+                .expect("earrings for both bodies");
+            assert!(
+                acc[first..]
+                    .iter()
+                    .all(|i| i.sub_category == "Earrings & Piercings")
+            );
+            assert!(acc.iter().all(|i| !i.display_name.is_empty()));
+            // Stepping back from "None" lands on the last earring, not a hat or glasses.
+            let last = step_plain_accessory(0, -1, gender);
+            assert_eq!(usize::from(last), acc.len());
+            assert!(!is_grouped_accessory(acc[acc.len() - 1]));
+        }
+        // They share the game's `piercings` category, which every accessory pick strips first,
+        // so a new earring replaces the old one on player bodies and game characters alike.
+        assert!(plain_starter_strip_categories().contains(&joaat("piercings")));
+        assert!(accessory_strip_categories().contains(&joaat("piercings")));
+        let mut hashes = std::collections::HashSet::new();
+        assert!(all_items().all(|i| hashes.insert((i.hash, i.gender))));
+    }
+
     #[test]
     fn player_heads_never_grow_and_tuning_values_stay_sane() {
         // Positive grows the head (live check): the player value is stock or smaller.
@@ -3729,7 +3758,8 @@ mod tests {
             (WardrobeSlot::Top, 948, 792),
             (WardrobeSlot::Pants, 352, 382),
             (WardrobeSlot::Shoes, 451, 433),
-            (WardrobeSlot::Accessory, 460, 457),
+            // Earrings & Piercings add 13 men's and 38 women's pieces at the end.
+            (WardrobeSlot::Accessory, 473, 495),
         ] {
             assert_eq!(count_for_slot_and_gender(slot, WardrobeGender::Male), male);
             assert_eq!(

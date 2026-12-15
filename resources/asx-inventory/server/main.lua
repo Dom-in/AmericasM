@@ -147,12 +147,56 @@ local function newSerial()
     return ("%s%06d"):format(letters, math.random(0, 999999))
 end
 
+-- Food goes off: an item with shelfLife gets metadata.expires (unix seconds) when it is made.
+
+local function shelfLife(item)
+    local def = ASXItems[item]
+    local life = def and math.tointeger(tonumber(def.shelfLife))
+    return life and life > 0 and life or nil
+end
+
+local function spoiled(s, now)
+    local e = shelfLife(s.item) and type(s.metadata) == "table" and tonumber(s.metadata.expires) or nil
+    return e ~= nil and (now or os.time()) >= e
+end
+
+local function onlyExpires(meta)
+    for k in pairs(meta or {}) do
+        if k ~= "expires" then
+            return false
+        end
+    end
+    return true
+end
+
+--- Whether two stacks of item may join, and the metadata of the joined stack: the same food
+--- joins whatever its age and keeps the soonest expiry.
+local function joinMeta(item, a, b)
+    if a == nil and b == nil then
+        return true, nil
+    end
+    if not shelfLife(item) or not onlyExpires(a) or not onlyExpires(b) then
+        return false
+    end
+    local ea, eb = a and tonumber(a.expires), b and tonumber(b.expires)
+    local e = ea and eb and math.min(ea, eb) or ea or eb
+    return true, e and { expires = e } or nil
+end
+
 --- Adds count of item to the plan: tops up matching stacks first, then fills empty slots.
---- A new weapon gets a serial number.
+--- A new weapon gets a serial number; new food gets its expiry.
 local function planAdd(c, plan, item, count, meta)
     local def = ASXItems[item]
     if def == nil then
         return false, "unknown item"
+    end
+    if shelfLife(item) and (meta == nil or meta.expires == nil) then
+        local own = {}
+        for k, v in pairs(meta or {}) do
+            own[k] = v
+        end
+        own.expires = os.time() + shelfLife(item)
+        meta = own
     end
     if def.weapon and (meta == nil or meta.serial == nil) then
         if count > 1 then
@@ -171,13 +215,16 @@ local function planAdd(c, plan, item, count, meta)
         meta = own
     end
     local left = count
-    if meta == nil and def.stack > 1 then
+    if def.stack > 1 then
         for slot = 1, c.maxSlots do
             local s = current(c, plan, slot)
-            if left > 0 and s and s.item == item and s.metadata == nil and s.count < def.stack then
-                local take = math.min(left, def.stack - s.count)
-                plan[slot] = { item = item, count = s.count + take }
-                left = left - take
+            if left > 0 and s and s.item == item and s.count < def.stack then
+                local joins, joined = joinMeta(item, s.metadata, meta)
+                if joins then
+                    local take = math.min(left, def.stack - s.count)
+                    plan[slot] = { item = item, count = s.count + take, metadata = joined }
+                    left = left - take
+                end
             end
         end
     end
@@ -246,10 +293,12 @@ local function snapshot(c)
             slot = slot, item = s.item, count = s.count, metadata = s.metadata,
             label = def.label or s.item, weight = def.weight or 0, stack = def.stack or 1,
             icon = def.icon or "package.svg",
-            usable = ASX.core("IsItemUsable", s.item) == true or def.consume == true,
+            usable = ASX.core("IsItemUsable", s.item) == true or def.consume == true or def.place ~= nil,
+            spoiled = spoiled(s) or nil,
         }
     end
-    return { id = c.id, kind = c.kind, label = c.label, maxSlots = c.maxSlots, maxWeight = c.maxWeight, weight = weightOf(c), slots = slots }
+    -- now: the server clock, so the screen can show how long food keeps whatever the PC clock says.
+    return { id = c.id, kind = c.kind, label = c.label, maxSlots = c.maxSlots, maxWeight = c.maxWeight, weight = weightOf(c), slots = slots, now = os.time() }
 end
 
 -- Weapons in pockets ------------------------------------------------------------------------------
@@ -328,8 +377,11 @@ local function apply(c, plan)
 end
 
 --- Writes the plans of one or two containers in one transaction, then applies them.
-local function commit(list)
+local function commit(list, extra)
     local steps = {}
+    for _, e in ipairs(extra or {}) do
+        steps[#steps + 1] = e
+    end
     for _, e in ipairs(list) do
         planSteps(e.c, e.plan, steps)
     end
@@ -880,13 +932,14 @@ lib.callback.register("asx:inventory:move", function(src, fromId, fromSlot, toId
         if dst == nil then
             planB[toSlot] = { item = src_.item, count = amount, metadata = src_.metadata }
             planA[fromSlot] = src_.count > amount and { item = src_.item, count = src_.count - amount, metadata = src_.metadata } or false
-        elseif dst.item == src_.item and dst.metadata == nil and src_.metadata == nil and def.stack > 1 then
+        elseif dst.item == src_.item and def.stack > 1 and (joinMeta(src_.item, dst.metadata, src_.metadata)) then
             local take = math.min(amount, def.stack - dst.count)
             if take < 1 then
                 return false, "that stack is full"
             end
-            planB[toSlot] = { item = dst.item, count = dst.count + take }
-            planA[fromSlot] = src_.count > take and { item = src_.item, count = src_.count - take } or false
+            local _, joined = joinMeta(src_.item, dst.metadata, src_.metadata)
+            planB[toSlot] = { item = dst.item, count = dst.count + take, metadata = joined }
+            planA[fromSlot] = src_.count > take and { item = src_.item, count = src_.count - take, metadata = src_.metadata } or false
         else
             if amount < src_.count then
                 return false, "pick an empty slot to split"
@@ -905,6 +958,155 @@ lib.callback.register("asx:inventory:move", function(src, fromId, fromSlot, toId
     end))
 end)
 
+-- Props set down from the pockets ------------------------------------------------------------------
+-- Using an item with `place` takes it from the pockets and stands its prop in front of the player.
+-- Its owner picks it up again from next to it. Placed props are kept in asx_placed and come back
+-- after a restart.
+
+local placed = {} -- [id] = { owner, item, metadata, x, y, z, heading, bucket, prop }
+local placedSeq = 0
+
+local function placedCount(owner)
+    local all, mine = 0, 0
+    for _, p in pairs(placed) do
+        all = all + 1
+        if p.owner == owner then
+            mine = mine + 1
+        end
+    end
+    return all, mine
+end
+
+local function standProp(p)
+    local def = ASXItems[p.item]
+    local ok, prop = pcall(SpawnWorldProp, def and def.place or "prop_cs_box_clothes", p.x, p.y, p.z, p.heading, { frozen = true, persist = false, routing_bucket = p.bucket })
+    p.prop = ok and tonumber(prop) or nil
+    if not ok then
+        log("could not place " .. tostring(p.item) .. ": " .. tostring(prop))
+    end
+end
+
+--- Takes one placeable item from slot and stands it in front of the player. Runs under the lock.
+local function placeFrom(src, c, slot, s, def)
+    local C = ASXInventoryConfig.place
+    local owner = c.id:match("^player:(.+)$")
+    local all, mine = placedCount(owner)
+    if mine >= C.perCharacter then
+        return false, ("you already have %d things set down; pick one up first"):format(mine)
+    end
+    if all >= C.max then
+        return false, "too many things are set down on this server"
+    end
+    if IsPlayerInVehicle(src) == true then
+        return false, "get out of the vehicle first"
+    end
+    local x, y, z = GetPlayerCoords(src)
+    if not tonumber(x) then
+        return false, "try again"
+    end
+    local h = tonumber(GetPlayerHeading(src)) or 0.0
+    placedSeq = placedSeq + 1
+    local p = {
+        id = ("%d-%d"):format(os.time(), placedSeq), owner = owner, item = s.item, metadata = s.metadata,
+        x = x - math.sin(h) * C.ahead, y = y + math.cos(h) * C.ahead, z = z - 0.9, heading = h,
+        bucket = tonumber(GetPlayerRoutingBucket(src)) or 0,
+    }
+    local meta = encodeMeta(p.metadata)
+    local plan = { [slot] = s.count > 1 and { item = s.item, count = s.count - 1, metadata = s.metadata } or false }
+    local ok, err = commit({ { c = c, plan = plan } }, { {
+        query = ("INSERT INTO asx_placed (id, citizenid, item, metadata, x, y, z, heading, bucket, created_at) VALUES (?, ?, ?, %s, ?, ?, ?, ?, ?, ?)"):format(meta and "?" or "NULL"),
+        values = meta and { p.id, owner, p.item, meta, p.x, p.y, p.z, p.heading, p.bucket, os.time() }
+            or { p.id, owner, p.item, p.x, p.y, p.z, p.heading, p.bucket, os.time() },
+    } })
+    if not ok then
+        return false, err
+    end
+    placed[p.id] = p
+    standProp(p)
+    lib.notify(("%s set down. Press G next to it to pick it up."):format(def.label), src)
+    return true
+end
+
+--- The closest prop this player set down, within reach and in their world.
+local function nearestPlaced(src, owner)
+    local x, y, z = GetPlayerCoords(src)
+    if not tonumber(x) then
+        return nil
+    end
+    local bucket = tonumber(GetPlayerRoutingBucket(src)) or 0
+    local best, bestD = nil, (ASXInventoryConfig.place.reach + 0.9) ^ 2
+    for id, p in pairs(placed) do
+        local d = (p.x - x) ^ 2 + (p.y - y) ^ 2 + (p.z - z) ^ 2
+        if p.owner == owner and p.bucket == bucket and d <= bestD then
+            best, bestD = id, d
+        end
+    end
+    return best
+end
+
+lib.callback.register("asx:inventory:pickup", function(src)
+    if not lib.throttle("asx:inventory:pickup", src, 3, 2) then
+        return { ok = false, error = "slow down" }
+    end
+    local id = pocketsOf(src)
+    if id == nil then
+        return { ok = false, error = "no character loaded" }
+    end
+    local pid = nearestPlaced(src, id:match("^player:(.+)$"))
+    if pid == nil then
+        return { ok = false, error = "nothing of yours to pick up here" }
+    end
+    return result(withLocks({ id, "placed:" .. pid }, function()
+        local p, c = placed[pid], load(id)
+        if p == nil or c == nil then
+            return false, "nothing of yours to pick up here"
+        end
+        local plan = {}
+        local ok, err = planAdd(c, plan, p.item, 1, p.metadata)
+        if not ok then
+            return false, err
+        end
+        ok, err = commit({ { c = c, plan = plan } }, { { query = "DELETE FROM asx_placed WHERE id = ?", values = { pid } } })
+        if not ok then
+            return false, err
+        end
+        placed[pid] = nil
+        if p.prop then
+            pcall(DeleteWorldProp, p.prop)
+        end
+        return true, ASXItems[p.item] and ASXItems[p.item].label or p.item
+    end))
+end)
+
+-- Props set down before a restart stand again.
+CreateThread(function()
+    for _, r in ipairs(MySQL.query.await("SELECT id, citizenid, item, metadata, x, y, z, heading, bucket FROM asx_placed", {}) or {}) do
+        if ASXItems[r.item] and ASXItems[r.item].place then
+            local meta = r.metadata and ASXJson.decode(r.metadata) or nil
+            local p = {
+                id = r.id, owner = r.citizenid, item = r.item, metadata = type(meta) == "table" and meta or nil,
+                x = tonumber(r.x), y = tonumber(r.y), z = tonumber(r.z), heading = tonumber(r.heading) or 0.0,
+                bucket = math.tointeger(tonumber(r.bucket)) or 0,
+            }
+            placed[p.id] = p
+            standProp(p)
+        end
+    end
+end)
+
+exports("GetPlaced", function(citizenid)
+    local out = {}
+    for _, p in pairs(placed) do
+        if citizenid == nil or p.owner == citizenid then
+            out[#out + 1] = { id = p.id, owner = p.owner, item = p.item, x = p.x, y = p.y, z = p.z, heading = p.heading, bucket = p.bucket, prop = p.prop }
+        end
+    end
+    table.sort(out, function(a, b)
+        return a.id < b.id
+    end)
+    return out
+end)
+
 lib.callback.register("asx:inventory:use", function(src, slot)
     if not lib.throttle("asx:inventory:use", src, 4, 2) then
         return { ok = false, error = "slow down" }
@@ -921,15 +1123,24 @@ lib.callback.register("asx:inventory:use", function(src, slot)
             return false, "that slot is empty"
         end
         local def = ASXItems[s.item] or {}
+        if def.place then
+            return placeFrom(src, c, slot, s, def)
+        end
         if ASX.core("IsItemUsable", s.item) ~= true then
             return false, "you cannot use that"
         end
-        if def.consume then
+        -- Food that has gone off is thrown away, not eaten.
+        local off = spoiled(s)
+        if def.consume or off then
             local plan = { [slot] = s.count > 1 and { item = s.item, count = s.count - 1, metadata = s.metadata } or false }
             local ok, err = commit({ { c = c, plan = plan } })
             if not ok then
                 return false, err
             end
+        end
+        if off then
+            lib.notify(("The %s has gone off. You throw it away."):format((def.label or s.item):lower()), src)
+            return true, "spoiled"
         end
         ASX.core("UseItem", src, s.item, { slot = slot, metadata = s.metadata })
         return true
@@ -979,7 +1190,11 @@ lib.callback.register("asx:inventory:trunk", function(src)
 end)
 
 -- Food and drink: using one eats or drinks it (the slot already lost one).
-local FOOD = { bread = "You eat the bread.", sandwich = "You eat the sandwich.", water = "You drink the water.", coffee = "You drink the coffee." }
+local FOOD = {
+    bread = "You eat the bread.", sandwich = "You eat the sandwich.", water = "You drink the water.", coffee = "You drink the coffee.",
+    burger = "You eat the burger.", hotdog = "You eat the hot dog.", pizza_slice = "You eat the pizza.", donut = "You eat the donut.",
+    ice_cream = "You eat the ice cream.", soda = "You drink the soda.",
+}
 for item, text in pairs(FOOD) do
     ASX.RegisterUsableItem(item, function(src)
         lib.notify(text, src)

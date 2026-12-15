@@ -11,6 +11,11 @@ GlobalState = {}
 ---@type integer
 source = 0
 
+---@class vector3
+---@field x number
+---@field y number
+---@field z number
+
 ---@class AmericasmLibCallback
 ---@field register fun(name: string, handler: fun(source: integer, ...: any): ...)
 ---@field await fun(name: string, timeoutMs?: integer, ...: any): ...
@@ -104,6 +109,7 @@ lib = {}
 ---@field GetPlayerIdentifiers fun(src: integer): string[] Returns a list containing the player's verified cta:<hex> identity (empty if offline).
 ---@field GetPlayerPed fun(playerId?: integer): integer Returns a clean-room ped handle for the local player (-1 or omitted) or specified player ID.
 ---@field GetPlayers fun(): integer[] Returns an ordered list of currently connected player IDs tracked by the compat adapter.
+---@field GetVehicleNumberPlateText fun(netId: integer): string Plate text in the vehicle's veh:plate state bag, or an empty string.
 ---@field IsAceAllowed fun(src: integer, object: string): boolean Evaluates native AmericasM ACE permission for a player ID and permission object.
 ---@field IsEntityDead fun(entity: integer): boolean Returns true if the specified entity handle is dead.
 ---@field IsPedDeadOrDying fun(ped: integer, checkMelee?: boolean): boolean Returns true if the specified ped handle is dead or dying.
@@ -115,6 +121,7 @@ lib = {}
 ---@field SetEntityOrphanMode fun(netId: integer, mode: integer): boolean Sets the server-authoritative orphan mode (0/1/2) for a replicated entity.
 ---@field SetGameType fun(name: string): boolean Sets the server gametype ServerInfo ConVar.
 ---@field SetMapName fun(name: string): boolean Sets the server mapname ServerInfo ConVar.
+---@field SetVehicleNumberPlateText fun(netId: integer, text: string): boolean Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag.
 
 ---@class AmericasmExports_americasm_compat_framework
 ---@field AddItem fun(src: integer, item: string, count?: integer): boolean Gives items (through americasm-inventory when it runs).
@@ -278,6 +285,9 @@ lib = {}
 ---@field isVehicleLocked fun(netId: integer): boolean Returns true if the specified vehicle is currently locked.
 
 ---@class AmericasmExports_americasm_voice_ui
+---@field AcceptCall fun(src: integer): table Answers the call ringing for src; both parties then hear each other at any distance.
+---@field EndCall fun(src: integer): table Hangs up or rejects src's call for both parties.
+---@field GetCall fun(src: integer): table Returns src's call: { state = idle | ringing | active, peer, outgoing }. See [BUILTIN_VOICE.md](BUILTIN_VOICE.md).
 ---@field GetPlayerVoiceState fun(src: integer): table? Returns a player's server-authoritative voice range & radio frequency.
 ---@field GetVoiceHudState fun(): table Returns local proximity range, confirmation/lock state, radio frequency, and actual TX state.
 ---@field RequestVoiceRange fun(rangeId: string): boolean Routes a voice range change through the single server-acknowledged request path.
@@ -285,6 +295,7 @@ lib = {}
 ---@field SetPlayerRange fun(src: integer, rangeId: string): table Sets a player's proximity voice range (whisper, normal, shout).
 ---@field SetPlayerRangeLocked fun(src: integer, locked: boolean, rangeId: string?, reason: string?): table Locks or unlocks a player's proximity voice range by server policy.
 ---@field SetVoiceTxState fun(active: boolean): boolean Updates the HUD TX indicator from actual transmitted audio rather than raw key state.
+---@field StartCall fun(caller: integer, callee: integer): table Rings callee from caller (one-to-one phone call; no audio until answered).
 
 ---@class AmericasmExports_americasm_weaponwheel
 ---@field CloseWheel fun(): boolean Closes the weapon wheel.
@@ -380,6 +391,7 @@ lib = {}
 ---@field GetInventory fun(invId: string): table? A container's slots, weight and limits.
 ---@field GetItemCount fun(invId: string, item: string): integer How many of an item a container holds.
 ---@field GetItems fun(): table Item definitions.
+---@field GetPlaced fun(citizenid?: string): table Props set down from the pockets (all, or one character's): id, owner, item, position, heading, bucket and prop.
 ---@field IsOpen fun(): boolean True while the inventory screen is open.
 ---@field OpenContainer fun(src: integer, invId: string, at?: table): table Lets the player see and move items in the container until they close it. With at = { x, y, z, reach } it also closes once they walk away from that spot.
 ---@field OpenPockets fun(src: integer, target: integer, reach?: number): table Opens a nearby player's pockets to src (a search); closes when they move apart. The caller decides whether the search is allowed.
@@ -479,6 +491,32 @@ function RegisterNetEvent(eventName, handler) end
 --- [shared] Registers a handler function for a local, engine-originated, or registered network event. Built-in server events include `playerConnecting`, `playerJoining`, `playerDropped`, `playerDied`, `OnWeaponDamage`, and `americasm:shotFired(source, data)` where `data` is `{ source, weaponHash, x, y, z, hit, victimId, count }` (coalesced to <= ~10 events/s per player via `count`).
 ---@param eventName string Name of the event to listen for (e.g. `onResourceStart`, `americasm:shotFired`).
 ---@param handler fun(...: any) Callback receiving event arguments.
+---@overload fun(eventName: "onResourceStart", handler: fun(resourceName: string))
+---@overload fun(eventName: "onResourceStop", handler: fun(resourceName: string))
+---@overload fun(eventName: "onClientResourceStart", handler: fun(resourceName: string))
+---@overload fun(eventName: "onClientResourceStop", handler: fun(resourceName: string))
+---@overload fun(eventName: "playerConnecting", handler: fun(name: string, setKickReason: fun(reason: string), deferrals: table))
+---@overload fun(eventName: "playerJoining", handler: fun(source: integer, name: string))
+---@overload fun(eventName: "playerDropped", handler: fun(source: integer, reason: string))
+---@overload fun(eventName: "playerDied", handler: fun(victimId: integer, killerId: integer, weaponHash: integer, x: number, y: number, z: number))
+---@overload fun(eventName: "OnWeaponDamage", handler: fun(attacker: integer, victim: integer, weaponHash: integer, damage: number, hitBone: integer))
+---@overload fun(eventName: "weaponDamageEvent", handler: fun(sender: integer, data: table))
+---@overload fun(eventName: "OnEntityCreating", handler: fun(source: integer, entityType: string, modelHash: integer, x: number, y: number, z: number))
+---@overload fun(eventName: "explosionEvent", handler: fun(sender: integer, data: table))
+---@overload fun(eventName: "OnSuspiciousAction", handler: fun(source: integer, category: string, details: string, strikes: integer))
+---@overload fun(eventName: "OnWeaponDrop", handler: fun(source: integer, data: table))
+---@overload fun(eventName: "weaponDropped", handler: fun(source: integer, data: table))
+---@overload fun(eventName: "OnWeaponPickup", handler: fun(source: integer, data: table))
+---@overload fun(eventName: "weaponPickedUp", handler: fun(source: integer, data: table))
+---@overload fun(eventName: "americasm:shotFired", handler: fun(source: integer, data: table))
+---@overload fun(eventName: "onResourceConfigChanged", handler: fun(resourceName: string, values: table<string, any>))
+---@overload fun(eventName: "pedDamaged", handler: fun(netId: integer, attacker: integer, weaponHash: integer, damage: number, remaining: number, lethal: boolean))
+---@overload fun(eventName: "pedDied", handler: fun(netId: integer, killer: integer, weaponHash: integer))
+---@overload fun(eventName: "onWebSocketOpen", handler: fun(id: integer))
+---@overload fun(eventName: "onWebSocketMessage", handler: fun(id: integer, data: string, isBinary: boolean))
+---@overload fun(eventName: "onWebSocketError", handler: fun(id: integer, message: string))
+---@overload fun(eventName: "onWebSocketClose", handler: fun(id: integer, code: integer, reason: string))
+---@overload fun(eventName: "americasm:settingChanged", handler: fun(tab: string, row: string, value: any))
 function AddEventHandler(eventName, handler) end
 
 --- [shared] Triggers a local event across all loaded resources on the current side.
@@ -900,6 +938,43 @@ function GetWorldWeather() end
 ---@return boolean
 function IsPauseMenuActive() end
 
+--- [client] Sets the Discord application whose name and art assets the player's Rich Presence shows, and turns the presence on. Pass large ids as a string or an integer, not a float. Players can turn presence off with AMERICASM_DISCORD_PRESENCE=0; Streamer Mode hides everything scripts set.
+---@param appId string|integer Discord application id (digits).
+---@return boolean
+function SetDiscordAppId(appId) end
+
+--- [client] Sets the first line of the player's Discord Rich Presence. The server name stays on the second line.
+---@param text string Text to show; empty clears it.
+---@return boolean
+function SetRichPresence(text) end
+
+--- [client] Sets the large image, by its key in the application's Rich Presence art assets (or an https image URL).
+---@param key string Art asset key; empty clears it.
+---@return boolean
+function SetDiscordRichPresenceAsset(key) end
+
+--- [client] Sets the large image's hover text.
+---@param text string Text to show; empty clears it.
+---@return boolean
+function SetDiscordRichPresenceAssetText(text) end
+
+--- [client] Sets the small image, by its art asset key (or an https image URL).
+---@param key string Art asset key; empty clears it.
+---@return boolean
+function SetDiscordRichPresenceAssetSmall(key) end
+
+--- [client] Sets the small image's hover text.
+---@param text string Text to show; empty clears it.
+---@return boolean
+function SetDiscordRichPresenceAssetSmallText(text) end
+
+--- [client] Sets button 0 or 1 of the presence. The URL must start with https:// or americasm://; a <scheme>://connect/<address> join link becomes americasm://connect/<address>. An empty label removes the button. Script buttons replace the built-in Join Server button.
+---@param index integer 0 or 1.
+---@param label string Button text, up to 32 characters.
+---@param url string Where the button leads.
+---@return boolean
+function SetDiscordRichPresenceAction(index, label, url) end
+
 --- [server] Assigns a player to an instanced routing bucket (dimension ID; default 0). Players only sync snapshots, vehicles, proximity voice, and entity ownership with peers in the same bucket.
 ---@param playerId integer Target PlayerId.
 ---@param bucket integer Routing bucket / dimension ID (0 = default shared world).
@@ -1106,6 +1181,14 @@ function RemoveStateBagChangeHandler(cookie) end
 ---@param message table|string Lua table serialized to JSON or pre-encoded JSON object/array string.
 ---@return boolean
 function SendNUIMessage(message) end
+
+--- [client] Sends a JSON message (table or JSON object/array string, <= 64 KiB) to the server's loading screen page (a resource's `[nui].loadscreen`) while it is up. Any client resource may call it.
+---@param message table|string Lua table serialized to JSON or pre-encoded JSON object/array string.
+---@return boolean
+function SendLoadingScreenMessage(message) end
+
+--- [client] Lets a loading screen page with `loadscreen_manual_shutdown = true` close. It closes once the player is in the world; without this call it closes two minutes after that.
+function ShutdownLoadingScreenNui() end
 
 --- [client] Acquires or releases the exclusive WebView2 NUI focus lease and OS cursor visibility (auto-released if the resource stops, restarts, or quarantines; unblockable Shift+Esc always releases).
 ---@param hasFocus boolean True to route keyboard input to NUI.
@@ -1459,21 +1542,33 @@ function GetFrameTime() end
 function GetFrameCount() end
 
 --- [shared] Distance between two points; with `useZ == false` (or nil) height is ignored.
----@param x1, y1, z1 number First point.
----@param x2, y2, z2 number Second point.
+---@param x1 number First point.
+---@param y1 number First point.
+---@param z1 number First point.
+---@param x2 number Second point.
+---@param y2 number Second point.
+---@param z2 number Second point.
 ---@param useZ boolean Count height.
 ---@return number
 function GetDistanceBetweenCoords(x1, y1, z1, x2, y2, z2, useZ) end
 
 --- [shared] 3D distance between two points.
----@param x1, y1, z1 number First point.
----@param x2, y2, z2 number Second point.
+---@param x1 number First point.
+---@param y1 number First point.
+---@param z1 number First point.
+---@param x2 number Second point.
+---@param y2 number Second point.
+---@param z2 number Second point.
 ---@return number
 function Vdist(x1, y1, z1, x2, y2, z2) end
 
 --- [shared] Squared 3D distance (no square root: compare with a squared range).
----@param x1, y1, z1 number First point.
----@param x2, y2, z2 number Second point.
+---@param x1 number First point.
+---@param y1 number First point.
+---@param z1 number First point.
+---@param x2 number Second point.
+---@param y2 number Second point.
+---@param z2 number Second point.
 ---@return number
 function Vdist2(x1, y1, z1, x2, y2, z2) end
 
@@ -1487,11 +1582,11 @@ function GetHeadingFromVector_2d(dx, dy) end
 ---@return integer
 function GetGameTimer() end
 
---- [client] Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs.
+--- [client] Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs. Returns the DUI id, or nil.
 ---@param url string nui://<resource>/<path> or an https://americasm-nui.local/ URL.
 ---@param width integer Page width in CSS pixels (1..2048).
 ---@param height integer Page height in CSS pixels (1..2048).
----@return integer|nil (DUI id)
+---@return integer?
 function CreateDui(url, width, height) end
 
 --- [client] Removes a DUI of this resource. A stopped resource's DUIs are removed too.
@@ -1543,9 +1638,20 @@ function DrawSprite(txd, name, x, y, width, height, heading) end
 
 --- [client] Shows a DUI on a surface in the world until cleared: four corners (top-left, top-right, bottom-right, bottom-left), projected with the live camera every tick. Drawn over the world (no depth test yet).
 ---@param dui integer DUI id from CreateDui.
----@param x1, y1, z1 ... x4, y4, z4 number The 12 corner coordinates.
+---@param x1 number Top-left corner X.
+---@param y1 number Top-left corner Y.
+---@param z1 number Top-left corner Z.
+---@param x2 number Top-right corner X.
+---@param y2 number Top-right corner Y.
+---@param z2 number Top-right corner Z.
+---@param x3 number Bottom-right corner X.
+---@param y3 number Bottom-right corner Y.
+---@param z3 number Bottom-right corner Z.
+---@param x4 number Bottom-left corner X.
+---@param y4 number Bottom-left corner Y.
+---@param z4 number Bottom-left corner Z.
 ---@return boolean
-function SetDuiWorldQuad(dui, x1, y1, z1 ... x4, y4, z4) end
+function SetDuiWorldQuad(dui, x1, y1, z1, x2, y2, z2, x3, y3, z3, x4, y4, z4) end
 
 --- [client] Stops showing a DUI on its world quad.
 ---@param dui integer DUI id from CreateDui.
@@ -1691,4 +1797,33 @@ function DoesNativeExist(hash) end
 --- [client] How many game natives InvokeNative can call (0 until the table is built, a moment after start).
 ---@return integer
 function GetNativeCount() end
+
+--- Events the engine raises. See AddEventHandler.
+---@alias AmericasmBuiltinEvent
+---| "onResourceStart" # [shared] A resource started (this one included).
+---| "onResourceStop" # [shared] A resource is stopping. Clean up here.
+---| "onClientResourceStart" # [client] A resource started on this client.
+---| "onClientResourceStop" # [client] A resource stopped on this client.
+---| "playerConnecting" # [server] A player is connecting. Use deferrals (defer, update, done) to hold or refuse them; `source` is their id. Cancellable.
+---| "playerJoining" # [server] A player has fully joined.
+---| "playerDropped" # [server] A player left or was kicked.
+---| "playerDied" # [server] The server confirmed a player death.
+---| "OnWeaponDamage" # [server] A player hit another player. Cancel to block the damage. Cancellable.
+---| "weaponDamageEvent" # [server] FiveM-shaped form of OnWeaponDamage for converted resources. Cancellable.
+---| "OnEntityCreating" # [server] A client wants to create an entity. Cancel to refuse it. Cancellable.
+---| "explosionEvent" # [server] A client caused an explosion. Cancel to stop it. Cancellable.
+---| "OnSuspiciousAction" # [server] Anti-cheat flagged a player.
+---| "OnWeaponDrop" # [server] A player is about to drop a weapon. Cancel to keep it in their hands. Cancellable.
+---| "weaponDropped" # [server] A weapon was dropped on the ground.
+---| "OnWeaponPickup" # [server] A player is about to pick up a weapon. Cancel to refuse it. Cancellable.
+---| "weaponPickedUp" # [server] A weapon was picked up.
+---| "americasm:shotFired" # [server] A player fired. `data` is { source, weaponHash, x, y, z, hit, victimId, count }, coalesced to about 10 per second per player.
+---| "onResourceConfigChanged" # [server] A resource's settings were changed in the panel.
+---| "pedDamaged" # [server] A player hit a server ped of this resource (needs the ped_damage capability).
+---| "pedDied" # [server] A server ped of this resource died.
+---| "onWebSocketOpen" # [server] A WebSocket opened by this resource connected.
+---| "onWebSocketMessage" # [server] A message arrived on one of this resource's WebSockets.
+---| "onWebSocketError" # [server] A WebSocket of this resource failed.
+---| "onWebSocketClose" # [server] A WebSocket of this resource closed (1006 when the link dropped).
+---| "americasm:settingChanged" # [client] The player changed a row in one of this resource's settings tabs.
 

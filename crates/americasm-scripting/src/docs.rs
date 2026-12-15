@@ -1332,6 +1332,121 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "if IsPauseMenuActive() then return end",
     },
     ApiDocEntry {
+        name: "SetDiscordAppId",
+        category: "Discord",
+        side: "client",
+        summary: "Sets the Discord application whose name and art assets the player's Rich Presence shows, and turns the presence on. Pass large ids as a string or an integer, not a float. Players can turn presence off with AMERICASM_DISCORD_PRESENCE=0; Streamer Mode hides everything scripts set.",
+        params: &[
+            ApiParamDoc {
+                name: "appId",
+                lua_type: "string|integer",
+                description: "Discord application id (digits).",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDiscordAppId(\"1181000000000000001\")",
+    },
+    ApiDocEntry {
+        name: "SetRichPresence",
+        category: "Discord",
+        side: "client",
+        summary: "Sets the first line of the player's Discord Rich Presence. The server name stays on the second line.",
+        params: &[
+            ApiParamDoc {
+                name: "text",
+                lua_type: "string",
+                description: "Text to show; empty clears it.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetRichPresence(GetPlayerName(PlayerId()))",
+    },
+    ApiDocEntry {
+        name: "SetDiscordRichPresenceAsset",
+        category: "Discord",
+        side: "client",
+        summary: "Sets the large image, by its key in the application's Rich Presence art assets (or an https image URL).",
+        params: &[
+            ApiParamDoc {
+                name: "key",
+                lua_type: "string",
+                description: "Art asset key; empty clears it.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDiscordRichPresenceAsset(\"logo\")",
+    },
+    ApiDocEntry {
+        name: "SetDiscordRichPresenceAssetText",
+        category: "Discord",
+        side: "client",
+        summary: "Sets the large image's hover text.",
+        params: &[
+            ApiParamDoc {
+                name: "text",
+                lua_type: "string",
+                description: "Text to show; empty clears it.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDiscordRichPresenceAssetText(\"Coastal Roleplay\")",
+    },
+    ApiDocEntry {
+        name: "SetDiscordRichPresenceAssetSmall",
+        category: "Discord",
+        side: "client",
+        summary: "Sets the small image, by its art asset key (or an https image URL).",
+        params: &[
+            ApiParamDoc {
+                name: "key",
+                lua_type: "string",
+                description: "Art asset key; empty clears it.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDiscordRichPresenceAssetSmall(\"badge\")",
+    },
+    ApiDocEntry {
+        name: "SetDiscordRichPresenceAssetSmallText",
+        category: "Discord",
+        side: "client",
+        summary: "Sets the small image's hover text.",
+        params: &[
+            ApiParamDoc {
+                name: "text",
+                lua_type: "string",
+                description: "Text to show; empty clears it.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDiscordRichPresenceAssetSmallText(\"On duty\")",
+    },
+    ApiDocEntry {
+        name: "SetDiscordRichPresenceAction",
+        category: "Discord",
+        side: "client",
+        summary: "Sets button 0 or 1 of the presence. The URL must start with https:// or americasm://; a <scheme>://connect/<address> join link becomes americasm://connect/<address>. An empty label removes the button. Script buttons replace the built-in Join Server button.",
+        params: &[
+            ApiParamDoc {
+                name: "index",
+                lua_type: "integer",
+                description: "0 or 1.",
+            },
+            ApiParamDoc {
+                name: "label",
+                lua_type: "string",
+                description: "Button text, up to 32 characters.",
+            },
+            ApiParamDoc {
+                name: "url",
+                lua_type: "string",
+                description: "Where the button leads.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDiscordRichPresenceAction(0, \"Join\", \"americasm://connect/play.example.com:30120\")",
+    },
+    ApiDocEntry {
         name: "SetPlayerRoutingBucket",
         category: "RoutingBuckets",
         side: "server",
@@ -2021,6 +2136,28 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         }],
         returns: "boolean",
         example: "SendNUIMessage({ type = 'hud:update', speed = 64 })",
+    },
+    ApiDocEntry {
+        name: "SendLoadingScreenMessage",
+        category: "NUI",
+        side: "client",
+        summary: "Sends a JSON message (table or JSON object/array string, <= 64 KiB) to the server's loading screen page (a resource's `[nui].loadscreen`) while it is up. Any client resource may call it.",
+        params: &[ApiParamDoc {
+            name: "message",
+            lua_type: "table|string",
+            description: "Lua table serialized to JSON or pre-encoded JSON object/array string.",
+        }],
+        returns: "boolean",
+        example: "SendLoadingScreenMessage({ tip = 'Press F8 for the console.' })",
+    },
+    ApiDocEntry {
+        name: "ShutdownLoadingScreenNui",
+        category: "NUI",
+        side: "client",
+        summary: "Lets a loading screen page with `loadscreen_manual_shutdown = true` close. It closes once the player is in the world; without this call it closes two minutes after that.",
+        params: &[],
+        returns: "nil",
+        example: "AddEventHandler('cta:client:onPlayerSpawned', function() ShutdownLoadingScreenNui() end)",
     },
     ApiDocEntry {
         name: "SetNuiFocus",
@@ -3279,7 +3416,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "CreateDui",
         category: "DUI",
         side: "client",
-        summary: "Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs.",
+        summary: "Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs. Returns the DUI id, or nil.",
         params: &[
             ApiParamDoc {
                 name: "url",
@@ -3297,7 +3434,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
                 description: "Page height in CSS pixels (1..2048).",
             },
         ],
-        returns: "integer|nil (DUI id)",
+        returns: "integer?",
         example: "local dui = CreateDui('nui://my-tv/html/screen.html', 1280, 720)",
     },
     ApiDocEntry {
@@ -3450,9 +3587,64 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         params: &[
             DUI_PARAM,
             ApiParamDoc {
-                name: "x1, y1, z1 ... x4, y4, z4",
+                name: "x1",
                 lua_type: "number",
-                description: "The 12 corner coordinates.",
+                description: "Top-left corner X.",
+            },
+            ApiParamDoc {
+                name: "y1",
+                lua_type: "number",
+                description: "Top-left corner Y.",
+            },
+            ApiParamDoc {
+                name: "z1",
+                lua_type: "number",
+                description: "Top-left corner Z.",
+            },
+            ApiParamDoc {
+                name: "x2",
+                lua_type: "number",
+                description: "Top-right corner X.",
+            },
+            ApiParamDoc {
+                name: "y2",
+                lua_type: "number",
+                description: "Top-right corner Y.",
+            },
+            ApiParamDoc {
+                name: "z2",
+                lua_type: "number",
+                description: "Top-right corner Z.",
+            },
+            ApiParamDoc {
+                name: "x3",
+                lua_type: "number",
+                description: "Bottom-right corner X.",
+            },
+            ApiParamDoc {
+                name: "y3",
+                lua_type: "number",
+                description: "Bottom-right corner Y.",
+            },
+            ApiParamDoc {
+                name: "z3",
+                lua_type: "number",
+                description: "Bottom-right corner Z.",
+            },
+            ApiParamDoc {
+                name: "x4",
+                lua_type: "number",
+                description: "Bottom-left corner X.",
+            },
+            ApiParamDoc {
+                name: "y4",
+                lua_type: "number",
+                description: "Bottom-left corner Y.",
+            },
+            ApiParamDoc {
+                name: "z4",
+                lua_type: "number",
+                description: "Bottom-left corner Z.",
             },
         ],
         returns: "boolean",

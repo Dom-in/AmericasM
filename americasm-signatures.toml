@@ -2093,6 +2093,16 @@ offset = 0
 tier = "optional"
 
 [[signatures]]
+# The ped job queue's owner, read by the worker that runs the jobs (read index +0x668, write
+# index +0x66c). The local model swap waits for it to be empty before destroying the old ped.
+name = "g_ped_job_queue"
+pattern = "48 8B 35 ?? ?? ?? ?? 0F B7 96 68 06 00 00 0F B7 86 6C 06 00 00 66 39 C2"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
+
+[[signatures]]
 name = "g_default_spawn_pos"
 pattern = "C5 F8 28 05 ?? ?? ?? ?? 34 01 48 8D 4C 24 20 0F B6 C0"
 resolve = "rip_rel32"
@@ -2944,6 +2954,17 @@ offset = 0
 # Global camGameplayDirector*. Its u32 at +0xA7C counts milliseconds without input; past the limit the
 # game cuts to the idle cinematic zoom (blurred close-up). Written to 0 every frame.
 tier = "sync"
+
+# The door map: every door the game knows, by door hash (u32 group count, then the groups
+# pointer at +8). Read inside the game's door lookup. Used by open_interiors.
+[[signatures]]
+name = "door_system_map"
+pattern = "8B 15 ?? ?? ?? ?? 85 D2 0F 84 9C 00 00 00 41 89 F0 48 8B 05 ?? ?? ?? ?? 89 F1 FF CA 31 FF 41 80 E0 7F C1 E9 07"
+resolve = "rip_rel32"
+disp_offset = 2
+instr_end_offset = 6
+tier = "optional"
+
 [[signatures]]
 name = "g_gameplay_camera_director"
 pattern = "48 8B 0D ?? ?? ?? ?? 48 85 C9 74 0C 48 8D 15 A1 2D C2 05"

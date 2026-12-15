@@ -169,6 +169,7 @@ The `[story]` section of `server.toml` decides which of the game's story and sin
 | `disable_native_weapon_wheel` | `false` | `true` hides the game's weapon and gear wheel so your own script can use the key |
 | `disable_native_radio_panel` | `false` | `true` hides the game's radio panel in cars (stations, lights, trunk, locks) |
 | `disable_native_phone` | `false` | `true` hides the game's phone |
+| `disable_open_interiors` | `false` | `true` keeps story-locked interiors and doors (motel rooms and the like) locked |
 | `disable_cutscenes`, `disable_character_switch`, `disable_story_phone_sms`, `disable_sp_story_hud` and the rest | see the panel | The panel's world policy lists all 27 |
 
 A typo or a value other than `true` or `false` stops the server at start with the line to fix.
@@ -287,6 +288,18 @@ allow_csharp_resources = ["bank"]
 ```
 
 The host needs the .NET 8 runtime, and `americasm-server` needs the `dotnet` folder from the release package next to it. A resource that has C# but is not on the list does not start. The panel upload refuses `.dll` files, so copy C# resources to the server yourself. For writing them, see [CSHARP.md](CSHARP.md).
+
+### Node.js resources
+
+Resources can also run their server JavaScript on Node.js 22 or newer, with npm packages. Like C#, Node.js is not sandboxed: a Node resource can read and write any file, reach any address and start programs as the server's user. The server uses Node only for the resources you list:
+
+```toml
+[capabilities]
+allow_node_resources = ["my-node-mode"]
+node_path = ""   # empty = "node" on the PATH
+```
+
+The host needs Node.js 22 or newer (and npm, if a resource has a `package.json`). On first start the server installs a resource's npm packages if its `node_modules` folder is missing. JavaScript resources that are not listed keep running in the sandboxed JavaScript runtime, and a resource that says `runtime = "node"` but is not listed does not start. The server logs a warning at startup while any resource is listed. For writing them, see [MODDING_SDK.md](MODDING_SDK.md#5-run-server-javascript-on-node-opt-in).
 
 ## 12. Map markers
 

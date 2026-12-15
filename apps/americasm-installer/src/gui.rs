@@ -1388,7 +1388,6 @@ enum ControlId {
     BtnClose,
     BtnBack,
     BtnPlay,
-    BtnOpenHub,
     BtnChangeFolder,
     BtnBrowse,
     BtnManage,
@@ -1861,15 +1860,9 @@ impl WizardWindowState {
                         known_desktop_dir().as_deref(),
                         programs.as_deref(),
                     );
-                    if action == WizardAction::Install {
-                        // The player ticked these: replace a shortcut only if it is this
-                        // folder's own or nothing is there yet.
-                        specs.retain(|s| {
-                            s.link_path.starts_with(&target_dir)
-                                || !s.link_path.exists()
-                                || shortcut_belongs_to(&s.link_path, &target_dir)
-                        });
-                    } else {
+                    // Install: the player picked this folder and ticked these shortcuts, so
+                    // they start this install even if they started another AmericasM folder.
+                    if action != WizardAction::Install {
                         // Update and Repair refresh the shortcuts this folder already has and
                         // bring back a missing Start menu entry (Windows Search needs it). They
                         // don't bring back a deleted Desktop shortcut or take over another
@@ -1953,8 +1946,8 @@ impl WizardWindowState {
             WizardPage::Progress => {}
             WizardPage::Complete => match &self.wizard.outcome {
                 Some(WizardOutcome::Installed { .. }) => {
-                    self.launch_after_close = true;
-                    self.launch_just_updated = true;
+                    // The launcher opens; the game starts when the player joins a server.
+                    self.open_hub_after_close = true;
                     self.close();
                 }
                 Some(WizardOutcome::Failed { .. }) => {
@@ -1991,10 +1984,6 @@ impl WizardWindowState {
                 }
             }
             ControlId::BtnPlay => {
-                self.launch_after_close = true;
-                self.close();
-            }
-            ControlId::BtnOpenHub => {
                 self.open_hub_after_close = true;
                 self.close();
             }
@@ -3235,12 +3224,6 @@ impl WizardWindowState {
                     (
                         vec![
                             (ControlId::BtnPrimary, "Play now", BtnKind::Primary, true),
-                            (
-                                ControlId::BtnOpenHub,
-                                "Server browser",
-                                BtnKind::Secondary,
-                                true,
-                            ),
                             (ControlId::BtnClose, "Close", BtnKind::Secondary, true),
                         ],
                         "",
@@ -4146,7 +4129,8 @@ impl SplashState {
             {
                 program::register_program(&target_dir, exe);
             }
-            if tidy.program_exe_created {
+            // An update also points older shortcuts at the launcher instead of the game.
+            if tidy.program_exe_created || updated {
                 let _ = refresh_own_shortcuts(&target_dir);
             }
 

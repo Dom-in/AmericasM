@@ -763,7 +763,12 @@ pub enum NearVehicleDriveCmd {
     OutOfNearTier,
     /// Car is parked within rest tolerance or blocked for `>= 1.5 s`: release drive force cleanly
     /// so parked cars never spin tires, wiggle, or shove players.
-    Rest { blocked: bool },
+    Rest {
+        blocked: bool,
+        /// The car stands within [`CAR_PARKED_CLOSE_ERR_M`] and [`CAR_PARKED_CLOSE_YAW_RAD`] of
+        /// its target: its own physics holds it, and no pose is written.
+        settled: bool,
+    },
     /// Error exceeds `20 m`: warp directly to target pose.
     Warp { pos: [f32; 3], heading: f32 },
     /// Active near-tier physics drive: velocity + proportional gap closure + angular-velocity yaw
@@ -817,7 +822,10 @@ impl NearVehicleDriveState {
         let dz = input.target_pos[2] - input.cur_pos[2];
         let err = (dx * dx + dy * dy + dz * dz).sqrt();
         if !err.is_finite() {
-            return NearVehicleDriveCmd::Rest { blocked: false };
+            return NearVehicleDriveCmd::Rest {
+                blocked: false,
+                settled: false,
+            };
         }
         if err > CAR_DRIVE_WARP_DIST_M {
             self.stuck_since = None;
@@ -856,17 +864,16 @@ impl NearVehicleDriveState {
             false
         };
 
-        if (their_speed < CAR_PARKED_SPEED_MPS
+        let settled = their_speed < CAR_PARKED_SPEED_MPS
             && err < CAR_PARKED_CLOSE_ERR_M
-            && herr.abs() < CAR_PARKED_CLOSE_YAW_RAD)
-            || (standing && (err < CAR_PARKED_REST_ERR_M || blocked))
-        {
+            && herr.abs() < CAR_PARKED_CLOSE_YAW_RAD;
+        if settled || (standing && (err < CAR_PARKED_REST_ERR_M || blocked)) {
             self.rest_ticks = self.rest_ticks.saturating_add(1);
             if blocked {
                 self.blocked_ticks = self.blocked_ticks.saturating_add(1);
             }
             self.last_target_heading = Some((input.target_heading, input.now));
-            return NearVehicleDriveCmd::Rest { blocked };
+            return NearVehicleDriveCmd::Rest { blocked, settled };
         }
 
         let ensure_engine_on_handbrake_off = !self.started;
@@ -2183,7 +2190,10 @@ mod tests {
                 dist_to_local_m: 10.0,
                 now: t0 + Duration::from_millis(100),
             }),
-            NearVehicleDriveCmd::Rest { blocked: false }
+            NearVehicleDriveCmd::Rest {
+                blocked: false,
+                settled: false
+            }
         );
 
         // 4. Parked car 3.0 m away creeps gently (<= 2 m/s), then rests as `blocked = true`
@@ -2215,7 +2225,10 @@ mod tests {
                 dist_to_local_m: 10.0,
                 now: t_blk + CAR_PARKED_BLOCKED_HOLD,
             }),
-            NearVehicleDriveCmd::Rest { blocked: true }
+            NearVehicleDriveCmd::Rest {
+                blocked: true,
+                settled: false
+            }
         );
         assert!(drv.blocked_ticks() >= 1);
 

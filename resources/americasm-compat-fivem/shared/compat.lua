@@ -1300,6 +1300,37 @@ function Compat.UnsupportedStub(name, fallback, hint)
 end
 
 -- ============================================================================
+-- Number plates
+-- ============================================================================
+-- The game has no plate text natives in this build. The plate lives in the server's
+-- `veh:plate` entity state bag (what SpawnServerVehicle's `plate` option sets and what
+-- persisted vehicles save), so both sides read it from there.
+
+Compat.MAX_PLATE_LEN = 8
+
+--- Cleans plate text the way the server does: up to 8 of A-Z, 0-9, space and '-', upper case.
+function Compat.SanitizePlate(text)
+    if text == nil then
+        return ""
+    end
+    local cleaned = tostring(text):upper():gsub("[^A-Z0-9 %-]", "")
+    return cleaned:sub(1, Compat.MAX_PLATE_LEN)
+end
+
+--- Plate text of the vehicle with this network ID, or "" when it has none.
+function Compat.PlateForNetId(netId)
+    local nid = math.tointeger(tonumber(netId))
+    if nid == nil or nid <= 0 then
+        return ""
+    end
+    local plate = readStateBag("entity:" .. tostring(nid), "veh:plate")
+    if type(plate) ~= "string" then
+        return ""
+    end
+    return plate
+end
+
+-- ============================================================================
 -- Self-test (exported; also used by tests/compat.test.lua)
 -- ============================================================================
 
@@ -1426,6 +1457,10 @@ function Compat.SelfTest()
     check(Compat.GetPlayerFromStateBagName("global") == 0, "GetPlayerFromStateBagName on non-player bag")
     check(Compat.IsDuplicityVersion() == (Compat.IS_SERVER == true), "IsDuplicityVersion matches side")
     check(type(Compat.GetGameTimer()) == "number", "GetGameTimer")
+    check(Compat.SanitizePlate("ab-12 c!d") == "AB-12 CD", "SanitizePlate keeps letters, digits, space and dash")
+    check(Compat.SanitizePlate("123456789") == "12345678", "SanitizePlate keeps 8 characters")
+    check(Compat.SanitizePlate(nil) == "", "SanitizePlate of nil is empty")
+    check(Compat.PlateForNetId(0) == "", "PlateForNetId of an invalid net ID is empty")
 
     return { ok = #failures == 0, checks = checks, failures = failures }
 end

@@ -478,6 +478,13 @@ impl NativeIndex {
         out
     }
 
+    /// Every indexed native hash, sorted.
+    pub fn hashes(&self) -> Vec<u64> {
+        let mut out: Vec<u64> = self.handlers.keys().copied().collect();
+        out.sort_unstable();
+        out
+    }
+
     /// Number of indexed RAGE9 native handlers.
     #[inline]
     pub fn len(&self) -> usize {
@@ -1205,6 +1212,15 @@ pub fn native_below(addr: usize) -> Option<(u64, usize)> {
         .read()
         .ok()
         .and_then(|g| g.as_ref().and_then(|idx| idx.handler_below(addr)))
+}
+
+/// Every native hash in the global boot index, sorted (empty before indexing).
+pub fn indexed_native_hashes() -> Vec<u64> {
+    global_index_cell()
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|idx| idx.hashes()))
+        .unwrap_or_default()
 }
 
 /// Resolves a 64-bit RAGE9 native hash from the global `.pdata` boot index.

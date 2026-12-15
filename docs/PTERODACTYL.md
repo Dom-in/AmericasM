@@ -39,7 +39,7 @@ to turn the panel off.
 | Max Players | 64 | Most players at once (1 to 1024) |
 | Tick Rate | 25 | Server updates per second (5 to 120) |
 | Population Mode | vehicles | Synced ambient population: `off`, `vehicles` or `full` |
-| Visibility | private | `private`, `public` or `public-whitelisted` |
+| Visibility | public | `private`, `public` or `public-whitelisted` |
 | Web Panel Bind | 127.0.0.1:40120 | Where the built-in web admin panel listens |
 | Version | latest | Release tag to install, such as `v3.0.0` |
 
@@ -49,7 +49,8 @@ Visibility are written into `server.toml` each time the server starts. Everythin
 
 ## Listing the server publicly
 
-Set **Visibility** to `public` and add your node's public address to `server.toml` under
+New servers are listed by default (**Visibility** `public`). Set it to `private` to keep the server
+off the list. To be listed, add your node's public address to `server.toml` under
 `[visibility]`, for example `public_endpoint = "203.0.113.10:30120"` with your own address and port.
 See [Hosting on a Linux VPS](VPS_HOSTING.md#listing-a-server-on-another-host) for the details.
 
