@@ -685,6 +685,17 @@ pub fn log(category: &str, detail: &str) {
     }
 }
 
+/// The folders `americasm.log` is written to (the launcher keeps `americasm-play.log` beside it).
+pub fn log_dirs() -> Vec<PathBuf> {
+    let Ok(st) = state_lock().lock() else {
+        return Vec::new();
+    };
+    st.sinks
+        .iter()
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .collect()
+}
+
 /// Returns up to `limit` most recent in-memory diagnostic log lines.
 pub fn recent_log_lines(limit: usize) -> Vec<String> {
     let Ok(st) = state_lock().lock() else {

@@ -375,6 +375,34 @@ fn world_loading_hint(secs: u64) -> Option<(String, [u8; 4])> {
     }
 }
 
+/// The loading bar while the host builds the game's graphics pipelines: 82% to 98% as the
+/// build goes, so it moves instead of sitting at 94% for the whole first start.
+fn world_build_pct(b: crate::host_pipelines::PipelineBuild) -> u8 {
+    82 + (u16::from(b.done_pct()) * 16 / 100) as u8
+}
+
+/// The two lines while the host builds the game's graphics pipelines: the real count, and a
+/// tip when the PC is so short of free memory that the build slows to a crawl.
+#[allow(clippy::type_complexity)]
+fn pipeline_build_lines(
+    b: crate::host_pipelines::PipelineBuild,
+) -> (Option<(String, [u8; 4])>, Option<(String, [u8; 4])>) {
+    let first = format!(
+        "First start: building the graphics cache, {}% ({} left)",
+        b.done_pct(),
+        b.remaining
+    );
+    let second = if b.low_memory() {
+        "Your PC is low on free memory, which slows this a lot. Close other programs."
+    } else {
+        "Only the first start does this. Keep the game open."
+    };
+    (
+        Some((first, COL_TEXT_PRIMARY)),
+        Some((second.to_owned(), COL_STATUS_WARN)),
+    )
+}
+
 /// GlobalState bag key carrying customizable loading screen branding JSON.
 pub const LOADING_SCREEN_BAG_KEY: &str = "americasm:loading_screen";
 
@@ -4345,7 +4373,10 @@ impl StandaloneOverlayUi {
                     ),
                 }
             }
-            LoadingStage::LoadingWorld => 82 + (self.loading_stage_secs().min(60) * 12 / 60) as u8,
+            LoadingStage::LoadingWorld => match crate::host_pipelines::snapshot() {
+                Some(b) if b.building() => world_build_pct(b),
+                _ => 82 + (self.loading_stage_secs().min(60) * 12 / 60) as u8,
+            },
             st => st.progress_pct(),
         }
     }
@@ -6434,13 +6465,17 @@ impl StandaloneOverlayUi {
                     ),
                 }
             }
-            LoadingStage::LoadingWorld => (
-                Some((
-                    "Streaming the area around you. You go in as soon as it's ready.".to_owned(),
-                    COL_TEXT_PRIMARY,
-                )),
-                world_loading_hint(secs),
-            ),
+            LoadingStage::LoadingWorld => match crate::host_pipelines::snapshot() {
+                Some(b) if b.building() => pipeline_build_lines(b),
+                _ => (
+                    Some((
+                        "Streaming the area around you. You go in as soon as it's ready."
+                            .to_owned(),
+                        COL_TEXT_PRIMARY,
+                    )),
+                    world_loading_hint(secs),
+                ),
+            },
             LoadingStage::EnteringWorld => (
                 Some(("Placing your character".to_owned(), COL_TEXT_PRIMARY)),
                 None,
@@ -12614,5 +12649,41 @@ mod world_loading_hint_tests {
         let long = world_loading_hint(600).unwrap().0;
         assert!(long.contains("First start only"), "{long}");
         assert!(long.contains("Keep the game open"), "{long}");
+    }
+
+    #[test]
+    fn a_pipeline_build_shows_its_real_progress() {
+        use crate::host_pipelines::PipelineBuild;
+        let start = PipelineBuild {
+            remaining: 80_000,
+            peak: 80_000,
+            free_ram_mb: Some(8000),
+        };
+        assert_eq!(world_build_pct(start), 82);
+        let half = PipelineBuild {
+            remaining: 40_000,
+            ..start
+        };
+        assert_eq!(world_build_pct(half), 90);
+        let nearly = PipelineBuild {
+            remaining: 400,
+            ..start
+        };
+        assert_eq!(world_build_pct(nearly), 97);
+        let (first, second) = pipeline_build_lines(half);
+        let first = first.unwrap().0;
+        assert!(first.contains("50%") && first.contains("40000 left"), "{first}");
+        assert!(second.unwrap().0.contains("Keep the game open"));
+        let starved = PipelineBuild {
+            free_ram_mb: Some(400),
+            ..half
+        };
+        assert!(
+            pipeline_build_lines(starved)
+                .1
+                .unwrap()
+                .0
+                .contains("Close other programs")
+        );
     }
 }
