@@ -1454,6 +1454,7 @@ impl BootEngineOps for EngineBootOps<'_> {
             )
         };
         let v = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
+        let _own = crate::native_invoker::OwnCall::enter();
         // SAFETY: verified live `LOCAL_PLAYER` pointer and 16-byte aligned `AlignedVec4`.
         unsafe { f(ped as *mut u8, &v) };
         true

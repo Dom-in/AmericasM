@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 /// A step across the ground longer than this in one tick is looked at.
 pub const JUMP_M: f32 = 8.0;
+/// Getting into or out of a car explains a step up to this long.
+pub const SEAT_JUMP_M: f32 = 60.0;
 /// Faster than this is no fall, blast or car hit: the player was placed.
 pub const JUMP_SPEED_MPS: f32 = 150.0;
 /// How long a move of the client's own explains a jump.
@@ -129,13 +131,15 @@ impl MoveKeeper {
         let Some(last) = self.last.replace(here) else {
             return Step::Fine;
         };
-        // A car carries its driver as fast as it likes, and getting in or out moves the player
-        // to the seat or the door.
-        if in_vehicle || last.in_vehicle {
+        // A car carries its driver as fast as it likes.
+        if in_vehicle && last.in_vehicle {
             return Step::Fine;
         }
         let ground = ground_dist(last.pos, pos);
-        if ground <= JUMP_M {
+        // Getting in or out moves the player to the seat or the door, a warp into a car from
+        // across the street further.
+        let seat_change = in_vehicle != last.in_vehicle;
+        if ground <= if seat_change { SEAT_JUMP_M } else { JUMP_M } {
             return Step::Fine;
         }
         let far = dist(last.pos, pos);
@@ -251,6 +255,15 @@ mod tests {
         let door = [road[0] + 9.0, road[1], road[2]];
         assert_eq!(k.step(door, false, false, ms(t0, 450)), Step::Fine);
         assert_eq!(k.undone(), 0);
+        // Taken out of a car and carried 800 m in the same tick, as the story's start did: back
+        // to where the car was.
+        assert_eq!(k.step(road, true, false, ms(t0, 500)), Step::Fine);
+        let far = [road[0] + 800.0, road[1], road[2]];
+        assert!(matches!(
+            k.step(far, false, false, ms(t0, 600)),
+            Step::Foreign { back_to, .. } if back_to == road
+        ));
+        assert_eq!(k.step(road, false, false, ms(t0, 700)), Step::Fine);
         // A reset forgets the spot: the first tick of a new session is never a jump.
         k.reset();
         assert_eq!(k.step(SPOT, false, false, ms(t0, 500)), Step::Fine);

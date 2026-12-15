@@ -95,24 +95,26 @@ pub const GUARDED: &[Guarded] = &[
     skip("pause_clock", 0x6D40_C881_B2E5_A6F3, false),
     skip("set_weather_type", 0x01F6_A4A5_A6E8_B0E5, false),
     skip("set_weather_type_frozen", 0x247E_EB50_28B5_3208, false),
+    // What the script does to the player when its story starts, about 45 s in: out of the car,
+    // tasks cleared, its own camera on. None of it in multiplayer.
+    skip("clear_ped_tasks_immediately", 0x834C_DF67_555C_B075, false),
+    skip("resurrect_ped", 0x7463_9FCA_8E43_717C, false),
+    skip("warp_ped_out_of_vehicle", 0x44C8_8ED0_1F49_E127, false),
+    skip("render_script_cams", 0x1B6B_D1B0_CCD7_EE98, false),
+    skip("freeze_entity_position", 0x294E_68AB_8261_0485, false),
+    skip("set_entity_visible", 0x37B2_7ED0_E86B_4B03, false),
+    skip("set_everyone_ignore_player", 0x76DA_47AD_CB9C_F589, false),
     Guarded {
         name: "set_ability_kind",
         hash: crate::story_abilities::SET_ABILITY_KIND,
         rule: Rule::AbilityKind,
         must: false,
     },
-    watch("freeze_entity_position", 0x294E_68AB_8261_0485),
-    watch("set_entity_visible", 0x37B2_7ED0_E86B_4B03),
     watch("set_entity_invincible", 0x3BD9_0347_5A3C_78C9),
     watch("set_entity_heading", 0xBA3B_9AE4_30D4_63F9),
     watch("set_entity_velocity", 0x9169_2E90_E366_4484),
-    watch("render_script_cams", 0x1B6B_D1B0_CCD7_EE98),
-    watch("set_everyone_ignore_player", 0x76DA_47AD_CB9C_F589),
-    watch("clear_ped_tasks_immediately", 0x834C_DF67_555C_B075),
-    watch("warp_ped_out_of_vehicle", 0x44C8_8ED0_1F49_E127),
     watch("task_warp_ped_into_vehicle", 0xEE3A_097B_6582_F6EB),
     watch("set_ped_into_vehicle", 0x61E3_F9C2_08A4_F29D),
-    watch("resurrect_ped", 0x7463_9FCA_8E43_717C),
     watch("new_load_scene_start_sphere", 0x40D0_E830_AEC0_755A),
     // How the story's own character comes and goes, and what else may carry the player along.
     watch("change_player_to_ped", 0x0AB7_68C9_0340_657C),
@@ -126,6 +128,11 @@ pub const GUARDED: &[Guarded] = &[
     watch("place_entity_on_ground_properly", 0x6188_D2D6_6A78_6EC4),
     watch("update_player_teleport", 0x8D34_043E_3C62_31B9),
     watch("task_go_straight_to_coord", 0xB0E1_9074_2894_A84B),
+    watch("set_perschar_schedule", 0x513A_2986_E782_9A0C),
+    watch("reset_perschar_schedule", 0x6D32_BF93_74BB_D8C5),
+    watch("revive_perschar", 0x687E_ADEA_B657_3D32),
+    watch("initiate_screen_fade_out", 0xF9D8_9F59_6FC8_A650),
+    watch("revoke_screen_fade_out", 0x4CEE_DCC2_4AA1_0604),
 ];
 
 /// What a call of the client's own to a guarded native does to where the player is.
@@ -384,6 +391,101 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
     );
 }
 
+/// The local player's character, for [`on_engine_move`]. Set by the client's tick.
+static LOCAL_PED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ENGINE_MOVES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static ENGINE_LINES: AtomicU32 = AtomicU32::new(0);
+
+/// Tells the guard which character is the local player's (0: none).
+pub fn set_local_ped(ped: usize) {
+    LOCAL_PED.store(ped, Ordering::Relaxed);
+}
+
+/// Moves of the player's character by the story script dropped inside the engine so far.
+pub fn engine_moves_skipped() -> u64 {
+    ENGINE_MOVES_SKIPPED.load(Ordering::Relaxed)
+}
+
+/// The two engine functions a move of a character ends in, whichever native asked for it.
+const ENGINE_MOVES: [&str; 2] = ["engine_teleport", "engine_set_position"];
+
+/// True when the engine is about to move `ped` for the story script: the character is the local
+/// player's, and the story script is the one calling.
+fn drops_engine_move(ped: usize, local_ped: usize, story_calling: bool) -> bool {
+    local_ped != 0 && ped == local_ped && story_calling
+}
+
+/// Entry of one of [`ENGINE_MOVES`]: `rcx` is the character, `rdx` points at the place.
+fn on_engine_move(regs: &mut americasm_hook::HookRegs, which: usize) {
+    let local = LOCAL_PED.load(Ordering::Relaxed);
+    // Almost every call is for some other entity: one compare and out.
+    if local == 0 || regs.rcx as usize != local {
+        return;
+    }
+    if !drops_engine_move(regs.rcx as usize, local, story_is_calling()) {
+        return;
+    }
+    regs.skip_call = 1;
+    ENGINE_MOVES_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    if ENGINE_LINES.fetch_add(1, Ordering::Relaxed) >= MAX_LINES {
+        return;
+    }
+    let at = regs.rdx as usize;
+    let to = if crate::discovery::is_readable_range(at, 12) {
+        // SAFETY: 12 readable bytes checked above: three floats.
+        let v = unsafe { (at as *const [f32; 3]).read_unaligned() };
+        format!("[{:.1},{:.1},{:.1}]", v[0], v[1], v[2])
+    } else {
+        "?".to_owned()
+    };
+    crate::diag_log::log(
+        "story_guard",
+        &format!(
+            "skip {} to={to}",
+            ENGINE_MOVES.get(which).copied().unwrap_or("engine_move")
+        ),
+    );
+}
+
+static INSTALL_ENGINE: std::sync::Once = std::sync::Once::new();
+
+/// Hooks the engine's own teleport and set-position functions (once), so that a move of the
+/// player's character the story script asks for by a native the table does not know is dropped
+/// too. `targets` are the functions' addresses, in the order of [`ENGINE_MOVES`]; 0: not found.
+///
+/// # Safety
+/// Each non-zero address is the entry of that engine function in the running game, and both
+/// return nothing their callers read.
+pub unsafe fn install_engine(targets: [usize; 2]) {
+    INSTALL_ENGINE.call_once(|| {
+        let mut done = Vec::new();
+        for (which, target) in targets.into_iter().enumerate() {
+            if target == 0 {
+                done.push(format!("{}=missing", ENGINE_MOVES[which]));
+                continue;
+            }
+            // SAFETY: the caller's contract: a function entry, and nothing read from its return.
+            let res = unsafe {
+                americasm_hook::EntryDetour::install_skippable_safe(
+                    target,
+                    "asi::story_guard_engine",
+                    on_engine_move,
+                    which,
+                )
+            };
+            match res {
+                Ok(detour) => {
+                    // Kept for the whole session: never unhooked.
+                    std::mem::forget(detour);
+                    done.push(format!("{}=hooked", ENGINE_MOVES[which]));
+                }
+                Err(e) => done.push(format!("{}=failed({e:?})", ENGINE_MOVES[which])),
+            }
+        }
+        crate::diag_log::log("story_guard", &format!("engine {}", done.join(" ")));
+    });
+}
+
 /// What [`install`] found: natives hooked, natives the game does not have, and the names of
 /// those that could not be hooked.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -624,6 +726,18 @@ mod tests {
         assert!(scenes_allowed(Some("on")));
         assert!(scenes_allowed(Some(" ON ")));
         assert!(scenes_allowed(Some("1")));
+    }
+
+    #[test]
+    fn the_engine_moves_only_the_players_character_for_the_story_script_are_dropped() {
+        let (player, other) = (0x1_4000_1000usize, 0x1_4000_2000usize);
+        assert!(drops_engine_move(player, player, true));
+        // The client's own teleport, a server script's, the game's own physics.
+        assert!(!drops_engine_move(player, player, false));
+        // Any other entity, whoever moves it.
+        assert!(!drops_engine_move(other, player, true));
+        // No player in the world yet.
+        assert!(!drops_engine_move(0, 0, true));
     }
 
     #[test]

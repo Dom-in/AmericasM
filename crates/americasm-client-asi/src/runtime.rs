@@ -4027,6 +4027,17 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         if rt.enabled && crate::boot_spawn::story_script_wanted() {
             // SAFETY: the index was just built from this game's image.
             unsafe { crate::story_guard::install() };
+            let set_position = title
+                .world_sync
+                .map_or(0, |ws| title.base + ws.entity_set_position);
+            // SAFETY: both come from this game's verified signatures, and neither function
+            // returns anything.
+            unsafe {
+                crate::story_guard::install_engine([
+                    title.base + title.resolved.ped_teleport,
+                    set_position,
+                ])
+            };
         }
         append_diag_log(
             &diag_log,
@@ -5100,6 +5111,9 @@ extern "C" fn on_script_tick_before(regs: *mut HookRegs, _user: usize) {
 /// `cl == 0` = paused/loading). While paused/loading, keeps UDP transport alive via `poll()`
 /// while skipping host engine entity mutations.
 extern "C" fn on_script_tick_after(_regs: *mut HookRegs, _user: usize) {
+    // The game's scripts have all run: from here until they run again, nothing that happens on
+    // this thread is a game script's doing.
+    crate::story_guard::note_running_script(0);
     ffi_guard("asi::on_script_tick_after", (), || {
         let entered = Instant::now();
         record_script_tick_heartbeat();
@@ -5113,8 +5127,6 @@ extern "C" fn on_script_tick_after(_regs: *mut HookRegs, _user: usize) {
         // Client scripts may call game natives only inside an active (non-paused) script tick on
         // this thread; during loading screens / pause menu (`paused == true`) natives are refused.
         let native_scope = crate::native_table::ScriptTickScope::enter(!paused);
-        // What the client does from here on is no game script's doing.
-        crate::story_guard::note_running_script(0);
         run_script_tick_inner(paused);
         drop(native_scope);
         if !paused {
@@ -7229,6 +7241,7 @@ fn run_script_tick_inner(paused: bool) {
         && local_ped != 0
         && compute_local_ped_slot(ped_pool_global, local_ped).is_some();
     LOCAL_PED_FOR_FIRE.store(if in_play { local_ped } else { 0 }, Ordering::Relaxed);
+    crate::story_guard::set_local_ped(if rt.world_ready && in_play { local_ped } else { 0 });
     if !rt.world_ready {
         let occ = if in_play {
             ped_pool_occupied_count(ped_pool_global)
