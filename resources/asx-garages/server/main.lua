@@ -69,6 +69,9 @@ local function state(src, id)
     local xPlayer = ASX.GetPlayerFromId(src)
     local g = C.garages[id]
     if g and g.job then
+        if service[src] and vehicles("GetSpawned", service[src]) == nil then
+            service[src] = nil
+        end
         local list = {}
         for _, m in ipairs(g.vehicles) do
             list[#list + 1] = { model = m, label = vehicles("GetCatalog")[m].label }
@@ -136,6 +139,9 @@ lib.callback.register("asx:garages:takeout", function(src, id, plate)
     end
     local g = C.garages[id]
     if g.job then
+        if service[src] and vehicles("GetSpawned", service[src]) == nil then
+            service[src] = nil -- destroyed or deleted: free the slot
+        end
         if service[src] then
             return reply(src, id, false, "return your service vehicle first")
         end

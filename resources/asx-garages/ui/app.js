@@ -65,6 +65,20 @@
     $("subtitle").textContent = d.impound ? "Pay the fee to get your vehicle back" : "Your vehicles";
     $("park").classList.toggle("hidden", !d.parkable);
     $("park-plate").textContent = d.parkable || "";
+    if (d.service) {
+      $("subtitle").textContent = d.out ? "Service vehicle out: " + d.out : "Service vehicles";
+      $("list").replaceChildren(...d.service.map((m) => {
+        const card = el("article", "bill");
+        const left = el("div");
+        left.appendChild(el("div", "bill-title", m.label));
+        card.appendChild(left);
+        const actions = el("div", "bill-actions");
+        if (!d.out) actions.appendChild(button("Take out", "", () => act("takeout", { plate: m.model })));
+        if (actions.children.length) card.appendChild(actions);
+        return card;
+      }));
+      return;
+    }
     const rows = d.impound ? d.vehicles.filter((v) => v.state === "impound") : d.vehicles;
     $("list").replaceChildren(...rows.map((v) => {
       const card = el("article", "bill");
