@@ -1,4 +1,4 @@
--- Duty permissions and deliveries.
+-- Duty permissions and route jobs.
 local function pause(seconds)
     local t = os.clock()
     while os.clock() - t < seconds do end
@@ -54,7 +54,7 @@ r = call(1, "asx:jobs:delivery:start")
 Test.assert(r.ok and r.shift.stop.label, "shift started")
 local bank = core("GetMoney", 1, "bank")
 r = call(1, "asx:jobs:delivery:drop")
-Test.assert(not r.ok and r.error == "this is not the drop-off", "must be at the stop")
+Test.assert(not r.ok and r.error == "this is not the stop", "must be at the stop")
 -- Drive (wait) to the stop, then drop.
 local target = r and Test.callServerExport("asx-jobs", "GetDelivery", 1).stop
 pause(2.2)
@@ -70,3 +70,34 @@ Test.assert(r.ok and r.earned == 120 and r.drops == 1, "shift summary")
 Test.assert(Test.callServerExport("asx-jobs", "GetDelivery", 1) == nil, "shift over")
 r = call(1, "asx:jobs:delivery:drop")
 Test.assert(not r.ok, "no pay after the shift")
+
+-- Other routes: one shift at a time; taxi fares need the taxi job on duty; trucking pays only
+-- when arriving in a vehicle (the test cannot seat a player, so only the refusal is checked).
+r = call(1, "asx:jobs:taxi:start")
+Test.assert(not r.ok and r.error == "go on duty first", "taxi needs the job: " .. tostring(r.error))
+r = call(1, "asx:jobs:trucking:start")
+Test.assert(r.ok and r.shift.kind == "trucking" and r.shift.pay == 150, "trucking started, first stop pays the flat rate")
+r = call(1, "asx:jobs:delivery:start")
+Test.assert(not r.ok and r.error == "finish your trucking shift first", "one shift at a time: " .. tostring(r.error))
+Test.assert(Test.callServerExport("asx-jobs", "GetDelivery", 1) == nil, "a trucking shift is not a delivery")
+local truckStop = Test.callServerExport("asx-jobs", "GetRoute", 1).stop
+pause(2.2)
+Test.setLocalPlayerPos(truckStop.x, truckStop.y, truckStop.z)
+Test.connectPlayer(3, "Spare2", "cta:00000000000000db")
+Test.advanceTicks(2, 50)
+bank = core("GetMoney", 1, "bank")
+r = call(1, "asx:jobs:trucking:drop")
+Test.assert(not r.ok and r.error == "arrive in a vehicle", "on foot is not paid: " .. tostring(r.error))
+Test.assertEq(core("GetMoney", 1, "bank"), bank, "nothing paid on foot")
+r = call(1, "asx:jobs:trucking:stop")
+Test.assert(r.ok and r.drops == 0, "trucking stopped")
+core("SetJob", 1, "taxi", 0)
+core("SetDuty", 1, true)
+Test.advanceTicks(2, 50)
+r = call(1, "asx:jobs:taxi:start")
+Test.assert(r.ok and r.shift.kind == "taxi" and r.shift.pay == 40, "taxi fares on duty: " .. tostring(r.error))
+core("SetDuty", 1, false)
+Test.advanceTicks(2, 50)
+r = call(1, "asx:jobs:taxi:drop")
+Test.assert(not r.ok and r.error == "go on duty first", "off duty ends fares")
+Test.assert(Test.callServerExport("asx-jobs", "GetRoute", 1) == nil, "taxi shift over")

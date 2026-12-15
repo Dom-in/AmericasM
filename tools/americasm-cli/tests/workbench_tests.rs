@@ -331,7 +331,7 @@ fn http_api_covers_viewports_focus_input_mocks_latency_timeout_and_console() {
         addr,
         "POST",
         "/api/callback",
-        Some(r#"{"callback":"ui:save","reqId":1,"payload":{"name":"Lucas"}}"#),
+        Some(r#"{"callback":"ui:save","reqId":1,"payload":{"name":"Player"}}"#),
     );
     assert_eq!(st, 200);
     assert!(body.contains(r#""status":"completed""#));

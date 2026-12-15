@@ -5,9 +5,18 @@ local C = ASXHousingConfig
 local units = {}   -- id -> { unit, building id, building }
 local working = {} -- home id -> true while a purchase or sale runs
 
-for bid, b in pairs(C.buildings) do
-    for _, u in ipairs(b.units) do
-        units[u.id] = { unit = u, bid = bid, building = b }
+local inside = {}  -- src -> home id while inside
+local nextBucket = C.bucketBase
+
+local bids = {}
+for bid in pairs(C.buildings) do
+    bids[#bids + 1] = bid
+end
+table.sort(bids) -- the same home gets the same world every run
+for _, bid in ipairs(bids) do
+    for _, u in ipairs(C.buildings[bid].units) do
+        nextBucket = nextBucket + 1
+        units[u.id] = { unit = u, bid = bid, building = C.buildings[bid], bucket = nextBucket }
     end
 end
 
@@ -236,6 +245,176 @@ CreateThread(function()
     if not MySQL.transaction.await(steps) then
         print("[asx-housing] could not register the homes")
     end
+end)
+
+-- Inside a home -------------------------------------------------------------------------------------
+
+local function leave(src)
+    if inside[src] then
+        inside[src] = nil
+        pcall(SetPlayerRoutingBucket, src, 0)
+        return true
+    end
+    return false
+end
+
+--- Goes inside a home the player owns or holds a key for: a world of its own.
+lib.callback.register("asx:housing:enter", function(src, bid, id)
+    local b, err = session(src, bid)
+    local entry = units[id]
+    if b == nil or entry == nil or entry.bid ~= bid then
+        return { ok = false, error = err or "invalid home" }
+    end
+    if not hasAccess(ASX.GetPlayerFromId(src).citizenid, id) then
+        return { ok = false, error = "you have no key for that home" }
+    end
+    if GetPlayerRoutingBucket(src) ~= 0 and not inside[src] then
+        return { ok = false, error = "you cannot go in from here" }
+    end
+    inside[src] = id
+    SetPlayerRoutingBucket(src, entry.bucket)
+    return { ok = true, home = entry.unit.label }
+end)
+
+lib.callback.register("asx:housing:leave", function(src)
+    return { ok = leave(src) }
+end)
+
+-- Wardrobe: outfits saved on the character, worn inside any home they can enter -------------------
+
+local OUTFIT_KEYS = { "hair", "hairColor", "beard", "eyebrows", "top", "pants", "shoes", "accessories", "hat", "glasses", "undershirt" }
+
+--- What the player wears now: the platform's appearance state, else the saved skin.
+local function currentSkin(src, citizenid)
+    local okBag, bag = pcall(GetStateBag, "player:" .. src, "character:appearance")
+    local skin = okBag and type(bag) == "string" and ASXJson.decode(bag) or (okBag and type(bag) == "table" and bag) or nil
+    if type(skin) ~= "table" then
+        local raw = db(MySQL.scalar.await, "SELECT skin FROM asx_characters WHERE citizenid = ?", { citizenid })
+        skin = type(raw) == "string" and ASXJson.decode(raw) or nil
+    end
+    return type(skin) == "table" and skin or nil
+end
+
+local function wardrobe(src)
+    if not inside[src] then
+        return nil, "use the wardrobe inside your home"
+    end
+    if not lib.throttle("asx:housing", src, 8, 3) then
+        return nil, "slow down"
+    end
+    local p = ASX.GetPlayerFromId(src)
+    local list = p and p.getMeta("outfits")
+    return p, type(list) == "table" and list or {}
+end
+
+local function names(list)
+    local out = {}
+    for i, o in ipairs(list) do
+        out[i] = o.name
+    end
+    return out
+end
+
+local function findOutfit(list, name)
+    for i, o in ipairs(list) do
+        if o.name == name then
+            return i
+        end
+    end
+end
+
+local function cleanName(name)
+    name = type(name) == "string" and name:gsub("[^%w %-']", ""):sub(1, 24) or ""
+    local words = {}
+    for w in name:gmatch("%S+") do
+        words[#words + 1] = w
+    end
+    return table.concat(words, " ")
+end
+
+lib.callback.register("asx:housing:outfits", function(src)
+    local p, list = wardrobe(src)
+    if p == nil then
+        return { ok = false, error = list }
+    end
+    return { ok = true, outfits = names(list) }
+end)
+
+lib.callback.register("asx:housing:outfit:save", function(src, name)
+    local p, list = wardrobe(src)
+    if p == nil then
+        return { ok = false, error = list }
+    end
+    name = cleanName(name)
+    if name == "" then
+        return { ok = false, error = "give the outfit a name" }
+    end
+    local skin = currentSkin(src, p.citizenid)
+    if skin == nil then
+        return { ok = false, error = "nothing to save yet" }
+    end
+    local outfit = { name = name }
+    for _, k in ipairs(OUTFIT_KEYS) do
+        local v = math.tointeger(tonumber(skin[k]))
+        if v and v >= 0 and v <= 4096 then
+            outfit[k] = v
+        end
+    end
+    local at = findOutfit(list, name)
+    if at == nil and #list >= C.maxOutfits then
+        return { ok = false, error = "the wardrobe is full" }
+    end
+    list[at or #list + 1] = outfit
+    ASX.core("SetMetadata", src, "outfits", list)
+    return { ok = true, outfits = names(list) }
+end)
+
+lib.callback.register("asx:housing:outfit:wear", function(src, name)
+    local p, list = wardrobe(src)
+    if p == nil then
+        return { ok = false, error = list }
+    end
+    local at = findOutfit(list, cleanName(name))
+    if at == nil then
+        return { ok = false, error = "no outfit by that name" }
+    end
+    -- The outfit goes over what the character is now, so their model and face stay.
+    local skin = currentSkin(src, p.citizenid) or {}
+    for _, k in ipairs(OUTFIT_KEYS) do
+        if list[at][k] ~= nil then
+            skin[k] = list[at][k]
+        end
+    end
+    local ok, err = ASX.core("SetSkin", src, skin)
+    if not ok then
+        return { ok = false, error = err or "try again" }
+    end
+    return { ok = true, wearing = list[at].name }
+end)
+
+lib.callback.register("asx:housing:outfit:delete", function(src, name)
+    local p, list = wardrobe(src)
+    if p == nil then
+        return { ok = false, error = list }
+    end
+    local at = findOutfit(list, cleanName(name))
+    if at == nil then
+        return { ok = false, error = "no outfit by that name" }
+    end
+    table.remove(list, at)
+    ASX.core("SetMetadata", src, "outfits", list)
+    return { ok = true, outfits = names(list) }
+end)
+
+AddEventHandler("asx:playerLogout", function(src)
+    leave(tonumber(src))
+end)
+AddEventHandler("playerDropped", function()
+    inside[tonumber(source) or -1] = nil
+end)
+
+exports("InsideHome", function(src)
+    return inside[tonumber(src)]
 end)
 
 exports("GetHomes", function(citizenid)

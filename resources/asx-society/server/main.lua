@@ -296,6 +296,30 @@ act("asx:society:fire", function(src, citizenid) return setRank(src, citizenid, 
 act("asx:society:wage", setWage)
 act("asx:society:storage", openStorage)
 
+--- Company storage for staff on duty, at their stash point. Closes when they walk away.
+lib.callback.register("asx:society:stash", function(src, job)
+    if not lib.throttle("asx:society", src, 8, 3) then
+        return { ok = false, error = "slow down" }
+    end
+    local spot = type(job) == "string" and C.stashes[job] or nil
+    local xPlayer = ASX.GetPlayerFromId(src)
+    local j = xPlayer and xPlayer.getJob()
+    if spot == nil or type(j) ~= "table" or j.name ~= job or not j.onduty then
+        return { ok = false, error = "for staff on duty only" }
+    end
+    local x, y, z = GetPlayerCoords(src)
+    local reach = spot.reach + 2.0
+    if not tonumber(x) or (x - spot.x) ^ 2 + (y - spot.y) ^ 2 + (z - spot.z) ^ 2 > reach * reach then
+        return { ok = false, error = "you are too far away" }
+    end
+    local r = exports["asx-inventory"]:RegisterContainer(storageId(job), "society", (j.label or job) .. " storage", C.storage.slots, C.storage.weight)
+    if type(r) ~= "table" or not r.ok then
+        return { ok = false, error = type(r) == "table" and r.error or "storage unavailable" }
+    end
+    r = exports["asx-inventory"]:OpenContainer(src, storageId(job), spot)
+    return { ok = type(r) == "table" and r.ok == true, error = type(r) == "table" and r.error or nil }
+end)
+
 exports("RunPayday", function()
     if not trusted() then
         return false

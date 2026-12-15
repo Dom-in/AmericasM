@@ -26,9 +26,12 @@
     return node;
   }
 
-  function initials(label) {
-    const words = String(label || "?").split(/\s+/).filter(Boolean);
-    return (words.length > 1 ? words[0][0] + words[1][0] : String(label || "?").slice(0, 2)).toUpperCase();
+  function iconGlyph(itemName, iconFile) {
+    const box = el("div", "glyph");
+    if (window.ASXIcons && typeof window.ASXIcons.createIcon === "function") {
+      box.appendChild(window.ASXIcons.createIcon(itemName, iconFile));
+    }
+    return box;
   }
 
   function toast(text, good) {
@@ -47,7 +50,7 @@
   function card(it) {
     const node = el("div", "item" + (it.locked ? " locked" : ""));
     node.setAttribute("role", "listitem");
-    node.appendChild(el("div", "glyph", initials(it.label)));
+    node.appendChild(iconGlyph(it.item, it.icon));
     const info = el("div", "info");
     info.appendChild(el("div", "name", it.label));
     info.appendChild(el("div", "desc", it.locked ? "Licence required" : it.description || (Math.round(it.weight / 100) / 10).toFixed(1) + " kg each"));
@@ -97,6 +100,9 @@
 
   function open(data) {
     $("shop-title").textContent = data.shop.label;
+    document.querySelector(".pay[role=radiogroup]").classList.toggle("hidden", !!data.company);
+    $("company").classList.toggle("hidden", !data.company);
+    $("company-name").textContent = data.company || "";
     setBalances(data.cash, data.bank);
     const list = $("items");
     list.replaceChildren(...(data.items || []).map(card));
@@ -122,7 +128,7 @@
       if (state.pendingButton) state.pendingButton.disabled = false;
       if (r.ok) {
         setBalances(r.cash, r.bank);
-        toast("Paid " + money.format(r.total), true);
+        toast((r.company ? "Charged to the company: " : "Paid ") + money.format(r.total), true);
       } else {
         toast(r.error === "busy" ? BUSY : r.error || "The purchase failed", false);
       }
@@ -158,6 +164,17 @@
 
   if (/[?&]preview/.test(window.location.search)) {
     const weapons = /preview=weapons/.test(window.location.search);
+    const armory = /preview=armory/.test(window.location.search);
+    if (armory) {
+      document.addEventListener("DOMContentLoaded", () => handle({ action: "open", data: {
+        shop: { label: "Police Armory" }, company: "Police", cash: 840, bank: 12650, items: [
+          { item: "weapon_pistol", label: "Pistol", price: 600, weight: 1100 },
+          { item: "weapon_flashlight", label: "Flashlight", price: 60, weight: 400 },
+          { item: "radio", label: "Radio", price: 100, weight: 400 },
+          { item: "bandage", label: "Bandage", price: 20, weight: 100 },
+        ] } }));
+      return;
+    }
     document.addEventListener("DOMContentLoaded", () => handle({ action: "open", data: weapons ? {
       shop: { label: "Westside Sporting Goods" }, cash: 840, bank: 12650, items: [
         { item: "weapon_pistol", label: "Pistol", price: 1200, weight: 1100, locked: true },

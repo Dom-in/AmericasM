@@ -24,6 +24,21 @@ ASXConfig = {
     -- Position, metadata and playtime are saved on this interval and on drop, logout and stop.
     flushIntervalSeconds = 60,
 
+    -- Named places for "last seen at" on the character cards: the nearest within placeRadius
+    -- metres of where the character was saved. Every spot was stood on in game.
+    placeRadius = 60,
+    places = {
+        { label = "Harbor Plaza", x = -5351.0, y = 3492.5, z = 66.8 },
+        { label = "Harbor Medical", x = -5329.7, y = 3437.0, z = 67.0 },
+        { label = "Alpha Gas", x = -5285.5, y = 3507.0, z = 65.7 },
+        { label = "the Roadside Lot", x = -5284.2, y = 3466.2, z = 65.9 },
+        { label = "the Back Alley", x = -5364.0, y = 3456.1, z = 66.8 },
+        { label = "the Roadworks", x = -5281.5, y = 3433.3, z = 65.8 },
+        { label = "the Truck Route", x = -5311.0, y = 3414.9, z = 65.2 },
+        { label = "the Market", x = -5348.0, y = 3505.0, z = 66.8 },
+        { label = "Westside Sporting", x = -5294.6, y = 3496.5, z = 65.8 },
+    },
+
     -- Routing bucket of a player choosing a character is selectionBucketBase + their id.
     selectionBucketBase = 20000,
 

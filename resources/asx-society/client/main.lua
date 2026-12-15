@@ -72,3 +72,21 @@ AddEventHandler("asx:dev:screen", function(what, arg)
         close()
     end
 end)
+
+-- Company stash points: staff on duty open their company storage there; the server checks.
+for job, spot in pairs(ASXSocietyConfig.stashes or {}) do
+    if type(lib.target) == "table" and type(lib.target.addSphereZone) == "function" then
+        lib.target.addSphereZone({
+            coords = { x = spot.x, y = spot.y, z = spot.z }, radius = 1.5, distance = spot.reach, label = spot.label,
+            prompt = "[E] " .. spot.label,
+            options = { { name = "asx_stash_" .. job, label = spot.label, onSelect = function()
+                CreateThread(function()
+                    local r = lib.callback.await("asx:society:stash", job)
+                    if type(r) == "table" and not r.ok then
+                        lib.notify({ title = spot.label, description = r.error or "Try again", type = "error" })
+                    end
+                end)
+            end } },
+        })
+    end
+end

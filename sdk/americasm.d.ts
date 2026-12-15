@@ -523,8 +523,37 @@ declare const exports: AmericasmExportsTable;
  */
 declare function RegisterNetEvent(eventName: string, handler?: (...args: any[]) => void): void;
 
+/** Server-originated payload for the `americasm:shotFired` event (coalesced at <= 10 events/s per player). */
+interface AmericasmShotFiredData {
+  /** Shooter player ID (matches the first handler argument). */
+  source: number;
+  /** Unsigned 32-bit weapon hash that fired. */
+  weaponHash: number;
+  /** Shooter world X coordinate. */
+  x: number;
+  /** Shooter world Y coordinate. */
+  y: number;
+  /** Shooter world Z coordinate. */
+  z: number;
+  /** True if a server-validated hit landed (or any shot in a coalesced batch hit). */
+  hit: boolean;
+  /** Victim player ID when `hit` is true, or `null` on a miss. */
+  victimId: number | null;
+  /** Number of shots represented by this event (>= 1; > 1 when rapid-fire shots were coalesced). */
+  count: number;
+}
+
 /**
- * [shared] Registers a handler function for a local or registered network event.
+ * [server] Server-originated shot event emitted when a player fires a weapon.
+ * Rate-limited to at most ~10 events/s per player; rapid-fire shots coalesce into `data.count`.
+ */
+declare function AddEventHandler(
+  eventName: "americasm:shotFired",
+  handler: (source: number, data: AmericasmShotFiredData) => void,
+): void;
+
+/**
+ * [shared] Registers a handler function for a local, engine-originated, or registered network event.
  * @param eventName Name of the event to listen for.
  * @param handler Callback receiving event arguments.
  */

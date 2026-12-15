@@ -1,0 +1,20 @@
+[resource]
+api_version = 2
+name = "asx-ems"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX EMS on top of the platform's downed state: medics on duty revive or heal the nearest patient and bill them, and anyone can check in at the hospital when no medic is on duty."
+dependencies = ["americasm-lib", "asx-core", "asx-billing", "asx-jobs", "americasm-death-respawn"]
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "MedicsOnDuty", params = [], returns = "integer", description = "How many medics are on duty right now." },
+]

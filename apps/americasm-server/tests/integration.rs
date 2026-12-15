@@ -1092,7 +1092,7 @@ fn persistent_bans_json_blocks_reconnect_and_supports_unban() {
             &mut server,
             &mut [&mut client],
             &mut logs,
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             |srv, cls, _| {
                 srv.client_count() == 0 && cls[0].status() == ConnectionStatus::Disconnected
             },

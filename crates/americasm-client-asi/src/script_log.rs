@@ -52,17 +52,37 @@ impl ScriptErrorLog {
                 ));
             }
         }
-        let resource = match err {
-            // Told above, as a stop.
-            ScriptError::WatchdogTimeout { .. } => return out,
-            ScriptError::Runtime { resource, .. } => resource.clone(),
-            _ => "script".to_owned(),
+        let (resource, text, key) = match err {
+            ScriptError::WatchdogTimeout {
+                resource,
+                elapsed_us,
+                budget_us,
+            } => {
+                // Already told above as a quarantine stop; never print both.
+                if quarantined.iter().any(|name| name == resource) {
+                    return out;
+                }
+                let text = format!(
+                    "WARNING: a handler ran too long ({elapsed_us} us, the limit is {budget_us} us) \
+                     and was stopped part-way; anything it did before that still happened. \
+                     Split long loops with Wait(0)."
+                );
+                // Key without elapsed_us so repeated trips on the same resource share the repeat gate.
+                let key = format!("{resource}\nWARNING: watchdog");
+                (resource.clone(), text, key)
+            }
+            ScriptError::Runtime { resource, message } => {
+                let text = format!("ERROR: {message}");
+                let key = format!("{resource}\n{text}");
+                (resource.clone(), text, key)
+            }
+            other => {
+                let resource = "script".to_owned();
+                let text = format!("ERROR: {other}");
+                let key = format!("{resource}\n{text}");
+                (resource, text, key)
+            }
         };
-        let text = match err {
-            ScriptError::Runtime { message, .. } => format!("ERROR: {message}"),
-            other => format!("ERROR: {other}"),
-        };
-        let key = format!("{resource}\n{text}");
         let skipped = match self.shown.get_mut(&key) {
             Some((at, skipped)) if now.saturating_duration_since(*at) < REPEAT_AFTER => {
                 *skipped += 1;
@@ -173,6 +193,81 @@ mod tests {
         assert!(log.lines(&err, &stopped, now).is_empty());
         log.restarted("jobs");
         assert_eq!(log.lines(&err, &stopped, now).len(), 1);
+    }
+
+    #[test]
+    fn a_watchdog_trip_without_quarantine_warns_and_uses_the_repeat_gate() {
+        let mut log = ScriptErrorLog::default();
+        let t0 = Instant::now();
+        let trip = |resource: &str, elapsed_us| ScriptError::WatchdogTimeout {
+            resource: resource.to_owned(),
+            elapsed_us,
+            budget_us: 2000,
+        };
+
+        let first = log.lines(&trip("am-uptest", 3100), &[], t0);
+        assert_eq!(
+            first,
+            [(
+                "am-uptest".to_owned(),
+                "WARNING: a handler ran too long (3100 us, the limit is 2000 us) \
+                 and was stopped part-way; anything it did before that still happened. \
+                 Split long loops with Wait(0)."
+                    .to_owned()
+            )]
+        );
+
+        for (ms, elapsed_us) in [(16, 3100), (32, 2950), (48, 3400)] {
+            assert!(
+                log.lines(
+                    &trip("am-uptest", elapsed_us),
+                    &[],
+                    t0 + Duration::from_millis(ms),
+                )
+                .is_empty()
+            );
+        }
+
+        let other = log.lines(&trip("jobs", 2500), &[], t0);
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].0, "jobs");
+        assert!(other[0].1.starts_with("WARNING: a handler ran too long "));
+
+        let again = log.lines(&trip("am-uptest", 2800), &[], t0 + REPEAT_AFTER);
+        assert_eq!(again.len(), 1);
+        assert_eq!(
+            again[0].1,
+            "WARNING: a handler ran too long (2800 us, the limit is 2000 us) \
+             and was stopped part-way; anything it did before that still happened. \
+             Split long loops with Wait(0). (and 3 more times)"
+        );
+    }
+
+    #[test]
+    fn a_watchdog_trip_warns_only_for_unquarantined_resources() {
+        let mut log = ScriptErrorLog::default();
+        let now = Instant::now();
+        let err = ScriptError::WatchdogTimeout {
+            resource: "jobs".to_owned(),
+            elapsed_us: 3100,
+            budget_us: 2000,
+        };
+
+        // Another resource quarantined does not hide the warning for `jobs`.
+        let lines = log.lines(&err, &["shop".to_owned()], now);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].0, "shop");
+        assert!(lines[0].1.starts_with("STOPPED: "));
+        assert_eq!(lines[1].0, "jobs");
+        assert!(lines[1].1.starts_with("WARNING: "));
+
+        // When `jobs` itself is quarantined, only STOPPED is emitted (never both).
+        let mut log2 = ScriptErrorLog::default();
+        let stopped = ["jobs".to_owned()];
+        let lines = log2.lines(&err, &stopped, now);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].1.starts_with("STOPPED: "));
+        assert!(log2.lines(&err, &stopped, now + REPEAT_AFTER).is_empty());
     }
 
     #[test]

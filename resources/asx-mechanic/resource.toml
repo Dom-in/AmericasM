@@ -1,0 +1,20 @@
+[resource]
+api_version = 2
+name = "asx-mechanic"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX mechanics: repair, clean and inspect the car next to you, and a repair kit anyone can use. Needs the engine's vehicle health and dirt natives; says so while a server lacks them."
+dependencies = ["americasm-lib", "asx-core", "asx-inventory", "asx-vehicles"]
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "Available", params = [], returns = "table", description = "Which vehicle natives this server has: { inspect, repair, clean }." },
+]

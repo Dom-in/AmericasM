@@ -550,16 +550,16 @@ mod tests {
             ("Authorization: Bearer abc.def.ghi", &["abc.def.ghi"]),
             ("hdr bearer XyZ123 and token=Q", &["XyZ123", "Q"]),
             (
-                "crash at C:\\Users\\Lucas\\AppData\\Local\\x.dll",
-                &["Lucas"],
+                "crash at C:\\Users\\Player\\AppData\\Local\\x.dll",
+                &["Player"],
             ),
             (
                 "c:/users/Jane Doe/x and C:\\\\Users\\\\Bob\\\\y",
                 &["Jane Doe", "Bob"],
             ),
             (
-                "C:\\Users\\Lucas\\a token=zz from 203.0.113.42.",
-                &["Lucas", "zz", "203.0.113.42"],
+                "C:\\Users\\Player\\a token=zz from 203.0.113.42.",
+                &["Player", "zz", "203.0.113.42"],
             ),
         ];
         for (line, gone) in cases {

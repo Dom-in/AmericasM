@@ -56,6 +56,10 @@ $env:SDL_VIDEO_WINDOW_POS = '-32000,-32000'
 $env:LARP_DS_HAPTICS = '0'; $env:LARP_DS_TRIGGERS = '0'; $env:LARP_DUALSENSE = '0'
 $env:LARP_CACHE_DIR = "$Stage\cache"
 $env:LARP_DATA_DIR = "$Stage\data-mp"
+# Light on the PC: capped frame rate, lower textures, no upscaler.
+$env:LARP_FRAME_RATE = '30'
+$env:LARP_TEXTURE_DETAIL = '2 levels down'
+$env:LARP_UPSCALER = 'off'
 
 $started = New-Object 'System.Collections.Generic.HashSet[int]'
 function Get-Tree([int]$root) {
@@ -65,11 +69,18 @@ function Get-Tree([int]$root) {
     foreach ($p in $set) { [void]$started.Add($p) }
     return , $set
 }
+# 4 cores (the top four of 32) and below-normal priority, so the user's own game stays smooth.
+# [long] first: 0xF0000000 as a plain literal is a negative int32 and would be ignored.
+$Affinity = [IntPtr][long]4026531840
+function Set-Light([int]$id) {
+    try { $p = Get-Process -Id $id; if ($p.PriorityClass -ne 'BelowNormal') { $p.PriorityClass = 'BelowNormal' }; if ($p.ProcessorAffinity -ne $Affinity) { $p.ProcessorAffinity = $Affinity } } catch {}
+}
 function Start-Client {
     $id = [AsxHide]::Start($GameHost, "run `"$GameExe`" --execute -- -skipToIIS", $Stage)
-    Write-Run "client pid $id"
+    # Out-Null: Write-Run also writes to the pipeline, which would make this return an array.
+    Write-Run "client pid $id on desktop $([AsxHide]::DesktopName)" | Out-Null
     [void]$started.Add($id)
-    try { (Get-Process -Id $id).PriorityClass = 'BelowNormal' } catch {}
+    Set-Light $id
     return $id
 }
 # Stops a process tree this script started and waits until every one of those processes is gone.
@@ -95,7 +106,7 @@ while ((Get-Date) -lt $end) {
         $lastOut = (Get-Item "$out\server.out.log").LastWriteTimeUtc.ToString('HH:mm:ss')
         if ($sp) { "$((Get-Date).ToUniversalTime().ToString('HH:mm:ss')) alive cpu=$([int]$sp.TotalProcessorTime.TotalSeconds)s threads=$($sp.Threads.Count) last_output=$lastOut" | Out-File -Append "$out\alive.log" }
         else { Write-Run "SERVER EXITED code=$($srv.ExitCode) last_output=$lastOut" }
-        foreach ($g in (Get-Tree $client)) { try { $gp = Get-Process -Id $g; if ($gp.PriorityClass -ne 'BelowNormal') { $gp.PriorityClass = 'BelowNormal' } } catch {} }
+        foreach ($g in (Get-Tree $client)) { Set-Light $g }
     }
     if ($null -eq $tree -or ($tick % 50) -eq 0) { $tree = Get-Tree $client }
     foreach ($h in [AsxHide]::Windows($tree)) {

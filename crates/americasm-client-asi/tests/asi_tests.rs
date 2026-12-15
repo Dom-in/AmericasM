@@ -55,7 +55,8 @@ fn sp_isolation_gate_blocks_by_default_and_honors_env_and_marker() {
     assert!(is_mp_enabled_with_env(Some("true"), None, None));
     assert!(!is_mp_enabled_with_env(Some("0"), None, None));
 
-    let temp_dir = std::env::temp_dir().join("americasm-client-asi-test-marker");
+    let temp_dir = std::env::temp_dir()
+        .join(format!("americasm-client-asi-test-marker-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir).unwrap();
 
@@ -275,7 +276,8 @@ fn mock_blip_pool_sweeper_uses_u32_alloc_mask_untag_and_preserves_local_player()
 
 #[test]
 fn persistent_identity_key_resolves_beside_ini_and_reuses_same_cta_id_across_restarts() {
-    let temp_root = std::env::temp_dir().join("americasm-client-asi-test-identity");
+    let temp_root = std::env::temp_dir()
+        .join(format!("americasm-client-asi-test-identity-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_root);
     let data_mp = temp_root.join("data-mp");
     let title_dir = data_mp.join(DEFAULT_TITLE_ID_DIR);
@@ -1524,7 +1526,7 @@ fn milestone_b_phase2_design2_opacity_hit_testing_clipboard_and_sp_host_dormancy
         player_count: 19,
         max_players: 64,
         rtt_ms: 28,
-        local_nickname: "Lucas".to_owned(),
+        local_nickname: "Player".to_owned(),
         cash: Some(2500),
         bank: Some(15000),
         voice_enabled: true,
@@ -1691,7 +1693,7 @@ fn f8_dropdown_console_toggle_commands_history_scroll_and_clipboard() {
         player_count: 12,
         max_players: 64,
         rtt_ms: 24,
-        local_nickname: "Lucas".to_owned(),
+        local_nickname: "Player".to_owned(),
         cash: None,
         bank: None,
         voice_enabled: true,
@@ -4970,18 +4972,18 @@ fn pause_map_own_arrow_is_the_blip_where_the_player_stands() {
 fn pause_map_self_label_draws_the_name_beside_the_cursor_and_nothing_without_one() {
     use americasm::overlay_ui::{OverlayCanvas, render_map_self_label};
     let mut canvas = OverlayCanvas::new(1920, 1080);
-    render_map_self_label(&mut canvas, "Lucas", 900, 500);
+    render_map_self_label(&mut canvas, "Player", 900, 500);
     let b = canvas.content_bounds().expect("the label is drawn");
     assert!(b.x0 >= 900 + 20 && b.y0 < 500 && b.y1 > 500, "{b:?}");
 
     // Near the right edge the card flips to the left of the cursor and stays on screen.
     let mut canvas = OverlayCanvas::new(1920, 1080);
-    render_map_self_label(&mut canvas, "Lucas", 1910, 1075);
+    render_map_self_label(&mut canvas, "Player", 1910, 1075);
     let b = canvas.content_bounds().expect("the label is drawn");
     assert!(b.x1 <= 1910 && b.y1 <= 1080, "{b:?}");
 
     let mut canvas = OverlayCanvas::new(1920, 1080);
     render_map_self_label(&mut canvas, "  ", 900, 500);
-    render_map_self_label(&mut canvas, "Lucas", -1, -1);
+    render_map_self_label(&mut canvas, "Player", -1, -1);
     assert!(canvas.content_bounds().is_none());
 }

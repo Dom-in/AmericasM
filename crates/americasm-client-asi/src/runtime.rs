@@ -6290,10 +6290,59 @@ fn flush_pending_spawn_acks_if_ready(rt: &mut AsiRuntime) -> usize {
     0
 }
 
+trait RestartHoldBackend {
+    fn enter_hold(
+        &mut self,
+        server_name: String,
+        server_addr: String,
+        reason: String,
+        countdown: Duration,
+        priority_token: Option<crate::restart_hold::ReconnectPriorityToken>,
+        now: Instant,
+    ) -> bool;
+
+    fn tick(&mut self, now: Instant) -> crate::restart_hold::RestartHoldAction;
+}
+
+struct OverlayRestartHold;
+
+impl RestartHoldBackend for OverlayRestartHold {
+    fn enter_hold(
+        &mut self,
+        server_name: String,
+        server_addr: String,
+        reason: String,
+        countdown: Duration,
+        priority_token: Option<crate::restart_hold::ReconnectPriorityToken>,
+        now: Instant,
+    ) -> bool {
+        crate::overlay_d3d12::enter_restart_hold(
+            server_name,
+            server_addr,
+            reason,
+            countdown,
+            priority_token,
+            now,
+        )
+    }
+
+    fn tick(&mut self, now: Instant) -> crate::restart_hold::RestartHoldAction {
+        crate::overlay_d3d12::tick_restart_hold(now)
+    }
+}
+
 /// Inspects `rt.transport.last_server_restarting()` (preserved across disconnect) and enters the
 /// graceful Restart Holding Screen while saving the real signed [`ReconnectPriorityToken`] on
 /// `rt.pending_reconnect_priority_token` for pre-join `ClientAuth` attachment (`R2-P1-2`).
 fn sync_restart_hold_notice(rt: &mut AsiRuntime, now: Instant) {
+    sync_restart_hold_notice_with(rt, now, &mut OverlayRestartHold);
+}
+
+fn sync_restart_hold_notice_with(
+    rt: &mut AsiRuntime,
+    now: Instant,
+    backend: &mut impl RestartHoldBackend,
+) {
     let Some(notice) = rt.transport.last_server_restarting().cloned() else {
         return;
     };
@@ -6326,7 +6375,7 @@ fn sync_restart_hold_notice(rt: &mut AsiRuntime, now: Instant) {
     } else {
         rt.last_connected_server_name.clone()
     };
-    if crate::overlay_d3d12::enter_restart_hold(
+    if backend.enter_hold(
         server_name,
         target_ep,
         notice.reason,
@@ -6342,11 +6391,19 @@ fn sync_restart_hold_notice(rt: &mut AsiRuntime, now: Instant) {
 /// gate so a disconnecting/restarting server smoothly counts down and triggers auto-reconnect with
 /// the preserved signed [`ReconnectPriorityToken`] (`R2-P1-2`).
 fn sync_and_tick_restart_hold(rt: &mut AsiRuntime, now: Instant) -> bool {
-    sync_restart_hold_notice(rt, now);
+    sync_and_tick_restart_hold_with(rt, now, &mut OverlayRestartHold)
+}
+
+fn sync_and_tick_restart_hold_with(
+    rt: &mut AsiRuntime,
+    now: Instant,
+    backend: &mut impl RestartHoldBackend,
+) -> bool {
+    sync_restart_hold_notice_with(rt, now, backend);
     if let crate::restart_hold::RestartHoldAction::TriggerAutoReconnect {
         server_addr,
         priority_token,
-    } = crate::overlay_d3d12::tick_restart_hold(now)
+    } = backend.tick(now)
     {
         if priority_token.is_none()
             && rt
@@ -14830,10 +14887,37 @@ mod f06_production_wiring_tests {
         );
         assert!(
             rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED),
-            "client must negotiate wired V3_VEHICLE_EXTENDED bit (car condition sync)"
+            "client must negotiate V3_VEHICLE_EXTENDED now that car condition sync is wired"
         );
         // Buffered ACKs were drained & flushed on `EVENT_LMP3_ACK`!
         assert!(rt.world_sync.take_pending_spawn_acks().is_empty());
+    }
+
+    impl RestartHoldBackend for crate::restart_hold::RestartHoldState {
+        fn enter_hold(
+            &mut self,
+            server_name: String,
+            server_addr: String,
+            reason: String,
+            countdown: Duration,
+            priority_token: Option<crate::restart_hold::ReconnectPriorityToken>,
+            now: Instant,
+        ) -> bool {
+            crate::restart_hold::RestartHoldState::enter_hold(
+                self,
+                server_name,
+                server_addr,
+                reason,
+                countdown,
+                priority_token,
+                now,
+            );
+            true
+        }
+
+        fn tick(&mut self, now: Instant) -> crate::restart_hold::RestartHoldAction {
+            crate::restart_hold::RestartHoldState::tick(self, now)
+        }
     }
 
     #[test]
@@ -14842,7 +14926,10 @@ mod f06_production_wiring_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         // 1. Restart hold runs and triggers auto-reconnect while `ConnectionStatus::Disconnected`.
-        crate::overlay_d3d12::clear_restart_hold();
+        // Use a test-local RestartHoldState through the `sync_and_tick_restart_hold_with` seam
+        // so parallel tests holding `overlay_d3d12::overlay_state_lock()` or calling
+        // `install_transport() -> clear_restart_hold()` cannot contend with this test.
+        let mut hold = crate::restart_hold::RestartHoldState::new();
         let _ = take_requeued_overlay_commands();
         let mut rt = AsiRuntime::new();
         assert_eq!(rt.transport.status(), ConnectionStatus::Disconnected);
@@ -14861,7 +14948,8 @@ mod f06_production_wiring_tests {
             Some(("127.0.0.1:7777".to_owned(), proto_tok.clone()));
 
         let t0 = Instant::now();
-        assert!(crate::overlay_d3d12::enter_restart_hold(
+        assert!(RestartHoldBackend::enter_hold(
+            &mut hold,
             "Test Restart Server".to_owned(),
             "127.0.0.1:7777".to_owned(),
             "Deploying patch".to_owned(),
@@ -14873,11 +14961,20 @@ mod f06_production_wiring_tests {
             }),
             t0,
         ));
+        assert!(hold.is_active());
 
         // Before countdown expiry -> does not reconnect yet.
-        assert!(!sync_and_tick_restart_hold(&mut rt, t0 + Duration::from_secs(2)));
+        assert!(!sync_and_tick_restart_hold_with(
+            &mut rt,
+            t0 + Duration::from_secs(2),
+            &mut hold,
+        ));
         // After countdown expiry while still Disconnected -> fires TriggerAutoReconnect!
-        assert!(sync_and_tick_restart_hold(&mut rt, t0 + Duration::from_secs(6)));
+        assert!(sync_and_tick_restart_hold_with(
+            &mut rt,
+            t0 + Duration::from_secs(6),
+            &mut hold,
+        ));
         let cmds = take_requeued_overlay_commands();
         assert!(
             cmds.iter().any(|c| matches!(
@@ -14912,7 +15009,7 @@ mod f06_production_wiring_tests {
         )
         .expect("connect with priority token");
         assert_eq!(transport.status(), ConnectionStatus::Connecting);
-        crate::overlay_d3d12::clear_restart_hold();
+        hold.clear();
         let _ = fs::remove_dir_all(&tmp);
     }
 

@@ -203,4 +203,35 @@ ASX_SCHEMA = {
             )]],
         },
     },
+    {
+        version = 5,
+        name = "police: warrants and reports",
+        statements = {
+            [[CREATE TABLE IF NOT EXISTS asx_warrants (
+                id INT NOT NULL AUTO_INCREMENT,
+                citizenid VARCHAR(12) NOT NULL,
+                reason VARCHAR(160) NOT NULL,
+                issued_by VARCHAR(12) NULL,
+                active INT NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+                created_at INT NOT NULL,
+                cleared_at INT NULL,
+                PRIMARY KEY (id),
+                UNIQUE (citizenid, id),
+                FOREIGN KEY (citizenid) REFERENCES asx_characters (citizenid) ON DELETE CASCADE,
+                FOREIGN KEY (issued_by) REFERENCES asx_characters (citizenid) ON DELETE SET NULL
+            )]],
+            [[CREATE TABLE IF NOT EXISTS asx_police_reports (
+                id INT NOT NULL AUTO_INCREMENT,
+                title VARCHAR(96) NOT NULL,
+                body VARCHAR(2000) NOT NULL,
+                author VARCHAR(12) NULL,
+                subject VARCHAR(12) NULL,
+                created_at INT NOT NULL,
+                PRIMARY KEY (id),
+                UNIQUE (subject, id),
+                FOREIGN KEY (author) REFERENCES asx_characters (citizenid) ON DELETE SET NULL,
+                FOREIGN KEY (subject) REFERENCES asx_characters (citizenid) ON DELETE SET NULL
+            )]],
+        },
+    },
 }

@@ -1,0 +1,15 @@
+[resource]
+api_version = 2
+name = "asx-gathering"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX fishing and mining: work a spot with the right tool for a few seconds, get a random catch, and sell it to the buyer at the spot."
+dependencies = ["americasm-lib", "asx-core", "asx-inventory"]
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua", "@asx-inventory/shared/items.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]

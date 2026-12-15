@@ -304,7 +304,18 @@ exports = {}
 ---@param handler? fun(...: any) Optional Lua callback invoked when the event fires.
 function RegisterNetEvent(eventName, handler) end
 
---- [shared] Registers a handler function for a local or registered network event.
+--- [shared] Registers a handler function for a local, engine-originated, or registered network event.
+---@class AmericasmShotFiredData
+---@field source integer Shooter player ID (matches the first handler argument).
+---@field weaponHash integer Unsigned 32-bit weapon hash that fired.
+---@field x number Shooter world X coordinate.
+---@field y number Shooter world Y coordinate.
+---@field z number Shooter world Z coordinate.
+---@field hit boolean True if a server-validated hit landed (or any shot in a coalesced batch hit).
+---@field victimId integer? Victim player ID when `hit` is true, or `nil` on a miss.
+---@field count integer Number of shots represented by this event (>= 1; > 1 when rapid-fire shots were coalesced at <= 10 events/s per player).
+
+---@overload fun(eventName: "americasm:shotFired", handler: fun(source: integer, data: AmericasmShotFiredData))
 ---@param eventName string Name of the event to listen for.
 ---@param handler fun(...: any) Callback receiving event arguments.
 function AddEventHandler(eventName, handler) end

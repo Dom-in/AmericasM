@@ -66,6 +66,10 @@ enabled_resources = [
     "asx-garages",
     "asx-housing",
     "asx-jobs",
+    "asx-police",
+    "asx-ems",
+    "asx-mechanic",
+    "asx-gathering",
 ]
 disabled_resources = []
 

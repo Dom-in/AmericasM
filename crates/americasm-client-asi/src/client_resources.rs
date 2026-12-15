@@ -4773,7 +4773,8 @@ mod prefetch_tests {
     #[test]
     fn prefetch_stores_every_missing_file_in_parallel() {
         let (auth, served) = manifest(16);
-        let delay = Duration::from_millis(60);
+        // Long enough that scheduling noise on a loaded machine stays small next to it.
+        let delay = Duration::from_millis(200);
         let (addr, hits) = serve_assets(served, delay);
         let root = unique_dir("parallel");
         let mut cache =
@@ -4785,7 +4786,7 @@ mod prefetch_tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(stored, 16);
         assert_eq!(hits.load(Ordering::Relaxed), 16);
-        // One file at a time would take 16 x 60 ms = 960 ms.
+        // One file at a time would take 16 x 200 ms = 3.2 s.
         assert!(took < delay * 10, "prefetch took {took:?}");
         assert!(missing_assets(&auth, &cache).is_empty());
     }

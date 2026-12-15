@@ -481,7 +481,7 @@ mod tests {
             r"K:\Larp Game\data-mp\netdumps\capture-123.ampcap",
             r"K:\Larp Game\data-mp\stream-cache\item.bin",
             r"K:\Larp Game\data-mp\americasm-diag-20261209-000000.txt",
-            r"C:\Users\Lucas\AppData\Local\AmericasM\americasm.log",
+            r"C:\Users\Player\AppData\Local\AmericasM\americasm.log",
             r"K:\Larp Game\americasm-data\multiplayer.ini",
             r"D:\Data\Larp Game\data-mp\known_servers.json",
             r"D:\Data\Games\Larp Game\data-mp\keybinds.json",

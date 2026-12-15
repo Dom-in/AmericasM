@@ -18,4 +18,5 @@ server = [
     { name = "Call", params = ["name: string", "...: any"], returns = "any", description = "Forwards one ESX-surface call to asx-core on behalf of the importing resource." },
     { name = "Inv", params = ["name: string", "...: any"], returns = "any", description = "Forwards one ESX-surface item call to asx-inventory on behalf of the importing resource." },
     { name = "SelfTest", params = ["src: integer"], returns = "table", description = "Exercises the ESX object for a loaded player: { ok, checks, failures }." },
+    { name = "ParityTest", params = ["src: integer", "mode: string"], returns = "table", description = "Exercises extended ESX parity and edge cases for a player: { ok, checks, failures }." },
 ]

@@ -8,6 +8,7 @@ dependencies = ["asx-core", "americasm-lib"]
 
 [capabilities]
 nui = true
+routing_buckets = true
 
 [imports]
 shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
@@ -31,5 +32,6 @@ files = [
 server = [
     { name = "IsSelecting", params = ["src: integer"], returns = "boolean", description = "True while the player is on the character selection screen." },
     { name = "CharacterCount", params = ["src: integer"], returns = "integer?", description = "Characters listed on the player's selection screen, nil when not selecting." },
+    { name = "RoutingBucketOf", params = ["src: integer"], returns = "integer", description = "The routing bucket the player is in now." },
     { name = "EndSelection", params = ["src: integer"], returns = "boolean", description = "Ends selection state (asx-identity calls it once a new character spawned)." },
 ]

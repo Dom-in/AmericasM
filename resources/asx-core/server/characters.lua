@@ -61,6 +61,23 @@ local function upsertUser(src, identifier)
 end
 
 --- Character cards for a player's identity: { maxSlots, characters = { ... } }.
+--- The nearest named place to a saved position, or nil when none is close.
+local function placeOf(position)
+    local p = type(position) == "string" and decodeTable(position) or nil
+    local x, y, z = p and tonumber(p.x), p and tonumber(p.y), p and tonumber(p.z)
+    if not (x and y and z) then
+        return nil
+    end
+    local best, bestD = nil, (ASXConfig.placeRadius or 60) ^ 2
+    for _, place in ipairs(ASXConfig.places or {}) do
+        local d = (place.x - x) ^ 2 + (place.y - y) ^ 2 + (place.z - z) ^ 2
+        if d <= bestD then
+            best, bestD = place.label, d
+        end
+    end
+    return best
+end
+
 local function list(src, identifier)
     upsertUser(src, identifier)
     local rows = MySQL.query.await(
@@ -84,6 +101,7 @@ local function list(src, identifier)
             playtime = r.playtime,
             lastPlayed = r.last_played,
             hasPosition = r.position ~= nil,
+            place = placeOf(r.position),
         }
     end
     return { maxSlots = maxSlotsFor(identifier), characters = list }
@@ -278,7 +296,11 @@ end
 
 --- Selects a character: loads it into memory, restores look and position, announces it.
 function ASXChars.load(src, citizenid, spawn)
-    return ASX.withLocks({ "src:" .. src, "char:" .. tostring(citizenid) }, load, src, citizenid, spawn)
+    local pid = ASX.pid(src)
+    if pid == nil then
+        return false, "invalid player"
+    end
+    return ASX.withLocks({ "src:" .. pid, "char:" .. tostring(citizenid) }, load, pid, citizenid, spawn)
 end
 
 --- The UPDATE that saves a player's position, metadata and playtime.
@@ -317,6 +339,18 @@ function ASXChars.saveAll()
         end
     end
     return #steps
+end
+
+--- Saves one loaded character now. Returns true when it was written.
+function ASXChars.saveOne(src)
+    local p = ASX.players[src]
+    if p == nil then
+        return false, "no character loaded"
+    end
+    if not MySQL.transaction.await({ saveStep(p) }) then
+        return false, "could not save"
+    end
+    return true
 end
 
 --- Saves and unloads the player's character. Nothing of it stays in memory afterwards.

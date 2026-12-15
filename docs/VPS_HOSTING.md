@@ -57,7 +57,7 @@ Reach the admin side with an SSH tunnel, e.g. `ssh -L 30123:127.0.0.1:30123 <hos
 ## server.toml (the parts that matter)
 
 ```toml
-name = "AmericasM Test (Lucas)"
+name = "AmericasM Test"
 max_players = 8
 tick_rate_hz = 25
 visibility = "public-whitelisted"

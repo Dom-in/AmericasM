@@ -42,19 +42,39 @@ After that, bosses hire, promote and pay their own staff in the boss menu (F6).
 
 | Where | What |
 |---|---|
-| First join | Character slots, then a short identity form. |
+| First join | Character slots showing playtime and where each character was last seen, then a short identity form. `/logout` goes back. |
 | `I` | Inventory with a 5-slot hotbar (`1`–`5`). |
-| Shops on the map | Downtown 24/7 Market, Westside Sporting Goods, Alpha Gas Station. |
+| Shops on the map | Downtown 24/7 Market, Westside Sporting Goods, Alpha Gas Station, Harbor Pharmacy, Harbor Electronics. The hardware store sells fishing rods and pickaxes. |
 | Bank and ATMs | Harbor Central Bank, Alpha Gas Station ATM, Harbor Medical ATM. |
 | `F7` | Bills: pay, decline, send. Police, EMS and mechanics bill on behalf of their company. |
 | `F6` | Boss menu for company bosses: staff, wages, company money, storage. |
 | Harbor Motors | Car dealership at the Harbor Roadside Lot. `L` locks your car. |
 | Garages | Truck Route and Back Alley Loading Bay. Impound lot at the Roadworks Checkpoint. |
-| Harbor Plaza Apartments | Buy a home with private storage and give keys to friends. |
+| Harbor Plaza Apartments | Buy a home with private storage and give keys to friends. "Go inside" puts you in a private copy of the world; there `/outfits` and `/outfit save\|wear\|delete <name>` keep up to 10 outfits. `/leave` goes out. |
+| Ground and glovebox | Drag items to the ground to drop them, for anyone nearby to pick up. `K` in a car opens its glovebox. |
+| Police | `/cuff`, `/escort`, `/seat`, `/unseat`, `/search`, `/fine`, `/jail`. The armory and locker are at the police station. |
+| EMS | `/treat` revives or heals the nearest patient. The Harbor Medical desk checks patients in when no medic is on duty. |
+| Mechanics | `/inspect`, `/repair` (uses a repair kit), `/clean`. |
 | `/duty` | Clock in or out. On-duty staff are paid every 15 minutes from the company account. |
-| `/deliveries` | A paid delivery route between the stores. |
+| `/deliveries`, `/trucking`, `/fares` | Paid routes: deliveries between the stores, longer truck runs, taxi fares (taxi job). |
+| `F5` or `/taximeter` (`/meter`) | Taxi meter for on-duty taxi drivers (`start`, `pause`, `resume`, `reset`, `stop`). Shown to seated passengers and billed via `F7` on stop. |
+| Fishing spot, quarry | `E` with a rod or pickaxe gives fish or ore; the buyer at the spot pays into the bank. |
 
 Every price, place and limit is in the `shared/config.lua` of the resource it belongs to.
+
+### Custom item icons
+
+Every item in `resources/asx-inventory/shared/items.lua` declares its canonical
+`icon = "<file>.svg"` under `resources/asx-inventory/ui/icons/` (the single item-to-icon mapping,
+sent from Lua to the inventory and shop screens). Icons are rendered as CSS masks tinted with
+`currentColor` (`var(--text)` at rest, `var(--brand-hi)` on hover or selection), so they inherit
+the shared server theme automatically. Unknown items fall back to `package.svg`, and ASX screens
+only load icons listed in `[nui] files` (zero failing fetches for unlisted files).
+
+Server-owner icon overrides will use the single shared server-served override folder from `T-026`
+(`item_icons_dir`, served by the platform asset server and shared with `americasm-inventory`) once
+`T-026` merges. Any custom monochrome SVG should use a `24x24` `viewBox`, `fill="none"`,
+`stroke="currentColor"`, `stroke-width="1.75"`, and round caps and joins.
 
 ## 4. Write your first script
 
@@ -114,7 +134,37 @@ The test runner starts a server and a client in memory with an empty database an
 ## 6. Coming from another framework
 
 `asx-compat-esx` answers `exports["es_extended"]:getSharedObject()` and the usual `xPlayer` calls,
-so many existing scripts run with no changes. New scripts should use `ASX` directly.
+so many existing scripts run with no changes, including weapons as items, `setCoords` and `ESX.SavePlayer`.
+New scripts should use `ASX` directly. C# server scripts use ASX through its exports: see "From C#" in
+[ASX_API.md](ASX_API.md).
+
+## 7. Theme
+
+Every ASX in-game screen reads the shared AmericasM UI theme through `americasm-lib/ui/theme.js`
+using the standard CSS custom properties (`--brand`, `--brand-hi`, `--brand-deep`, `--brand-soft`,
+`--radius`, `--radius-sm`, `--font-sans`). One configuration styles both core overlays and all ASX
+screens together; see "Your server's look" in [SERVER_ADMIN_GUIDE.md](SERVER_ADMIN_GUIDE.md) for the
+full reference.
+
+| ConVar | Format | Default | What it sets |
+|---|---|---|---|
+| `ui_brand` | `#RRGGBB` | `#5B8E1C` | Primary accent colour (`--brand`, `--brand-hi`, `--brand-deep`, `--brand-soft`). |
+| `ui_radius` | `0`–`24` (px at 1080p) | `14` | Panel and control corner radii (`--radius`, `--radius-sm`). |
+| `ui_font` | Font family name | `Inter` | Primary UI typeface (`--font-sans`). |
+| `ui_hide` | Comma-separated ids | `""` | Built-in UI elements to hide. |
+
+Example `server.cfg` block:
+
+```cfg
+# Shared in-game UI theme (core overlays and all ASX screens)
+setr ui_brand "#5B8E1C"
+setr ui_radius 14
+setr ui_font "Inter"
+setr ui_hide ""
+```
+
+Changing any of these replicated ConVars in the server console (for example `setr ui_brand "#C0392B"`)
+updates every open screen live without restarting resources.
 
 ## Next
 

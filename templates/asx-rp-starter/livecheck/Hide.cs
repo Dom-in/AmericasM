@@ -13,11 +13,23 @@ public static class AsxHide
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool CreateProcess(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, int flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateDesktop(string name, IntPtr device, IntPtr devmode, int flags, uint access, IntPtr sa);
 
-    /// Starts a program minimized without activating it; environment comes from this process.
+    public const string DesktopName = "AmericasMQA";
+    static IntPtr desktop = IntPtr.Zero;
+
+    /// Starts a program on a separate desktop of its own ("AmericasMQA"), so none of its windows
+    /// can ever show on the user's screen, taskbar or Alt-Tab, or take focus. The desktop stays
+    /// open as long as this process runs. Environment comes from this process.
     public static int Start(string exe, string args, string dir)
     {
-        var si = new STARTUPINFO { cb = Marshal.SizeOf(typeof(STARTUPINFO)), flags = 1 | 4 /*USESHOWWINDOW|USEPOSITION*/, x = -32000, y = -32000, show = 4 /*SW_SHOWNOACTIVATE*/ };
+        if (desktop == IntPtr.Zero)
+        {
+            desktop = CreateDesktop(DesktopName, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000 /*GENERIC_ALL*/, IntPtr.Zero);
+            if (desktop == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        }
+        var si = new STARTUPINFO { cb = Marshal.SizeOf(typeof(STARTUPINFO)), d = "winsta0\\" + DesktopName, flags = 1 | 4 /*USESHOWWINDOW|USEPOSITION*/, x = -32000, y = -32000, show = 4 /*SW_SHOWNOACTIVATE*/ };
         PROCESS_INFORMATION pi;
         if (!CreateProcess(exe, new StringBuilder("\"" + exe + "\" " + args), IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, dir, ref si, out pi))
             throw new System.ComponentModel.Win32Exception();

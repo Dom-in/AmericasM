@@ -8,6 +8,7 @@ dependencies = ["americasm-mysql", "americasm-lib"]
 
 [capabilities]
 db = true
+routing_buckets = true
 
 [imports]
 shared = ["@americasm-lib/init.lua"]
@@ -71,6 +72,9 @@ server = [
     { name = "DeleteCharacter", params = ["src: integer", "citizenid: string"], returns = "boolean, string?", description = "Deletes one of the player's characters that is not loaded." },
     { name = "LoadCharacter", params = ["src: integer", "citizenid: string", "spawn?: table"], returns = "boolean, table|string", description = "Selects a character and places the player." },
     { name = "UnloadCharacter", params = ["src: integer", "reason?: string"], returns = "boolean, string?", description = "Saves and unloads the player's character." },
+    { name = "SavePlayer", params = ["src: integer"], returns = "boolean, string?", description = "Writes the player's character to the database now." },
+    { name = "SavePlayers", params = [], returns = "boolean, integer", description = "Writes every loaded character now; the count saved." },
+    { name = "AsxTestLeakLock", params = ["key: string"], returns = "boolean", description = "Headless tests only: holds a lock as a stopped call would." },
     { name = "SetSkin", params = ["src: integer", "skin: table"], returns = "boolean, string?", description = "Saves and applies the character's appearance." },
 ]
 client = [

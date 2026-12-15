@@ -260,6 +260,13 @@ end
 -- ============================================================================
 lib.callback = {}
 
+local CALLBACK_BUSY_RETRY_MIN_MS = 250
+local CALLBACK_BUSY_RETRY_MAX_MS = 400
+
+local function callbackBusyRetryDelayMs()
+    return math.random(CALLBACK_BUSY_RETRY_MIN_MS, CALLBACK_BUSY_RETRY_MAX_MS)
+end
+
 function lib.callback.register(name, handler)
     if type(RegisterServerCallback) ~= "function" then
         error("lib.callback.register can only be called on the server", 2)
@@ -271,14 +278,46 @@ function lib.callback.trigger(name, cb, ...)
     if type(TriggerServerCallback) ~= "function" then
         error("lib.callback.trigger can only be called on the client", 2)
     end
-    return TriggerServerCallback(name, cb, ...)
+    if type(cb) ~= "function" or type(SetTimeout) ~= "function" then
+        return TriggerServerCallback(name, cb, ...)
+    end
+    local args = table.pack(...)
+    local retried = false
+    local function onReply(ok, res)
+        if not ok and res == "busy" then
+            if not retried then
+                retried = true
+                SetTimeout(callbackBusyRetryDelayMs(), function()
+                    local sent = pcall(TriggerServerCallback, name, onReply, table.unpack(args, 1, args.n))
+                    if not sent then
+                        cb(false, "server busy")
+                    end
+                end)
+                return
+            end
+            cb(false, "server busy")
+            return
+        end
+        cb(ok, res)
+    end
+    return TriggerServerCallback(name, onReply, ...)
 end
 
 function lib.callback.awaitWithTimeout(name, timeoutMs, ...)
     if type(AwaitServerCallback) ~= "function" then
         error("lib.callback.await can only be called on the client", 2)
     end
-    local ok, res = AwaitServerCallback(name, timeoutMs or 10000, ...)
+    local timeout = timeoutMs or 10000
+    local ok, res = AwaitServerCallback(name, timeout, ...)
+    if not ok and res == "busy" then
+        if type(Wait) == "function" then
+            Wait(callbackBusyRetryDelayMs())
+        end
+        ok, res = AwaitServerCallback(name, timeout, ...)
+        if not ok and res == "busy" then
+            return nil, "server busy"
+        end
+    end
     if not ok then
         return nil, res
     end

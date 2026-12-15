@@ -9,6 +9,7 @@ dependencies = ["americasm-mysql", "asx-core", "americasm-lib"]
 [capabilities]
 db = true
 nui = true
+entity_spawn = true
 
 [imports]
 shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/shared/json.lua", "@asx-core/imports.lua"]
@@ -27,7 +28,32 @@ privacy = "safe"
 files = [
     "ui/index.html",
     "ui/style.css",
+    "ui/icons.js",
     "ui/app.js",
+    "ui/icons/anvil.svg",
+    "ui/icons/bandage.svg",
+    "ui/icons/briefcase-medical.svg",
+    "ui/icons/car-front.svg",
+    "ui/icons/coffee.svg",
+    "ui/icons/croissant.svg",
+    "ui/icons/crosshair.svg",
+    "ui/icons/fish.svg",
+    "ui/icons/fishing-hook.svg",
+    "ui/icons/flashlight.svg",
+    "ui/icons/footprints.svg",
+    "ui/icons/fuel.svg",
+    "ui/icons/gem.svg",
+    "ui/icons/id-card.svg",
+    "ui/icons/key-round.svg",
+    "ui/icons/milk.svg",
+    "ui/icons/mountain.svg",
+    "ui/icons/package.svg",
+    "ui/icons/pickaxe.svg",
+    "ui/icons/radio.svg",
+    "ui/icons/sandwich.svg",
+    "ui/icons/smartphone.svg",
+    "ui/icons/target.svg",
+    "ui/icons/wrench.svg",
 ]
 
 [exports]
@@ -41,7 +67,9 @@ server = [
     { name = "BuyItem", params = ["src: integer", "item: string", "count: integer", "price: integer", "account: string", "reason: string"], returns = "table", description = "Charges the player and adds the items to their pockets in one transaction." },
     { name = "SellItem", params = ["src: integer", "item: string", "count: integer", "price: integer", "account: string", "reason: string"], returns = "table", description = "Takes the items from the player's pockets and pays them in one transaction." },
     { name = "RegisterContainer", params = ["invId: string", "kind: string", "label: string", "slots: integer", "weight: integer", "owner?: string"], returns = "table", description = "Creates a stash, trunk, glovebox, society or property container if it does not exist." },
-    { name = "OpenContainer", params = ["src: integer", "invId: string"], returns = "table", description = "Lets the player see and move items in the container until they close it." },
+    { name = "OpenContainer", params = ["src: integer", "invId: string", "at?: table"], returns = "table", description = "Lets the player see and move items in the container until they close it. With at = { x, y, z, reach } it also closes once they walk away from that spot." },
+    { name = "ArmedWeapons", params = ["playerId: integer"], returns = "integer[]", description = "Game weapon hashes this player holds because the item is in their pockets." },
+    { name = "OpenPockets", params = ["src: integer", "target: integer", "reach?: number"], returns = "table", description = "Opens a nearby player's pockets to src (a search); closes when they move apart. The caller decides whether the search is allowed." },
     { name = "PlayerInventoryId", params = ["src: integer"], returns = "string?", description = "The loaded character's pockets id." },
 ]
 client = [

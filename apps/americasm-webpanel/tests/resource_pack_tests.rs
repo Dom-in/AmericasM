@@ -3599,7 +3599,7 @@ fn freeroam_death_lies_downed_briefly_by_default() {
         &host,
     )
     .unwrap();
-    // The player lies on the floor (Lucas, 2026-12-10), with the short freeroam wait.
+    // The player lies on the floor (playtest 2026-12-10), with the short freeroam wait.
     rt.tick(3_100, &host).expect("server tick");
     assert_eq!(
         rt.call_export(

@@ -11750,7 +11750,7 @@ mod browser_perf_tests {
         for &(x, y) in &frames {
             canvas.clear([0; 4]);
             canvas.fill_rect(x, y, 30, 12, [255, 0, 0, 200]);
-            canvas.draw_text(x, y + 14, "Lucas", 1, [255, 255, 255, 255]);
+            canvas.draw_text(x, y + 14, "Player", 1, [255, 255, 255, 255]);
             let content = canvas.content_bounds().expect("drew something");
             let up = upload_into(&mut tex, &mut canvas).expect("changed");
             assert!(up.area() < canvas.full_rect().area());
@@ -11763,7 +11763,7 @@ mod browser_perf_tests {
         fresh.clear([0; 4]);
         let (x, y) = frames[frames.len() - 1];
         fresh.fill_rect(x, y, 30, 12, [255, 0, 0, 200]);
-        fresh.draw_text(x, y + 14, "Lucas", 1, [255, 255, 255, 255]);
+        fresh.draw_text(x, y + 14, "Player", 1, [255, 255, 255, 255]);
         assert_eq!(fresh.pixels, canvas.pixels);
 
         // An empty frame after content clears it and leaves nothing to blend.
@@ -12169,7 +12169,7 @@ mod ground_ring_tests {
 
     #[test]
     fn from_a_high_camera_only_the_body_is_cut_out_with_soft_edges() {
-        // Looking steeply down at a player standing in the ring's middle (Lucas's view).
+        // Looking steeply down at a player standing in the ring's middle (the playtest view).
         let cam = camera([0.0, -2.0, 6.0], [0.0, 0.0, 0.0], 16.0 / 9.0);
         let hud = hud_with(cam, Some(GroundPlane::level(0.0)), [0.0, 0.0, 1.0]);
         let canvas = render(&hud, 1920, 1080);

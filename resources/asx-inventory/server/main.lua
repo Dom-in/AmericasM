@@ -139,11 +139,36 @@ local function planWeight(c, plan)
     return w
 end
 
+local function newSerial()
+    local letters = ""
+    for _ = 1, 3 do
+        letters = letters .. string.char(math.random(65, 90))
+    end
+    return ("%s%06d"):format(letters, math.random(0, 999999))
+end
+
 --- Adds count of item to the plan: tops up matching stacks first, then fills empty slots.
+--- A new weapon gets a serial number.
 local function planAdd(c, plan, item, count, meta)
     local def = ASXItems[item]
     if def == nil then
         return false, "unknown item"
+    end
+    if def.weapon and (meta == nil or meta.serial == nil) then
+        if count > 1 then
+            local ok, err = planAdd(c, plan, item, 1, meta)
+            if not ok then
+                return false, err
+            end
+            return planAdd(c, plan, item, count - 1, meta)
+        end
+        local own = {}
+        for k, v in pairs(meta or {}) do
+            own[k] = v
+        end
+        own.serial = newSerial()
+        own.durability = own.durability or 100
+        meta = own
     end
     local left = count
     if meta == nil and def.stack > 1 then
@@ -220,16 +245,74 @@ local function snapshot(c)
         slots[#slots + 1] = {
             slot = slot, item = s.item, count = s.count, metadata = s.metadata,
             label = def.label or s.item, weight = def.weight or 0, stack = def.stack or 1,
+            icon = def.icon or "package.svg",
             usable = ASX.core("IsItemUsable", s.item) == true or def.consume == true,
         }
     end
     return { id = c.id, kind = c.kind, label = c.label, maxSlots = c.maxSlots, maxWeight = c.maxWeight, weight = weightOf(c), slots = slots }
 end
 
+-- Weapons in pockets ------------------------------------------------------------------------------
+-- A player holds a weapon exactly while its item is in their pockets: putting it in a trunk,
+-- on the ground or in someone else's hands takes it away. armed[src][hash] = true once given.
+local armed = {}
+
+--- Item ammo and wear need the engine's shot reports (T-016): on once a shot has been reported,
+--- or from the start when the server owner sets ASXInventoryConfig.itemAmmo.
+local function itemAmmo()
+    return ASXInventoryConfig.itemAmmo == true or ASX.shotsSeen == true
+end
+
+local function durabilityOf(s)
+    local d = type(s.metadata) == "table" and tonumber(s.metadata.durability) or nil
+    return d or 100
+end
+
+--- What the pockets arm: [hash] = rounds (item ammo) or true. A worn-out weapon arms nothing;
+--- with item ammo, neither does a gun with no rounds in the pockets.
+local function armable(c)
+    local live, have, rounds = itemAmmo(), {}, {}
+    for _, s in pairs(c.slots) do
+        rounds[s.item] = (rounds[s.item] or 0) + s.count
+    end
+    for _, s in pairs(c.slots) do
+        local def = ASXItems[s.item]
+        if def and def.weapon and (not live or durabilityOf(s) > 0) then
+            if not live or def.ammo == nil then
+                have[def.weapon] = true
+            elseif (rounds[def.ammo] or 0) > 0 then
+                have[def.weapon] = rounds[def.ammo]
+            end
+        end
+    end
+    return have
+end
+
+local function syncWeapons(src, c, force)
+    local have = armable(c)
+    local was = armed[src] or {}
+    for _, def in pairs(ASXItems) do
+        local h = def.weapon
+        if h then
+            local now, before = have[h], was[h]
+            if now and (force or not before or (type(now) == "number" and type(before) == "number" and now > before)
+                or type(now) ~= type(before)) then
+                -- Given again only when it is new or got more rounds; shots lower the game's
+                -- own count, so a drop in rounds needs no call.
+                pcall(GivePlayerWeapon, src, h, type(now) == "number" and now or nil)
+            elseif not now and (before or force) then
+                pcall(RemovePlayerWeapon, src, h)
+            end
+        end
+    end
+    armed[src] = have
+end
+
 local function push(c)
     local xPlayer = playerOf(c.id)
     if xPlayer then
         TriggerClientEvent("asx:inventory:update", xPlayer.source, snapshot(c))
+        syncWeapons(xPlayer.source, c)
     end
     for src, openId in pairs(openFor) do
         if openId == c.id then
@@ -275,6 +358,72 @@ local function pocketsOf(src)
     local xPlayer = ASX.GetPlayerFromId(tonumber(src) or 0)
     return xPlayer and ("player:" .. xPlayer.citizenid) or nil
 end
+
+-- Shots use up rounds and wear the weapon. Reports are summed and written every two seconds.
+local fired = {} -- [src] = { [hash] = shots }
+
+ASX.onShot(function(shot)
+    if shot.weapon == nil then
+        return
+    end
+    local f = fired[shot.src] or {}
+    f[shot.weapon] = (f[shot.weapon] or 0) + shot.count
+    fired[shot.src] = f
+end)
+
+local function spendShots(src, shots)
+    local id = pocketsOf(src)
+    if id == nil then
+        return
+    end
+    withLocks({ id }, function()
+        local c = load(id)
+        if c == nil then
+            return
+        end
+        local plan = {}
+        for hash, n in pairs(shots) do
+            for slot = 1, c.maxSlots do
+                local s = current(c, plan, slot)
+                local def = s and ASXItems[s.item]
+                if def and def.weapon == hash and durabilityOf(s) > 0 then
+                    local meta = {}
+                    for k, v in pairs(s.metadata or {}) do
+                        meta[k] = v
+                    end
+                    meta.durability = math.max(0, math.floor((durabilityOf(s) - (def.wearPerShot or 0) * n) * 100 + 0.5) / 100)
+                    plan[slot] = { item = s.item, count = s.count, metadata = meta }
+                    if def.ammo then
+                        local have = 0
+                        for k = 1, c.maxSlots do
+                            local a = current(c, plan, k)
+                            have = have + (a and a.item == def.ammo and a.count or 0)
+                        end
+                        planRemove(c, plan, def.ammo, math.min(n, have))
+                    end
+                    break
+                end
+            end
+        end
+        if next(plan) then
+            return commit({ { c = c, plan = plan } })
+        end
+    end)
+end
+
+CreateThread(function()
+    while true do
+        Wait(2000)
+        if next(fired) then
+            local batch = fired
+            fired = {}
+            for src, shots in pairs(batch) do
+                spendShots(src, shots)
+            end
+        end
+    end
+end)
+
 
 local function addItem(id, item, count, meta)
     local n = validCount(count)
@@ -409,7 +558,11 @@ end))
 exports("SellItem", guard(function(src, item, n, price, account, reason)
     return trade(src, item, n, price, account, reason, true)
 end))
-local function openContainer(src, id)
+-- Containers opened at a place stay usable only there: [src] = { id, x, y, z, reach }.
+local placeOf = {}
+
+--- Opens a container to the player. With at = { x, y, z, reach } it closes once they walk away.
+local function openContainer(src, id, at)
     src = tonumber(src)
     if src == nil or pocketsOf(src) == nil then
         return false, "no character loaded"
@@ -418,42 +571,260 @@ local function openContainer(src, id)
     if c == nil or c.kind == "player" then
         return false, "no such container"
     end
+    placeOf[src] = nil
+    if type(at) == "table" and tonumber(at.x) and tonumber(at.y) and tonumber(at.z) then
+        placeOf[src] = { id = id, x = tonumber(at.x), y = tonumber(at.y), z = tonumber(at.z), reach = tonumber(at.reach) or 3.0 }
+    end
     openFor[src] = id
     local own = load(pocketsOf(src))
     TriggerClientEvent("asx:inventory:open", src, { player = own and snapshot(own), other = snapshot(c) })
     return true
 end
 
+-- Pockets of another player opened by a search: [src] = { id, target, reach }.
+local searchOf = {}
+
+--- Lets src see and move the items in a nearby player's pockets (a police search). The caller
+--- decides whether a search is allowed; this only checks that both are here and close.
+local function openPockets(src, target, reach)
+    src, target = tonumber(src), tonumber(target)
+    if src == nil or pocketsOf(src) == nil then
+        return false, "no character loaded"
+    end
+    local id = target and target ~= src and pocketsOf(target) or nil
+    local c = id and load(id) or nil
+    if c == nil then
+        return false, "that person is not here"
+    end
+    reach = tonumber(reach) or 3.0
+    local ax, ay, az = GetPlayerCoords(src)
+    local bx, by, bz = GetPlayerCoords(target)
+    if not (tonumber(ax) and tonumber(bx)) or (ax - bx) ^ 2 + (ay - by) ^ 2 + (az - bz) ^ 2 > reach * reach then
+        return false, "you need to be next to them"
+    end
+    openFor[src] = id
+    searchOf[src] = { id = id, target = target, reach = reach }
+    local own = load(pocketsOf(src))
+    TriggerClientEvent("asx:inventory:open", src, { player = own and snapshot(own), other = snapshot(c) })
+    return true
+end
+
 exports("RegisterContainer", guard(registerContainer))
+exports("ArmedWeapons", function(src)
+    local out = {}
+    for h in pairs(armed[tonumber(src)] or {}) do
+        out[#out + 1] = h
+    end
+    table.sort(out)
+    return out
+end)
 exports("OpenContainer", guard(openContainer))
+exports("OpenPockets", guard(openPockets))
 
 -- Player requests ---------------------------------------------------------------------------------
 
---- A trunk stays usable only while its car is unlocked and close; anything else closes it.
+--- A trunk stays usable only while its car is unlocked and close, a glovebox only while the
+--- player sits in that car; anything else closes it.
 local function trunkStillOpen(src, id)
-    local plate = type(id) == "string" and id:match("^trunk:(.+)$")
-    if plate == nil then
+    local kind, plate = nil, nil
+    if type(id) == "string" then
+        kind, plate = id:match("^(%a+):(.+)$")
+    end
+    if kind ~= "trunk" and kind ~= "glovebox" then
         return true
     end
+    local inside = kind == "glovebox"
+    if inside and IsPlayerInVehicle(src) ~= true then
+        openFor[src] = nil
+        return false
+    end
     local found, car = pcall(function()
-        return exports["asx-vehicles"]:NearestSpawned(src, ASXInventoryConfig.trunk.reach + 1.5)
+        return exports["asx-vehicles"]:NearestSpawned(src, ASXInventoryConfig[kind].reach + 1.5)
     end)
-    if found and type(car) == "table" and car.plate == plate and not car.locked then
+    if found and type(car) == "table" and car.plate == plate and (inside or not car.locked) then
         return true
     end
     openFor[src] = nil
     return false
 end
 
---- Containers this player may touch right now.
-local function allowed(src, id)
-    return id == pocketsOf(src) or (id ~= nil and openFor[src] == id and trunkStillOpen(src, id))
+--- A searched player's pockets stay open only while they are here and close.
+local function searchStillOpen(src, id)
+    local s = searchOf[src]
+    if s == nil or s.id ~= id then
+        return true
+    end
+    local ax, ay, az = GetPlayerCoords(src)
+    local bx, by, bz = GetPlayerCoords(s.target)
+    local reach = s.reach + 1.5
+    if pocketsOf(s.target) == id and tonumber(ax) and tonumber(bx)
+        and (ax - bx) ^ 2 + (ay - by) ^ 2 + (az - bz) ^ 2 <= reach * reach then
+        return true
+    end
+    openFor[src], searchOf[src] = nil, nil
+    return false
 end
 
+-- Ground drops ------------------------------------------------------------------------------------
+-- A drop is a container on the ground with a box prop. It is made when someone puts an item on
+-- the ground, is shared by everyone standing at it, and is removed once it is empty or after
+-- dropLifetimeSeconds. Drops do not survive a server restart.
+
+local drops = {} -- [invId] = { x, y, z, bucket, expires, prop }
+local dropSeq = 0
+local dropRun = os.time() -- in drop ids, so a new drop never reuses one from the last run
+local GROUND = "ground" -- the empty ground shown before anything is dropped
+
+local function dropCount()
+    local n = 0
+    for _ in pairs(drops) do
+        n = n + 1
+    end
+    return n
+end
+
+--- The closest drop within reach of the player, in the player's world.
+local function nearestDrop(src)
+    local x, y, z = GetPlayerCoords(src)
+    if not tonumber(x) then
+        return nil
+    end
+    local bucket = GetPlayerRoutingBucket(src)
+    local best, bestD = nil, ASXInventoryConfig.dropReach ^ 2
+    for id, d in pairs(drops) do
+        local dist = (d.x - x) ^ 2 + (d.y - y) ^ 2 + (d.z - z) ^ 2
+        if d.bucket == bucket and dist <= bestD then
+            best, bestD = id, dist
+        end
+    end
+    return best
+end
+
+local function emptyGround()
+    local C = ASXInventoryConfig
+    return { id = GROUND, kind = "drop", label = "Ground", maxSlots = C.dropSlots, maxWeight = C.dropWeight, weight = 0, slots = {} }
+end
+
+--- Makes a new drop at the player's feet and returns its id.
+local function createDrop(src)
+    local C = ASXInventoryConfig
+    if dropCount() >= C.maxDrops then
+        return nil, "too many things on the ground here; pick some up first"
+    end
+    local x, y, z = GetPlayerCoords(src)
+    if not tonumber(x) then
+        return nil, "try again"
+    end
+    dropSeq = dropSeq + 1
+    local id = ("drop:%d-%d"):format(dropRun, dropSeq)
+    local ok, err = registerContainer(id, "drop", "Ground", C.dropSlots, C.dropWeight)
+    if not ok then
+        return nil, err
+    end
+    local bucket = GetPlayerRoutingBucket(src)
+    local okProp, prop = pcall(SpawnWorldProp, "prop_cs_box_clothes", x, y, z - 0.9, 0.0, { frozen = true, persist = false, routing_bucket = bucket })
+    drops[id] = { x = x, y = y, z = z, bucket = bucket, expires = os.time() + C.dropLifetimeSeconds, prop = okProp and tonumber(prop) or nil }
+    return id
+end
+
+--- Deletes a drop and what is in it. Runs under the drop's lock.
+local function removeDrop(id)
+    local d = drops[id]
+    local ok = MySQL.transaction.await({
+        { query = "DELETE FROM asx_inventory WHERE inv_id = ?", values = { id } },
+        { query = "DELETE FROM asx_stashes WHERE inv_id = ?", values = { id } },
+    })
+    if not ok then
+        return false
+    end
+    drops[id], containers[id] = nil, nil
+    if d and d.prop then
+        pcall(DeleteWorldProp, d.prop)
+    end
+    for src, openId in pairs(openFor) do
+        if openId == id then
+            openFor[src] = nil
+            TriggerClientEvent("asx:inventory:update", src, emptyGround())
+        end
+    end
+    return true
+end
+
+--- A container opened at a place stays open only while the player is there.
+local function placeStillOpen(src, id)
+    local p = placeOf[src]
+    if p == nil or p.id ~= id then
+        return true
+    end
+    local x, y, z = GetPlayerCoords(src)
+    local reach = p.reach + 1.5
+    if tonumber(x) and (p.x - x) ^ 2 + (p.y - y) ^ 2 + (p.z - z) ^ 2 <= reach * reach then
+        return true
+    end
+    openFor[src], placeOf[src] = nil, nil
+    return false
+end
+
+--- A drop stays open only while the player stands at it.
+local function dropStillOpen(src, id)
+    local d = drops[id]
+    if d == nil then
+        return not (type(id) == "string" and id:find("^drop:"))
+    end
+    local x, y, z = GetPlayerCoords(src)
+    local reach = ASXInventoryConfig.dropReach + 1.5
+    if tonumber(x) and GetPlayerRoutingBucket(src) == d.bucket and (d.x - x) ^ 2 + (d.y - y) ^ 2 + (d.z - z) ^ 2 <= reach * reach then
+        return true
+    end
+    openFor[src] = nil
+    return false
+end
+
+-- Removes empty and expired drops. Leftovers from the last run are cleared first.
+CreateThread(function()
+    MySQL.transaction.await({
+        { query = "DELETE FROM asx_inventory WHERE inv_id IN (SELECT inv_id FROM asx_stashes WHERE kind = 'drop')", values = {} },
+        { query = "DELETE FROM asx_stashes WHERE kind = 'drop'", values = {} },
+    })
+    while true do
+        Wait(5000)
+        local now = os.time()
+        for id, d in pairs(drops) do
+            local c = containers[id]
+            if c == nil or next(c.slots) == nil or now >= d.expires then
+                withLocks({ id }, function()
+                    return removeDrop(id)
+                end)
+            end
+        end
+    end
+end)
+
+--- Containers this player may touch right now.
+local function allowed(src, id)
+    return id == pocketsOf(src) or (id ~= nil and openFor[src] == id and trunkStillOpen(src, id)
+        and searchStillOpen(src, id) and dropStillOpen(src, id) and placeStillOpen(src, id))
+end
+
+--- The player's pockets, plus whatever is open: a container the server opened, otherwise the
+--- ground at their feet (a drop there, or empty ground to drop things on).
 lib.callback.register("asx:inventory:get", function(src)
     local id = pocketsOf(src)
     local c = id and load(id) or nil
-    return c and { player = snapshot(c), other = openFor[src] and containers[openFor[src]] and snapshot(containers[openFor[src]]) or nil } or nil
+    if c == nil then
+        return nil
+    end
+    local open = openFor[src]
+    if open ~= nil and open ~= GROUND and containers[open] and allowed(src, open) then
+        return { player = snapshot(c), other = snapshot(containers[open]) }
+    end
+    local drop = nearestDrop(src)
+    if drop and containers[drop] then
+        openFor[src] = drop
+        return { player = snapshot(c), other = snapshot(containers[drop]) }
+    end
+    openFor[src] = GROUND
+    return { player = snapshot(c), other = emptyGround() }
 end)
 
 --- Moves count items from one slot to another, within or between allowed containers. Swaps when
@@ -463,8 +834,24 @@ lib.callback.register("asx:inventory:move", function(src, fromId, fromSlot, toId
         return { ok = false, error = "slow down" }
     end
     fromSlot, toSlot = validCount(fromSlot, 200), validCount(toSlot, 200)
+    -- The first item put on empty ground makes the drop (or joins one made meanwhile).
+    if toId == GROUND and openFor[src] == GROUND and fromId ~= GROUND then
+        local drop, err = nearestDrop(src), nil
+        if drop == nil then
+            drop, err = createDrop(src)
+            if drop == nil then
+                return { ok = false, error = err }
+            end
+        end
+        openFor[src], toId = drop, drop
+    end
     if not allowed(src, fromId) or not allowed(src, toId) or fromSlot == nil or toSlot == nil then
         return { ok = false, error = "not allowed" }
+    end
+    for _, id in ipairs({ fromId, toId }) do
+        if drops[id] then
+            drops[id].expires = os.time() + ASXInventoryConfig.dropLifetimeSeconds
+        end
     end
     if fromId == toId and fromSlot == toSlot then
         return { ok = true }
@@ -481,7 +868,13 @@ lib.callback.register("asx:inventory:move", function(src, fromId, fromSlot, toId
         if src_ == nil then
             return false, "that slot is empty"
         end
-        local amount = validCount(n, src_.count) or src_.count
+        local amount = src_.count
+        if n ~= nil then
+            amount = validCount(n, src_.count)
+            if amount == nil then
+                return false, "invalid amount"
+            end
+        end
         local dst = current(b, planB, toSlot)
         local def = ASXItems[src_.item] or { stack = 1 }
         if dst == nil then
@@ -550,7 +943,8 @@ end)
 
 local knownTrunks = {}
 
---- Opens the trunk of the closest spawned owned vehicle within reach, when it is unlocked.
+--- Opens the trunk of the closest spawned owned vehicle within reach, when it is unlocked, or
+--- the glovebox of the car the player sits in.
 --- asx-vehicles is optional: without it there are no owned cars and no trunks.
 lib.callback.register("asx:inventory:trunk", function(src)
     if not lib.throttle("asx:inventory:trunk", src, 3, 2) then
@@ -559,20 +953,23 @@ lib.callback.register("asx:inventory:trunk", function(src)
     if pocketsOf(src) == nil then
         return { ok = false, error = "no character loaded" }
     end
-    local T = ASXInventoryConfig.trunk
+    local inCar = IsPlayerInVehicle(src) == true
+    local T = inCar and ASXInventoryConfig.glovebox or ASXInventoryConfig.trunk
     local found, car = pcall(function()
         return exports["asx-vehicles"]:NearestSpawned(src, T.reach)
     end)
     if not found or type(car) ~= "table" or type(car.plate) ~= "string" then
         return { ok = false, error = "no vehicle close enough" }
     end
-    if car.locked then
+    -- From inside, the glovebox opens whatever the doors say; the trunk needs the car unlocked.
+    if car.locked and not inCar then
         return { ok = false, error = "that vehicle is locked" }
     end
-    local id = "trunk:" .. car.plate
+    local kind = inCar and "glovebox" or "trunk"
+    local id = kind .. ":" .. car.plate
     -- One database insert per trunk per server run keeps this request short.
     if not knownTrunks[id] then
-        local ok, err = registerContainer(id, "trunk", "Trunk " .. car.plate, T.slots, T.weight)
+        local ok, err = registerContainer(id, kind, (inCar and "Glovebox " or "Trunk ") .. car.plate, T.slots, T.weight)
         if not ok then
             return { ok = false, error = err or "the trunk could not be opened" }
         end
@@ -596,12 +993,16 @@ AddEventHandler("asx:playerLoaded", function(src)
     local c = id and load(id) or nil
     if c then
         TriggerClientEvent("asx:inventory:update", src, snapshot(c))
+        -- The platform keeps given weapons between sessions; this character gets only theirs.
+        syncWeapons(src, c, true)
     end
 end)
 
 local function forget(src)
     src = tonumber(src) or 0
     openFor[src] = nil
+    placeOf[src] = nil
+    armed[src] = nil
 end
 
 AddEventHandler("asx:playerLogout", function(src)

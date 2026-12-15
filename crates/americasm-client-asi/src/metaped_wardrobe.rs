@@ -2550,7 +2550,7 @@ pub fn apply_body_shape_sliders(
 /// stretches the neck). Negative values shrink the head, positive values grow it (checked live
 /// from -0.4 to 0.7 on 2026-12-10).
 pub const CTRL_HEAD_SCALE: u32 = 0x9C97_8205;
-/// Head size for player bases: stock (`0.0`), picked by Lucas from side-by-side shots of -0.4 to
+/// Head size for player bases: stock (`0.0`), picked from side-by-side shots of -0.4 to
 /// 0.7 next to Jason and Lucia bots (2026-12-10). The old `0.2` made heads bigger. Still written
 /// on every spawn so a value left from tuning never sticks.
 /// Fixed on purpose: never a Creator slider, and no age control (no child-like characters).

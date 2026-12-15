@@ -63,8 +63,10 @@ const BUSY = "The server is busy. Try again in a moment.";
 
   function setHeight() {
     const r = $("height");
+    const fill = ((r.value - r.min) / (r.max - r.min)) * 100 + "%";
     $("height-value").textContent = r.value + " cm";
-    r.style.setProperty("--fill", ((r.value - r.min) / (r.max - r.min)) * 100 + "%");
+    r.style.setProperty("--fill", fill);
+    if (r.parentElement) r.parentElement.style.setProperty("--fill", fill);
   }
 
   function setStep(n) {

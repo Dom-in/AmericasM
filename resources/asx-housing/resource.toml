@@ -9,9 +9,10 @@ dependencies = ["americasm-mysql", "americasm-lib", "asx-core", "asx-inventory"]
 [capabilities]
 db = true
 nui = true
+routing_buckets = true
 
 [imports]
-shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/shared/json.lua", "@asx-core/imports.lua"]
 server = ["@americasm-mysql/lib/MySQL.lua"]
 
 [scripts]
@@ -21,6 +22,7 @@ client = ["client/main.lua"]
 
 [exports]
 server = [
+    { name = "InsideHome", params = ["src: integer"], returns = "string?", description = "The home id the player is inside, or nil." },
     { name = "GetHomes", params = ["citizenid: string"], returns = "table", description = "Homes a character owns or holds a key for." },
     { name = "HasAccess", params = ["citizenid: string", "home: string"], returns = "boolean", description = "True for the owner and key holders." },
 ]

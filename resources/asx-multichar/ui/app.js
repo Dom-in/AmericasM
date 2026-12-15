@@ -78,6 +78,9 @@ const BUSY = "The server is busy. Try again in a moment.";
     stats.appendChild(stat("Bank", money.format(c.bank || 0), "money"));
     stats.appendChild(stat("Played", playtime(c.playtime)));
     stats.appendChild(stat("Last seen", ago(c.lastPlayed)));
+    const where = stat("Last place", c.place || (c.hasPosition ? "Out of town" : "Not played yet"));
+    where.className = "stat-wide";
+    stats.appendChild(where);
     card.appendChild(stats);
     const actions = el("div", "actions");
     const play = el("button", "btn btn-primary", "Play");
@@ -245,8 +248,8 @@ const BUSY = "The server is busy. Try again in a moment.";
   if (/[?&]preview/.test(window.location.search)) {
     const now = Date.now() / 1000;
     handle({ action: "open", data: { maxSlots: 4, characters: [
-      { citizenid: "A", slot: 1, firstname: "Alice", lastname: "Moreau", job: "Police", grade: "Sergeant", cash: 1240, bank: 48210, playtime: 152400, lastPlayed: now - 7200 },
-      { citizenid: "B", slot: 2, firstname: "Marcus", lastname: "Hale", job: "Unemployed", grade: "Unemployed", cash: 500, bank: 5000, playtime: 2280, lastPlayed: now - 260000 },
+      { citizenid: "A", slot: 1, firstname: "Alice", lastname: "Moreau", job: "Police", grade: "Sergeant", cash: 1240, bank: 48210, playtime: 152400, lastPlayed: now - 7200, place: "Harbor Medical" },
+      { citizenid: "B", slot: 2, firstname: "Marcus", lastname: "Hale", job: "Unemployed", grade: "Unemployed", cash: 500, bank: 5000, playtime: 2280, lastPlayed: now - 260000, hasPosition: true },
     ] } });
   }
 })();

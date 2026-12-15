@@ -39,19 +39,38 @@ end
 -- Locks ----------------------------------------------------------------------------------------
 -- A lock refuses instead of queueing: a second click while the first is running gets "busy".
 
-local locks = {}
+-- Every holder runs without waiting, so a lock never lives past the server tick that took it.
+-- One that does was left by a call the engine stopped part-way (its CPU watchdog): it is
+-- released instead of answering "busy" for that character until the next restart.
+local locks, tick = {}, 0
+CreateThread(function()
+    while true do
+        Wait(0)
+        tick = tick + 1
+    end
+end)
+
+local function held(key)
+    local at = locks[key]
+    if at ~= nil and at ~= tick then
+        print(("[asx-core] released lock %s left by a call that was stopped"):format(key))
+        locks[key] = nil
+        return false
+    end
+    return at ~= nil
+end
 
 --- Takes every key (sorted, so two callers never wait on each other) or none. Returns true or false.
 function ASX.tryLock(...)
     local keys = { ... }
     table.sort(keys)
     for i = 1, #keys do
-        if locks[keys[i]] then
+        if held(keys[i]) then
             return false
         end
     end
     for i = 1, #keys do
-        locks[keys[i]] = true
+        locks[keys[i]] = tick
     end
     return true
 end

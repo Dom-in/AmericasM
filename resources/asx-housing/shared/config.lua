@@ -3,6 +3,11 @@ ASXHousingConfig = {
     reach = 4.0,
     sellBack = 0.6, -- share of the price returned when selling
     maxHomes = 2,
+    -- Going inside puts the player (and anyone with a key who joins) in a world of their own, a
+    -- routing bucket per home starting here. Players stay where they stand: there is no surveyed
+    -- interior yet, so the entrance is the placeholder room until one is stood on in game.
+    bucketBase = 5000,
+    maxOutfits = 10, -- outfits a character keeps in their wardrobe
     buildings = {
         harbor_plaza = {
             label = "Harbor Plaza Apartments",

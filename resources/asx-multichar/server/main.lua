@@ -87,6 +87,11 @@ exports("EndSelection", function(src)
     return true
 end)
 
+-- The routing bucket a player is in now (checks and admin tools).
+exports("RoutingBucketOf", function(src)
+    return GetPlayerRoutingBucket(tonumber(src) or 0)
+end)
+
 exports("IsSelecting", function(src)
     return selecting[tonumber(src) or 0] ~= nil
 end)

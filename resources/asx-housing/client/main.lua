@@ -66,7 +66,53 @@ RegisterNUICallback("storage", function(d, cb)
     end)
     cb({})
 end)
+RegisterNUICallback("enter", function(d, cb)
+    local bid = building
+    close()
+    CreateThread(function()
+        local res = lib.callback.await("asx:housing:enter", bid, d.id)
+        if type(res) == "table" and res.ok then
+            lib.notify({ title = res.home, description = "You are inside. /outfits for the wardrobe, /leave to go out.", type = "inform" })
+        else
+            lib.notify({ title = "Home", description = type(res) == "table" and res.error or "Try again", type = "error" })
+        end
+    end)
+    cb({})
+end)
 RegisterNUICallback("close", function(_, cb) close(); cb({}) end)
+
+RegisterCommand("leave", function()
+    CreateThread(function()
+        local res = lib.callback.await("asx:housing:leave")
+        lib.notify({ title = "Home", description = type(res) == "table" and res.ok and "You went outside." or "You are not inside a home.", type = "inform" })
+    end)
+end, false)
+
+-- /outfits lists the wardrobe; /outfit save|wear|delete <name>. Inside a home only.
+local function wardrobeSay(res, good)
+    if type(res) == "table" and res.ok then
+        lib.notify({ title = "Wardrobe", description = good(res), type = "success" })
+    else
+        lib.notify({ title = "Wardrobe", description = type(res) == "table" and res.error or "Try again", type = "error" })
+    end
+end
+local function list(res)
+    return #res.outfits > 0 and ("Outfits: " .. table.concat(res.outfits, ", ")) or "The wardrobe is empty."
+end
+RegisterCommand("outfits", function()
+    CreateThread(function() wardrobeSay(lib.callback.await("asx:housing:outfits"), list) end)
+end, false)
+RegisterCommand("outfit", function(_, args)
+    local verb, name = args[1], table.concat(args, " ", 2)
+    local cb = ({ save = "asx:housing:outfit:save", wear = "asx:housing:outfit:wear", delete = "asx:housing:outfit:delete" })[verb or ""]
+    if cb == nil or name == "" then
+        lib.notify({ title = "Wardrobe", description = "Use /outfit save|wear|delete <name>", type = "inform" })
+        return
+    end
+    CreateThread(function()
+        wardrobeSay(lib.callback.await(cb, name), function(res) return res.wearing and ("Wearing " .. res.wearing) or list(res) end)
+    end)
+end, false)
 
 RegisterNetEvent("asx:housing:notice", function(text)
     lib.notify({ title = "Home", description = tostring(text), type = "inform" })

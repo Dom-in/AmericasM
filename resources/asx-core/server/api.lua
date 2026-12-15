@@ -70,8 +70,20 @@ end)
 E.SocietyWithdraw = guard(function(src, society, account, amount, reason, steps)
     return ASXSociety.move(src, society, account, amount, "out", reason, steps)
 end)
-E.AddSocietyMoney = guard(function(society, amount, reason) return ASXSociety.adjust(society, math.tointeger(tonumber(amount)) or 0, reason) end)
-E.RemoveSocietyMoney = guard(function(society, amount, reason) return ASXSociety.adjust(society, -(math.tointeger(tonumber(amount)) or 0), reason) end)
+E.AddSocietyMoney = guard(function(society, amount, reason)
+    local n = ASXValidate.amount(amount)
+    if n == nil then
+        return false, "invalid amount"
+    end
+    return ASXSociety.adjust(society, n, reason)
+end)
+E.RemoveSocietyMoney = guard(function(society, amount, reason)
+    local n = ASXValidate.amount(amount)
+    if n == nil then
+        return false, "invalid amount"
+    end
+    return ASXSociety.adjust(society, -n, reason)
+end)
 
 --- Newest-first ledger page of a personal (citizenid) or society account: up to `limit` (max 50)
 --- entries older than `beforeId`.
@@ -263,6 +275,13 @@ E.UnloadCharacter = guard(function(src, reason)
     return ASXChars.unload(pid, type(reason) == "string" and reason or "logout")
 end)
 
+E.SavePlayer = guard(function(src)
+    return ASXChars.saveOne(ASX.pid(src))
+end)
+E.SavePlayers = guard(function()
+    return true, ASXChars.saveAll()
+end)
+
 E.SetSkin = guard(function(src, skin)
     local p = ASX.get(src)
     local clean = ASXChars.cleanSkin(skin)
@@ -279,6 +298,16 @@ E.SetSkin = guard(function(src, skin)
 end)
 
 -- Exports return one value, so these hand back { ok, value, error } instead of `ok, value|err`.
+-- For headless tests (calls that come from no resource): takes a lock and never releases it,
+-- as a call the engine stops part-way would.
+function E.AsxTestLeakLock(key)
+    local invoker = type(GetInvokingResource) == "function" and GetInvokingResource() or nil
+    if invoker ~= nil or type(key) ~= "string" then
+        return false
+    end
+    return ASX.tryLock(key)
+end
+
 -- imports.lua turns that back into two return values.
 ASXResultExports = {
     AddMoney = true, RemoveMoney = true, ChangeMoneyWith = true, MoveMoney = true, SocietyDeposit = true, SocietyWithdraw = true, AddSocietyMoney = true, RemoveSocietyMoney = true, SetMoney = true, TransferMoney = true, SetJob = true, SetJobByCitizenId = true,

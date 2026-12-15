@@ -1,5 +1,4 @@
 :root {
-  --dither: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='1' stitchTiles='stitch'/%3E%3CfeColorMatrix values='1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='discrete' tableValues='0 1'/%3E%3CfeFuncG type='discrete' tableValues='0 1'/%3E%3CfeFuncB type='discrete' tableValues='0 1'/%3E%3CfeFuncA type='discrete' tableValues='0.028'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
   --bg: rgba(7, 9, 11, 0.62);
   --surface: rgba(18, 22, 27, 0.96);
   --surface-2: #181d23;
@@ -9,12 +8,15 @@
   --text: #eef1f4;
   --muted: #8c96a1;
   --faint: #5c6670;
-  --green: #5b8e1c;
-  --green-deep: #436c12;
-  --green-hi: #6ba524;
-  --green-soft: rgba(91, 142, 28, 0.15);
+  --brand: #5B8E1C;
+  --brand-hi: #6FA62A;
+  --brand-deep: #436C12;
+  --brand-soft: rgba(91, 142, 28, 0.16);
+  --ink: #0B1006;
   --red: #e0524b;
   --radius: 0.875rem;
+  --radius-sm: 0.55rem;
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   font-size: clamp(12px, calc(0.38vw + 0.42vh), 28px);
 }
@@ -26,7 +28,7 @@ html, body {
   height: 100%;
   background: transparent;
   color: var(--text);
-  font-family: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-feature-settings: "tnum" 1;
   -webkit-font-smoothing: antialiased;
   user-select: none;
@@ -79,12 +81,12 @@ html, body {
 
 .wallet { display: flex; align-items: center; gap: 1.75rem; }
 .balance { display: flex; flex-direction: column; gap: 0.25rem; text-align: right; }
-.amount { font-size: 1.1rem; font-weight: 650; color: var(--green-hi); }
+.amount { font-size: 1.1rem; font-weight: 650; color: var(--brand-hi); }
 
 .icon-btn {
   width: 2.4rem;
   height: 2.4rem;
-  border-radius: 0.6rem;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
   background: transparent;
   color: var(--muted);
@@ -121,18 +123,39 @@ html, body {
 .glyph {
   width: 3.4rem;
   height: 3.4rem;
-  border-radius: 0.7rem;
+  border-radius: var(--radius-sm);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-weight: 700;
+  color: var(--text);
   background: var(--surface-3);
+  transition: color 140ms;
+}
+
+.item:hover .glyph,
+.item:focus-within .glyph {
+  color: var(--brand-hi);
+}
+
+.item-icon {
+  display: block;
+  width: 1.85rem;
+  height: 1.85rem;
+  background-color: currentColor;
+  -webkit-mask-image: var(--icon-url);
+  mask-image: var(--icon-url);
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
 }
 
 .info { min-width: 0; }
 .name { font-weight: 650; }
 .desc { margin-top: 0.25rem; font-size: 0.8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.price { margin-top: 0.35rem; font-weight: 650; color: var(--green-hi); }
+.price { margin-top: 0.35rem; font-weight: 650; color: var(--brand-hi); }
 .price small { color: var(--faint); font-weight: 500; }
 
 .buy-row { grid-column: 1 / -1; display: flex; gap: 0.6rem; }
@@ -141,7 +164,7 @@ html, body {
   display: flex;
   align-items: center;
   border: 1px solid var(--line-strong);
-  border-radius: 0.6rem;
+  border-radius: var(--radius-sm);
   overflow: hidden;
 }
 .stepper button {
@@ -171,17 +194,17 @@ html, body {
 .btn {
   flex: 1;
   height: 2.4rem;
-  border-radius: 0.6rem;
+  border-radius: var(--radius-sm);
   border: 0;
-  background: var(--green);
-  color: #0b1006;
+  background: var(--brand);
+  color: var(--ink);
   font: inherit;
   font-weight: 650;
   cursor: pointer;
 }
-.btn:hover { background: var(--green-hi); }
+.btn:hover { background: var(--brand-hi); }
 .btn[disabled] { background: var(--surface-3); color: var(--faint); cursor: default; }
-.btn:focus-visible, .seg:focus-visible, .icon-btn:focus-visible, .stepper button:focus-visible { outline: 2px solid var(--green-hi); outline-offset: 2px; }
+.btn:focus-visible, .seg:focus-visible, .icon-btn:focus-visible, .stepper button:focus-visible { outline: 2px solid var(--brand-hi); outline-offset: 2px; }
 
 .foot {
   display: flex;
@@ -195,7 +218,7 @@ html, body {
 .pay .eyebrow { margin-right: 0.5rem; }
 .seg {
   padding: 0.5rem 1.1rem;
-  border-radius: 0.55rem;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
   background: transparent;
   color: var(--muted);
@@ -203,7 +226,7 @@ html, body {
   font-weight: 600;
   cursor: pointer;
 }
-.seg.active { background: var(--green-soft); border-color: var(--green); color: var(--text); }
+.seg.active { background: var(--brand-soft); border-color: var(--brand); color: var(--text); }
 
 .hint { font-size: 0.8rem; color: var(--faint); }
 
@@ -213,13 +236,13 @@ html, body {
   bottom: 3rem;
   transform: translateX(-50%);
   padding: 0.8rem 1.3rem;
-  border-radius: 0.65rem;
+  border-radius: var(--radius-sm);
   background: var(--surface-3);
   border: 1px solid var(--line-strong);
   font-size: 0.9rem;
   animation: fade-in 180ms var(--ease);
 }
-.toast.good { border-color: var(--green); }
+.toast.good { border-color: var(--brand); }
 .toast.bad { border-color: var(--red); }
 
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }

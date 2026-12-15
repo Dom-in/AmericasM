@@ -63,7 +63,8 @@ lib.addKeybind({ name = "asx_inventory", description = "Open inventory", default
     end
 end })
 
---- Opens the trunk of the nearest unlocked car; the server checks reach and the lock.
+--- Opens the trunk of the nearest unlocked car, or the glovebox when sitting in one; the
+--- server checks reach and the lock.
 local function trunk()
     if isOpen or not ASX.IsPlayerLoaded() then
         return
@@ -76,7 +77,7 @@ local function trunk()
     end)
 end
 
-lib.addKeybind({ name = "asx_trunk", description = "Open the trunk of the car next to you", defaultKey = "K", onPressed = trunk })
+lib.addKeybind({ name = "asx_trunk", description = "Open the trunk of the car next to you, or the glovebox from inside", defaultKey = "K", onPressed = trunk })
 
 for i = 1, ASXInventoryConfig.hotbarSlots do
     lib.addKeybind({ name = "asx_hotbar_" .. i, description = "Use hotbar slot " .. i, defaultKey = tostring(i), onPressed = function()
@@ -92,7 +93,8 @@ RegisterNetEvent("asx:inventory:update", function(snap)
     end
     if pockets == nil or snap.id == pockets.id or (snap.kind == "player" and other == nil) then
         pockets = snap
-    elseif other and snap.id == other.id then
+    elseif other and (snap.id == other.id or (snap.kind == "drop" and other.kind == "drop")) then
+        -- A drop replaces the empty ground once something is put down, and the other way round.
         other = snap
     end
     if isOpen then

@@ -30,9 +30,12 @@
     return (Math.round((Number(grams) || 0) / 100) / 10).toFixed(1) + " kg";
   }
 
-  function initials(label) {
-    const words = String(label || "?").split(/\s+/).filter(Boolean);
-    return (words.length > 1 ? words[0][0] + words[1][0] : String(label || "?").slice(0, 2)).toUpperCase();
+  function iconGlyph(itemName, iconFile) {
+    const box = el("div", "glyph");
+    if (window.ASXIcons && typeof window.ASXIcons.createIcon === "function") {
+      box.appendChild(window.ASXIcons.createIcon(itemName, iconFile));
+    }
+    return box;
   }
 
   function toast(text) {
@@ -77,7 +80,7 @@
         cell.classList.add("filled");
         cell.tabIndex = 0;
         cell.setAttribute("aria-label", s.label + ", " + s.count);
-        cell.appendChild(el("div", "glyph", initials(s.label)));
+        cell.appendChild(iconGlyph(s.item, s.icon));
         if (s.count > 1) cell.appendChild(el("span", "count", "x" + s.count));
         cell.appendChild(el("span", "label", s.label));
         if (state.selected && state.selected.inv === inv.id && state.selected.slot === n) cell.classList.add("selected");
@@ -113,6 +116,10 @@
     $("detail").classList.toggle("hidden", !s);
     if (!s) return;
     $("detail-name").textContent = s.label;
+    const detailIcon = $("detail-icon");
+    if (detailIcon && window.ASXIcons && typeof window.ASXIcons.createIcon === "function") {
+      detailIcon.replaceChildren(window.ASXIcons.createIcon(s.item, s.icon));
+    }
     const lines = [s.count + " × " + kg(s.weight) + " = " + kg(s.weight * s.count)];
     if (s.metadata && s.metadata.serial) lines.push("Serial " + s.metadata.serial);
     $("detail-meta").textContent = lines.join(" · ");
@@ -228,6 +235,9 @@
     if (!msg || typeof msg !== "object") return;
     const data = msg.data || {};
     if (msg.action === "open") {
+      if (window.ASXIcons && data.items) {
+        window.ASXIcons.setItems(data.items);
+      }
       state.player = data.player || state.player;
       state.other = data.other || null;
       state.hotbar = Number(data.hotbar) || 5;
@@ -262,13 +272,15 @@
   const preview = /[?&]preview(=(\w+))?/.exec(window.location.search);
   if (preview) {
     const it = (slot, item, label, count, weight, usable) => ({ slot, item, label, count, weight, stack: 20, usable: !!usable });
-    const player = { id: "player:A", kind: "player", label: "Pockets", maxSlots: 40, maxWeight: 30000, weight: 8350, slots: [
+    const player = { id: "player:A", kind: "player", label: "Pockets", maxSlots: 40, maxWeight: 30000, weight: 10950, slots: [
       it(1, "phone", "Phone", 1, 200), it(2, "water", "Water", 3, 500, true), it(3, "bread", "Bread", 6, 150, true),
-      it(5, "bandage", "Bandage", 4, 100, true), it(7, "lockpick", "Lockpick", 2, 100), it(8, "id_card", "ID Card", 1, 10),
-      it(11, "repairkit", "Repair Kit", 2, 2500), it(12, "ammo_pistol", "Pistol Ammo", 48, 10),
+      it(4, "weapon_pistol", "Pistol", 1, 1100), it(5, "bandage", "Bandage", 4, 100, true), it(7, "lockpick", "Lockpick", 2, 100),
+      it(8, "id_card", "ID Card", 1, 10), it(9, "fishing_rod", "Fishing Rod", 1, 1500), it(10, "pickaxe", "Pickaxe", 1, 2500),
+      it(11, "repairkit", "Repair Kit", 2, 2500), it(12, "ammo_pistol", "Pistol Ammo", 48, 10), it(13, "gold_nugget", "Gold Nugget", 5, 50),
     ] };
-    const other = preview[2] === "stash" ? { id: "stash:home", kind: "property", label: "Apartment Closet", maxSlots: 30, maxWeight: 200000, weight: 6100, slots: [
-      it(1, "medkit", "First Aid Kit", 2, 1000), it(2, "fuelcan", "Fuel Can", 1, 4000), it(4, "coffee", "Coffee", 1, 300),
+    const other = preview[2] === "stash" ? { id: "stash:home", kind: "property", label: "Apartment Closet", maxSlots: 30, maxWeight: 200000, weight: 8900, slots: [
+      it(1, "medkit", "First Aid Kit", 2, 1000), it(2, "fuelcan", "Fuel Can", 1, 4000), it(3, "weapon_flashlight", "Flashlight", 1, 400),
+      it(4, "coffee", "Coffee", 1, 300), it(5, "fish", "Fish", 3, 600), it(6, "iron_ore", "Iron Ore", 2, 1500),
     ] } : null;
     handle({ action: "open", data: { player, other, hotbar: 5 } });
     state.selected = { inv: "player:A", slot: 2 };

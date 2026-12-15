@@ -24,6 +24,7 @@ pub mod persistent_scheduler;
 pub mod player_blocks_api;
 pub mod presentation_api;
 pub mod settings_tabs;
+pub mod shot_events;
 pub mod typed_events_runtime;
 pub mod value;
 
@@ -93,6 +94,9 @@ pub use player_blocks_api::{
 pub use presentation_api::{
     MAX_PRESENTATION_OPS_PER_TICK, PRESENTATION_API_DOCS, PresentationBridge, PresentationScriptOp,
     QueuedPresentationBridge, ScriptPresentationTarget,
+};
+pub use shot_events::{
+    EVENT_SHOT_FIRED, SHOT_FIRED_MIN_INTERVAL, ShotFiredCoalescer, ShotFiredEvent,
 };
 pub use typed_events_runtime::{
     FieldViolation, MAX_REPORTED_VIOLATIONS, TYPED_EVENT_ENVELOPE_ARGS_KEY,

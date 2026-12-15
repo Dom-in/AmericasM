@@ -86,7 +86,8 @@
           actions.appendChild(confirmButton("Pay cash", "Confirm · " + money.format(u.price), "ghost-btn", () => act("buy", { id: u.id, account: "cash" })));
         }
       }
-      if (u.mine || u.key) actions.appendChild(button("Open storage", "", () => post("storage", { id: u.id })));
+      if (u.mine || u.key) actions.appendChild(button("Go inside", "", () => post("enter", { id: u.id })));
+      if (u.mine || u.key) actions.appendChild(button("Open storage", "ghost-btn", () => post("storage", { id: u.id })));
       if (u.mine) actions.appendChild(confirmButton("Sell", "Confirm · get " + money.format(u.sellFor), "danger-btn", () => act("sell", { id: u.id })));
       if (actions.children.length) card.appendChild(actions);
       if (u.mine) {

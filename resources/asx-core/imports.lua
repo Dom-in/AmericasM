@@ -36,8 +36,14 @@ local ACCOUNT_LABELS = { cash = "Cash", bank = "Bank", black_money = "Dirty Mone
 -- event is replaced by a small marker; the client then fetches the parts one request at a time
 -- from "asx:wire:<resource>". Each part is a list of { path, value } entries in the engine's own
 -- format, so the client only writes them into a table and never parses text.
-local WIRE_LIMIT = 760
+-- Parts aim well under the limit: the reply adds its own request id and flag, and a part that
+-- is refused for size comes back as an error instead of the part.
+local WIRE_LIMIT = 600
 local WIRE_EVENT = "asx:wire:" .. RES
+-- Parts are pushed to the client on this event before the reply or event they belong to. The
+-- server sends a player's events in order, so the parts are there when the marker arrives;
+-- fetching a part with a request is only the fallback.
+local PART_EVENT = "asx:wire:part"
 
 --- Bytes the engine needs for a value: tag, 8-byte numbers, length-prefixed strings and keys.
 local function wireSize(v)
@@ -64,8 +70,9 @@ end
 ASX.WireSize = wireSize
 
 if IS_SERVER then
-    -- Split replies wait here until their client fetches the parts (the last 64 are kept).
+    -- Split replies stay here for the fallback fetch (the last 64 are kept).
     local sent, stash = 0, {}
+    local pushPart = TriggerClientEvent
 
     --- Every leaf as { path, value }; empty tables stay as {}; long strings go in pieces
     --- marked by a third field so the client appends them.
@@ -109,18 +116,33 @@ if IS_SERVER then
         end
         groups[#groups + 1] = group
         sent = sent + 1
-        stash[sent] = { src = tonumber(target), groups = groups, value = value }
+        stash[sent] = { src = math.tointeger(tonumber(target)) or -1, groups = groups, value = value }
         stash[sent - 64] = nil
-        return { __asxParts = sent, n = #groups }
+        for i, g in ipairs(groups) do
+            pushPart(PART_EVENT, target, RES, sent, i, g)
+        end
+        return { __asxParts = sent, n = #groups, from = RES }
     end
 
     local register = lib.callback.register
+    --- A whole number from whatever the wire delivered (integer, float or text), else nil.
+    local function whole(n)
+        n = tonumber(n)
+        return n and math.tointeger(n) or nil
+    end
+
     register(WIRE_EVENT, function(src, id, i)
-        local s = stash[tonumber(id) or -1]
-        if s == nil or (s.src ~= -1 and s.src ~= src) or math.type(i) ~= "integer" then
-            return nil
+        local s, part = stash[whole(id) or -1], whole(i)
+        if s == nil then
+            return { __asxWireError = "unknown reply " .. tostring(id) }
         end
-        return s.groups[i]
+        if s.src ~= -1 and s.src ~= whole(src) then
+            return { __asxWireError = "reply belongs to another player" }
+        end
+        if part == nil or s.groups[part] == nil then
+            return { __asxWireError = "no part " .. tostring(i) .. " of " .. #s.groups }
+        end
+        return s.groups[part]
     end)
 
     -- For headless tests, which have a client only for the first player: a split value by id.
@@ -134,6 +156,104 @@ if IS_SERVER then
             return fit(src, handler(src, ...))
         end)
     end
+
+    -- Engine natives that not every server build has yet (vehicle seats, vehicle health,
+    -- shot events). ASX.native(name) is the function, or nil while the engine lacks it, so a
+    -- feature can say "not available on this server" instead of failing. Headless tests (export
+    -- calls that come from no resource) may stand in a recording stub or hide a native.
+    local engineStubs, engineCalls = {}, {}
+
+    function ASX.native(name)
+        local stub = engineStubs[name]
+        if stub ~= nil then
+            return stub or nil
+        end
+        local f = _G[name]
+        return type(f) == "function" and f or nil
+    end
+
+    local function fromTest()
+        return type(GetInvokingResource) ~= "function" or GetInvokingResource() == nil
+    end
+
+    -- Shots fired (engine task T-016). The event name and payload are not final, so every
+    -- likely shape is read: (src, table), (table with source) or positional values. Handlers
+    -- get one table { src, weapon, x, y, z, hit, victim, count }. AddEventHandler only, never
+    -- RegisterNetEvent: players cannot raise it.
+    ASX.SHOT_EVENT = "americasm:shotFired"
+    ASX.shotsSeen = false
+
+    local function shotOf(a, b, ...)
+        local d, src
+        if type(a) == "table" then
+            d, src = a, a.source or a.src or a.shooter or source
+        elseif type(b) == "table" then
+            d, src = b, a
+        else
+            local w, x, y, z, hit, victim, count = b, ...
+            d, src = { weapon = w, x = x, y = y, z = z, hit = hit, victim = victim, count = count }, a
+        end
+        local pos = type(d.pos) == "table" and d.pos or type(d.coords) == "table" and d.coords or d
+        local shot = {
+            src = tonumber(src),
+            weapon = tonumber(d.weapon or d.weaponHash or d.weapon_hash),
+            x = tonumber(pos.x or pos[1]), y = tonumber(pos.y or pos[2]), z = tonumber(pos.z or pos[3]),
+            hit = d.hit == true, victim = tonumber(d.victim),
+            count = math.max(1, math.min(100, math.tointeger(tonumber(d.count or d.shots) or 1) or 1)),
+        }
+        if shot.src == nil or shot.src <= 0 then
+            return nil
+        end
+        return shot
+    end
+
+    --- Calls fn(shot) for every shot (burst) the engine reports.
+    function ASX.onShot(fn)
+        AddEventHandler(ASX.SHOT_EVENT, function(...)
+            local shot = shotOf(...)
+            if shot then
+                ASX.shotsSeen = true
+                fn(shot)
+            end
+        end)
+    end
+
+    --- mode "stub": records each call and returns ret; "absent": as if the engine lacked it;
+    --- anything else: back to the real native.
+    exports("AsxEngineStub", function(name, mode, ret)
+        if not fromTest() or type(name) ~= "string" then
+            return false
+        end
+        if mode == "stub" then
+            engineStubs[name] = function(...)
+                if #engineCalls < 200 then
+                    engineCalls[#engineCalls + 1] = { name = name, args = { ... } }
+                end
+                return ret
+            end
+        elseif mode == "absent" then
+            engineStubs[name] = false
+        else
+            engineStubs[name] = nil
+        end
+        return true
+    end)
+
+    --- Calls made to stubs since the last read, oldest first.
+    exports("AsxEngineCalls", function()
+        local out = engineCalls
+        engineCalls = {}
+        return out
+    end)
+
+    --- Raises a server-local event as the engine would (only for tests).
+    exports("AsxEngineEmit", function(name, ...)
+        if not fromTest() or type(name) ~= "string" then
+            return false
+        end
+        TriggerEvent(name, ...)
+        return true
+    end)
 
     -- Only asx:* events: handlers of other names may live in resources that cannot reassemble.
     local triggerClient = TriggerClientEvent
@@ -175,22 +295,78 @@ else
         end
     end
 
-    --- Turns a parts marker back into the value by fetching each part (one retry per part).
+    -- Pushed parts, by sender and id. Every ASX resource sees every part, so only the newest
+    -- 64 splits of each sender are kept.
+    local pushed = {}
+    RegisterNetEvent(PART_EVENT, function(from, id, i, entries)
+        id, i = math.tointeger(tonumber(id)), math.tointeger(tonumber(i))
+        if type(from) ~= "string" or id == nil or i == nil or type(entries) ~= "table" then
+            return
+        end
+        local bySender = pushed[from] or {}
+        pushed[from] = bySender
+        bySender[id] = bySender[id] or {}
+        bySender[id][i] = entries
+        bySender[id - 64] = nil
+    end)
+
+    -- Fallback fetches run one at a time across this resource and stay far under the server's
+    -- request limit.
+    local fetching = false
+    local function fetch(wire, id, i)
+        while fetching do
+            Wait(50)
+        end
+        fetching = true
+        ASX.wireFetches = (ASX.wireFetches or 0) + 1
+        Wait(250)
+        local part, err = rawAwait(wire, 5000, id, i)
+        fetching = false
+        return part, err
+    end
+
+    --- Turns a parts marker back into the value: pushed parts, else fetched ones.
     local function assemble(v)
         if type(v) ~= "table" or v.__asxParts == nil then
             return v
         end
         local value = {}
-        for i = 1, tonumber(v.n) or 0 do
-            if i > 4 then
-                Wait(90) -- stays under the server's 12 requests a second on long replies
+        local id, n = math.tointeger(tonumber(v.__asxParts)), math.tointeger(tonumber(v.n)) or 0
+        -- Parts live with the resource that sent them: an asx: event from one resource reaches
+        -- every resource, and each keeps its own numbering.
+        local wire = type(v.from) == "string" and ("asx:wire:" .. v.from) or WIRE_EVENT
+        local from = type(v.from) == "string" and v.from or RES
+        local have = pushed[from] and pushed[from][id] or {}
+        -- Pushed parts come before the marker; give stragglers up to 2 s.
+        local deadline = os.clock() + 2
+        local waited = 0
+        while waited < 120 and os.clock() < deadline do
+            local missing = false
+            for i = 1, n do
+                if have[i] == nil then
+                    missing = true
+                    break
+                end
             end
-            local part = rawAwait(WIRE_EVENT, 5000, v.__asxParts, i)
-            if type(part) ~= "table" then
-                Wait(400)
-                part = rawAwait(WIRE_EVENT, 5000, v.__asxParts, i)
+            if not missing then
+                break
             end
+            Wait(0)
+            waited = waited + 1
+            have = pushed[from] and pushed[from][id] or have
+        end
+        for i = 1, n do
+            local part, err = have[i], nil
             if type(part) ~= "table" then
+                part, err = fetch(wire, id, i)
+            end
+            if type(part) ~= "table" or part.__asxWireError then
+                part, err = fetch(wire, id, i)
+            end
+            if type(part) ~= "table" or part.__asxWireError then
+                local why = type(part) == "table" and part.__asxWireError or tostring(err or part)
+                ASX.lastWireError = ("part %d of %d: %s"):format(i, n, why)
+                print(("[%s] reply %s did not arrive in full: %s"):format(RES, tostring(id), ASX.lastWireError))
                 return nil
             end
             apply(value, part)
@@ -203,7 +379,7 @@ else
         if type(res) == "table" and res.__asxParts ~= nil then
             res = assemble(res)
             if res == nil then
-                return nil, "the reply did not arrive in full"
+                return nil, "the reply did not arrive in full (" .. tostring(ASX.lastWireError) .. ")"
             end
         end
         return res, info
@@ -233,6 +409,8 @@ else
         end, ...)
     end
 
+    -- A split event is handled once its parts are in. Small events that arrive meanwhile run
+    -- first; the client state handlers below check what they update exists.
     local registerNet = RegisterNetEvent
     function RegisterNetEvent(name, handler)
         if type(handler) ~= "function" then
@@ -507,7 +685,7 @@ else
         ASX.PlayerData, ASX.PlayerLoaded = nil, false
     end)
     RegisterNetEvent("asx:setAccountMoney", function(acc)
-        if ASX.PlayerData and type(acc) == "table" and ACCOUNT_LABELS[acc.account] then
+        if ASX.PlayerData and type(ASX.PlayerData.accounts) == "table" and type(acc) == "table" and ACCOUNT_LABELS[acc.account] then
             ASX.PlayerData.accounts[acc.account] = acc.money
         end
     end)
@@ -517,7 +695,7 @@ else
         end
     end)
     RegisterNetEvent("asx:setMetadata", function(key, value)
-        if ASX.PlayerData and type(key) == "string" then
+        if ASX.PlayerData and type(ASX.PlayerData.metadata) == "table" and type(key) == "string" then
             ASX.PlayerData.metadata[key] = value
         end
     end)

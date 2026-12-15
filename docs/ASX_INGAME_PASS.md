@@ -115,7 +115,83 @@ Phase 1 ends with `DONE phase=1 passed=N failed=M`. The expected result is `fail
 
 Phase 2 ends with `DONE phase=2 passed=4 failed=0`.
 
+## Still to check in game
+
+These checks go into the release thread's next combined game run. They are covered by headless tests only. Use two clients (A and B), both with a loaded character, at stage head `7e57d992` or later. Coordinates are x, y, z. Each line gives the steps, then **PASS** when the result counts as a pass.
+
+**Replies (rerun of Phase 1)**
+1. Run the asx-livecheck Phase 1. **PASS:** withdraw and car purchase answer normally, and there is no `NOREPLY` line. If a line remains, it now names the part and the reason: copy it into the report.
+
+**Characters**
+2. Join with A. **PASS:** while choosing a character, no other player or traffic is visible. After Play, A sees B again.
+3. Play 2 minutes at Harbor Medical (-5329.7, 3437.0, 67.0), then type `/logout`. **PASS:** the card shows a playtime of at least 2 min and "Last place: Harbor Medical". A new character shows "Not played yet".
+
+**Homes** (Harbor Plaza, -5351.0, 3492.5, 66.8)
+4. A buys Apartment 101 and gives B a key. A presses "Go inside". **PASS:** A no longer sees B or traffic. B presses "Go inside" and A and B see each other.
+5. Inside, A runs `/outfit save work`, changes clothes, then `/outfit wear work`. **PASS:** the saved clothes come back, the model is unchanged and nothing is removed. `/leave` puts A outside in the shared world.
+
+**Clothing**
+6. On a male, a female and the Andrea character, add glasses, then a hat, then remove both. **PASS:** the outfit stays on every time; no character is ever undressed; B sees the same.
+
+**Police** (Downtown Patrol Point, -5290.0, 3510.0, 67.0)
+7. A is on duty as police and opens the armory. **PASS:** it opens and the price is charged to the police company. Off duty, or as a non-police player, it is refused.
+8. Open the locker at (-5293.5, 3512.5, 67.0), put in an item, reconnect, then open it again. **PASS:** the item is still there.
+9. Run `/mdt`, look up B by name, then `/fine` B. **PASS:** the MDT shows B's record and the fine appears on B's bills.
+
+**EMS** (Harbor Medical, -5329.7, 3437.0, 67.0)
+10. Down B. A, as an on-duty medic, runs `/treat` next to B. **PASS:** B stands up and B gets a bill.
+11. With no medic on duty, B checks in at the desk. **PASS:** B is healed for the desk price. With a medic on duty, the desk refers B to the medic.
+
+**Items in the world**
+12. Drag an item onto the ground. **PASS:** a bag appears for A and B; B picks it up and gets the item; the bag is gone once empty.
+13. In an owned car, press `K`. **PASS:** a 5-slot glovebox opens and keeps an item after A leaves and comes back.
+14. Buy a pistol (weapon licence needed) at Westside Sporting Goods (-5294.6, 3496.5, 65.8). **PASS:** it is in the weapon wheel. Dropping or giving it away removes it from the wheel.
+15. Get a Fuel Can and use it next to a car with a low tank. **PASS:** the game's own gas can is in hand and refuels the car; the game's own fuel stations still work.
+
+**Gathering** (spots are placeholders, see ASX_STATUS.md)
+16. Buy a rod and a pickaxe at the hardware store. Press `E` at the fishing spot (-5311.0, 3400.0, 65.2), then at the quarry (-5266.5, 3433.3, 65.8). **PASS:** each waits its seconds and gives a catch. Walking away cancels. The buyer pays into the bank.
+
+**Shops and prompts**
+17. Visit the pharmacy (-5340.0, 3495.0, 66.8) and the electronics store (-5365.0, 3468.0, 66.8). **PASS:** both open and sell.
+18. Stand where two `E` targets are close, such as the shop marker and an apartment entrance. **PASS:** the prompts do not overlap and each is readable; `E` picks the one shown as active.
+
+**Jobs**
+19. Run `/trucking` and `/fares`. **PASS:** each stop needs the vehicle there, and the pay grows with distance. Run `/inspect`, `/repair` with a kit, and `/clean` on a car. **PASS:** each one changes the car.
+
+Waiting on engine natives (T-016, T-017, T-018, see ASX_STATUS.md): weapon ammo and wear per shot, shots-fired alerts, `/seat`, mechanic damage readings.
+
 ## Results so far
+
+### Batch run (2026-12-14 20:38 UTC, run-20261214-203829, ASX a502038b)
+
+| Phase | Result |
+|---|---|
+| Phase 1 | 9 passed, 13 failed |
+| Phase 2 (reconnect) | 1 passed, 3 failed |
+
+**Causes and fixes (headless, not yet seen in game):**
+- **Request burst after character create.** The character event is split into parts, and every ASX resource fetched them at once, which is over 20 requests a second. The server rate-limited them. Fix: the server now pushes the parts to the client before the reply or event they belong to. The engine delivers a player's events in order, so no request is needed. Fetching is only a fallback, one request at a time with a pause between. A test checks that the client fetched no part.
+- **Withdrawal stopped by the watchdog (176 ms).** The Lua side of a money move costs about 0.2 ms, even with 200 history rows (new cost test). The rest is the database commit. The engine excuses at most 100 ms of database time per call (`MAX_NATIVE_IO_CREDIT_PER_CALL_US`), so a commit slower than that stops the script after it has written. This is engine-side. A stopped call can also leave the in-memory balance behind the database.
+- **"busy" for every later step.** The stopped withdrawal left its character lock taken, so the motorcycle, the apartment, the delivery and the second character pick all answered "busy". Fix: no lock lives past the server tick that took it, so a lock left by a stopped call is released on the next tick. There is a test for it.
+- Phase 2 failed because of the character lock and the missing purchases above.
+
+### Combined pass (2026-12-14 19:07 UTC, run-20261214-190708)
+
+| Phase | Result |
+|---|---|
+| Phase 1 | 15 passed, 8 failed: the withdrawal and the car purchase again ended in `NOREPLY ... the reply did not arrive in full`, about 1 s after the request |
+
+**Cause found (headless, not yet seen in game):**
+- The check runs in its own resource (`asx-livecheck`) and asks other resources for their replies. A split reply's parts live with the resource that sent it, but the client fetched them from the resource that asked: `asx:wire:asx-livecheck` instead of `asx:wire:asx-banking`. That request has no parts, so the answer came back empty at once.
+- The headless tests missed it because each resource only asked its own requests.
+
+**Fixed:**
+- The split marker now names its sender (`from`), and the client fetches the parts from that resource.
+- Parts are at most 600 bytes before the reply's own request id and flag, well under the 900-byte limit.
+- Part requests accept the id and index as integer, float or text, and the player id in any number form.
+- A failed part now says why: `NOREPLY ... the reply did not arrive in full (part 1 of 3: <reason>)`, and the client prints the same line.
+- New tests: a reply from `asx-inventory` asked for by `asx-integration`; part requests with a float id and a text index; every part checked under 640 bytes on the wire; a missing part and an unknown reply are explained.
+- Livecheck: the game now starts on its own desktop (`AmericasMQA`), so no window can show on the user's screen; 4 cores (the affinity mask was ignored before); 30 FPS, textures two levels down, no upscaler; `Start-Client` returned an array instead of the process id.
 
 ### Combined pass (2026-12-14 17:41 UTC)
 

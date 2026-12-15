@@ -29,7 +29,10 @@
       </label>
       <p id="amount-help" class="help">0 moves the whole stack. Hold Shift to move half.</p>
       <div id="detail" class="detail hidden" aria-live="polite">
-        <div id="detail-name" class="detail-name"></div>
+        <div class="detail-head">
+          <div id="detail-icon" class="detail-icon" aria-hidden="true"></div>
+          <div id="detail-name" class="detail-name"></div>
+        </div>
         <div id="detail-meta" class="detail-meta"></div>
         <button id="detail-use" class="btn" type="button">Use</button>
       </div>
@@ -54,6 +57,8 @@
   </main>
   <div id="ghost" class="ghost hidden" aria-hidden="true"></div>
 
+  <script src="https://americasm-nui.local/americasm-lib/ui/theme.js"></script>
+  <script src="https://americasm-nui.local/asx-inventory/ui/icons.js"></script>
   <script src="https://americasm-nui.local/asx-inventory/ui/app.js"></script>
 </body>
 </html>

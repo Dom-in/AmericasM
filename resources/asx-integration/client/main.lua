@@ -21,5 +21,22 @@ RegisterNetEvent("asx:integration:ask", function(n)
 end)
 
 exports("Received", function()
+    got.fetches = ASX.wireFetches or 0
     return got
+end)
+
+-- For torture tests: many requests in flight at once.
+local burst = {}
+exports("Burst", function(calls)
+    burst = {}
+    for i, c in ipairs(type(calls) == "table" and calls or {}) do
+        CreateThread(function()
+            local res = lib.callback.await(c[1], table.unpack(c[2] or {}))
+            burst[i] = type(res) == "table" and res or { ok = false, error = "no reply" }
+        end)
+    end
+    return true
+end)
+exports("BurstResults", function()
+    return burst
 end)

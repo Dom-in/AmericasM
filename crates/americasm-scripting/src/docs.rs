@@ -61,12 +61,12 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "AddEventHandler",
         category: "Events",
         side: "shared",
-        summary: "Registers a handler function for a local or registered network event.",
+        summary: "Registers a handler function for a local, engine-originated, or registered network event. Built-in server events include `playerConnecting`, `playerJoining`, `playerDropped`, `playerDied`, `OnWeaponDamage`, and `americasm:shotFired(source, data)` where `data` is `{ source, weaponHash, x, y, z, hit, victimId, count }` (coalesced to <= ~10 events/s per player via `count`).",
         params: &[
             ApiParamDoc {
                 name: "eventName",
                 lua_type: "string",
-                description: "Name of the event to listen for.",
+                description: "Name of the event to listen for (e.g. `onResourceStart`, `americasm:shotFired`).",
             },
             ApiParamDoc {
                 name: "handler",
@@ -75,7 +75,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             },
         ],
         returns: "nil",
-        example: "AddEventHandler('onResourceStart', function(res) print(res) end)",
+        example: "AddEventHandler('americasm:shotFired', function(src, data) print(src, data.weaponHash, data.count, data.hit) end)",
     },
     ApiDocEntry {
         name: "TriggerEvent",

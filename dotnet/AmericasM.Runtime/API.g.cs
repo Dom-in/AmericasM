@@ -138,6 +138,10 @@ public static class ServerNatives
     /// <param name="key">State Bag key name.</param>
     public static object? GetStateBag(string bagName, string key) => Natives.Call<object>("GetStateBag", bagName, key);
 
+    /// <summary>Reads one of the server's [story] switches by name, or nil for an unknown name.</summary>
+    /// <param name="name">Switch name, for example 'disable_native_weapon_wheel'.</param>
+    public static bool? GetStorySwitch(string name) => Natives.Call<bool?>("GetStorySwitch", name);
+
     /// <summary>The server's world clock: hour, minute, second, and whether it is frozen. On a client, nothing while the server does not control the clock.</summary>
     public static List<object?> GetWorldTime() => Natives.Invoke("GetWorldTime");
 
