@@ -9797,6 +9797,193 @@ fn read_ped_model_and_archetype(ped: usize) -> Option<(u64, Option<u32>)> {
     Some((hash, arch_228))
 }
 
+/// How far from the player the story script's own characters are taken away (issue #136).
+pub const STORY_CHARACTER_CLEAR_RADIUS_M: f32 = 200.0;
+/// How often the pool is looked through for them.
+const STORY_CHARACTER_CHECK_MS: u64 = 1_000;
+/// Most story characters taken away in one pass.
+const STORY_CHARACTER_MAX_PER_PASS: usize = 2;
+
+/// True for the story's two protagonist models: in multiplayer every person is a player, so a
+/// character with one of these models that is not a player's copy is the story script's own.
+pub fn is_story_protagonist_model(model: u64) -> bool {
+    model == crate::loco_archetype::STORY_LUCIA_MODEL
+        || model == crate::loco_archetype::STORY_JASON_MODEL
+}
+
+/// Which of the scanned peds `(ptr, model, pos)` to take away: story protagonist models within
+/// `radius` of `local_pos`, never one in `excluded` (the player, players' copies, server and
+/// shared NPCs), nearest first, at most [`STORY_CHARACTER_MAX_PER_PASS`].
+pub fn plan_story_character_removal(
+    scanned: &[(usize, u64, [f32; 3])],
+    excluded: &HashSet<usize>,
+    local_pos: [f32; 3],
+    radius: f32,
+) -> Vec<(usize, u64, [f32; 3], f32)> {
+    let mut out: Vec<(usize, u64, [f32; 3], f32)> = scanned
+        .iter()
+        .filter(|(ptr, model, _)| {
+            *ptr >= MIN_USER_ADDR && !excluded.contains(ptr) && is_story_protagonist_model(*model)
+        })
+        .filter_map(|&(ptr, model, pos)| {
+            let d = dist_sq_3d(local_pos, pos).sqrt();
+            (d.is_finite() && d <= radius).then_some((ptr, model, pos, d))
+        })
+        .collect();
+    out.sort_by(|a, b| a.3.total_cmp(&b.3));
+    out.truncate(STORY_CHARACTER_MAX_PER_PASS);
+    out
+}
+
+/// Every live ped in `PED_POOL` as `(ptr, model, pos)`, on foot only.
+///
+/// # Safety
+/// Main script thread only, with valid `base`, `ped_pool_global` and `ext`.
+unsafe fn scan_ped_pool_models(
+    base: usize,
+    ped_pool_global: usize,
+    ext: &ResolvedExtendedSync,
+) -> Vec<(usize, u64, [f32; 3])> {
+    let mut out = Vec::new();
+    let Some(pool_ptr) = read_usize_safe(ped_pool_global)
+        .map(|p| untag_ptr(p as u64))
+        .filter(|&p| p >= MIN_USER_ADDR)
+    else {
+        return out;
+    };
+    if !is_readable_range(pool_ptr, 0x38) {
+        return out;
+    }
+    let storage = read_usize_safe(pool_ptr)
+        .map(|p| untag_ptr(p as u64))
+        .unwrap_or(0);
+    let stride = read_u32_safe(pool_ptr + 0x08).unwrap_or(0) as usize;
+    let cap = read_u32_safe(pool_ptr + 0x0c).unwrap_or(0) as usize;
+    let flags_ptr = read_usize_safe(pool_ptr + 0x28)
+        .map(|p| untag_ptr(p as u64))
+        .unwrap_or(0);
+    let alloc_mask = read_u32_safe(pool_ptr + 0x30).unwrap_or(0);
+    if storage < MIN_USER_ADDR
+        || flags_ptr < MIN_USER_ADDR
+        || !(0xA0..=0x4000).contains(&stride)
+        || cap == 0
+        || cap > 4096
+        || alloc_mask == 0
+    {
+        return out;
+    }
+    let scan_cap = cap.min(512);
+    if !is_readable_range(flags_ptr, scan_cap * 4) {
+        return out;
+    }
+    for idx in 0..scan_cap {
+        let slot_flags = unsafe { std::ptr::read_unaligned((flags_ptr + idx * 4) as *const u32) };
+        if ((!slot_flags) & alloc_mask) != 0 {
+            continue;
+        }
+        let ped = storage + idx * stride;
+        if !is_readable_range(ped, ENTITY_POP_FLAGS_OFF + 4)
+            || read_u8_safe(ped + ENTITY_TYPE_OFF) != Some(ENTITY_TYPE_PED)
+        {
+            continue;
+        }
+        let Some(handle) = read_u32_safe(ped + ENTITY_HANDLE_OFF).filter(|&h| h != 0) else {
+            continue;
+        };
+        let Some((model, _)) = read_ped_model_and_archetype(ped) else {
+            continue;
+        };
+        if !is_story_protagonist_model(model) {
+            continue;
+        }
+        let Some(pos) = read_entity_pos(ped).filter(|p| is_valid_world_pos(*p)) else {
+            continue;
+        };
+        if read_ped_seat_state(base, ext, ped, handle) != PedSeatState::OnFoot {
+            continue;
+        }
+        out.push((ped, model, pos));
+    }
+    out
+}
+
+impl StandaloneWorldSync {
+    /// Takes the story script's own characters away from around the player (issue #136). The
+    /// story places the other protagonist at the spawn and moves it away later; when that move
+    /// comes before the player's world is ready the guard drops it, the character stays, and a
+    /// player who kills it gets the story's failure screen. Runs once a second, on foot, outside
+    /// the Creator, never within a few seconds of a model swap, and never on the character the
+    /// game has as the player right now.
+    ///
+    /// # Safety
+    /// Main script thread only, while `title` is valid.
+    pub unsafe fn clear_story_characters(
+        &mut self,
+        title: DiscoveredTitle,
+        local_ped: usize,
+        local_pos: [f32; 3],
+        now: Instant,
+    ) {
+        let now_ms = self.sync_ms(now);
+        static NEXT_CHECK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        use std::sync::atomic::Ordering;
+        if now_ms < NEXT_CHECK_MS.load(Ordering::Relaxed) {
+            return;
+        }
+        NEXT_CHECK_MS.store(now_ms + STORY_CHARACTER_CHECK_MS, Ordering::Relaxed);
+        let Some(ws) = title.world_sync else {
+            return;
+        };
+        if local_ped < MIN_USER_ADDR
+            || crate::overlay_d3d12::is_creator_open()
+            || crate::story_guard::recently_swapped()
+        {
+            return;
+        }
+        let live = crate::story_guard::live_local_ped();
+        if live != local_ped {
+            return;
+        }
+        let mut excluded: HashSet<usize> = HashSet::new();
+        excluded.insert(local_ped);
+        for av in self.avatars.values() {
+            excluded.insert(av.ped_ptr);
+        }
+        for (_, av) in &self.departing_avatars {
+            excluded.insert(av.ped_ptr);
+        }
+        self.shared_npcs.insert_remote_copy_ptrs(&mut excluded);
+        excluded.extend(self.server_ped_bodies.values().map(|b| b.ped_ptr));
+        let ped_pool_global = title.base + title.resolved.ped_pool;
+        let scanned =
+            unsafe { scan_ped_pool_models(title.base, ped_pool_global, &title.extended_sync) };
+        let doomed = plan_story_character_removal(
+            &scanned,
+            &excluded,
+            local_pos,
+            STORY_CHARACTER_CLEAR_RADIUS_M,
+        );
+        for (ped, model, pos, dist) in doomed {
+            // The player can't have changed since the check above, but this is the one call
+            // here that must never hit the player: look once more.
+            if ped == crate::story_guard::live_local_ped() {
+                continue;
+            }
+            unsafe { engine_destroy_ped(title.base, &ws, ped) };
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                crate::diag_log::log(
+                    "story_character_removed",
+                    &format!(
+                        "model=0x{model:016x} pos=[{:.1},{:.1},{:.1}] dist={dist:.1}",
+                        pos[0], pos[1], pos[2]
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// Scans `PED_POOL` (`fwPool<CPed>`) safely for live on-foot ambient peds within
 /// `OWNED_NPC_KEEP_RADIUS_M` (135 m, matching hysteresis) of `local_pos`, excluding
 /// `excluded_ptrs`, mission/script/patrol peds, and police/story/player models, appending into
@@ -23841,5 +24028,50 @@ mod npc_accessory_tests {
             }
             assert!(req.remove_categories.contains(&joaat("shades")), "old glasses still go");
         }
+    }
+}
+
+#[cfg(test)]
+mod story_character_tests {
+    use super::*;
+    use crate::loco_archetype::{MP_BASE_MALE_MODEL, STORY_JASON_MODEL, STORY_LUCIA_MODEL};
+
+    #[test]
+    fn only_story_protagonists_near_the_player_and_never_a_player_are_taken_away() {
+        let me = [-5352.0, 3494.0, 66.8];
+        let player_copy = 0x1_0000_1000usize;
+        let scanned = vec![
+            // The story's character on the spawn: taken.
+            (0x1_0000_2000usize, STORY_JASON_MODEL, [-5365.1, 3482.2, 66.8]),
+            // A player's copy with a story model: never.
+            (player_copy, STORY_LUCIA_MODEL, [-5350.0, 3494.0, 66.8]),
+            // An MP body: never.
+            (0x1_0000_3000usize, MP_BASE_MALE_MODEL, [-5351.0, 3494.0, 66.8]),
+            // Too far away: left alone.
+            (0x1_0000_4000usize, STORY_LUCIA_MODEL, [-2350.0, -5532.4, 7.0]),
+            // A bad pointer: never.
+            (0x10usize, STORY_LUCIA_MODEL, [-5352.0, 3494.0, 66.8]),
+        ];
+        let excluded: HashSet<usize> = [player_copy].into_iter().collect();
+        let out =
+            plan_story_character_removal(&scanned, &excluded, me, STORY_CHARACTER_CLEAR_RADIUS_M);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, 0x1_0000_2000);
+        assert_eq!(out[0].1, STORY_JASON_MODEL);
+    }
+
+    #[test]
+    fn at_most_two_go_per_pass_nearest_first() {
+        let me = [0.0, 0.0, 0.0];
+        let scanned: Vec<(usize, u64, [f32; 3])> = (0..5)
+            .map(|i| {
+                let x = 50.0 - i as f32 * 10.0;
+                (0x1_0000_0000usize + i * 0x1000, STORY_LUCIA_MODEL, [x, 0.0, 0.0])
+            })
+            .collect();
+        let out = plan_story_character_removal(&scanned, &HashSet::new(), me, 200.0);
+        assert_eq!(out.len(), STORY_CHARACTER_MAX_PER_PASS);
+        assert!(out[0].3 <= out[1].3);
+        assert_eq!(out[0].0, 0x1_0000_4000);
     }
 }

@@ -1040,8 +1040,8 @@ fn build_game_launch_spec_for_console(
         ensure_outside_sp_data(target_dir, &logs)?;
         (data_mp, logs.join("americasm-play.log"))
     };
-    let cache_dir = target_dir.join("cache");
-    ensure_outside_sp_data(target_dir, &cache_dir)?;
+    let cache_dir = launch_cache_dir(target_dir, Some(host.name.as_str()), appdata_layout);
+    check_launch_cache_dir(target_dir, &cache_dir)?;
 
     let data_mp_str = data_mp_dir.to_string_lossy().into_owned();
     let mut env = BTreeMap::new();
@@ -1110,6 +1110,46 @@ fn build_game_launch_spec_for_console(
     ))
 }
 
+/// Hosts that refuse caches inside their own folder. VODKA (build 926b76cb0a93 and later) and
+/// Hyperport, which is built on it, exit at start with "refusing to use ...\cache\images for
+/// game-derived data: it is inside the larp source tree" when `<PREFIX>_CACHE_DIR` points
+/// under the folder that holds the host program.
+const HOSTS_WITH_CACHE_OUTSIDE: [&str; 2] = ["vodka", "hyperport"];
+
+/// The host cache folder for a launch. Most hosts keep `<target>\cache\`, shared with
+/// singleplayer for pre-warmed shaders. Hosts in [`HOSTS_WITH_CACHE_OUTSIDE`] get
+/// `<AppData>\data-mp\host-cache\<host>\` instead (the active layout, else the default
+/// `%LOCALAPPDATA%\AmericasM\`), and fall back to `<target>\cache\` only when no AppData
+/// folder can be found or it sits inside the target folder.
+pub(crate) fn launch_cache_dir(
+    target_dir: &Path,
+    host_name: Option<&str>,
+    appdata_layout: Option<&crate::AppDataLayout>,
+) -> PathBuf {
+    let inside = target_dir.join("cache");
+    let Some(name) = host_name.filter(|n| HOSTS_WITH_CACHE_OUTSIDE.contains(n)) else {
+        return inside;
+    };
+    let data_mp = match appdata_layout {
+        Some(layout) => Some(layout.data_mp_dir.clone()),
+        None => crate::AppDataLayout::resolve().map(|l| l.data_mp_dir),
+    };
+    match data_mp {
+        Some(root) if !root.starts_with(target_dir) => root.join("host-cache").join(name),
+        _ => inside,
+    }
+}
+
+/// Runs the singleplayer-data guard for a cache folder inside the target, and the general
+/// write guard for one outside it.
+fn check_launch_cache_dir(target_dir: &Path, cache_dir: &Path) -> Result<(), InstallerError> {
+    if cache_dir.starts_with(target_dir) {
+        ensure_outside_sp_data(target_dir, cache_dir)
+    } else {
+        crate::guard_installer_mp_write_path(&cache_dir.join(".probe"))
+    }
+}
+
 /// Builds a [`GameLaunchSpec`] and optionally attaches a validated `americasm://connect/`
 /// server address via the `AMERICASM_SERVER` environment variable (never touching SP `data\`).
 pub fn build_game_launch_spec_with_server(
@@ -1170,8 +1210,13 @@ pub fn prepare_isolated_launch_dirs_with_appdata(
     appdata_layout: Option<&crate::AppDataLayout>,
 ) -> Result<(), InstallerError> {
     validate_target_dir(target_dir)?;
-    let cache_dir = target_dir.join("cache");
-    ensure_outside_sp_data(target_dir, &cache_dir)?;
+    let host = crate::host::detect_host(target_dir);
+    let cache_dir = launch_cache_dir(
+        target_dir,
+        host.as_ref().map(|h| h.name.as_str()),
+        appdata_layout,
+    );
+    check_launch_cache_dir(target_dir, &cache_dir)?;
 
     let (data_mp, logs_dir, mp_settings) = if let Some(layout) = appdata_layout {
         let data_mp_probe = layout.data_mp_dir.join(".probe");
@@ -1257,4 +1302,38 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String, InstallerErr
     String::from_utf8(buf).map_err(|_| {
         InstallerError::Manifest(format!("file '{}' is not valid UTF-8", path.display()))
     })
+}
+
+#[cfg(test)]
+mod cache_dir_tests {
+    use super::launch_cache_dir;
+    use crate::AppDataLayout;
+    use std::path::Path;
+
+    #[test]
+    fn vodka_cache_goes_outside_its_folder() {
+        let target = Path::new("/u/AppData/Local/AmericasLauncher/sources/vodka");
+        let layout = AppDataLayout::from_root("/u/AppData/Local/AmericasM");
+        let dir = launch_cache_dir(target, Some("vodka"), Some(&layout));
+        assert_eq!(dir, Path::new("/u/AppData/Local/AmericasM/data-mp/host-cache/vodka"));
+        assert!(!dir.starts_with(target));
+        let dir = launch_cache_dir(target, Some("hyperport"), Some(&layout));
+        assert!(!dir.starts_with(target));
+    }
+
+    #[test]
+    fn other_hosts_keep_the_shared_cache() {
+        let target = Path::new("/games/larp");
+        let layout = AppDataLayout::from_root("/u/AmericasM");
+        assert_eq!(
+            launch_cache_dir(target, Some("larp"), Some(&layout)),
+            target.join("cache")
+        );
+        // A layout inside the target folder never wins over the target cache.
+        let inner = AppDataLayout::from_root("/games/larp/appdata");
+        assert_eq!(
+            launch_cache_dir(target, Some("vodka"), Some(&inner)),
+            target.join("cache")
+        );
+    }
 }
