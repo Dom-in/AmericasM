@@ -8890,6 +8890,11 @@ impl StandaloneWorldSync {
                 rv.last_rot_quat = quat_normalize(st.rot_quat);
                 rv.was_local_driver = true;
                 rv.inputs.reset();
+                // A horn this client started stops; the local player's own horn is the game's.
+                if rv.inputs.horn.take_on() {
+                    // SAFETY: live tracked car on the script thread.
+                    unsafe { crate::vehicle_horn::apply(base, cv, rv.veh_ptr, false) };
+                }
                 rv.driver_exit_grace_until = None;
                 rv.parked_angle = ParkedAngle::default();
                 self.last_local_veh_ptr = Some((rv.veh_ptr, now));
@@ -8988,6 +8993,11 @@ impl StandaloneWorldSync {
                     "remote_veh_inputs",
                     &format!("vid={} {inputs:?}", vid.raw()),
                 );
+            }
+            let horn = st.flags & vehicle_flags::HORN != 0;
+            if let Some(on) = rv.inputs.horn.step(horn, tick, now) {
+                // SAFETY: live tracked car on the script thread.
+                unsafe { crate::vehicle_horn::apply(base, cv, rv.veh_ptr, on) };
             }
 
             let orient_delta = quat_angle_between_rad(rv.last_rot_quat, sampled.rot_quat);
