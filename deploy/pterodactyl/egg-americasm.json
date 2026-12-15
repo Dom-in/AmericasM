@@ -73,7 +73,7 @@
             "name": "Visibility",
             "description": "private (direct connect only), public (listed on americasm.tech) or public-whitelisted (listed, whitelist required).",
             "env_variable": "VISIBILITY",
-            "default_value": "private",
+            "default_value": "public",
             "user_viewable": true,
             "user_editable": true,
             "rules": "required|string|in:private,public,public-whitelisted",

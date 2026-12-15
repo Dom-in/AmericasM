@@ -53,6 +53,8 @@ fn boot_starter(db_path: &Path, preset: WorldPreset) -> Server {
     cfg.bind = "127.0.0.1:0".to_owned();
     cfg.admin_api_bind = "127.0.0.1:0".to_owned();
     cfg.asset_http_bind = None;
+    // Generated configs are listed by default; tests must not send heartbeats.
+    cfg.masterlist_url = None;
     cfg.web_panel_bind = None;
     cfg.resources_dir = bundled_resources_dir();
     cfg.db_path = Some(db_path.to_owned());

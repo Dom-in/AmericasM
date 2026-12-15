@@ -32,7 +32,7 @@ tags = ["freeroam", "rp", "cross-play"]
 #   "private"            -> Unlisted (Direct Connect / LAN only)
 #   "public"             -> Listed on https://americasm.tech (open join)
 #   "public-whitelisted" -> Listed on https://americasm.tech (whitelist required)
-visibility = "private"
+visibility = "public"
 
 # Optional custom masterlist URL override (uncomment to override visibility default):
 # masterlist_url = "https://americasm.tech"

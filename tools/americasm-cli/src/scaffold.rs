@@ -100,7 +100,7 @@ tags = ["freeroam", "cross-play"]
 
 [visibility]
 # "private" (Direct Connect / LAN), "public", or "public-whitelisted".
-visibility = "private"
+visibility = "public"
 whitelist_enabled = false
 whitelist_ids = []
 

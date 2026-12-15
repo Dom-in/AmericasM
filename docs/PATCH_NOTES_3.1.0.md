@@ -33,6 +33,7 @@
 - **Reload on save.** With `hot_reload`, the `--dev` flag or the Reload on save switch in the panel, a running resource restarts by itself shortly after you save one of its files.
 - **Install from the Scripts page.** Search americasm.tech/scripts from the panel, look at the repository and its files, and install in one step.
 - **Restaurant food and camping props** for ASX servers: food with a shelf life that goes off, and chairs, lamps, tents and plants players can place and pick up.
+- **Listed by default.** New servers now show up on the server list (`visibility = "public"`). Set `visibility = "private"` under `[visibility]` to keep a server off the list. Existing server.toml files keep their setting.
 - **Server list.** Servers that listen on every address (the default `bind`) without `public_endpoint` now show up on the server list.
 - **`americasm-server --check-config` and `--version`.** Check a config without starting the server.
 - **`--json` for `americasm-cli validate`, `asset-check` and `doctor`**, for CI pipelines.

@@ -384,7 +384,7 @@ tags = ["freeroam", "rp", "cross-play"]
 #   "private"            -> Unlisted (Direct Connect / LAN only)
 #   "public"             -> Listed on https://americasm.tech (open join)
 #   "public-whitelisted" -> Listed on https://americasm.tech (whitelist required)
-visibility = "private"
+visibility = "public"
 
 # Optional custom masterlist URL override (uncomment to override visibility default):
 # masterlist_url = "https://americasm.tech"
@@ -592,7 +592,7 @@ impl Default for SetupWizardConfig {
             name: "AmericasM Dedicated Server".to_owned(),
             preset: WorldPreset::Freeroam,
             max_players: 64,
-            visibility: ServerVisibility::Private,
+            visibility: ServerVisibility::Public,
             bind: format!("0.0.0.0:{DEFAULT_PORT}"),
             onesync_population_mode: OneSyncPopulationMode::Vehicles,
             web_panel_bind: DEFAULT_WEB_PANEL_BIND.to_owned(),
@@ -4415,8 +4415,8 @@ mod tests {
         assert_eq!(cfg.profile, ServerProfile::High);
         assert_eq!(cfg.max_players, 64);
         assert_eq!(cfg.tick_rate_hz, 25);
-        assert_eq!(cfg.visibility, ServerVisibility::Private);
-        assert_eq!(cfg.masterlist_url, None);
+        assert_eq!(cfg.visibility, ServerVisibility::Public);
+        assert_eq!(cfg.masterlist_url.as_deref(), Some(DEFAULT_PUBLIC_MASTERLIST_URL));
         assert!(!cfg.whitelist_only);
         assert_eq!(cfg.preset, WorldPreset::Freeroam);
         assert!(cfg.enable_police);
