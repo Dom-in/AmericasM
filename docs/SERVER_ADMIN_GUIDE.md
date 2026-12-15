@@ -299,7 +299,7 @@ allow_node_resources = ["my-node-mode"]
 node_path = ""   # empty = "node" on the PATH
 ```
 
-The host needs Node.js 22 or newer (and npm, if a resource has a `package.json`). On first start the server installs a resource's npm packages if its `node_modules` folder is missing. JavaScript resources that are not listed keep running in the sandboxed JavaScript runtime, and a resource that says `runtime = "node"` but is not listed does not start. The server logs a warning at startup while any resource is listed. For writing them, see [MODDING_SDK.md](MODDING_SDK.md#5-run-server-javascript-with-nodejs-opt-in).
+The host needs Node.js 22 or newer (and npm, if a resource has a `package.json`). On first start the server installs a resource's npm packages if its `node_modules` folder is missing. JavaScript resources that are not listed keep running in the sandboxed JavaScript runtime, and a resource that says `runtime = "node"` but is not listed does not start. The server logs a warning at startup while any resource is listed. For writing them, see [MODDING_SDK.md](MODDING_SDK.md#5-run-server-javascript-on-node-opt-in).
 
 ## 12. Map markers
 

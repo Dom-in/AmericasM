@@ -123,7 +123,7 @@ The client downloads resources over HTTP and stores them by BLAKE3 hash in `data
 
 ---
 
-## 5. Run server JavaScript with Node.js (opt-in)
+## 5. Run server JavaScript on Node (opt-in)
 
 By default, JavaScript resources run in the built-in sandboxed JavaScript runtime. A server owner can instead run a resource's server JavaScript on real Node.js 22 or newer, with npm packages and Node's own modules (`fs`, `http`, `crypto`, `fetch`, and so on).
 
