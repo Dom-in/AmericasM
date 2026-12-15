@@ -164,7 +164,8 @@ fn run_server() -> std::result::Result<(), String> {
         return Ok(());
     }
 
-    if cli.init {        return run_init_setup(&cli).map_err(|e| format!("Setup error: {e}"));
+    if cli.init {
+        return run_init_setup(&cli).map_err(|e| format!("Setup error: {e}"));
     }
 
     let mut is_cfg_file = false;
