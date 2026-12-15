@@ -4874,7 +4874,7 @@ impl Server {
         let sw = &self.sp_switches;
         let prefix = if include_ok { r#""ok":true,"# } else { "" };
         format!(
-            r#"{{{prefix}"profile":"{}","disable_story_missions":{},"disable_cutscenes":{},"disable_intro_prologue":{},"disable_sp_autosave":{},"disable_character_switch":{},"disable_story_phone_sms":{},"disable_mission_markers_blips":{},"disable_sp_random_events":{},"disable_sp_criminal_profile":{},"disable_sp_story_hud":{},"disable_pause_on_menu_or_focus":{},"disable_slowmo_special_ability":{},"disable_wanted":{},"disable_sp_economy":{},"disable_sp_shops_garages":{},"disable_sp_stats":{},"server_controls_respawn":{},"disable_achievements":{},"block_platform_online":{},"server_controls_time_weather":{},"server_controls_population":{},"disable_highlight_mode":{},"disable_alarm_highlight":{},"disable_focus_mode":{}}}"#,
+            r#"{{{prefix}"profile":"{}","disable_story_missions":{},"disable_cutscenes":{},"disable_intro_prologue":{},"disable_sp_autosave":{},"disable_character_switch":{},"disable_story_phone_sms":{},"disable_mission_markers_blips":{},"disable_sp_random_events":{},"disable_sp_criminal_profile":{},"disable_sp_story_hud":{},"disable_pause_on_menu_or_focus":{},"disable_slowmo_special_ability":{},"disable_wanted":{},"disable_sp_economy":{},"disable_sp_shops_garages":{},"disable_sp_stats":{},"server_controls_respawn":{},"disable_achievements":{},"block_platform_online":{},"server_controls_time_weather":{},"server_controls_population":{},"disable_highlight_mode":{},"disable_alarm_highlight":{},"disable_focus_mode":{},"disable_native_weapon_wheel":{},"disable_native_radio_panel":{},"disable_native_phone":{}}}"#,
             self.config.profile,
             sw.disable_story_missions,
             sw.disable_cutscenes,
@@ -4900,6 +4900,9 @@ impl Server {
             sw.disable_highlight_mode,
             sw.disable_alarm_highlight,
             sw.disable_focus_mode,
+            sw.disable_native_weapon_wheel,
+            sw.disable_native_radio_panel,
+            sw.disable_native_phone,
         )
     }
 

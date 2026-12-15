@@ -7471,3 +7471,56 @@ end)
     assert_eq!(get("known"), ScriptValue::Int(2));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn get_story_switch_reads_the_servers_switches_by_name() {
+    let (dir, bundle) = make_resource(
+        "story_switch_read",
+        "story-switch",
+        r#"
+AddEventHandler("story:check", function()
+    GlobalState.wheel_off = GetStorySwitch("disable_native_weapon_wheel")
+    GlobalState.phone_off = GetStorySwitch("disable_native_phone")
+    GlobalState.unknown_nil = (GetStorySwitch("no_such_switch") == nil)
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+
+    let switches = americasm_proto::SpDisableSwitches {
+        disable_native_weapon_wheel: true,
+        ..americasm_proto::SpDisableSwitches::default()
+    };
+    rt.sync_host_cache(
+        std::collections::HashMap::new(),
+        [(
+            BagTarget::Global,
+            americasm_proto::STORY_SWITCHES_BAG_KEY.to_owned(),
+            BagValue::Str(switches.to_bits()),
+        )],
+    );
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "story:check".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "wheel_off"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "phone_off"),
+        Some(BagValue::Bool(false))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "unknown_nil"),
+        Some(BagValue::Bool(true))
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -578,6 +578,9 @@ fn sp_disable_switches_defaults_and_full_matrix_roundtrip() {
             disable_highlight_mode: false,
             disable_alarm_highlight: true,
             disable_focus_mode: false,
+            disable_native_weapon_wheel: true,
+            disable_native_radio_panel: false,
+            disable_native_phone: true,
         },
         ..MpConfig::default()
     };
@@ -2734,4 +2737,14 @@ fn story_switch_bits_round_trip_and_tolerate_other_versions() {
     assert!(sw.set("disable_focus_mode", false));
     assert_eq!(sw.get("disable_focus_mode"), Some(false));
     assert!(!sw.set("no_such_switch", true));
+
+    // The game's own systems are on by default; turning one off hides its control.
+    assert_eq!(
+        SpDisableSwitches::default()
+            .native_blocked_controls()
+            .count(),
+        0
+    );
+    sw.disable_native_weapon_wheel = true;
+    assert_eq!(sw.native_blocked_controls().collect::<Vec<_>>(), vec![37]);
 }

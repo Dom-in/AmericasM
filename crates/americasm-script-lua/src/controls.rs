@@ -805,27 +805,7 @@ impl ControlState {
         }
         let blocked = blocked.and_not(&kept);
         let mut out = BlockMasks::default();
-        for i in blocked.iter() {
-            if i < PAD_BASE {
-                out.vks[i / 64] |= 1 << (i % 64);
-                // The game may poll the side-neutral key too.
-                let neutral = match i {
-                    0xA0 | 0xA1 => Some(0x10),
-                    0xA2 | 0xA3 => Some(0x11),
-                    0xA4 | 0xA5 => Some(0x12),
-                    _ => None,
-                };
-                if let Some(n) = neutral {
-                    out.vks[n / 64] |= 1 << (n % 64);
-                }
-            } else if i < INPUT_LT {
-                out.pad_buttons |= 1 << (i - PAD_BASE);
-            } else if i == INPUT_LT {
-                out.left_trigger = true;
-            } else if i == INPUT_RT {
-                out.right_trigger = true;
-            }
-        }
+        out.add_inputs(&blocked);
         out
     }
 }
@@ -858,6 +838,42 @@ pub fn heading_from_vector_2d(dx: f64, dy: f64) -> f64 {
 pub fn game_timer_ms() -> i64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as i64
+}
+
+impl BlockMasks {
+    /// Also hides every input of the controls `ids` from the game (scripts still read them).
+    pub fn block_controls(&mut self, ids: &[i64]) {
+        let mut set = InputSet::default();
+        for def in ids.iter().filter_map(|&id| control(id)) {
+            set = set.or(&def.inputs);
+        }
+        self.add_inputs(&set);
+    }
+
+    fn add_inputs(&mut self, blocked: &InputSet) {
+        let out = self;
+        for i in blocked.iter() {
+            if i < PAD_BASE {
+                out.vks[i / 64] |= 1 << (i % 64);
+                // The game may poll the side-neutral key too.
+                let neutral = match i {
+                    0xA0 | 0xA1 => Some(0x10),
+                    0xA2 | 0xA3 => Some(0x11),
+                    0xA4 | 0xA5 => Some(0x12),
+                    _ => None,
+                };
+                if let Some(n) = neutral {
+                    out.vks[n / 64] |= 1 << (n % 64);
+                }
+            } else if i < INPUT_LT {
+                out.pad_buttons |= 1 << (i - PAD_BASE);
+            } else if i == INPUT_LT {
+                out.left_trigger = true;
+            } else if i == INPUT_RT {
+                out.right_trigger = true;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1153,5 +1169,17 @@ mod tests {
         s.feed(&frame(&[0x45]));
         s.begin_tick(t0 + Duration::from_millis(50));
         assert!(s.just_pressed(38));
+    }
+
+    #[test]
+    fn block_controls_hides_the_controls_keys() {
+        let mut m = BlockMasks::default();
+        m.block_controls(&[37]);
+        assert!(m.blocks_vk(0x09), "INPUT_SELECT_WEAPON is on Tab");
+        assert_ne!(m.pad_buttons, 0, "and on a pad button");
+        m.block_controls(&[]);
+        let mut none = BlockMasks::default();
+        none.block_controls(&[-1, 99_999]);
+        assert!(none.is_empty());
     }
 }

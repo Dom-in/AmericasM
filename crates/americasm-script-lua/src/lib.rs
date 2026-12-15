@@ -3834,6 +3834,26 @@ impl LuaScriptRuntime {
             globals.set("GlobalState", gs)?;
         }
 
+        // 10a. `GetStorySwitch(name)`: the server's `[story]` switch `name` (for example
+        //      `"disable_native_weapon_wheel"`), or `nil` for a name that is not a switch.
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetStorySwitch",
+                lua.create_function(move |_, name: mlua::String| {
+                    let name = name.to_str()?;
+                    let mut switches = americasm_proto::SpDisableSwitches::default();
+                    let br = bridge.lock_recover();
+                    if let Some(BagValue::Str(bits)) =
+                        br.get_bag(BagTarget::Global, americasm_proto::STORY_SWITCHES_BAG_KEY)
+                    {
+                        switches.apply_bits(bits);
+                    }
+                    Ok(switches.get(&name))
+                })?,
+            )?;
+        }
+
         // 10b. Reactive State Bag watchers (`AddStateBagChangeHandler`, `RemoveStateBagChangeHandler`).
         {
             let res = Arc::clone(&res_arc);

@@ -153,9 +153,14 @@ The `[story]` section of `server.toml` decides which of the game's story and sin
 | `disable_highlight_mode` | `true` | Brings back highlight mode (both sticks: loot and doors glow) |
 | `disable_alarm_highlight` | `true` | Alarmed doors glow red in highlight mode |
 | `disable_focus_mode` | `true` | Brings back focus mode, without slow motion |
-| `disable_cutscenes`, `disable_character_switch`, `disable_story_phone_sms`, `disable_sp_story_hud` and the rest | see the panel | The panel's world policy lists all 24 |
+| `disable_native_weapon_wheel` | `false` | `true` hides the game's weapon and gear wheel so your own script can use the key |
+| `disable_native_radio_panel` | `false` | `true` hides the game's radio panel in cars (stations, lights, trunk, locks) |
+| `disable_native_phone` | `false` | `true` hides the game's phone |
+| `disable_cutscenes`, `disable_character_switch`, `disable_story_phone_sms`, `disable_sp_story_hud` and the rest | see the panel | The panel's world policy lists all 27 |
 
 A typo or a value other than `true` or `false` stops the server at start with the line to fix.
+
+Scripts read any switch with `GetStorySwitch("name")`, which returns `true`, `false`, or `nil` for a name that isn't a switch. A replacement weapon wheel, for example, shows itself when `GetStorySwitch("disable_native_weapon_wheel")` is `true`. Hiding a game system keeps its key free for scripts: they still see the key press, the game doesn't.
 
 Highlight, alarm and focus mode reach every player already, but the game side that turns them back on is still being built. Until then, setting them to `false` does nothing.
 

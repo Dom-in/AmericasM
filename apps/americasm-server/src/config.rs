@@ -451,6 +451,12 @@ disable_highlight_mode = true
 disable_alarm_highlight = true
 # Focus mode. It never slows time in multiplayer.
 disable_focus_mode = true
+# The game's own weapon wheel, car radio panel (stations, lights, trunk, locks) and phone
+# work by default. Set one to true to hide it and use your own scripted version; scripts read
+# these with GetStorySwitch("disable_native_weapon_wheel").
+disable_native_weapon_wheel = false
+disable_native_radio_panel = false
+disable_native_phone = false
 # Every other switch from the admin panel's world policy can go here too, for example:
 # disable_cutscenes = true
 # disable_character_switch = true

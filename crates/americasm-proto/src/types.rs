@@ -301,6 +301,14 @@ pub struct SpDisableSwitches {
     pub disable_alarm_highlight: bool,
     /// Hides focus mode. When on, it never slows time, so players stay in sync.
     pub disable_focus_mode: bool,
+
+    // --- The game's own systems (on unless the server uses its own scripted version) ---
+    /// Hides the game's weapon and gear wheel.
+    pub disable_native_weapon_wheel: bool,
+    /// Hides the game's radio panel in cars (stations, lights, trunk, locks).
+    pub disable_native_radio_panel: bool,
+    /// Hides the game's phone.
+    pub disable_native_phone: bool,
 }
 
 impl Default for SpDisableSwitches {
@@ -330,6 +338,9 @@ impl Default for SpDisableSwitches {
             disable_highlight_mode: true,
             disable_alarm_highlight: true,
             disable_focus_mode: true,
+            disable_native_weapon_wheel: false,
+            disable_native_radio_panel: false,
+            disable_native_phone: false,
         }
     }
 }
@@ -361,7 +372,10 @@ macro_rules! sp_switch_fields {
             server_controls_population,
             disable_highlight_mode,
             disable_alarm_highlight,
-            disable_focus_mode
+            disable_focus_mode,
+            disable_native_weapon_wheel,
+            disable_native_radio_panel,
+            disable_native_phone
         )
     };
 }
@@ -423,6 +437,21 @@ impl SpDisableSwitches {
             };
         }
         sp_switch_fields!(set_field)
+    }
+
+    /// The game controls each `disable_native_*` switch hides from the game when set
+    /// (scripts still read them, so a scripted replacement can use the same key).
+    pub fn native_blocked_controls(&self) -> impl Iterator<Item = i64> {
+        [
+            // INPUT_SELECT_WEAPON
+            (self.disable_native_weapon_wheel, 37),
+            // INPUT_VEH_RADIO_WHEEL
+            (self.disable_native_radio_panel, 85),
+            // INPUT_PHONE
+            (self.disable_native_phone, 27),
+        ]
+        .into_iter()
+        .filter_map(|(on, id)| on.then_some(id))
     }
 
     /// One `0`/`1` per switch in [`Self::NAMES`] order, small enough for a state bag string.

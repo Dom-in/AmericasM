@@ -152,6 +152,9 @@ pub struct SwitchesPatch {
     pub disable_highlight_mode: Option<bool>,
     pub disable_alarm_highlight: Option<bool>,
     pub disable_focus_mode: Option<bool>,
+    pub disable_native_weapon_wheel: Option<bool>,
+    pub disable_native_radio_panel: Option<bool>,
+    pub disable_native_phone: Option<bool>,
 }
 
 impl SwitchesPatch {
@@ -192,6 +195,9 @@ impl SwitchesPatch {
         apply_field!(disable_highlight_mode);
         apply_field!(disable_alarm_highlight);
         apply_field!(disable_focus_mode);
+        apply_field!(disable_native_weapon_wheel);
+        apply_field!(disable_native_radio_panel);
+        apply_field!(disable_native_phone);
         changed
     }
 
@@ -3656,7 +3662,7 @@ fn upload_pack_digest_hex(pack: &UploadedPack) -> String {
 }
 
 fn switches_patch_digest_hex(p: &SwitchesPatch) -> String {
-    let fields: [(&str, Option<bool>); 24] = [
+    let fields: [(&str, Option<bool>); 27] = [
         ("disable_story_missions", p.disable_story_missions),
         ("disable_cutscenes", p.disable_cutscenes),
         ("disable_intro_prologue", p.disable_intro_prologue),
@@ -3681,6 +3687,9 @@ fn switches_patch_digest_hex(p: &SwitchesPatch) -> String {
         ("disable_highlight_mode", p.disable_highlight_mode),
         ("disable_alarm_highlight", p.disable_alarm_highlight),
         ("disable_focus_mode", p.disable_focus_mode),
+        ("disable_native_weapon_wheel", p.disable_native_weapon_wheel),
+        ("disable_native_radio_panel", p.disable_native_radio_panel),
+        ("disable_native_phone", p.disable_native_phone),
     ];
     let mut h = blake3::Hasher::new();
     h.update(b"americasm-f18-switches-v1\0");
@@ -4971,6 +4980,9 @@ fn parse_switches_patch(json: &str) -> SwitchesPatch {
         disable_highlight_mode: parse_json_bool(json, "disable_highlight_mode"),
         disable_alarm_highlight: parse_json_bool(json, "disable_alarm_highlight"),
         disable_focus_mode: parse_json_bool(json, "disable_focus_mode"),
+        disable_native_weapon_wheel: parse_json_bool(json, "disable_native_weapon_wheel"),
+        disable_native_radio_panel: parse_json_bool(json, "disable_native_radio_panel"),
+        disable_native_phone: parse_json_bool(json, "disable_native_phone"),
     }
 }
 

@@ -989,6 +989,19 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local motd = GetConvar('sv_motd', 'Welcome!')",
     },
     ApiDocEntry {
+        name: "GetStorySwitch",
+        category: "ConVars",
+        side: "shared",
+        summary: "Reads one of the server's [story] switches by name, or nil for an unknown name.",
+        params: &[ApiParamDoc {
+            name: "name",
+            lua_type: "string",
+            description: "Switch name, for example 'disable_native_weapon_wheel'.",
+        }],
+        returns: "boolean|nil",
+        example: "if GetStorySwitch('disable_native_weapon_wheel') then --[[ show our own wheel ]] end",
+    },
+    ApiDocEntry {
         name: "GetConvarInt",
         category: "ConVars",
         side: "shared",

@@ -9872,6 +9872,11 @@ fn run_script_tick_inner(paused: bool) {
                     &mut block_masks,
                     rt_ref.car_radio_block_controls,
                 );
+                // The server's `disable_native_*` switches: hide those game systems' keys from
+                // the game so a scripted replacement can take them.
+                for id in rt_ref.config.switches.native_blocked_controls() {
+                    block_masks.block_controls(&[id]);
+                }
             }
             crate::script_controls::publish_blocks(&block_masks);
             // DUIs (`CreateDui`): sprites drawn this tick and world quads, with the camera.

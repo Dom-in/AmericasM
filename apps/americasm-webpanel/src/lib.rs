@@ -1553,6 +1553,9 @@ impl WebPanelServer {
             "disable_highlight_mode",
             "disable_alarm_highlight",
             "disable_focus_mode",
+            "disable_native_weapon_wheel",
+            "disable_native_radio_panel",
+            "disable_native_phone",
         ];
 
         let mut pairs = Vec::new();

@@ -46,7 +46,7 @@ impl SpDisableSwitches {
         MpConfig::parse(text).switches
     }
 
-    /// Formats all 24 switches under an `[sp_switches]` INI section.
+    /// Formats all 27 switches under an `[sp_switches]` INI section.
     pub fn to_ini_section(&self) -> String {
         format!(
             "[sp_switches]\n\
@@ -73,7 +73,10 @@ impl SpDisableSwitches {
              server_controls_population = {}\n\
              disable_highlight_mode = {}\n\
              disable_alarm_highlight = {}\n\
-             disable_focus_mode = {}\n",
+             disable_focus_mode = {}\n\
+             disable_native_weapon_wheel = {}\n\
+             disable_native_radio_panel = {}\n\
+             disable_native_phone = {}\n",
             self.disable_story_missions,
             self.disable_cutscenes,
             self.disable_intro_prologue,
@@ -98,6 +101,9 @@ impl SpDisableSwitches {
             self.disable_highlight_mode,
             self.disable_alarm_highlight,
             self.disable_focus_mode,
+            self.disable_native_weapon_wheel,
+            self.disable_native_radio_panel,
+            self.disable_native_phone,
         )
     }
 }
@@ -221,7 +227,12 @@ impl MpConfig {
                         cfg.switches.disable_pause_on_menu_or_focus = b;
                     }
                 }
-                "disable_highlight_mode" | "disable_alarm_highlight" | "disable_focus_mode" => {
+                "disable_highlight_mode"
+                | "disable_alarm_highlight"
+                | "disable_focus_mode"
+                | "disable_native_weapon_wheel"
+                | "disable_native_radio_panel"
+                | "disable_native_phone" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.switches.set(&key, b);
                     }
