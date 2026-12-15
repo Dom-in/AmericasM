@@ -153,6 +153,18 @@ const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SYNC_RESOURCES: usize = 128;
 const MAX_FILES_PER_RESOURCE: usize = 1024;
 const MAX_TOTAL_SYNC_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Disk budget of the client's resource cache (`<data-mp>\resource-cache`), shared by every
+/// server the player joins. Room for several full downloads (`MAX_TOTAL_SYNC_BYTES` each), so
+/// files stay cached between joins and servers (#141).
+const RESOURCE_CACHE_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// The resource cache's budget: never below [`RESOURCE_CACHE_DISK_BYTES`]. The profile's VFS
+/// budget was meant for mounted stream files; as the disk cap it was smaller than one server's
+/// download on `Standard`, so a join dropped its own files and the next join fetched them again.
+fn resource_cache_budget(profile: ServerProfile) -> u64 {
+    vfs_budget_bytes(profile).max(RESOURCE_CACHE_DISK_BYTES)
+}
 const CLIENT_LUA_TICK_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(not(debug_assertions))]
 const CLIENT_LUA_HARD_BUDGET_US: u64 = 480;
@@ -992,7 +1004,7 @@ impl ClientResourceManager {
         self.vfs_cache = if cache_dir.as_os_str().is_empty() {
             None
         } else {
-            ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(profile)).ok()
+            ResourceCacheStore::open(&cache_dir, resource_cache_budget(profile)).ok()
         };
         if !cache_dir.as_os_str().is_empty() {
             let kvp_dir = cache_dir
@@ -1712,7 +1724,7 @@ impl ClientResourceManager {
         if stream_allowed {
             if self.vfs_cache.is_none() && !self.cache_dir.as_os_str().is_empty() {
                 self.vfs_cache =
-                    ResourceCacheStore::open(&self.cache_dir, vfs_budget_bytes(self.profile)).ok();
+                    ResourceCacheStore::open(&self.cache_dir, resource_cache_budget(self.profile)).ok();
             }
             for file in bundle.files.values() {
                 if file.kind == FileKind::StreamAsset && is_vfs_stream_path(&file.rel_path) {
@@ -2719,7 +2731,7 @@ fn run_sync_job(
             return result;
         }
     };
-    let mut cache = match ResourceCacheStore::open(&safe_cache_dir, vfs_budget_bytes(profile)) {
+    let mut cache = match ResourceCacheStore::open(&safe_cache_dir, resource_cache_budget(profile)) {
         Ok(c) => c,
         Err(e) => {
             result.errors.push(format!("cache open failed: {e}"));
@@ -4829,6 +4841,47 @@ mod script_vehicle_tests {
 mod prefetch_tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// #141: a server may send up to `MAX_TOTAL_SYNC_BYTES`, and players join several servers.
+    /// A cache smaller than that drops its own files during a download, so every join starts
+    /// the download again.
+    #[test]
+    fn the_cache_keeps_several_full_server_downloads() {
+        for profile in [ServerProfile::Standard, ServerProfile::High] {
+            assert!(
+                resource_cache_budget(profile) >= 4 * MAX_TOTAL_SYNC_BYTES,
+                "{profile:?}: {} bytes",
+                resource_cache_budget(profile)
+            );
+        }
+    }
+
+    /// #141: joining again downloads nothing that is already in the cache.
+    #[test]
+    fn a_second_join_downloads_nothing() {
+        let (auth, served) = manifest(12);
+        let (addr, hits) = serve_assets(served, Duration::ZERO);
+        let root = unique_dir("rejoin");
+        let cache_dir = root.join("resource-cache");
+        let first = run_sync_job(
+            addr,
+            cache_dir.clone(),
+            ServerProfile::default(),
+            1,
+            auth.clone(),
+            Vec::new(),
+        );
+        let after_first = hits.load(Ordering::Relaxed);
+        let second = run_sync_job(addr, cache_dir, ServerProfile::default(), 2, auth, Vec::new());
+        let after_second = hits.load(Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(after_first, 12);
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert_eq!(after_second, after_first, "the second join asked the server again");
+        assert_eq!(second.cached_hits, 12);
+        assert_eq!(second.downloaded_files, 0);
+    }
 
     fn unique_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
