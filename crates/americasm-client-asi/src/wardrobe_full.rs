@@ -1,6 +1,8 @@
 //! Every top, pair of pants, pair of shoes and everyday accessory in the game's own item catalog,
 //! per gender, with the game's English names. Listed after the curated catalog, so the Creator's
 //! defaults and first entries stay the same. Swimwear, underwear, dresses and coveralls are left out.
+//! The game has no belt or scarf category (headscarves are hats or masks); its earrings and
+//! piercings are the last block.
 //! Generated from the game's catalog data; do not edit by hand.
 
 use crate::metaped_wardrobe::{WardrobeGender, WardrobeItem, WardrobeSlot};
@@ -4218,4 +4220,58 @@ pub const FULL_WARDROBE: &[WardrobeItem] = &[
     WardrobeItem { hash: 0xC1F6_C9EC, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Bracelets", display_name: "Woven Cord Bracelet (Blue)" },
     WardrobeItem { hash: 0x1312_A1FA, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Bracelets", display_name: "Woven Cord Bracelet (Tan)" },
     WardrobeItem { hash: 0x96D0_73A0, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Bracelets", display_name: "Woven Cord Bracelet (Tan)" },
+    // --- Earrings & Piercings: appended after every other item so the Accessory positions that
+    // saved looks and older clients use stay the same. They all share the game's `piercings`
+    // category, so one is worn at a time, like the rest of the Accessory slot. ---
+    WardrobeItem { hash: 0x2B39_3269, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Drop Earrings (Diamond)" },
+    WardrobeItem { hash: 0x1016_725B, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Drop Earrings (Yellow Topaz)" },
+    WardrobeItem { hash: 0x8FD3_FCC7, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Earlobe Giant Hoop Set (Gold & Silver)" },
+    WardrobeItem { hash: 0x0DCF_C490, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Earlobe Hoop Set & Studs (Silver & Diamond)" },
+    WardrobeItem { hash: 0x5FFF_B2A2, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Earlobe Huggie Hoop Set (Pale Gold)" },
+    WardrobeItem { hash: 0xC6AA_C15F, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Earlobe Huggie Hoops (Gold)" },
+    WardrobeItem { hash: 0x1106_EF81, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Earlobe Huggie Hoops (Gunmetal)" },
+    WardrobeItem { hash: 0x1C69_E1D1, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Earlobe Studs (Gold & Black Diamond)" },
+    WardrobeItem { hash: 0x0DFB_4885, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Earlobe Studs (Silver & Diamond)" },
+    WardrobeItem { hash: 0xC972_3BD6, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Earlobe Thick Hoop Set (Gold & Diamond)" },
+    WardrobeItem { hash: 0x5A71_FA8B, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Earlobe Thick Hoops (Pale Gold)" },
+    WardrobeItem { hash: 0xD83C_8DE7, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Earlobe Twist Hoop Set (Pale Gold)" },
+    WardrobeItem { hash: 0x4936_04D5, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Earlobe Twist Hoops & Studs (Gold & Diamond)" },
+    WardrobeItem { hash: 0x1D51_92CC, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Geometric Drop Earrings (Silver Embossed)" },
+    WardrobeItem { hash: 0x8553_65A0, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Interlinked Hoop Earrings (Gold)" },
+    WardrobeItem { hash: 0x206E_A7CB, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Interlinked Hoop Earrings (Silver)" },
+    WardrobeItem { hash: 0x4F4A_1246, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Large Hoop Earrings (Gold)" },
+    WardrobeItem { hash: 0x70C2_D513, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Large Hoop Earrings (Rose Gold)" },
+    WardrobeItem { hash: 0x6692_140D, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Large Hoop Earrings (Silver)" },
+    WardrobeItem { hash: 0xC92F_F404, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Left Beauty Mark Stud (Silver)" },
+    WardrobeItem { hash: 0x1A21_2810, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Left Brow Bar (Silver)" },
+    WardrobeItem { hash: 0xF710_E223, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Left Brow Bar (Silver)" },
+    WardrobeItem { hash: 0x1F6E_891F, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Left Brow Hoop (Silver)" },
+    WardrobeItem { hash: 0x51B4_0FB6, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Left Helix & Conch Set (Gold & Diamond)" },
+    WardrobeItem { hash: 0x3F90_0803, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Left Mid-Helix Hoops (Gold & Diamond)" },
+    WardrobeItem { hash: 0xCB61_5D5F, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Left Mid-Helix Hoops (Platinum)" },
+    WardrobeItem { hash: 0x6954_65D5, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Left Upper Lobe Studs (Gold & Diamond)" },
+    WardrobeItem { hash: 0xEB67_89E5, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Left Upper Lobe Studs (Silver & Diamond)" },
+    WardrobeItem { hash: 0x81A6_3180, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Medusa Stud (Silver)" },
+    WardrobeItem { hash: 0xB31E_F9E1, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Nose & Septum Rings (Silver)" },
+    WardrobeItem { hash: 0xF7EB_8CB6, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Nose Ring & Stud (Gold & Diamond)" },
+    WardrobeItem { hash: 0x76B9_075C, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Nose Ring & Stud (Silver)" },
+    WardrobeItem { hash: 0xD3AE_FC5E, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Nose Ring (Gold & Diamond)" },
+    WardrobeItem { hash: 0x514D_4B1A, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Nose Ring (Gold)" },
+    WardrobeItem { hash: 0x01C2_6B79, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Nose Ring (Silver)" },
+    WardrobeItem { hash: 0x2BED_3F5A, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Nose Stud (Silver)" },
+    WardrobeItem { hash: 0x1A6C_4856, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Right Beauty Mark Stud (Silver)" },
+    WardrobeItem { hash: 0x1CFB_2342, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Right Brow Bar (Silver)" },
+    WardrobeItem { hash: 0x906A_3109, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Right Brow Bar (Silver)" },
+    WardrobeItem { hash: 0xDBF3_62AB, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Right Brow Hoop (Silver)" },
+    WardrobeItem { hash: 0xD9A9_9157, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Right Flat Star Stud (Gold & Diamond)" },
+    WardrobeItem { hash: 0x2FED_94F6, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Right Helix & Flat Set (Gold & Diamond)" },
+    WardrobeItem { hash: 0x8875_E24C, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Right Helix & Tragus Set (Gold & Diamond)" },
+    WardrobeItem { hash: 0xF10F_3F43, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Right Mid-Helix Hoop (Gold)" },
+    WardrobeItem { hash: 0xC057_2A5D, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Right Rook Bar (Silver)" },
+    WardrobeItem { hash: 0x86C2_D59B, gender: WardrobeGender::Male, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Right Tragus Stud (Silver)" },
+    WardrobeItem { hash: 0x0E31_CC9F, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Septum Ring & Studs (Silver & Diamond)" },
+    WardrobeItem { hash: 0x6851_E279, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Simple Open Hoop Earrings (Gold)" },
+    WardrobeItem { hash: 0x199D_5509, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Simple Open Hoop Earrings (Silver)" },
+    WardrobeItem { hash: 0x02D1_35CB, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Thin Hoop Earrings (Gold)" },
+    WardrobeItem { hash: 0xCD71_CB0D, gender: WardrobeGender::Female, slot: WardrobeSlot::Accessory, sub_category: "Earrings & Piercings", display_name: "Thin Hoop Earrings (Silver)" },
 ];
