@@ -2,7 +2,7 @@
 
 Compared on 2026-12-14 against dev/3.0 (16b05ae).
 
-Items 1–5 are on branch `claude/project-thread-5b7p59`. Nothing below has been checked in game yet.
+Items 1–5 are on `dev/3.0`. Nothing below has been checked in game yet.
 
 ## Done on the branch (offline tests pass)
 
