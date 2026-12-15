@@ -2844,6 +2844,8 @@ fn run_sync_job(
             .fold(0u64, |acc, &(_, size)| acc.saturating_add(size)),
     );
     let prefetched = prefetch_missing_assets(asset_addr, &auth_manifests, &mut cache);
+    // Files in a row whose download failed even after its retries.
+    let mut failed_in_a_row = 0usize;
 
     for (res_name, auth_files) in &auth_manifests {
         if auth_files.len() > MAX_FILES_PER_RESOURCE {
@@ -2911,6 +2913,13 @@ fn run_sync_job(
             let (disk_path, verified_bytes) = if let Some((p, bytes)) = cached {
                 result.cached_hits += 1;
                 (p, bytes)
+            } else if failed_in_a_row >= MAX_FAILED_FETCHES_IN_A_ROW {
+                // The server stopped answering: don't spend the retries on every file left.
+                result.errors.push(format!(
+                    "{res_name}: {norm_path} skipped, the server stopped answering"
+                ));
+                res_ok = false;
+                continue;
             } else {
                 let url_path = format!("/asset/{expected_hex}");
                 let fetch = fetch_with_throttle_retry(
@@ -2940,6 +2949,7 @@ fn run_sync_job(
                         let stored = cache
                             .put_verified(&expected_hex, &bytes)
                             .map_err(|e| e.to_string());
+                        failed_in_a_row = 0;
                         match stored {
                             Ok(p) => {
                                 result.downloaded_files += 1;
@@ -2969,6 +2979,7 @@ fn run_sync_job(
                         continue;
                     }
                     Err(e) => {
+                        failed_in_a_row += 1;
                         result
                             .errors
                             .push(format!("{res_name}: download error for {norm_path}: {e}"));
@@ -3322,30 +3333,68 @@ fn prefetch_missing_assets(
 /// then show as raw, unstyled HTML over the game.
 const THROTTLE_RETRY_DELAYS_MS: [u64; 6] = [250, 500, 1000, 1500, 2000, 3000];
 
+/// Waits between retries of an asset fetch whose connection failed (timed out, reset, closed
+/// before an answer). On a far or busy server one such hiccup used to end the parallel
+/// download, and every file after it then came one at a time with no second try: a first join
+/// took minutes and resources failed to load (#160).
+const IO_RETRY_DELAYS_MS: [u64; 2] = [500, 1500];
+
+/// After this many files in a row fail all their retries, the rest of a join's downloads are
+/// skipped instead of each waiting out its own timeouts and retries.
+const MAX_FAILED_FETCHES_IN_A_ROW: usize = 3;
+
+/// A connection failure worth another try: the server may answer the next connection.
+fn is_transient_fetch_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
 /// Runs `fetch`, again after a short wait while the server answers `429` (throttled) or `503`
-/// (busy), up to [`THROTTLE_RETRY_DELAYS_MS`]. Runs on the resource-sync thread, never the game's.
+/// (busy), up to [`THROTTLE_RETRY_DELAYS_MS`], and after a failed connection, up to
+/// [`IO_RETRY_DELAYS_MS`]. Runs on the resource-sync thread, never the game's.
 fn fetch_with_throttle_retry(
     mut fetch: impl FnMut() -> io::Result<(u16, Vec<u8>)>,
     mut sleep: impl FnMut(Duration),
 ) -> io::Result<(u16, Vec<u8>)> {
     let mut delays = THROTTLE_RETRY_DELAYS_MS.iter();
+    let mut io_delays = IO_RETRY_DELAYS_MS.iter();
     loop {
         let answer = fetch();
-        match (&answer, delays.next()) {
-            (Ok((429 | 503, _)), Some(ms)) => sleep(Duration::from_millis(*ms)),
-            _ => return answer,
+        let wait = match &answer {
+            Ok((429 | 503, _)) => delays.next(),
+            Err(e) if is_transient_fetch_error(e) => io_delays.next(),
+            _ => None,
+        };
+        match wait {
+            Some(ms) => sleep(Duration::from_millis(*ms)),
+            None => return answer,
         }
     }
 }
+
+/// Connect timeout of one asset request.
+const ASSET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for the next bytes of an asset answer. A busy server queues new connections
+/// for a few seconds before it reads them, and 3 s failed those requests on far servers (#160).
+const ASSET_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn http_get_bounded(
     addr: SocketAddr,
     path: &str,
     max_body_bytes: usize,
 ) -> io::Result<(u16, Vec<u8>)> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let mut stream = TcpStream::connect_timeout(&addr, ASSET_CONNECT_TIMEOUT)?;
+    let _ = stream.set_read_timeout(Some(ASSET_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(ASSET_READ_TIMEOUT));
     let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
@@ -3369,6 +3418,13 @@ fn http_get_bounded(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
+    }
+    if resp.is_empty() {
+        // Closed before any answer, as a busy server does: worth another try.
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "connection closed before an answer",
+        ));
     }
     let split = resp
         .windows(4)
@@ -3407,9 +3463,9 @@ pub fn http_get_with_range_resume(
         if offset >= expected_size || offset >= max_body_bytes {
             break;
         }
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let mut stream = TcpStream::connect_timeout(&addr, ASSET_CONNECT_TIMEOUT)?;
+        let _ = stream.set_read_timeout(Some(ASSET_READ_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(ASSET_READ_TIMEOUT));
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {addr}\r\nRange: bytes={offset}-\r\nConnection: close\r\n\r\n"
         );
@@ -4541,6 +4597,49 @@ mod throttle_retry_tests {
         assert_eq!((got.unwrap().0, calls), (404, 1));
     }
 
+    /// #160: a dropped or timed-out connection gets two more tries before the file counts as
+    /// failed, and an error that is no hiccup is final at once.
+    #[test]
+    fn failed_asset_connections_are_retried_then_given_up() {
+        let mut calls = 0;
+        let mut waited = Vec::new();
+        let got = fetch_with_throttle_retry(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset"))
+                } else {
+                    Ok((200, b"ok".to_vec()))
+                }
+            },
+            |d| waited.push(d.as_millis()),
+        );
+        assert_eq!(got.unwrap(), (200, b"ok".to_vec()));
+        assert_eq!(waited, vec![500, 1500]);
+
+        let mut calls = 0;
+        let got = fetch_with_throttle_retry(
+            || {
+                calls += 1;
+                Err(io::Error::new(io::ErrorKind::TimedOut, "slow"))
+            },
+            |_| {},
+        );
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(calls, IO_RETRY_DELAYS_MS.len() + 1);
+
+        let mut calls = 0;
+        let got = fetch_with_throttle_retry(
+            || {
+                calls += 1;
+                Err(io::Error::new(io::ErrorKind::InvalidData, "too large"))
+            },
+            |_| panic!("no wait for a final error"),
+        );
+        assert!(got.is_err());
+        assert_eq!(calls, 1);
+    }
+
     #[test]
     fn sync_qa_02_client_runtime_prunes_deleted_bags_and_hits_cache_across_ticks() {
         let mut mgr = ClientResourceManager::new();
@@ -5090,8 +5189,9 @@ mod prefetch_tests {
         let (hex, body) = served.iter().next().unwrap();
         cache.put_verified(hex, body).unwrap();
         assert_eq!(missing_assets(&auth, &cache).len(), 7);
-        // A server that hangs up on every connection: each worker's first failure ends the
-        // prefetch, so the 7 missing files cost at most one attempt per worker. Counting
+        // A server that hangs up on every connection: each worker's first file that fails all
+        // its retries ends the prefetch, so the 7 missing files cost at most one file's
+        // attempts per worker. Counting
         // attempts instead of timing a refused connection keeps this independent of how long
         // the OS takes to refuse one (about 2 s on Windows).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5109,7 +5209,7 @@ mod prefetch_tests {
         assert_eq!(stored, 0);
         let attempts = attempts.load(Ordering::Relaxed);
         assert!(
-            attempts <= PREFETCH_WORKERS as u64,
+            attempts <= (PREFETCH_WORKERS * (IO_RETRY_DELAYS_MS.len() + 1)) as u64,
             "{attempts} attempts after the server failed"
         );
     }
