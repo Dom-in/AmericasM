@@ -26,6 +26,14 @@
     return node;
   }
 
+  // The item's icon from icons.js, or its initials when that file is missing.
+  function glyph(item) {
+    const box = el("div", "glyph");
+    if (window.ItemIcons && typeof window.ItemIcons.svgFor === "function") box.appendChild(window.ItemIcons.svgFor(item.item));
+    else box.textContent = initials(item.label);
+    return box;
+  }
+
   function initials(label) {
     const words = String(label || "?").split(/\s+/).filter(Boolean);
     return (words.length > 1 ? words[0][0] + words[1][0] : String(label || "?").slice(0, 2)).toUpperCase();
@@ -47,7 +55,7 @@
   function card(it) {
     const node = el("div", "item" + (it.locked ? " locked" : ""));
     node.setAttribute("role", "listitem");
-    node.appendChild(el("div", "glyph", initials(it.label)));
+    node.appendChild(glyph(it));
     const info = el("div", "info");
     info.appendChild(el("div", "name", it.label));
     info.appendChild(el("div", "desc", it.locked ? "Licence required" : it.description || (Math.round(it.weight / 100) / 10).toFixed(1) + " kg each"));
