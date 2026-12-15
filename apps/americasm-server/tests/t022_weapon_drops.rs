@@ -1346,3 +1346,250 @@ end, false)
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+fn pistol_drop_request() -> WeaponDropRequest {
+    WeaponDropRequest {
+        weapon_hash: DEFAULT_PISTOL_ITEM,
+        ammo: 24,
+        attachments: Vec::new(),
+    }
+}
+
+/// A server without the saved economy: weapons are whatever the player's game holds.
+fn economy_off_server(tmp: &std::path::Path, drop_weapon_on_death: bool) -> Server {
+    Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        resources_dir: tmp.join("resources"),
+        characters_path: Some(tmp.join("characters.json")),
+        economy_path: Some(tmp.join("economy.json")),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        disable_sp_economy: false,
+        drop_weapon_on_death,
+        builtin_character_creator: false,
+        ..ServerConfig::default()
+    })
+    .expect("bind")
+}
+
+#[test]
+fn t022_drop_then_death_inside_one_round_trip_leaves_one_gun_on_the_ground() {
+    let tmp = unique_temp_dir("drop_then_death");
+    let mut server = economy_off_server(&tmp, true);
+    let addr = server.local_addr();
+
+    let (mut alice, alice_id) = connect_client(&mut server, addr, "Alice");
+    let (mut bob, bob_id) = connect_client(&mut server, addr, "Bob");
+    place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], DEFAULT_PISTOL_ITEM);
+    place_player(&mut bob, bob_id, [12.0, 20.0, 5.0], 0);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(120),
+        None,
+    );
+
+    // Alice presses the drop key. Her game has not heard back yet, so the state packets it
+    // sends next still show the pistol in her hand, and then she dies.
+    alice
+        .send_net_event(EVENT_WEAPON_DROP_REQUEST, &pistol_drop_request().encode())
+        .expect("send drop");
+    let mut spawns = Vec::new();
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(60),
+        None,
+    );
+    spawns.extend(extract_spawns(&evs[1]));
+    place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], DEFAULT_PISTOL_ITEM);
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(60),
+        None,
+    );
+    spawns.extend(extract_spawns(&evs[1]));
+    alice
+        .send_player_died(&PlayerDied {
+            player_id: alice_id,
+            killer_id: None,
+            weapon_hash: 0,
+            pos: [10.0, 20.0, 5.0],
+        })
+        .expect("send death");
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(200),
+        None,
+    );
+    spawns.extend(extract_spawns(&evs[1]));
+
+    assert_eq!(
+        spawns.len(),
+        1,
+        "dropping a gun and dying a moment later must leave one gun, not two: {spawns:?}"
+    );
+    assert_eq!(spawns[0].owner, alice_id);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn t022_two_quick_drop_presses_leave_one_gun_and_a_later_drop_still_works() {
+    let tmp = unique_temp_dir("double_press");
+    let mut server = economy_off_server(&tmp, false);
+    let addr = server.local_addr();
+
+    let (mut alice, alice_id) = connect_client(&mut server, addr, "Alice");
+    let (mut bob, bob_id) = connect_client(&mut server, addr, "Bob");
+    place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], DEFAULT_PISTOL_ITEM);
+    place_player(&mut bob, bob_id, [12.0, 20.0, 5.0], 0);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(120),
+        None,
+    );
+
+    // Two presses half a second apart, with stale "pistol in hand" packets in between.
+    let mut spawns = Vec::new();
+    for _ in 0..2 {
+        alice
+            .send_net_event(EVENT_WEAPON_DROP_REQUEST, &pistol_drop_request().encode())
+            .expect("send drop");
+        let evs = step_and_drain(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            Duration::from_millis(200),
+            None,
+        );
+        spawns.extend(extract_spawns(&evs[1]));
+        place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], DEFAULT_PISTOL_ITEM);
+        let evs = step_and_drain(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            Duration::from_millis(250),
+            None,
+        );
+        spawns.extend(extract_spawns(&evs[1]));
+    }
+    assert_eq!(
+        spawns.len(),
+        1,
+        "two quick presses must drop one gun: {spawns:?}"
+    );
+
+    // Her game catches up (empty hand). Later she holds a pistol again, taken from the game
+    // world, and drops it: that is a new drop and must go through.
+    place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], 0);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(1_100),
+        None,
+    );
+    place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], DEFAULT_PISTOL_ITEM);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(80),
+        None,
+    );
+    alice
+        .send_net_event(EVENT_WEAPON_DROP_REQUEST, &pistol_drop_request().encode())
+        .expect("send later drop");
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(200),
+        None,
+    );
+    assert_eq!(
+        extract_spawns(&evs[1]).len(),
+        1,
+        "a drop after the game caught up must still work"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn t022_picking_a_dropped_gun_back_up_allows_dropping_it_again_at_once() {
+    let tmp = unique_temp_dir("repick_redrop");
+    let mut server = economy_off_server(&tmp, false);
+    let addr = server.local_addr();
+
+    let (mut alice, alice_id) = connect_client(&mut server, addr, "Alice");
+    place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], DEFAULT_PISTOL_ITEM);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(120),
+        None,
+    );
+
+    alice
+        .send_net_event(EVENT_WEAPON_DROP_REQUEST, &pistol_drop_request().encode())
+        .expect("send drop");
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(150),
+        None,
+    );
+    let spawns = extract_spawns(&evs[0]);
+    assert_eq!(spawns.len(), 1);
+
+    // She picks it straight back up: the server hands her the gun again.
+    place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], 0);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(60),
+        None,
+    );
+    alice
+        .send_net_event(
+            EVENT_WEAPON_PICKUP_REQUEST,
+            &WeaponPickupRequest {
+                drop_id: spawns[0].id,
+            }
+            .encode(),
+        )
+        .expect("send pickup");
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(150),
+        None,
+    );
+    assert_eq!(count_give_weapon(&evs[0], DEFAULT_PISTOL_ITEM), 1);
+
+    // Dropping it again right away (well inside a second of the first drop) is a real drop.
+    place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], DEFAULT_PISTOL_ITEM);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(60),
+        None,
+    );
+    alice
+        .send_net_event(EVENT_WEAPON_DROP_REQUEST, &pistol_drop_request().encode())
+        .expect("send second drop");
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice],
+        Duration::from_millis(150),
+        None,
+    );
+    assert_eq!(
+        extract_spawns(&evs[0]).len(),
+        1,
+        "a gun the server handed back can be dropped again"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

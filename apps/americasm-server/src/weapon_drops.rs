@@ -4,6 +4,7 @@
 //! late-join snapshot generation, and TTL expiration are decided exclusively here.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use americasm_proto::game_weapons::{is_handheld_item, is_unarmed};
 use americasm_proto::{
@@ -50,6 +51,56 @@ pub fn weapon_class_max_ammo(weapon_hash: u32) -> u32 {
         Some(WeaponGroup::Smg | WeaponGroup::Rifle) => 360,
         Some(WeaponGroup::Heavy) => 500,
         None => 120,
+    }
+}
+
+/// After a drop, the same player cannot drop the same weapon again for this long.
+///
+/// The server takes the weapon out of the player's hand the moment it lands on the ground, but
+/// state packets the player's game sent before it heard about that still name the weapon as
+/// held. Without this wait, a death or a second key press inside that round trip would put a
+/// second copy of the same gun on the ground.
+pub const WEAPON_REDROP_GUARD: Duration = Duration::from_secs(1);
+
+/// Longest the wait lasts while the player's game keeps reporting the dropped weapon as held
+/// and has never shown anything else in hand (a slow or stalled connection).
+pub const WEAPON_REDROP_UNCONFIRMED_GUARD: Duration = Duration::from_secs(10);
+
+/// The last weapon a player dropped, kept to refuse a second drop of the same weapon.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RecentWeaponDrop {
+    /// Canonical game item (`game_item_for(hash)`) that went on the ground.
+    pub item: u32,
+    pub at: Instant,
+    /// A state packet since the drop showed a different item (or nothing) in hand, so the
+    /// player's game has caught up with the drop.
+    pub client_confirmed: bool,
+}
+
+impl RecentWeaponDrop {
+    pub const fn new(item: u32, at: Instant) -> Self {
+        Self {
+            item,
+            at,
+            client_confirmed: false,
+        }
+    }
+
+    /// Notes the item the player's game reports as held in a state packet.
+    pub fn note_held_item(&mut self, held_item: u32) {
+        if held_item != self.item {
+            self.client_confirmed = true;
+        }
+    }
+
+    /// Returns `true` while a drop of `item` must be refused.
+    pub fn blocks(&self, item: u32, now: Instant) -> bool {
+        if item != self.item {
+            return false;
+        }
+        let since = now.saturating_duration_since(self.at);
+        since < WEAPON_REDROP_GUARD
+            || (!self.client_confirmed && since < WEAPON_REDROP_UNCONFIRMED_GUARD)
     }
 }
 
@@ -495,5 +546,41 @@ mod tests {
             bob_count <= 16,
             "single player must be bounded by a per-player drop cap (got {bob_count})"
         );
+    }
+
+    #[test]
+    fn recent_drop_blocks_the_same_weapon_until_the_game_has_caught_up() {
+        let t0 = Instant::now();
+        let pistol = 0x1111_u32;
+        let rifle = 0x2222_u32;
+        let mut recent = RecentWeaponDrop::new(pistol, t0);
+
+        // Right after the drop the same weapon is refused, another weapon is not.
+        assert!(recent.blocks(pistol, t0));
+        assert!(recent.blocks(pistol, t0 + Duration::from_millis(300)));
+        assert!(!recent.blocks(rifle, t0 + Duration::from_millis(300)));
+
+        // Packets sent before the game heard about the drop still name the pistol: that is not
+        // a confirmation, and the wait goes on past the first second.
+        recent.note_held_item(pistol);
+        assert!(!recent.client_confirmed);
+        assert!(recent.blocks(
+            pistol,
+            t0 + WEAPON_REDROP_GUARD + Duration::from_millis(500)
+        ));
+
+        // The game reports an empty hand: it has caught up, and the wait ends after one second.
+        recent.note_held_item(0);
+        assert!(recent.client_confirmed);
+        assert!(recent.blocks(pistol, t0 + WEAPON_REDROP_GUARD - Duration::from_millis(1)));
+        assert!(!recent.blocks(pistol, t0 + WEAPON_REDROP_GUARD));
+
+        // A game that never catches up is not locked out for good.
+        let stuck = RecentWeaponDrop::new(pistol, t0);
+        assert!(stuck.blocks(
+            pistol,
+            t0 + WEAPON_REDROP_UNCONFIRMED_GUARD - Duration::from_millis(1)
+        ));
+        assert!(!stuck.blocks(pistol, t0 + WEAPON_REDROP_UNCONFIRMED_GUARD));
     }
 }

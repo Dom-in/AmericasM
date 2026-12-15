@@ -81,7 +81,8 @@ use americasm_proto::{
     WeaponDropRequest, WeaponPickupRequest, encode_weapon_drop_sync_chunks,
 };
 use crate::weapon_drops::{
-    PickupRejectReason, WeaponDropStore, weapon_class_default_ammo, weapon_class_max_ammo,
+    PickupRejectReason, RecentWeaponDrop, WeaponDropStore, weapon_class_default_ammo,
+    weapon_class_max_ammo,
 };
 use americasm_scripting::{
     CapabilityPolicy, DeferralAction, DeferralKind, EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE,
@@ -2559,6 +2560,9 @@ struct ClientSlot {
     last_death_life_gen: Option<u32>,
     /// Life generation in which a death weapon drop was already processed (idempotency guard).
     last_death_drop_life_gen: Option<u32>,
+    /// The last weapon this player dropped: the same weapon cannot be dropped again until the
+    /// player's game has caught up with the drop (see [`RecentWeaponDrop`]).
+    recent_weapon_drop: Option<RecentWeaponDrop>,
     /// Server-tracked ammo per canonical game weapon item (`game_item_for(hash)`).
     weapon_ammo: HashMap<u32, u32>,
     /// Server-tracked attachment hashes per canonical game weapon item (`game_item_for(hash)`).
@@ -5872,6 +5876,20 @@ impl Server {
         let default_ammo = weapon_class_default_ammo(weapon_hash);
         let (identity_id, authoritative_ammo, server_attachments) = {
             let c = self.clients.get(&player_id)?;
+            // The weapon already went on the ground a moment ago. The player's game may not
+            // have heard yet and still reports it as held, so a death or a second key press
+            // must not drop a second copy.
+            if c.recent_weapon_drop
+                .is_some_and(|recent| recent.blocks(item, now))
+            {
+                tracing::debug!(
+                    %player_id,
+                    weapon_hash = format_args!("0x{weapon_hash:08x}"),
+                    reason,
+                    "rejected repeat drop of a weapon that was just dropped"
+                );
+                return None;
+            }
             if is_manual && (!c.has_state || c.latest_state.weapon_hash != weapon_hash) {
                 tracing::debug!(
                     %player_id,
@@ -5930,6 +5948,11 @@ impl Server {
         // Re-read client state, ownership, and store capacity after script hook before revoking.
         let (identity_id, bucket) = {
             let c = self.clients.get(&player_id)?;
+            if c.recent_weapon_drop
+                .is_some_and(|recent| recent.blocks(item, now))
+            {
+                return None;
+            }
             if is_manual && (!c.has_state || c.latest_state.weapon_hash != weapon_hash) {
                 return None;
             }
@@ -5977,6 +6000,7 @@ impl Server {
             if game_item_for(c.latest_state.weapon_hash) == item {
                 c.latest_state.weapon_hash = 0;
             }
+            c.recent_weapon_drop = Some(RecentWeaponDrop::new(item, now));
         }
 
         let (drop, evicted) = self
@@ -6126,6 +6150,13 @@ impl Server {
         }
         if let Some(picker) = self.clients.get_mut(&picker_id) {
             let item = americasm_proto::game_weapons::game_item_for(drop.weapon_hash);
+            // The picker holds this weapon again: a later drop of it is a new drop.
+            if picker
+                .recent_weapon_drop
+                .is_some_and(|recent| recent.item == item)
+            {
+                picker.recent_weapon_drop = None;
+            }
             let max_ammo = weapon_class_max_ammo(drop.weapon_hash);
             let prev = picker.weapon_ammo.get(&item).copied().unwrap_or(0);
             picker
@@ -7569,6 +7600,11 @@ impl Server {
                         let item = americasm_proto::game_weapons::game_item_for(weapon_hash);
                         let capped = ammo.min(weapon_class_max_ammo(weapon_hash));
                         c.weapon_ammo.insert(item, capped);
+                        if c.recent_weapon_drop
+                            .is_some_and(|recent| recent.item == item)
+                        {
+                            c.recent_weapon_drop = None;
+                        }
                     }
                     self.sync_player_economy_bag(target_id, identity_id.as_str(), now);
                     if let Ok(payload) = encode_script_args(&[
@@ -9046,6 +9082,9 @@ impl Server {
                     let item = americasm_proto::game_weapons::game_item_for(weapon_hash);
                     c.weapon_ammo
                         .insert(item, weapon_class_default_ammo(weapon_hash));
+                    if c.recent_weapon_drop.is_some_and(|recent| recent.item == item) {
+                        c.recent_weapon_drop = None;
+                    }
                 }
                 let now = Instant::now();
                 self.sync_player_economy_bag(player_id, &cta_id, now);
@@ -11117,6 +11156,7 @@ impl Server {
                 life_generation: 1,
                 last_death_life_gen: None,
                 last_death_drop_life_gen: None,
+                recent_weapon_drop: None,
                 weapon_ammo: HashMap::new(),
                 weapon_attachments: HashMap::new(),
                 last_revive_at: None,
@@ -12083,6 +12123,11 @@ impl Server {
             client.latest_state_client_ms = client_ms;
             client.awaiting_respawn_until = None;
             client.has_state = true;
+            if let Some(recent) = client.recent_weapon_drop.as_mut() {
+                recent.note_held_item(americasm_proto::game_weapons::game_item_for(
+                    state.weapon_hash,
+                ));
+            }
             client.latest_state = state;
         }
         if let Some((vid, client_ms)) = exact_vehicle_stamp
