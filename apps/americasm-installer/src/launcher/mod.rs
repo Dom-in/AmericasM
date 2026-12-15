@@ -3369,6 +3369,8 @@ pub fn render_offscreen_png_with_inspector(
         };
     }
     st.onboarding_dismissed = true;
+    // The shots show the notes shipped in this build, not whatever this PC has cached.
+    st.news = NewsFeed::builtin_fallback();
     st.entries = entries;
     st.refreshed_once = true;
     st.showcase = showcase
@@ -3489,14 +3491,17 @@ mod render_tests {
             },
         )];
         for (dpi, pct) in [(96.0_f32, 100), (120.0, 125), (144.0, 150), (192.0, 200)] {
-            for (page, name) in [
-                (Page::Home, "home"),
-                (Page::Servers, "servers"),
-                (Page::Detail, "detail"),
-                (Page::Direct, "direct"),
-                (Page::Settings, "settings"),
+            // The tall Home and Detail frames show everything below the fold too
+            // (the patch notes and the whole server-info panel).
+            for (page, name, size) in [
+                (Page::Home, "home", (1280.0_f32, 800.0_f32)),
+                (Page::Servers, "servers", (1280.0, 800.0)),
+                (Page::Detail, "detail", (1280.0, 800.0)),
+                (Page::Direct, "direct", (1280.0, 800.0)),
+                (Page::Settings, "settings", (1280.0, 800.0)),
+                (Page::Home, "home-full", (1280.0, 2000.0)),
+                (Page::Detail, "detail-full", (1280.0, 1400.0)),
             ] {
-                let size = (1280.0_f32, 800.0_f32);
                 let path = out.join(format!("launcher-{name}-{pct}pct.png"));
                 render_offscreen_png(
                     page,

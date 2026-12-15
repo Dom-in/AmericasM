@@ -185,7 +185,7 @@ fn local_news_cache_roundtrip_fallback_and_sp_path_guard() {
     let dir = temp_dir("cache");
     let cache_path = dir.join("news-cache.json");
 
-    // Missing cache falls back cleanly to built-in AmericasM 2.0 notes.
+    // Missing cache falls back cleanly to built-in AmericasM 3.0 notes.
     let initial = load_initial_news(Some(&cache_path));
     assert_eq!(initial.source, NewsSource::BuiltIn);
     assert!(!initial.items.is_empty());
@@ -208,9 +208,15 @@ fn local_news_cache_roundtrip_fallback_and_sp_path_guard() {
     assert_eq!(cached.source, NewsSource::Cached);
     assert_eq!(cached.items[0].title, "Weekend Hotfix");
 
+    // A cache older than this launcher's own notes gets them on top, once.
     let reloaded = load_initial_news(Some(&cache_path));
     assert_eq!(reloaded.source, NewsSource::Cached);
-    assert_eq!(reloaded.items[0].version, "2.0.1");
+    assert_eq!(reloaded.items[0].id, "americasm-3-0");
+    assert_eq!(reloaded.items[1].version, "2.0.1");
+    assert_eq!(
+        reloaded.items.iter().filter(|i| i.id == "americasm-3-0").count(),
+        1
+    );
 
     // Corrupt cache automatically falls back to built-in notes.
     fs::write(&cache_path, b"{corrupt").unwrap();

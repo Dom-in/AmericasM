@@ -1,4 +1,4 @@
-//! AmericasM 2.0 Launcher Patch Notes & News Feed.
+//! AmericasM Launcher Patch Notes & News Feed.
 //!
 //! - Zero external crates (`#![forbid(unsafe_code)]`).
 //! - Strict bounded JSON parser matching the `GET https://americasm.tech/v1/news` schema:
@@ -488,14 +488,31 @@ pub fn save_cached_news_bytes(path: &Path, raw: &[u8]) -> Result<(), InstallerEr
 }
 
 /// Loads initial news immediately without blocking on the network: returns valid cached news
-/// when present, or the built-in AmericasM 2.0 patch notes otherwise.
+/// when present, or the built-in AmericasM 3.0 patch notes otherwise.
 pub fn load_initial_news(cache_path: Option<&Path>) -> NewsFeed {
     if let Some(path) = cache_path
         && let Ok(cached) = load_cached_news(path)
     {
-        return cached;
+        return with_newer_builtin_notes(cached);
     }
     NewsFeed::builtin_fallback()
+}
+
+/// Puts the patch notes shipped with this launcher on top of a cached or live feed that is
+/// older than them (for example a cache saved before an update, or a site not updated yet),
+/// so players always see the notes for the version they have. Notes already in the feed
+/// (same id) are not repeated.
+pub fn with_newer_builtin_notes(mut feed: NewsFeed) -> NewsFeed {
+    let newest = feed.items.iter().map(|i| i.date.as_str()).max().unwrap_or("").to_owned();
+    let missing: Vec<NewsItem> = builtin_americasm_3_0_notes()
+        .into_iter()
+        .filter(|b| b.date.as_str() > newest.as_str())
+        .filter(|b| !feed.items.iter().any(|i| i.id == b.id))
+        .collect();
+    if !missing.is_empty() {
+        feed.items.splice(0..0, missing);
+    }
+    feed
 }
 
 /// Fetches the live news JSON over HTTPS (`https://americasm.tech/v1/news`), validates it,
@@ -516,7 +533,7 @@ pub fn fetch_live_news(
     if let Some(path) = cache_path {
         let _ = save_cached_news_bytes(path, &bytes);
     }
-    Ok(feed)
+    Ok(with_newer_builtin_notes(feed))
 }
 
 /// Starts a background news refresh thread that never blocks UI painting or clicking Play.
