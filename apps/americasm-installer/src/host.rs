@@ -457,7 +457,13 @@ pub struct ProgramTraits {
 /// uses most.
 pub fn scan_host_program(bytes: &[u8]) -> Option<ProgramTraits> {
     let data = runs_before(bytes, b"_DATA_DIR");
+    if data.is_empty() {
+        return None;
+    }
     let cache = runs_before(bytes, b"_CACHE_DIR");
+    if cache.is_empty() {
+        return None;
+    }
     let mut best: Option<(usize, &[u8])> = None;
     for d in &data {
         for c in &cache {
@@ -663,9 +669,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let chunks = search.chunks_exact(8);
     let rem = chunks.remainder();
     for chunk in chunks {
-        let word = u64::from_ne_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
         let x = word ^ splat;
         if (x.wrapping_sub(ONES) & !x & HIGHS) != 0 {
             for (k, &b) in chunk.iter().enumerate() {
@@ -728,6 +732,44 @@ pub fn spec_from_traits(exe_name: &str, traits: &ProgramTraits) -> HostSpec {
 // -----------------------------------------------------------------------------
 // Resolution
 // -----------------------------------------------------------------------------
+
+/// All known host runtime specs from user profile files (`%LOCALAPPDATA%\AmericasM\americasm-hosts.toml`),
+/// Ed25519-verified signed catalog (`%LOCALAPPDATA%\AmericasM\host-profiles.toml`), and compiled
+/// [`builtin_specs`]. Pure metadata/TOML lookup (never scans binary executables).
+pub fn known_host_specs(local_appdata: Option<&Path>) -> Vec<HostSpec> {
+    let mut specs = Vec::new();
+    if let Some(la) = local_appdata {
+        let user_file = la.join("AmericasM").join(HOSTS_FILE_NAME);
+        if let Some(bytes) = read_capped(&user_file, MAX_HOSTS_FILE_BYTES)
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            specs.extend(parse_profiles(&text));
+        }
+        if let Ok(pubkey_hex) = crate::locator::resolve_release_pubkey(None)
+            && let Some(pubkey) = americasm_proto::decode_ed25519_pubkey_hex(pubkey_hex.trim())
+        {
+            let (catalog, src) = crate::host_profiles::HostProfileCatalog::load_verified_or_fallback(
+                &la.join("AmericasM"),
+                &pubkey,
+            );
+            if matches!(
+                src,
+                crate::host_profiles::CatalogLoadSource::SignedCatalog { .. }
+            ) {
+                specs.extend(catalog.specs().iter().cloned());
+            }
+        }
+    }
+    for builtin in builtin_specs() {
+        if !specs
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(&builtin.name))
+        {
+            specs.push(builtin);
+        }
+    }
+    specs
+}
 
 /// Finds the host runtime of `target_dir` (see the module docs for the order).
 pub fn detect_host(target_dir: &Path) -> Option<HostProfile> {
@@ -872,7 +914,7 @@ fn guess_host(target_dir: &Path) -> Option<HostProfile> {
 }
 
 /// Single-pass fallback combining [`detect_by_content`] and [`guess_host`] so each candidate
-/// executable is read from disk at most once.
+/// executable is read from disk at most once and non-host binaries skip redundant scans.
 fn detect_by_content_or_guess(target_dir: &Path) -> Option<HostProfile> {
     let mut best_content: Option<(ProgramTraits, PathBuf)> = None;
     let mut best_guess: Option<(u64, PathBuf)> = None;
@@ -880,16 +922,16 @@ fn detect_by_content_or_guess(target_dir: &Path) -> Option<HostProfile> {
         let Some(bytes) = read_capped(&path, MAX_SCAN_BYTES) else {
             continue;
         };
-        if is_americasm_program(&bytes) {
-            continue;
-        }
         if let Some(traits) = scan_host_program(&bytes)
             && traits.variables >= MIN_HOST_VARIABLES
-            && best_content
-                .as_ref()
-                .is_none_or(|(b, _)| traits.variables > b.variables)
         {
-            best_content = Some((traits, path));
+            if !is_americasm_program(&bytes)
+                && best_content
+                    .as_ref()
+                    .is_none_or(|(b, _)| traits.variables > b.variables)
+            {
+                best_content = Some((traits, path));
+            }
             continue;
         }
         if best_content.is_none() {
@@ -897,7 +939,10 @@ fn detect_by_content_or_guess(target_dir: &Path) -> Option<HostProfile> {
                 .iter()
                 .any(|lib| lib == "d3d12.dll" || lib == "dxgi.dll");
             let size = bytes.len() as u64;
-            if renders && best_guess.as_ref().is_none_or(|(s, _)| size > *s) {
+            if renders
+                && best_guess.as_ref().is_none_or(|(s, _)| size > *s)
+                && !is_americasm_program(&bytes)
+            {
                 best_guess = Some((size, path));
             }
         }

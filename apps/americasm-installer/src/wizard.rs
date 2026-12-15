@@ -590,6 +590,8 @@ pub fn host_display_name(name: &str) -> String {
         "larp" => "larp".to_owned(),
         "vodka" => "VODKA".to_owned(),
         "oceandrive" => "OceanDrive".to_owned(),
+        "hyperport" => "Hyperport".to_owned(),
+        "ravana" => "Ravana".to_owned(),
         _ => name.to_owned(),
     }
 }

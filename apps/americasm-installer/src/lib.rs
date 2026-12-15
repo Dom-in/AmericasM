@@ -72,10 +72,11 @@ pub use player_id::{
 };
 
 pub use locator::{
-    LAUNCHER_CMD_FILENAME, OFFICIAL_RELEASE_PUBKEY_HEX, SAVED_PATH_DIR, SAVED_PATH_FILENAME,
-    auto_detect_install_dirs, default_saved_path_file, is_likely_host_runtime_dir,
-    load_saved_install_path, pick_folder_dialog, rank_install_candidates, resolve_release_pubkey,
-    save_install_path, scan_shallow_candidates, write_launcher_script,
+    AutoDetectEnv, LAUNCHER_CMD_FILENAME, OFFICIAL_RELEASE_PUBKEY_HEX, SAVED_PATH_DIR,
+    SAVED_PATH_FILENAME, auto_detect_install_dirs, default_saved_path_file,
+    discover_install_candidates, is_likely_host_runtime_dir, load_saved_install_path,
+    pick_folder_dialog, rank_install_candidates, resolve_release_pubkey, save_install_path,
+    scan_shallow_candidates, write_launcher_script,
 };
 
 pub use program::{
