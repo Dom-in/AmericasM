@@ -3204,6 +3204,47 @@ pub fn is_local_model_swap_cooling_down(last_swap_at: Option<Instant>, now: Inst
     last_swap_at.is_some_and(|t| now.saturating_duration_since(t) < LOCAL_MODEL_SWAP_COOLDOWN)
 }
 
+/// Longest the local model swap waits for the game's ped job queue to drain. A queue that never
+/// empties must not stop the swap for good.
+pub const SWAP_PED_JOBS_WAIT_MAX: Duration = Duration::from_millis(2000);
+/// Read index of the ped job ring, in the queue's owner (`g_ped_job_queue`).
+const PED_JOB_READ_IDX_OFF: usize = 0x668;
+/// Write index of the ped job ring.
+const PED_JOB_WRITE_IDX_OFF: usize = 0x66c;
+
+/// Whether the swap holds the old ped for now: jobs are queued (`pending`), and it has not waited
+/// [`SWAP_PED_JOBS_WAIT_MAX`] yet. An unknown queue (`None`) never holds it.
+pub fn swap_waits_for_ped_jobs(
+    pending: Option<bool>,
+    waiting_since: Option<Instant>,
+    now: Instant,
+) -> bool {
+    pending == Some(true)
+        && waiting_since
+            .is_none_or(|since| now.saturating_duration_since(since) < SWAP_PED_JOBS_WAIT_MAX)
+}
+
+/// Whether the game's ped job queue holds jobs (its read and write indices differ), or `None`
+/// when it cannot be read on this build.
+///
+/// # Safety
+/// `title` must describe the mapped title module.
+unsafe fn ped_jobs_pending(title: &DiscoveredTitle) -> Option<bool> {
+    let rva = title.save_free_boot.g_ped_job_queue?;
+    let queue = read_usize_safe(title.base + rva).map(|p| untag_ptr(p as u64))?;
+    if queue < MIN_USER_ADDR || !is_readable_range(queue + PED_JOB_READ_IDX_OFF, 8) {
+        return None;
+    }
+    // SAFETY: the 8 bytes holding both indices were checked readable above.
+    let (read, write) = unsafe {
+        (
+            ((queue + PED_JOB_READ_IDX_OFF) as *const u16).read_unaligned(),
+            ((queue + PED_JOB_WRITE_IDX_OFF) as *const u16).read_unaligned(),
+        )
+    };
+    Some(read != write)
+}
+
 /// A `/veh` car the server announced for the local player (see [`own_vehicle_spot`]).
 struct OwnVehPlace {
     announced: [f32; 3],
@@ -3352,6 +3393,8 @@ pub struct StandaloneWorldSync {
     pending_local_swap: Option<PendingLocalModelSwap>,
     stale_local_reqs: Vec<PedModelRequestBuf>,
     last_local_swap_at: Option<Instant>,
+    /// Since when the local model swap waits for the game's ped job queue to drain.
+    swap_jobs_wait_since: Option<Instant>,
     env: EnvSyncState,
     /// Desired authoritative world door states deduplicated by `door_hash` (S09).
     desired_doors: BTreeMap<u32, DoorState>,
@@ -5059,6 +5102,27 @@ impl StandaloneWorldSync {
         if is_local_model_swap_cooling_down(self.last_local_swap_at, now) {
             self.pending_local_swap = Some(swap);
             return false;
+        }
+
+        // Step 3c: A job for the old ped still queued would run on a worker after the ped is
+        // gone and crash it (null read at +0x9c, three runs out of four on 2026-12-15).
+        let pending = unsafe { ped_jobs_pending(&title) };
+        if swap_waits_for_ped_jobs(pending, self.swap_jobs_wait_since, now) {
+            if self.swap_jobs_wait_since.is_none() {
+                self.swap_jobs_wait_since = Some(now);
+            }
+            self.pending_local_swap = Some(swap);
+            return false;
+        }
+        if let Some(since) = self.swap_jobs_wait_since.take() {
+            crate::diag_log::log(
+                "local_swap_jobs_wait",
+                &format!(
+                    "waited_ms={} still_pending={}",
+                    now.saturating_duration_since(since).as_millis(),
+                    pending == Some(true)
+                ),
+            );
         }
 
         let local_player_addr = title.base + title.resolved.local_player;
@@ -17764,6 +17828,26 @@ mod layout_tests {
         gate.note_local_pos([f32::NAN, 0.0, 0.0], t0);
         gate.note_local_pos([5000.0, 0.0, 0.0], t0);
         assert!(!gate.unsettled(t0));
+    }
+
+    #[test]
+    fn the_local_swap_waits_for_queued_ped_jobs_but_not_for_ever() {
+        let t0 = Instant::now();
+        // Jobs queued: hold the old ped, from the first tick until the limit.
+        assert!(swap_waits_for_ped_jobs(Some(true), None, t0));
+        assert!(swap_waits_for_ped_jobs(
+            Some(true),
+            Some(t0),
+            t0 + SWAP_PED_JOBS_WAIT_MAX - Duration::from_millis(1)
+        ));
+        assert!(!swap_waits_for_ped_jobs(
+            Some(true),
+            Some(t0),
+            t0 + SWAP_PED_JOBS_WAIT_MAX
+        ));
+        // An empty queue, or one this build cannot read, never holds the swap.
+        assert!(!swap_waits_for_ped_jobs(Some(false), Some(t0), t0));
+        assert!(!swap_waits_for_ped_jobs(None, None, t0));
     }
 
     #[test]
