@@ -39,6 +39,16 @@ pub fn server_key(endpoint: &str) -> String {
     endpoint.trim().to_ascii_lowercase()
 }
 
+/// True when `endpoint` is one of the servers the directory owner verified (`verified`, as the
+/// server list names them). Such servers load their files without the question.
+pub fn is_verified(endpoint: &str, verified: &[String]) -> bool {
+    let key = server_key(&americasm_proto::normalize_server_endpoint(endpoint));
+    !key.is_empty()
+        && verified
+            .iter()
+            .any(|v| server_key(&americasm_proto::normalize_server_endpoint(v)) == key)
+}
+
 /// Counts the game-engine stream files in a server's resource list (`path -> size`).
 pub fn summarize<'a>(files: impl Iterator<Item = (&'a str, u64)>) -> Prompt {
     let mut prompt = Prompt::default();
@@ -166,6 +176,18 @@ mod tests {
         again.set("203.0.113.5:30120", Choice::Skip);
         assert_eq!(ConsentStore::load(&dir).get("203.0.113.5:30120"), Some(Choice::Skip));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verified_servers_match_by_address_and_port() {
+        let verified = vec!["203.0.113.5:30120".to_owned(), "Play.Example.com:30121".to_owned()];
+        assert!(is_verified("203.0.113.5:30120", &verified));
+        assert!(is_verified("203.0.113.5", &verified), "the default port is implied");
+        assert!(is_verified("play.example.com:30121", &verified));
+        assert!(!is_verified("203.0.113.5:30121", &verified));
+        assert!(!is_verified("203.0.113.50:30120", &verified));
+        assert!(!is_verified("", &verified));
+        assert!(!is_verified("203.0.113.5:30120", &[]));
     }
 
     #[test]

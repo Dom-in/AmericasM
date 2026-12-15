@@ -2452,6 +2452,8 @@ pub struct AsiRuntime {
     stream_answer: Option<crate::stream_consent::Choice>,
     /// The question the loading screen shows right now.
     stream_prompt_shown: Option<crate::stream_consent::Prompt>,
+    /// The saved server list was already checked for this connection's server.
+    stream_verified_checked: bool,
     last_loading_theme: Option<LoadingScreenTheme>,
     world_ready: bool,
     world_ready_since: Option<Instant>,
@@ -3462,6 +3464,7 @@ impl AsiRuntime {
             stream_consent: None,
             stream_answer: None,
             stream_prompt_shown: None,
+            stream_verified_checked: false,
             last_loading_theme: None,
             world_ready: false,
             world_ready_since: None,
@@ -3529,6 +3532,20 @@ impl AsiRuntime {
         if self.stream_answer.is_none() {
             let endpoint = self.last_connected_endpoint.clone();
             self.stream_answer = self.stream_consent_store().get(&endpoint);
+        }
+        if self.stream_answer.is_none() && !self.stream_verified_checked {
+            // Servers the directory owner verified load their files without the question. The
+            // saved server list is read once per connection, never per tick.
+            self.stream_verified_checked = true;
+            let cache = self.data_mp_dir().join("masterlist_cache.txt");
+            let verified = americasm_browser::cached_verified_endpoints(&cache);
+            if crate::stream_consent::is_verified(&self.last_connected_endpoint, &verified) {
+                crate::diag_log::log(
+                    "stream_consent",
+                    &format!("server={} verified by the directory", self.last_connected_endpoint),
+                );
+                self.stream_answer = Some(crate::stream_consent::Choice::Allow);
+            }
         }
         self.stream_answer
     }
@@ -6322,6 +6339,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 rt.last_connected_server_name = server_info.name.clone();
                 rt.stream_answer = None;
                 rt.stream_prompt_shown = None;
+                rt.stream_verified_checked = false;
                 rt.entered_world_notified = false;
                 rt.join.reset(Instant::now());
                 rt.join_ready = false;

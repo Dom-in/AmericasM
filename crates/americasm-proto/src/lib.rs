@@ -56,7 +56,8 @@ pub use browser::{
     DEFAULT_MASTERLIST_PORT, HEARTBEAT_MAX_SKEW_SECS, LanServerEntry, MAX_SERVER_DESCRIPTION_CHARS,
     MAX_SERVER_DISCORD_URL_LEN, MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN,
     ServerListing, ServerMetadata, SignedHeartbeat, discover_lan_servers,
-    encode_server_listings_json, parse_server_listings_json, sanitize_discord_invite_url,
+    encode_server_listings_json, encode_server_listings_json_verified, parse_server_listings_json,
+    parse_verified_endpoints_json, sanitize_discord_invite_url,
     sanitize_https_public_url, sanitize_server_description,
 };
 pub use client::{

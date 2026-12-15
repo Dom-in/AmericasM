@@ -306,6 +306,15 @@ fn load_cache(path: &Path) -> Option<Cache> {
     Some(c)
 }
 
+/// Endpoints the directory owner marked verified in the last list saved at `cache_path`.
+/// Only a list fetched over HTTPS counts, so nobody on the network path can add a server.
+pub fn cached_verified_endpoints(cache_path: &Path) -> Vec<String> {
+    load_cache(cache_path)
+        .filter(|c| c.source.as_deref().is_some_and(|s| s.starts_with("https://")))
+        .map(|c| americasm_proto::parse_verified_endpoints_json(&c.body))
+        .unwrap_or_default()
+}
+
 fn save_cache(path: &Path, c: &Cache) -> std::io::Result<()> {
     if c.body.len() > MAX_MASTERLIST_RESPONSE_BYTES {
         return Ok(());

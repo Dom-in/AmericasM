@@ -596,3 +596,21 @@ fn masterlist_http_fetch_propagates_and_sanitizes_showcase_metadata() {
     assert_eq!(bad.website, None);
     assert_eq!(bad.discord, None);
 }
+
+#[test]
+fn verified_servers_come_only_from_an_https_server_list() {
+    let dir = std::env::temp_dir().join(format!("am-verified-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = r#"[{"server_id":"cta:a","name":"A","endpoint":"203.0.113.5:30120","profile":"high","players":0,"max_players":64,"tags":[],"whitelisted":false,"last_seen_unix":5,"verified":true},{"server_id":"cta:b","name":"B","endpoint":"203.0.113.6:30120","profile":"high","players":0,"max_players":64,"tags":["verified"],"whitelisted":false,"last_seen_unix":5}]"#;
+    let path = dir.join("masterlist_cache.txt");
+    std::fs::write(&path, format!("source: https://americasm.tech/v1/servers\nfetched-unix: 5\n\n{body}")).unwrap();
+    assert_eq!(
+        americasm_browser::cached_verified_endpoints(&path),
+        vec!["203.0.113.5:30120".to_owned()]
+    );
+    std::fs::write(&path, format!("source: http://americasm.tech/v1/servers\nfetched-unix: 5\n\n{body}")).unwrap();
+    assert!(americasm_browser::cached_verified_endpoints(&path).is_empty());
+    assert!(americasm_browser::cached_verified_endpoints(&dir.join("missing.txt")).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
