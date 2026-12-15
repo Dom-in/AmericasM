@@ -9,6 +9,7 @@
 - **Seats.** The driver keeps the driver's seat when someone gets in from the passenger side.
 - **Explosions.** Grenades, exploding cars and gas tanks show, sound and shake for everyone within range, once, without the copy doing damage.
 - **Shared pedestrians.** The people walking the streets near you are the same for everyone, and a hit on one counts on every screen. Servers can also spawn pedestrians that every player can fight.
+- **Dropped weapons.** A player who goes down drops their gun. Everyone sees it on the ground, and the first player to pick it up gets it.
 - **Built-in voice.** Proximity voice with whisper, normal and shout ranges, radio channels (`/radio`) and phone calls (`/call`), routed by the server. Pick your microphone, output device, push-to-talk key and volumes in the new Voice tab in Settings.
 - **Radio wheel, highlight and focus mode.** The game's radio wheel, highlight mode and focus mode now work in multiplayer. Each has a server switch, so the server decides whether players get them.
 - **Safer servers.** A server's scripts can no longer pass memory addresses to game functions, so they can't read or change your game's memory.
@@ -19,6 +20,13 @@
 - **Camera fixes.** Relative camera angles are read and set in the right units.
 - **Switching servers.** You no longer spawn at the spot where you stood on the previous server.
 - **Script sounds.** Sounds that server resources play work again.
+- **No more flickering cars.** Other players' cars no longer flicker in and out, and no parked car stands on only one player's screen.
+- **Large script messages.** Big inventories, long bank histories and other large server messages arrive in full instead of being dropped.
+- **Snap-backs.** When the server corrects your position you land where you last stood, not mid-fall, and movement read late is judged by when it arrived.
+- **Wheels.** Tab opens AmericasM's weapon wheel only when the game's own is hidden, and Q in a car is left to the game's radio wheel.
+- **Wardrobe.** Adding an accessory to a game character no longer strips its clothes.
+- **New server browser and loading screen.** Cleaner in-game browser and loading screen that show long server names and rules in full, a refreshed launcher and Setup on the AmericasM palette, and a pistol icon on the ammo counter.
+- **Setup** detects every supported host build on its own.
 - **Scripts page.** Find and share scripts on the [Scripts page](https://americasm.tech/scripts.html), with GitHub sign-in.
 
 ## Players
@@ -60,6 +68,10 @@
 - **Web panel** pages for players, resources and branding were polished.
 - **Admin console** has `bot add|clear` for load tests. Resource commands also work from the web console and RCON.
 - **MySQL.** Resources written for `oxmysql`, `mysql-async` or `ghmattimysql` run on the built-in database through `americasm-mysql`. Limits are listed in FIVEM_READINESS.md.
+- **Pterodactyl.** A working egg downloads the right Linux server build, checks it against the release checksums, and keeps your config, database and custom resources on reinstall. See [PTERODACTYL.md](PTERODACTYL.md).
+- **Server theme.** Give the in-game overlay and every web menu your server's own colours.
+- **Item icons.** Every ASX inventory and shop item has its own icon.
+- **Full servers.** Reconnects after a crash stay inside `max_players`.
 - **Three-step first-run setup.** Starting `americasm-server` without a `server.toml` automatically writes a commented default configuration and private `admin_token.txt`, prints the join address and listening port, and stays running.
 - **Starter templates and `doctor` check.** Scaffold a server folder with `americasm-cli init --template freeroam` or `americasm-cli init --template roleplay`, and run `americasm-cli doctor` to verify port availability, bundled resources, database reachability, and Windows Firewall readiness.
 - **Plain-English startup errors.** Configuration mistakes such as a busy port, bad TOML syntax, unknown keys, missing resources, or an unreachable database now print a clear explanation and the exact fix on exit.
@@ -71,6 +83,7 @@
 ## Script authors
 
 - **`PerformHttpRequest` callback.** The FiveM callback form now returns the status code, the response body and the response headers.
+- **Seats for scripts.** Server scripts can see who sits in which seat of a car.
 - **Private backends.** List exact `host:port` entries in `private_backend_hosts` to let resources reach your own bot or website on a private address. Everything else private stays blocked.
 - **WebSocket client.** `WebSocketConnect` keeps a live connection to your backend, with open, message, error and close events. See [AMERICASM_LUA_API.md](AMERICASM_LUA_API.md).
 - **`explosionEvent` and `weaponDamageEvent`.** Server scripts see every validated explosion and hit and can cancel them with `CancelEvent`, as on FiveM.
