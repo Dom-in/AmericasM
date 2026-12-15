@@ -63,7 +63,8 @@ use crate::world_sync::{
     compute_local_player_flags, detect_seat_with_driver, engine_equip_ped_weapon,
     engine_is_ped_dead_or_fatal, engine_is_ped_dead_or_fatal_with_ecs, engine_read_ped_health,
     engine_read_ped_weapon_hash, engine_remove_native_blip, engine_set_ped_downed,
-    engine_set_ped_health, is_valid_world_pos, normalize_weapon_hash, read_vehicle_steer_angle,
+    engine_set_ped_health, is_valid_world_pos, normalize_weapon_hash, read_vehicle_lights_comp,
+    read_vehicle_steer_angle, vehicle_light_flags_from_bits,
 };
 
 /// Failed tries to put the local player's full health back to 100, per ped. A fix that holds
@@ -5970,6 +5971,23 @@ fn export_diagnostics_from_runtime() {
 
 /// Client script output (`print`, errors, stops): all of it in the F8 console, a bounded number of
 /// lines per second in the log file.
+/// Logs the raw light bits of the car the local player drives whenever they change, so a live
+/// test can confirm which bits the headlight and high-beam switches set on this game build.
+fn log_local_vehicle_light_bits(bits: u32) {
+    static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+    if LAST.swap(bits, Ordering::Relaxed) != bits {
+        let flags = vehicle_light_flags_from_bits(bits);
+        crate::diag_log::log(
+            "local_veh_lights",
+            &format!(
+                "bits=0x{bits:08x} headlights={} high_beams={}",
+                flags & vehicle_flags::HEADLIGHTS != 0,
+                flags & vehicle_flags::HIGHBEAMS != 0
+            ),
+        );
+    }
+}
+
 fn show_script_lines(lines: Vec<(String, String)>) {
     static GATE: Mutex<Option<crate::script_log::FileLineGate>> = Mutex::new(None);
     let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -9884,6 +9902,16 @@ fn run_script_tick_inner(paused: bool) {
                 let mut vflags = vehicle_flags::ENGINE_ON;
                 if locked {
                     vflags |= vehicle_flags::LOCKED;
+                }
+                // Headlights and high beams as the driver's game shows them, so other players
+                // see them too (their games apply them in `engine_apply_vehicle_visuals`).
+                let light_bits = local_veh_ptr.and_then(|p| {
+                    // SAFETY: script tick thread; `p` is the live car the local player drives.
+                    unsafe { read_vehicle_lights_comp(title.base, &title.combat_veh_sync, p) }
+                });
+                if let Some(bits) = light_bits {
+                    vflags |= vehicle_light_flags_from_bits(bits);
+                    log_local_vehicle_light_bits(bits);
                 }
                 // Full orientation (pitch and roll on slopes and in turns) and velocities measured
                 // from successive poses, so observers can dead-reckon and the server can relay
