@@ -144,6 +144,19 @@ With `disable_sp_economy = true`, the server tracks accounts by `cta:` ID. Revie
 | `start` / `stop` / `restart` / `ensure <res>`, `refresh`, `resources` | Manage resources while players stay connected |
 | `bot add [mirror\|orbit\|crowd]` / `bot stress <n>` / `bot clear` | Solo & 64/128-player stress-test bots |
 
+### Weapons on the ground
+
+A player drops the weapon in their hand with the drop key (G by default, they can rebind it). Everyone nearby sees it lying there with a small name tag, and the first player to press E within 1.5 m gets it. The server decides who that is, so two players pressing at once never both get the gun. Pickups work on foot only.
+
+Two settings in the `[world]` section of `server.toml` control it:
+
+```toml
+drop_weapon_on_death = false     # true: a player who dies drops the weapon they were holding
+weapon_drop_expiry_secs = 300    # how long an unclaimed weapon stays on the ground (at least 5)
+```
+
+With `disable_sp_economy = true` a dropped weapon leaves the player's saved loadout and goes to whoever picks it up. If the server cannot save that, the weapon stays on the ground and the player sees a short notice. Scripts can veto a drop or a pickup with `OnWeaponDrop` and `OnWeaponPickup`, and hear about finished ones with `weaponDropped` and `weaponPickedUp`.
+
 ### Story and singleplayer switches
 
 The `[story]` section of `server.toml` decides which of the game's story and singleplayer features players get. Every player on the server gets the same set, whatever their own `multiplayer.ini` says, and a change made from the admin panel or API reaches players already in the game. Leave a switch out to keep its default.
