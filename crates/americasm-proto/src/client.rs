@@ -554,6 +554,8 @@ pub struct ClientTransport {
     pending_npc_despawns: Vec<NetEntityId>,
     /// Server -> owner authoritative incoming NPC damage forwards.
     pending_npc_damage: Vec<crate::shared_npc::NpcDamageWire>,
+    /// Server -> this player's game: script audio commands (`EVENT_SCRIPT_AUDIO`), in order.
+    pending_script_audio: Vec<crate::script_audio::ScriptAudioCmd>,
     /// Epoch-stamped ownership transfers relevant to shared NPCs (`EVENT_LMP3_OWNERSHIP_EPOCH`).
     pending_npc_ownership_transfers: Vec<crate::lmp3::OwnershipEpochWire>,
     /// Most recent graceful server-restart holding directive & signed reconnect priority token
@@ -687,6 +689,7 @@ impl ClientTransport {
             pending_npc_assignments: Vec::new(),
             pending_npc_despawns: Vec::new(),
             pending_npc_damage: Vec::new(),
+            pending_script_audio: Vec::new(),
             pending_npc_ownership_transfers: Vec::new(),
             last_server_restarting: None,
             pending_reconnect_token: None,
@@ -1020,6 +1023,7 @@ impl ClientTransport {
         self.pending_npc_assignments.clear();
         self.pending_npc_despawns.clear();
         self.pending_npc_damage.clear();
+        self.pending_script_audio.clear();
         self.pending_npc_ownership_transfers.clear();
         self.rx_wire_bytes = 0;
         self.replay_window_drops = 0;
@@ -1753,6 +1757,26 @@ impl ClientTransport {
     /// Drains server -> owner incoming shared NPC damage forwards (`EVENT_LMP3_NPC_DAMAGE`).
     pub fn drain_npc_damage(&mut self) -> Vec<crate::shared_npc::NpcDamageWire> {
         std::mem::take(&mut self.pending_npc_damage)
+    }
+
+    /// Drains script audio commands for this player's game, oldest first.
+    pub fn drain_script_audio(&mut self) -> Vec<crate::script_audio::ScriptAudioCmd> {
+        std::mem::take(&mut self.pending_script_audio)
+    }
+
+    /// Reports a hit by the local player on a script-spawned server ped. `dmg.damage` is the
+    /// percent of the ped's health the hit took; the server checks and applies it.
+    pub fn send_server_ped_damage(
+        &mut self,
+        dmg: &crate::shared_npc::NpcDamageWire,
+    ) -> Result<(), TransportError> {
+        if self.local_player_id.is_none() {
+            return Err(TransportError::NotConnected);
+        }
+        let Some(payload) = dmg.encode() else {
+            return Ok(());
+        };
+        self.send_net_event(crate::script_audio::EVENT_SERVER_PED_DAMAGE, &payload)
     }
 
     /// Drains epoch-stamped ownership transfers relevant to shared NPCs.
@@ -3305,6 +3329,16 @@ impl ClientTransport {
                         }
                         return;
                     }
+                    if name == crate::script_audio::EVENT_SCRIPT_AUDIO {
+                        if let Some(cmd) = crate::script_audio::ScriptAudioCmd::decode(&payload) {
+                            push_bounded_vec(
+                                &mut self.pending_script_audio,
+                                cmd,
+                                MAX_PENDING_WORLD_EVENTS,
+                            );
+                        }
+                        return;
+                    }
                     if name == crate::shared_npc::EVENT_LMP3_NPC_DAMAGE {
                         if let Some(dmg) = crate::shared_npc::NpcDamageWire::decode(&payload) {
                             push_bounded_vec(
@@ -3851,6 +3885,7 @@ impl ClientTransport {
         self.pending_npc_assignments.clear();
         self.pending_npc_despawns.clear();
         self.pending_npc_damage.clear();
+        self.pending_script_audio.clear();
         self.pending_npc_ownership_transfers.clear();
         self.rx_wire_bytes = 0;
         self.replay_window_drops = 0;

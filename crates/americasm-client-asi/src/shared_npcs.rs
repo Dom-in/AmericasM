@@ -266,19 +266,28 @@ impl RemoteNpcCopy {
         evidence: RemoteNpcHitEvidence,
         flag_proven: bool,
     ) -> bool {
-        match evidence.flag_names_local {
-            Some(true) => true,
-            Some(false) if flag_proven => {
-                evidence.record_names_local && !self.stale_local_damage_record
-            }
-            _ => evidence.record_names_local,
-        }
+        local_player_caused_drop(self.stale_local_damage_record, evidence, flag_proven)
     }
 
     /// Records what the last-damage record says once a drop has been dealt with: the copy's
     /// health is back at the owner's value and the damage state has been cleared.
     pub fn settle_health_drop(&mut self, record_still_names_local: bool) {
         self.stale_local_damage_record = record_still_names_local;
+    }
+}
+
+/// Whether a measured health drop on a ped the local game does not own was the local player's
+/// doing (see [`RemoteNpcCopy::local_player_caused_drop`]). `stale_record` says the last-damage
+/// record still named the local player after the previous drop was settled.
+pub fn local_player_caused_drop(
+    stale_record: bool,
+    evidence: RemoteNpcHitEvidence,
+    flag_proven: bool,
+) -> bool {
+    match evidence.flag_names_local {
+        Some(true) => true,
+        Some(false) if flag_proven => evidence.record_names_local && !stale_record,
+        _ => evidence.record_names_local,
     }
 }
 

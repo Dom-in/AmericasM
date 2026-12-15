@@ -29,6 +29,7 @@ pub mod resource_mgr;
 pub mod security;
 pub mod server;
 pub mod server_rules;
+pub mod server_ped_damage;
 pub mod shared_npc;
 pub mod storage_pg;
 pub mod task_scheduler_store;

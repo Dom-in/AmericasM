@@ -5,6 +5,7 @@
 pub(crate) mod history;
 pub mod maintenance;
 mod moderation;
+mod script_peds_audio;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::f32::consts::TAU;
@@ -3141,6 +3142,10 @@ pub struct Server {
     state_bags: StateBagStore,
     entity_authority: EntityAuthority,
     shared_npcs: SharedNpcManager,
+    /// Hit checks and pacing for script-spawned server peds.
+    server_ped_damage: crate::server_ped_damage::ServerPedDamage,
+    /// `PlayPlayerSound` pacing per receiving player: (window start tick, count).
+    script_sound_windows: HashMap<PlayerId, (u64, u32)>,
     shared_npc_egress_bytes: u64,
     lag_comp: LagCompensator,
     world_state: WorldStateManager,
@@ -4140,6 +4145,8 @@ impl Server {
             discover_ip_buckets: HashMap::new(),
             state_bags,
             shared_npcs: SharedNpcManager::with_max_players(max_players),
+            server_ped_damage: crate::server_ped_damage::ServerPedDamage::new(),
+            script_sound_windows: HashMap::new(),
             shared_npc_egress_bytes: 0,
             entity_authority,
             lag_comp: LagCompensator::new(),
@@ -7514,9 +7521,32 @@ impl Server {
     }
 
     fn process_server_world_ops(&mut self, ops: Vec<ServerWorldOp>, now: Instant) {
+        let mut resource_events = Vec::new();
+        self.process_server_world_ops_inner(ops, now, &mut resource_events);
+        self.dispatch_resource_events(resource_events);
+    }
+
+    fn process_server_world_ops_inner(
+        &mut self,
+        ops: Vec<ServerWorldOp>,
+        now: Instant,
+        resource_events: &mut Vec<script_peds_audio::ResourceEvent>,
+    ) {
         let mut ops = ops.into_iter().peekable();
         while let Some(op) = ops.next() {
             match op {
+                op @ (ServerWorldOp::SetServerPedHealth { .. }
+                | ServerWorldOp::SetServerPedMaxHealth { .. }
+                | ServerWorldOp::SetServerPedInvincible { .. }) => {
+                    self.apply_script_ped_op(op, resource_events);
+                }
+                op @ (ServerWorldOp::SetPlayerGameVolume { .. }
+                | ServerWorldOp::SetPlayerAudioMuted { .. }
+                | ServerWorldOp::PlayPlayerSound { .. }
+                | ServerWorldOp::StopPlayerSound { .. }
+                | ServerWorldOp::StopAllPlayerSounds { .. }) => {
+                    self.apply_script_audio_op(op, now);
+                }
                 ServerWorldOp::SetPlayerAppearance { target_id, patch } => {
                     self.apply_script_appearance(target_id, &patch, now);
                 }
@@ -7888,7 +7918,9 @@ impl Server {
                     heading,
                     opts,
                 } => {
-                    if let Some(ped) = self.entity_authority.spawn_server_ped(
+                    let (damageable, max_health, health, death_seconds) =
+                        (opts.damageable, opts.max_health, opts.health, opts.death_seconds);
+                    if let Some(mut ped) = self.entity_authority.spawn_server_ped(
                         net_id,
                         model_hash,
                         pos,
@@ -7901,6 +7933,16 @@ impl Server {
                         opts.meta_json,
                         &mut self.next_vehicle_id,
                     ) {
+                        if let Some(p) = self.entity_authority.server_ped_mut(ped.net_id) {
+                            p.damageable = damageable;
+                            crate::server_ped_damage::apply_spawn_health(
+                                p,
+                                max_health,
+                                health,
+                                death_seconds,
+                            );
+                            ped = p.clone();
+                        }
                         let meta = ped.to_state_bag_json();
                         if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
                             BagTarget::Entity(ped.net_id),
@@ -14583,6 +14625,14 @@ impl Server {
             return;
         }
 
+        // A hit on a script-spawned server ped: checked and applied here, never forwarded.
+        if target == EventTarget::Server && name == americasm_proto::EVENT_SERVER_PED_DAMAGE {
+            let mut events = Vec::new();
+            self.handle_server_ped_hit(sender_id, &payload, &mut events);
+            self.dispatch_resource_events(events);
+            return;
+        }
+
         // LMP3.1 `V3_SHARED_NPCS`: attacker -> server -> owner authoritative NPC damage routing.
         if target == EventTarget::Server && name == EVENT_LMP3_NPC_DAMAGE {
             if let Some(report) = NpcDamageWire::decode(&payload) {
@@ -16273,6 +16323,8 @@ impl Server {
         self.step_onesync_spatial_scope(now);
 
         self.advance_world_clock(now);
+        // Dead server-ped bodies time out; scripts read fresh ped health.
+        self.tick_server_peds();
 
         if self.resource_mgr.catalog().running().is_empty() {
             return Duration::ZERO;
@@ -18311,6 +18363,8 @@ impl Server {
 
     fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
         self.explosion_guard.forget_player(client_id.raw());
+        self.server_ped_damage.forget(client_id);
+        self.script_sound_windows.remove(&client_id);
         self.end_client_session(client_id, reason, now, false);
     }
 

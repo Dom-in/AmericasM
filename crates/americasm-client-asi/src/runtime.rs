@@ -3092,6 +3092,8 @@ impl AsiRuntime {
         self.voice_range = VoiceRange::Normal;
         self.voice_radio_freq = 0;
         self.last_voice_tx_active = false;
+        // Script sounds end and a script's game volume or mute is undone with the session.
+        crate::script_audio::reset();
         // V04 / SND-03: mute session audio on disconnect only if a live world session had started.
         if should_mute_audio_on_session_end(self.entered_world_notified) {
             crate::process_audio::set_muted(true);
@@ -3657,6 +3659,7 @@ pub fn init_host_abi(abi: ValidatedHostAbi) -> bool {
     if let Some(dir) = crash_dir {
         let _ = crate::crash::install_veh_crash_handler(&dir);
         crate::process_audio::init_and_recover_on_boot(&dir);
+        crate::game_volume::init_and_recover_on_boot(&dir);
     }
     if enabled && let Some(reg_fn) = register_tick {
         // SAFETY: host supplied a valid C-ABI `register_tick_cb` in `HostAbi`.
@@ -3796,6 +3799,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         if let Some(mp_dir) = ini_path.parent() {
             let _ = crate::crash::install_veh_crash_handler(mp_dir);
             crate::process_audio::init_and_recover_on_boot(mp_dir);
+            crate::game_volume::init_and_recover_on_boot(mp_dir);
             // Crash-loop guard: record this start and read how the previous one ended.
             let boot_prev = crate::boot_guard::begin(mp_dir, rt.config.auto_connect);
             crate::diag_log::log(
@@ -4754,6 +4758,7 @@ pub fn leave_on_window_close() {
         return;
     }
     crate::process_audio::shutdown_and_restore_sync(Duration::from_millis(500));
+    crate::game_volume::shutdown_and_restore_sync(Duration::from_millis(500));
     for _ in 0..20 {
         if let Ok(mut rt) = runtime_lock().try_lock() {
             crate::diag_log::log("disconnect", "reason=game window closed");
@@ -4922,6 +4927,7 @@ pub fn mark_detaching() {
 pub fn detach() {
     crate::boot_guard::mark(crate::boot_guard::Stage::CleanExit);
     crate::process_audio::shutdown_and_restore_sync(Duration::from_millis(500));
+    crate::game_volume::shutdown_and_restore_sync(Duration::from_millis(500));
     mark_detaching();
     crate::splitscreen_pads::uninstall_pad_isolation();
     crate::discovery::bump_page_cache_epoch();
@@ -10417,6 +10423,32 @@ fn run_script_tick_inner(paused: bool) {
                         1.0 / 60.0,
                     )
                 };
+            }
+
+            // Script audio for this player: game volume and mute, resource sounds.
+            for cmd in rt_ref.transport.drain_script_audio() {
+                let resources = &rt_ref.resources;
+                crate::script_audio::apply(cmd, |res, file| {
+                    resources.resource_sound_path(res, file)
+                });
+            }
+
+            // Bodies for script-spawned server peds: server-owned health, hits by the local
+            // player reported for the server to check, deaths seen by everyone.
+            if !in_creator && let Some(lid) = rt_ref.transport.local_player_id() {
+                let hits = unsafe {
+                    rt_ref.world_sync.step_server_ped_bodies(
+                        title,
+                        lid,
+                        local_ped,
+                        lp.pos,
+                        rt_ref.held_weapon,
+                        now,
+                    )
+                };
+                for hit in hits {
+                    let _ = rt_ref.transport.send_server_ped_damage(&hit);
+                }
             }
 
             // 48 kHz Opus voice TX/RX proximity spatial pump (strictly MP-connected, lazy WASAPI).

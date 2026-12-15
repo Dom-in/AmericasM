@@ -27,6 +27,7 @@ pub mod player_block;
 pub mod presentation;
 pub mod quant;
 pub mod reliability;
+pub mod script_audio;
 pub mod shared_npc;
 pub mod state_bag;
 pub mod sync;
@@ -170,6 +171,10 @@ pub use quant::{
 pub use reliability::{
     DEFAULT_RESEND_INTERVAL, MAX_IN_FLIGHT, MAX_IN_FLIGHT_BYTES, MAX_RETRANSMITS_PER_TICK,
     ReliableChannel, ReliableError,
+};
+pub use script_audio::{
+    EVENT_SCRIPT_AUDIO, EVENT_SERVER_PED_DAMAGE, MAX_SCRIPT_AUDIO_FADE_SECS, MAX_SCRIPT_AUDIO_STR,
+    ScriptAudioCmd,
 };
 pub use shared_npc::{
     EVENT_LMP3_NPC_ASSIGN, EVENT_LMP3_NPC_DAMAGE, EVENT_LMP3_NPC_DESPAWN, LocalNpcBatch,

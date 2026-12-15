@@ -886,6 +886,7 @@ impl ClientResourceManager {
             let _ = self.host.dispose_resource(name);
         }
         crate::settings_tabs::server_tabs::resource_stopped(name);
+        crate::script_audio::resource_stopped(name);
         crate::overlay_d3d12::on_palette_resource_stopped(name);
         crate::overlay_d3d12::unregister_resource_hud_widgets(name);
         let focus_released = self.nui.unregister_resource(name);
@@ -900,6 +901,13 @@ impl ClientResourceManager {
         }
         let _ = self.drain_flush();
         self.nui_focus_dirty |= focus_released;
+    }
+
+    /// The verified local copy of `file` from loaded `resource`, when the resource ships it as a
+    /// page file or streamed asset (the files `PlayPlayerSound` may play).
+    pub fn resource_sound_path(&self, resource: &str, file: &str) -> Option<PathBuf> {
+        let f = self.active_bundles.get(resource)?.files.get(file)?;
+        matches!(f.kind, FileKind::NuiFile | FileKind::StreamAsset).then(|| f.disk_path.clone())
     }
 
     /// Handles a server-originated `cta:resource_stopped` event by deterministically stopping and

@@ -330,6 +330,45 @@ impl WasapiBackend {
         }
     }
 
+    /// Starts only an output stream fed from `playback_ring` (script sounds); no microphone.
+    pub fn start_playback_only(mode: AudioBackendMode, playback_ring: Arc<SpscPcmRing>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let capture_desired = Arc::new(AtomicBool::new(false));
+        let capture_telemetry = StreamTelemetry::new();
+        let playback_telemetry = StreamTelemetry::new();
+        #[cfg(windows)]
+        let playback_thread = if mode == AudioBackendMode::Headless {
+            None
+        } else {
+            let stop_play = Arc::clone(&stop);
+            let tel_play = playback_telemetry.clone_handles();
+            thread::Builder::new()
+                .name("americasm-script-sound-out".to_owned())
+                .spawn(move || {
+                    win_wasapi::run_playback_loop(playback_ring, stop_play, tel_play);
+                })
+                .ok()
+        };
+        #[cfg(not(windows))]
+        let playback_thread = {
+            let _ = playback_ring;
+            None
+        };
+        Self {
+            mode: if playback_thread.is_some() {
+                mode
+            } else {
+                AudioBackendMode::Headless
+            },
+            stop,
+            capture_desired,
+            capture_telemetry,
+            playback_telemetry,
+            capture_thread: None,
+            playback_thread,
+        }
+    }
+
     pub fn mode(&self) -> AudioBackendMode {
         self.mode
     }
@@ -529,6 +568,9 @@ mod win_wasapi {
     const EXTENSIBLE_TAG: u16 = 0xfffe;
     const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
     const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+    /// Our output streams (voice chat, script sounds) share this audio session, apart from the
+    /// game's own, so a script can turn the game down without silencing them.
+    static AUX_SESSION_GUID: GUID = GUID::from_u128(crate::AUX_AUDIO_SESSION_GUID);
 
     #[derive(Copy, Clone, Debug)]
     enum SampleFormat {
@@ -1071,7 +1113,7 @@ mod win_wasapi {
                 WASAPI_BUFFER_HNS,
                 0,
                 mix_ptr,
-                None,
+                Some(&raw const AUX_SESSION_GUID),
             );
             CoTaskMemFree(Some(mix_ptr.cast()));
             init_res?;

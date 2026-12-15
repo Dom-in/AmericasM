@@ -15,6 +15,7 @@
 mod blip_lua;
 mod hash_literals;
 mod natives_lua;
+mod ped_audio_lua;
 pub use natives_lua::{
     EntityHandles, NativeArg, NativeHost, NativeLookup, NativeResult, pack_args, slot_f32,
     slots_vector,
@@ -63,7 +64,8 @@ use americasm_scripting::{
     MAX_WORLD_TEXTS_PER_RESOURCE, NoticeKind, OutboundEvent, PersistentTaskBridge,
     RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics, RoutingBucketOp, ScriptBlip,
     ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
-    SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts, TYPED_EVENT_ENVELOPE_FIELDS_KEY,
+    PlaySoundOpts, SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts,
+    TYPED_EVENT_ENVELOPE_FIELDS_KEY,
     TYPED_EVENT_ENVELOPE_VERSION_KEY, TypedEventRegistry, encode_typed_event_envelope,
     normalize_control_name, parse_schedule_job_request, resource_db_table_prefix,
     validate_convar_key, validate_economy_account_name, validate_resource_sql,
@@ -318,6 +320,23 @@ struct ScriptVehicle {
     seats: Vec<(i8, PlayerId)>,
 }
 
+/// Server side: a `ServerPed`'s health as `GetPedHealth` / `IsPedDead` read it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptServerPed {
+    pub resource: Arc<str>,
+    pub health: f32,
+    pub max_health: f32,
+    pub dead: bool,
+    pub invincible: bool,
+}
+
+/// Server side: game volume and mute last set for a player (`GetPlayerGameVolume`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlayerAudioView {
+    volume: f32,
+    muted: bool,
+}
+
 struct BridgeState {
     // Snapshot of host state refreshed before every VM entry:
     player_count: usize,
@@ -335,6 +354,12 @@ struct BridgeState {
     entity_owners: HashMap<u32, PlayerId>,
     spawned_vehicles: HashMap<NetEntityId, ScriptVehicle>,
     seat_revisions: HashMap<Arc<str>, u64>,
+    /// Server side: health of every `ServerPed`, refreshed each tick and on `SetPed*` calls.
+    server_peds: HashMap<NetEntityId, ScriptServerPed>,
+    /// Server side: game volume and mute set by scripts, per connected player.
+    player_audio: HashMap<PlayerId, PlayerAudioView>,
+    /// Server side: next `PlayPlayerSound` handle (shared by every resource, never `0`).
+    next_sound_id: u32,
     local_player: Option<LocalPlayerSnapshot>,
     /// The server's world clock and weather (server side).
     world_env: Option<americasm_scripting::WorldEnvView>,
@@ -431,6 +456,9 @@ impl Default for BridgeState {
             entity_owners: HashMap::new(),
             spawned_vehicles: HashMap::new(),
             seat_revisions: HashMap::new(),
+            server_peds: HashMap::new(),
+            player_audio: HashMap::new(),
+            next_sound_id: 1,
             local_player: None,
             world_env: None,
             shop_zones: Arc::from([]),
@@ -1028,6 +1056,48 @@ impl BridgeState {
                 }
                 ServerWorldOp::SetPlayerAppearance { target_id, patch } => {
                     let _ = host.set_player_appearance(&res, target_id, patch)?;
+                }
+                ServerWorldOp::SetServerPedHealth { net_id, health, .. } => {
+                    let _ = host.set_server_ped_health(&res, net_id, health)?;
+                }
+                ServerWorldOp::SetServerPedMaxHealth {
+                    net_id, max_health, ..
+                } => {
+                    let _ = host.set_server_ped_max_health(&res, net_id, max_health)?;
+                }
+                ServerWorldOp::SetServerPedInvincible {
+                    net_id, invincible, ..
+                } => {
+                    let _ = host.set_server_ped_invincible(&res, net_id, invincible)?;
+                }
+                ServerWorldOp::SetPlayerGameVolume {
+                    target_id, volume, ..
+                } => {
+                    let _ = host.set_player_game_volume(&res, target_id, volume)?;
+                }
+                ServerWorldOp::SetPlayerAudioMuted {
+                    target_id, muted, ..
+                } => {
+                    let _ = host.set_player_audio_muted(&res, target_id, muted)?;
+                }
+                ServerWorldOp::PlayPlayerSound {
+                    target_id,
+                    sound_id,
+                    file,
+                    opts,
+                    ..
+                } => {
+                    let _ = host.play_player_sound(&res, target_id, sound_id, &file, opts)?;
+                }
+                ServerWorldOp::StopPlayerSound {
+                    target_id,
+                    sound_id,
+                    ..
+                } => {
+                    let _ = host.stop_player_sound(&res, target_id, sound_id)?;
+                }
+                ServerWorldOp::StopAllPlayerSounds { target_id, .. } => {
+                    let _ = host.stop_all_player_sounds(&res, target_id)?;
                 }
             }
         }
@@ -1931,6 +2001,24 @@ impl LuaScriptRuntime {
             }
             current.is_some()
         });
+    }
+
+    /// Server side: replaces the `ServerPed` health cache behind `GetPedHealth` / `IsPedDead`.
+    pub fn sync_server_peds(
+        &self,
+        peds: impl IntoIterator<Item = (NetEntityId, ScriptServerPed)>,
+    ) {
+        let mut br = self.bridge.lock_recover();
+        br.server_peds.clear();
+        br.server_peds.extend(peds);
+    }
+
+    /// Server side: forgets the game volume and mute of players who left.
+    pub fn retain_player_audio(&self, mut connected: impl FnMut(PlayerId) -> bool) {
+        self.bridge
+            .lock_recover()
+            .player_audio
+            .retain(|&pid, _| connected(pid));
     }
 
     /// Updates the cached entity owners (net ID -> player) read by `NetworkGetEntityOwner`.
@@ -6186,6 +6274,8 @@ impl LuaScriptRuntime {
                     })?,
                 )?;
             }
+            self.install_ped_health_natives(lua, &globals, &res_arc)?;
+            self.install_audio_natives(lua, &globals, &res_arc)?;
         } else {
             // Client-only V2.3 3D World Interaction, Emotes, Shop Appearance & Control Natives.
             {
@@ -9581,7 +9671,41 @@ fn parse_lua_spawn_server_ped_opts(opts: Option<Table>) -> mlua::Result<SpawnSer
     } else if let Ok(Value::String(s)) = tbl.get::<Value>("meta") {
         out.meta_json = s.to_string_lossy().trim().chars().take(1024).collect();
     }
+    let number = |keys: &[&str]| {
+        keys.iter().find_map(|k| match tbl.get::<Value>(*k) {
+            Ok(Value::Integer(i)) => Some(i as f64),
+            Ok(Value::Number(n)) if n.is_finite() => Some(n),
+            _ => None,
+        })
+    };
+    out.max_health = number(&["max_health", "maxHealth"]).map(|v| v as f32);
+    out.health = number(&["health"]).map(|v| v as f32);
+    out.death_seconds = number(&["death_seconds", "deathSeconds"])
+        .map(|v| v.clamp(0.0, f64::from(u32::MAX)) as u32);
     Ok(out)
+}
+
+/// Reads `PlayPlayerSound`'s `{ volume, loop, fadeIn }` options.
+fn parse_lua_play_sound_opts(opts: Option<Table>) -> PlaySoundOpts {
+    let mut out = PlaySoundOpts::default();
+    let Some(tbl) = opts else {
+        return out;
+    };
+    let number = |key: &str| match tbl.get::<Value>(key) {
+        Ok(Value::Integer(i)) => Some(i as f32),
+        Ok(Value::Number(n)) if n.is_finite() => Some(n as f32),
+        _ => None,
+    };
+    if let Some(v) = number("volume") {
+        out.volume = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = number("fadeIn").or_else(|| number("fade_in")) {
+        out.fade_in = v.clamp(0.0, americasm_scripting::MAX_SOUND_FADE_IN_SECS);
+    }
+    if let Ok(Value::Boolean(b)) = tbl.get::<Value>("loop") {
+        out.looped = b;
+    }
+    out
 }
 
 fn parse_lua_marker_scale(opts: &Table) -> [f32; 3] {

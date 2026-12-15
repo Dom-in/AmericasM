@@ -73,13 +73,42 @@ pub struct ServerPed {
     pub scenario: String,
     pub owner_resource: String,
     pub meta_json: String,
+    /// Health pool on the owning resource's own scale (`SetPedMaxHealth`, default 100).
+    pub health: f32,
+    pub max_health: f32,
+    /// Set once health reaches 0; the body stays down until it is deleted.
+    pub dead: bool,
+    /// Seconds a dead body stays before the server removes it (`0` = until the resource does).
+    pub death_seconds: u32,
+    /// Server tick of death, for the body timer.
+    pub died_at_tick: Option<u64>,
+    /// Whether players can hurt it: the owning resource holds `ped_damage`.
+    pub damageable: bool,
 }
 
+/// Default and upper bound of a `ServerPed` health pool.
+pub const SERVER_PED_DEFAULT_HEALTH: f32 = 100.0;
+pub const SERVER_PED_MAX_HEALTH_LIMIT: f32 = 10_000.0;
+/// Default seconds a dead `ServerPed` body stays in the world before it is removed.
+pub const SERVER_PED_DEFAULT_DEATH_SECONDS: u32 = 30;
+/// Longest body timer a resource can ask for (one hour).
+pub const SERVER_PED_MAX_DEATH_SECONDS: u32 = 3_600;
+
 impl ServerPed {
+    /// Health as a whole percent of the pool (`0..=100`) as clients draw it. A living ped never
+    /// shows 0, so a sliver of health is still alive on every screen.
+    pub fn health_percent(&self) -> u8 {
+        if self.dead || self.health <= 0.0 {
+            return 0;
+        }
+        let max = self.max_health.max(1.0);
+        ((self.health / max) * 100.0).ceil().clamp(1.0, 100.0) as u8
+    }
+
     /// Serializes this `ServerPed` into compact JSON for `BagTarget::Entity(net_id)` `"ped:meta"`.
     pub fn to_state_bag_json(&self) -> String {
         format!(
-            r#"{{"model":"0x{:016x}","pos":[{:.3},{:.3},{:.3}],"heading":{:.4},"frozen":{},"invincible":{},"bucket":{},"scenario":"{}","res":"{}","meta":"{}"}}"#,
+            r#"{{"model":"0x{:016x}","pos":[{:.3},{:.3},{:.3}],"heading":{:.4},"frozen":{},"invincible":{},"bucket":{},"scenario":"{}","res":"{}","meta":"{}","hp":{},"dead":{},"dmg":{}}}"#,
             self.model,
             self.pos[0],
             self.pos[1],
@@ -91,6 +120,9 @@ impl ServerPed {
             escape_json_str(&self.scenario),
             escape_json_str(&self.owner_resource),
             escape_json_str(&self.meta_json),
+            self.health_percent(),
+            self.dead,
+            self.damageable,
         )
     }
 }
@@ -680,6 +712,11 @@ impl EntityAuthority {
         self.peds.get(&net_id)
     }
 
+    /// Mutable access to a tracked `ServerPed` (health, damage and death state).
+    pub fn server_ped_mut(&mut self, net_id: NetEntityId) -> Option<&mut ServerPed> {
+        self.peds.get_mut(&net_id)
+    }
+
     /// Iterates over all tracked `ServerPed`s in deterministic `NetEntityId` order.
     pub fn server_peds(&self) -> impl Iterator<Item = &ServerPed> {
         self.peds.values()
@@ -753,6 +790,12 @@ impl EntityAuthority {
             scenario,
             owner_resource,
             meta_json,
+            health: SERVER_PED_DEFAULT_HEALTH,
+            max_health: SERVER_PED_DEFAULT_HEALTH,
+            dead: false,
+            death_seconds: SERVER_PED_DEFAULT_DEATH_SECONDS,
+            died_at_tick: None,
+            damageable: false,
         };
         if routing_bucket != DEFAULT_ROUTING_BUCKET {
             self.buckets.insert(net_id, routing_bucket);

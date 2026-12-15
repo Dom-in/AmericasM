@@ -1019,6 +1019,51 @@ impl ResourceManager {
         self.runtime.sync_player_healths(healths);
     }
 
+    /// Server peds' health for `GetPedHealth` / `IsPedDead`, and forgets the audio settings of
+    /// players who left.
+    pub(crate) fn sync_server_peds_and_audio(
+        &self,
+        authority: &crate::entity_authority::EntityAuthority,
+        connected: impl FnMut(PlayerId) -> bool,
+    ) {
+        self.runtime.sync_server_peds(authority.server_peds().map(|p| {
+            (
+                p.net_id,
+                americasm_script_lua::ScriptServerPed {
+                    resource: Arc::from(p.owner_resource.as_str()),
+                    health: p.health,
+                    max_health: p.max_health,
+                    dead: p.dead,
+                    invincible: p.invincible,
+                },
+            )
+        }));
+        self.runtime.retain_player_audio(connected);
+    }
+
+    /// Sends a server-originated event (`source` = none, so no client can fake it) to one
+    /// resource only.
+    pub(crate) fn dispatch_event_to_resource(&mut self, resource: &str, ev: &ScriptEvent) {
+        if !self.catalog.running().contains_key(resource) {
+            return;
+        }
+        let _ = self.runtime.dispatch_event_to_resource(resource, ev, &self.host);
+    }
+
+    /// Whether running `resource` ships `file` to clients as a page file (`[nui] files`) or a
+    /// streamed asset (`[stream] assets`), so a client can play it.
+    pub(crate) fn resource_ships_client_file(&self, resource: &str, file: &str) -> bool {
+        self.catalog.running().get(resource).is_some_and(|bundle| {
+            bundle.files.get(file).is_some_and(|f| {
+                matches!(
+                    f.kind,
+                    americasm_resources::FileKind::NuiFile
+                        | americasm_resources::FileKind::StreamAsset
+                )
+            })
+        })
+    }
+
     pub(crate) fn track_spawned_vehicle(
         &self,
         resource: &str,

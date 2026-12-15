@@ -61,7 +61,8 @@ pub use host::{
     RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
     ScriptVehicle, MAX_SCRIPT_VEHICLES, script_vehicles,
     ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
-    SpawnWorldPropOpts, DuiOp, WorldEnvPatch, WorldEnvView, normalize_control_name,
+    SpawnWorldPropOpts, DuiOp, MAX_SOUND_FADE_IN_SECS, PlaySoundOpts, valid_sound_path,
+    WorldEnvPatch, WorldEnvView, normalize_control_name,
 };
 pub use kvp::{
     InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpKind, KvpValue,
@@ -727,6 +728,88 @@ pub trait ScriptHostApi: Send + Sync {
         &self,
         _resource: &str,
         _net_id: NetEntityId,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `SetPedHealth`: sets a `ServerPed`'s health. Only the resource that spawned the ped may
+    /// change it, and it needs the `ped_damage` capability.
+    fn set_server_ped_health(
+        &self,
+        _resource: &str,
+        _net_id: NetEntityId,
+        _health: f32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `SetPedMaxHealth`: resizes a `ServerPed`'s health pool (owner and `ped_damage` only).
+    fn set_server_ped_max_health(
+        &self,
+        _resource: &str,
+        _net_id: NetEntityId,
+        _max_health: f32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `SetPedInvincible`: whether players can hurt a `ServerPed` (owner and `ped_damage` only).
+    fn set_server_ped_invincible(
+        &self,
+        _resource: &str,
+        _net_id: NetEntityId,
+        _invincible: bool,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `SetPlayerGameVolume`: the game's own sound volume for one player (`audio` capability).
+    fn set_player_game_volume(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _volume: f32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `SetPlayerAudioMuted`: silences the game's own sound for one player (`audio` capability).
+    fn set_player_audio_muted(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _muted: bool,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `PlayPlayerSound`: plays one of the resource's own sound files for one player.
+    fn play_player_sound(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _sound_id: u32,
+        _file: &str,
+        _opts: PlaySoundOpts,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `StopPlayerSound`: stops one sound this resource started for the player.
+    fn stop_player_sound(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _sound_id: u32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `StopAllPlayerSounds`: stops every sound this resource plays for the player.
+    fn stop_all_player_sounds(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
     ) -> Result<bool, ScriptError> {
         Ok(false)
     }

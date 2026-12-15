@@ -391,6 +391,56 @@ pub struct SpawnServerPedOpts {
     pub invincible: bool,
     pub scenario: String,
     pub meta_json: String,
+    /// Starting health (`opts.health`); `None` starts at the full pool.
+    pub health: Option<f32>,
+    /// Health pool size (`opts.max_health` / `opts.maxHealth`); `None` is 100.
+    pub max_health: Option<f32>,
+    /// Seconds a dead body stays (`opts.death_seconds` / `opts.deathSeconds`); `None` is 30,
+    /// `0` keeps it until the resource deletes it.
+    pub death_seconds: Option<u32>,
+    /// Set by the host, never by scripts: whether players can hurt this ped. True only when the
+    /// owning resource holds the `ped_damage` capability.
+    pub damageable: bool,
+}
+
+/// Options for server `PlayPlayerSound(src, file, opts)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaySoundOpts {
+    /// `0.0..=1.0` playback gain.
+    pub volume: f32,
+    pub looped: bool,
+    /// Fade-in length in seconds (`0.0..=30.0`).
+    pub fade_in: f32,
+}
+
+impl Default for PlaySoundOpts {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            looped: false,
+            fade_in: 0.0,
+        }
+    }
+}
+
+/// Longest fade-in `PlayPlayerSound` accepts, in seconds.
+pub const MAX_SOUND_FADE_IN_SECS: f32 = 30.0;
+
+/// Whether `file` may name a sound inside a resource: a relative `.ogg` or `.wav` path with
+/// forward slashes, no `..`, no drive or root, at most 200 bytes. The server also checks that the
+/// resource ships the file to clients.
+pub fn valid_sound_path(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    !file.is_empty()
+        && file.len() <= 200
+        && (lower.ends_with(".ogg") || lower.ends_with(".wav"))
+        && !file.starts_with('/')
+        && !file.contains('\\')
+        && !file.contains(':')
+        && file
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && file.chars().all(|c| !c.is_control())
 }
 
 /// Normalizes a control name (e.g. `"[E]"`, `"e"`, `"Tab"`, `"Alt"`) to a canonical uppercase key.
@@ -598,6 +648,51 @@ pub enum ServerWorldOp {
     },
     DeleteServerPed {
         net_id: NetEntityId,
+    },
+    /// `SetPedHealth`: owner-checked by the host. `0` kills, above `0` on a dead ped revives.
+    SetServerPedHealth {
+        resource: String,
+        net_id: NetEntityId,
+        health: f32,
+    },
+    SetServerPedMaxHealth {
+        resource: String,
+        net_id: NetEntityId,
+        max_health: f32,
+    },
+    SetServerPedInvincible {
+        resource: String,
+        net_id: NetEntityId,
+        invincible: bool,
+    },
+    /// Game sound volume (`0.0..=1.0`) for one player.
+    SetPlayerGameVolume {
+        resource: String,
+        target_id: PlayerId,
+        volume: f32,
+    },
+    SetPlayerAudioMuted {
+        resource: String,
+        target_id: PlayerId,
+        muted: bool,
+    },
+    /// Plays `file` from `resource`'s client files for one player under `sound_id`.
+    PlayPlayerSound {
+        resource: String,
+        target_id: PlayerId,
+        sound_id: u32,
+        file: String,
+        opts: PlaySoundOpts,
+    },
+    StopPlayerSound {
+        resource: String,
+        target_id: PlayerId,
+        sound_id: u32,
+    },
+    /// Stops every sound `resource` plays for the player.
+    StopAllPlayerSounds {
+        resource: String,
+        target_id: PlayerId,
     },
     SetEntityOrphanMode {
         net_id: NetEntityId,
@@ -881,6 +976,36 @@ impl Default for InMemoryHostApi {
 }
 
 impl InMemoryHostApi {
+    /// Queues a server world op, refusing once 512 are pending this tick.
+    fn push_world_op(&self, op: ServerWorldOp) -> Result<bool, ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() >= 512 {
+            return Ok(false);
+        }
+        st.world_ops.push(op);
+        Ok(true)
+    }
+
+    /// Queues `op` only when `resource` spawned `net_id` (`SpawnServerPed`) and still owns it.
+    fn push_owned_ped_op(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+        op: ServerWorldOp,
+    ) -> Result<bool, ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        let owns = st
+            .ownership
+            .handles_for(resource)
+            .iter()
+            .any(|(_, k)| matches!(k, OwnedKind::ServerPed(id) if *id == net_id));
+        if !owns || st.world_ops.len() >= 512 {
+            return Ok(false);
+        }
+        st.world_ops.push(op);
+        Ok(true)
+    }
+
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HostState {
@@ -2603,6 +2728,9 @@ impl ScriptHostApi for InMemoryHostApi {
         }
         opts.scenario = truncate_utf8(opts.scenario.trim(), 96).to_owned();
         opts.meta_json = truncate_utf8(opts.meta_json.trim(), 1024).to_owned();
+        opts.damageable = self
+            .check_capability(resource, ResourceCapability::PedDamage)
+            .is_ok();
         let mut st = self.inner.lock().expect("host lock");
         let assigned = if net_id.is_valid() {
             net_id
@@ -2643,6 +2771,165 @@ impl ScriptHostApi for InMemoryHostApi {
             st.world_ops.push(ServerWorldOp::DeleteServerPed { net_id });
         }
         Ok(true)
+    }
+
+    fn set_server_ped_health(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+        health: f32,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::PedDamage)?;
+        if !net_id.is_valid() || !health.is_finite() {
+            return Ok(false);
+        }
+        self.push_owned_ped_op(
+            resource,
+            net_id,
+            ServerWorldOp::SetServerPedHealth {
+                resource: resource.to_owned(),
+                net_id,
+                health,
+            },
+        )
+    }
+
+    fn set_server_ped_max_health(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+        max_health: f32,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::PedDamage)?;
+        if !net_id.is_valid() || !max_health.is_finite() || max_health < 1.0 {
+            return Ok(false);
+        }
+        self.push_owned_ped_op(
+            resource,
+            net_id,
+            ServerWorldOp::SetServerPedMaxHealth {
+                resource: resource.to_owned(),
+                net_id,
+                max_health,
+            },
+        )
+    }
+
+    fn set_server_ped_invincible(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+        invincible: bool,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::PedDamage)?;
+        if !net_id.is_valid() {
+            return Ok(false);
+        }
+        self.push_owned_ped_op(
+            resource,
+            net_id,
+            ServerWorldOp::SetServerPedInvincible {
+                resource: resource.to_owned(),
+                net_id,
+                invincible,
+            },
+        )
+    }
+
+    fn set_player_game_volume(
+        &self,
+        resource: &str,
+        target_id: PlayerId,
+        volume: f32,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::Audio)?;
+        if !target_id.is_valid() || !volume.is_finite() {
+            return Ok(false);
+        }
+        self.push_world_op(ServerWorldOp::SetPlayerGameVolume {
+            resource: resource.to_owned(),
+            target_id,
+            volume: volume.clamp(0.0, 1.0),
+        })
+    }
+
+    fn set_player_audio_muted(
+        &self,
+        resource: &str,
+        target_id: PlayerId,
+        muted: bool,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::Audio)?;
+        if !target_id.is_valid() {
+            return Ok(false);
+        }
+        self.push_world_op(ServerWorldOp::SetPlayerAudioMuted {
+            resource: resource.to_owned(),
+            target_id,
+            muted,
+        })
+    }
+
+    fn play_player_sound(
+        &self,
+        resource: &str,
+        target_id: PlayerId,
+        sound_id: u32,
+        file: &str,
+        opts: PlaySoundOpts,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::Audio)?;
+        if !target_id.is_valid()
+            || sound_id == 0
+            || !valid_sound_path(file)
+            || !opts.volume.is_finite()
+            || !opts.fade_in.is_finite()
+        {
+            return Ok(false);
+        }
+        self.push_world_op(ServerWorldOp::PlayPlayerSound {
+            resource: resource.to_owned(),
+            target_id,
+            sound_id,
+            file: file.to_owned(),
+            opts: PlaySoundOpts {
+                volume: opts.volume.clamp(0.0, 1.0),
+                looped: opts.looped,
+                fade_in: opts.fade_in.clamp(0.0, MAX_SOUND_FADE_IN_SECS),
+            },
+        })
+    }
+
+    fn stop_player_sound(
+        &self,
+        resource: &str,
+        target_id: PlayerId,
+        sound_id: u32,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::Audio)?;
+        if !target_id.is_valid() || sound_id == 0 {
+            return Ok(false);
+        }
+        self.push_world_op(ServerWorldOp::StopPlayerSound {
+            resource: resource.to_owned(),
+            target_id,
+            sound_id,
+        })
+    }
+
+    fn stop_all_player_sounds(
+        &self,
+        resource: &str,
+        target_id: PlayerId,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::Audio)?;
+        if !target_id.is_valid() {
+            return Ok(false);
+        }
+        self.push_world_op(ServerWorldOp::StopAllPlayerSounds {
+            resource: resource.to_owned(),
+            target_id,
+        })
     }
 
     fn set_entity_orphan_mode(

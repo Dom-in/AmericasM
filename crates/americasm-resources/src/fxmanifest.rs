@@ -1520,6 +1520,8 @@ pub fn render_resource_toml(
         ("entity_spawn", c.entity_spawn),
         ("routing_buckets", c.routing_buckets),
         ("ace_mutate", c.ace_mutate),
+        ("audio", c.audio),
+        ("ped_damage", c.ped_damage),
     ] {
         out.push_str(&format!("{key} = {on}\n"));
     }

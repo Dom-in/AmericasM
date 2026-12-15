@@ -58,6 +58,8 @@ pub mod player_blocks;
 pub mod police_quiet;
 pub mod presentation_playback;
 pub mod process_audio;
+pub mod game_volume;
+pub mod script_audio;
 pub mod process_mem;
 pub mod remote_actions;
 pub mod resmon_hud;

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod local_state;
 pub(crate) mod remote_ped;
+pub(crate) mod server_ped_bodies;
 pub(crate) mod sp_suppression;
 pub(crate) mod vehicle_seats;
 
@@ -491,6 +492,11 @@ pub struct ReplicatedServerPed {
     pub scenario: String,
     pub owner_resource: String,
     pub meta_json: String,
+    /// Health as a percent of the ped's pool (`0..=100`), from the server.
+    pub health_pct: u8,
+    pub dead: bool,
+    /// Players can hurt it (the owning resource holds `ped_damage`).
+    pub damageable: bool,
 }
 
 /// Parsed clothing & appearance descriptor decoded from `character:appearance` state bag JSON.
@@ -845,6 +851,9 @@ pub fn parse_server_ped_meta_json(net_id: NetEntityId, json: &str) -> Option<Rep
     let scenario = extract_json_string(trimmed, "scenario").unwrap_or_default();
     let owner_resource = extract_json_string(trimmed, "res").unwrap_or_default();
     let meta_json = extract_json_string(trimmed, "meta").unwrap_or_default();
+    let health_pct = extract_json_u64(trimmed, "hp").map_or(100, |v| v.min(100) as u8);
+    let dead = extract_json_bool(trimmed, "dead").unwrap_or(false);
+    let damageable = extract_json_bool(trimmed, "dmg").unwrap_or(false);
 
     Some(ReplicatedServerPed {
         net_id,
@@ -857,6 +866,9 @@ pub fn parse_server_ped_meta_json(net_id: NetEntityId, json: &str) -> Option<Rep
         scenario,
         owner_resource,
         meta_json,
+        health_pct,
+        dead,
+        damageable,
     })
 }
 
@@ -3140,9 +3152,11 @@ pub const MAX_DOOR_PROBES_PER_TICK: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerPedBodySupport {
     /// Replicated `ServerPed` metadata (`ped:meta` state bag, bucket filtering, lifecycle,
-    /// blips/markers, and `replicated_peds()` inspection) is supported; native engine NPC ped
-    /// body spawning remains gated until live RAGE9 NPC ped AI/scenario verification lands.
+    /// blips/markers, and `replicated_peds()` inspection) without engine bodies (2.x clients).
     MetadataOnly,
+    /// Metadata plus an engine body per nearby ped with server-owned health, hits and death
+    /// (`server_ped_bodies`). Scenarios are not played yet.
+    BodiesWithHealth,
 }
 
 /// Reads the local player's authoritative routing bucket from `StateBagStore` (`0` default — S10).
@@ -3298,8 +3312,11 @@ pub struct StandaloneWorldSync {
     shared_npcs: crate::shared_npcs::SharedNpcClient,
     /// Dedicated async ped model requests for remote shared NPC copies (isolated from player avatars).
     pending_npc_models: HashMap<u64, PendingPedModel>,
-    /// Whether the S11 `ServerPedBodySupport::MetadataOnly` notice was logged this session.
+    /// Whether the S11 `ServerPedBodySupport` notice was logged this session.
     server_ped_matrix_logged: bool,
+    /// Engine bodies of script-spawned server peds near the local player.
+    server_ped_bodies: BTreeMap<NetEntityId, self::server_ped_bodies::ServerPedBody>,
+    scratch_server_ped_wanted: Vec<(f32, NetEntityId)>,
     onesync_pop_mode: String,
     last_friendly_attack_local_ped: usize,
     tick_counter: u64,
@@ -4261,7 +4278,7 @@ impl StandaloneWorldSync {
 
     /// Returns the explicit 2.0.0 client capability mode for replicated `ServerPed` entities (S11).
     pub const fn server_ped_body_support() -> ServerPedBodySupport {
-        ServerPedBodySupport::MetadataOnly
+        ServerPedBodySupport::BodiesWithHealth
     }
 
     /// Returns the most recently applied [`DoorState`] for `door_hash`, if any.
@@ -4469,7 +4486,7 @@ impl StandaloneWorldSync {
             crate::diag_log::log(
                 "server_ped_support",
                 &format!(
-                    "mode={:?} tracked={} bucket={:?} (metadata/bags/bucket replicated; engine NPC body spawn gated)",
+                    "mode={:?} tracked={} bucket={:?} (bodies with server health near the local player)",
                     Self::server_ped_body_support(),
                     next.len(),
                     filter_bucket
@@ -5810,8 +5827,11 @@ impl StandaloneWorldSync {
             }
         }
         for st in plan.to_spawn {
-            if let Some((ped_ptr, handle, vtable)) =
-                unsafe { self.try_spawn_remote_npc_ped(base, &core, &ws, &ext, &w3d, &st, now) }
+            if let Some((ped_ptr, handle, vtable)) = unsafe {
+                self.try_spawn_npc_body(
+                    base, &core, &ws, &ext, &w3d, st.model, st.pos, st.heading, now,
+                )
+            }
             {
                 let is_dead = (st.flags & americasm_proto::npc_flags::DEAD) != 0 || st.health == 0;
                 let pvp_plan = plan_remote_ped_pvp(true, is_dead);
@@ -5886,6 +5906,8 @@ impl StandaloneWorldSync {
         }
         self.shared_npcs
             .insert_remote_copy_ptrs(&mut self.scratch_npc_excluded);
+        self.scratch_npc_excluded
+            .extend(self.server_ped_bodies.values().map(|b| b.ped_ptr));
 
         let ped_pool_global = base + core.ped_pool;
         self.scratch_npc_scanned.clear();
@@ -5909,18 +5931,21 @@ impl StandaloneWorldSync {
         )
     }
 
+    /// Spawns an NPC body of `model_hash` at `pos` once its model is loaded (requesting it on
+    /// the first call). Used for shared pedestrian copies and server ped bodies.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn try_spawn_remote_npc_ped(
+    unsafe fn try_spawn_npc_body(
         &mut self,
         base: usize,
         core: &ResolvedHostCore,
         ws: &ResolvedWorldSync,
         ext: &ResolvedExtendedSync,
         w3d: &ResolvedWorld3dSync,
-        st: &americasm_proto::SharedNpcState,
+        model_hash: u64,
+        pos: [f32; 3],
+        heading: f32,
         now: Instant,
     ) -> Option<(usize, u32, usize)> {
-        let model_hash = st.model;
         if model_hash == 0 {
             return None;
         }
@@ -5934,7 +5959,7 @@ impl StandaloneWorldSync {
             let var12 = normalize_streamed_var12(raw_var12);
             let fw_model_id = pending.fw_model_id;
             let spawned = unsafe {
-                engine_spawn_ped(base, core, ws, fw_model_id, &var12, st.pos, st.heading)
+                engine_spawn_ped(base, core, ws, fw_model_id, &var12, pos, heading)
             };
             if spawned.is_some()
                 && let Some(mut req) = self.pending_npc_models.remove(&model_hash)
@@ -6266,6 +6291,7 @@ impl StandaloneWorldSync {
                 unsafe { engine_destroy_ped(title.base, &ws, ped_ptr) };
             }
         }
+        unsafe { self.despawn_server_ped_bodies(title.base, &ws) };
         if let Some(mut swap) = self.pending_local_swap.take()
             && swap.fw_model_id != INVALID_MODEL_ID
         {
@@ -6828,6 +6854,7 @@ impl StandaloneWorldSync {
         self.pending_ped_models.clear();
         self.pending_npc_models.clear();
         let _ = self.shared_npcs.clear();
+        self.server_ped_bodies.clear();
         self.ped_spawn_cooldown.clear();
         self.pending_veh_models.clear();
         self.veh_spawn_cooldown.clear();
@@ -18600,7 +18627,7 @@ mod layout_tests {
         assert!(!ws.replicated_peds().contains_key(&NetEntityId(21)));
         assert_eq!(
             StandaloneWorldSync::server_ped_body_support(),
-            ServerPedBodySupport::MetadataOnly
+            ServerPedBodySupport::BodiesWithHealth
         );
 
         // Local player hops to bucket 4: bucket 0 props/peds immediately vanish, bucket 4 appear.
