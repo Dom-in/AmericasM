@@ -15,6 +15,7 @@
 mod blip_lua;
 mod hash_literals;
 mod natives_lua;
+mod fuel_lua;
 mod ped_audio_lua;
 pub use natives_lua::{
     EntityHandles, NativeArg, NativeHost, NativeLookup, NativeResult, pack_args, slot_f32,
@@ -3596,6 +3597,8 @@ impl LuaScriptRuntime {
             self.install_dui(&globals, lua, &res_arc)?;
             // 8d. Every game native by hash: `InvokeNative` and friends.
             self.install_natives(&globals, lua)?;
+            // 8e. Fuel (client only): `GetVehicleFuel`, `SetVehicleFuel`, `SetVehicleMinFuel`.
+            self.install_fuel(&globals, lua)?;
         }
         // 8c. The world clock and weather: `SetWorldTime`, `SetWorldWeather`, `FreezeWorldTime`
         //     (server only), `GetWorldTime`, `GetWorldWeather` (both sides).

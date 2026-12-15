@@ -1323,6 +1323,61 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "print(GetWorldWeather())",
     },
     ApiDocEntry {
+        name: "GetVehicleFuel",
+        category: "Vehicles",
+        side: "client",
+        summary: "The vehicle's fuel as a percent (0-100) of its whole tank, from this client's game; nil when the client has no such vehicle. Fuel is not synced between players.",
+        params: &[
+            ApiParamDoc {
+                name: "vehicle",
+                lua_type: "integer|table",
+                description: "Network ID of a synced vehicle, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.",
+            },
+        ],
+        returns: "number?",
+        example: "local fuel = GetVehicleFuel(vehicleId)",
+    },
+    ApiDocEntry {
+        name: "SetVehicleFuel",
+        category: "Vehicles",
+        side: "client",
+        summary: "Fills the vehicle's tank to this percent (0-100; higher values fill it) in this client's game. Returns false when the client has no such vehicle.",
+        params: &[
+            ApiParamDoc {
+                name: "vehicle",
+                lua_type: "integer|table",
+                description: "Network ID of a synced vehicle, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.",
+            },
+            ApiParamDoc {
+                name: "percent",
+                lua_type: "number",
+                description: "Fuel level in percent of the whole tank.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetVehicleFuel(vehicleId, 100)",
+    },
+    ApiDocEntry {
+        name: "SetVehicleMinFuel",
+        category: "Vehicles",
+        side: "client",
+        summary: "Keeps the vehicle's tank from going below this percent in this client's game: 100 is endless fuel, 0 turns it off. Returns false when the client has no such vehicle.",
+        params: &[
+            ApiParamDoc {
+                name: "vehicle",
+                lua_type: "integer|table",
+                description: "Network ID of a synced vehicle, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.",
+            },
+            ApiParamDoc {
+                name: "percent",
+                lua_type: "number",
+                description: "Lowest fuel level in percent of the whole tank.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetVehicleMinFuel(vehicleId, 100)",
+    },
+    ApiDocEntry {
         name: "IsPauseMenuActive",
         category: "World",
         side: "client",

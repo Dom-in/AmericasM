@@ -1378,6 +1378,26 @@ declare function GetWorldTime(): [number, number, number, boolean];
 declare function GetWorldWeather(): string | null;
 
 /**
+ * [client] The vehicle's fuel as a percent (0-100) of its whole tank, from this client's game; nil when the client has no such vehicle. Fuel is not synced between players.
+ * @param vehicle Network ID of a synced vehicle, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ */
+declare function GetVehicleFuel(vehicle: number | Record<string, any>): number | null;
+
+/**
+ * [client] Fills the vehicle's tank to this percent (0-100; higher values fill it) in this client's game. Returns false when the client has no such vehicle.
+ * @param vehicle Network ID of a synced vehicle, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param percent Fuel level in percent of the whole tank.
+ */
+declare function SetVehicleFuel(vehicle: number | Record<string, any>, percent: number): boolean;
+
+/**
+ * [client] Keeps the vehicle's tank from going below this percent in this client's game: 100 is endless fuel, 0 turns it off. Returns false when the client has no such vehicle.
+ * @param vehicle Network ID of a synced vehicle, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
+ * @param percent Lowest fuel level in percent of the whole tank.
+ */
+declare function SetVehicleMinFuel(vehicle: number | Record<string, any>, percent: number): boolean;
+
+/**
  * [client] Whether the game's pause menu, map or settings screen is up (for example to hide a HUD).
  */
 declare function IsPauseMenuActive(): boolean;
