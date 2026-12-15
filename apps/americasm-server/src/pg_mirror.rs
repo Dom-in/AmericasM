@@ -21,7 +21,8 @@
 //!   in PostgreSQL which local database it came from and up to which counter value. If the
 //!   server stopped (or crashed) before PostgreSQL had everything, the next start sees a local
 //!   counter ahead of PostgreSQL's record for this same database and uploads the local copy
-//!   instead of pulling older rows over it.
+//!   instead of pulling older rows over it. The counter also runs while `database_url` is
+//!   switched off, once the local database has been used with PostgreSQL.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -426,6 +427,11 @@ pub fn write_local_seq(conn: &Connection, seq: i64) -> Result<(), String> {
     )
     .map(|_| ())
     .map_err(|e| format!("store PostgreSQL change counter failed: {e}"))
+}
+
+/// Whether this local database was ever used with PostgreSQL.
+pub(crate) fn was_used(conn: &Connection) -> bool {
+    read_meta(conn, INSTANCE_KEY).is_some()
 }
 
 /// This local database's identity, created on first use.

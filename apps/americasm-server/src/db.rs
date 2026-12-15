@@ -1822,7 +1822,11 @@ fn mark_legacy_import_done(conn: &Connection, kind: &str) -> Result<(), String> 
 }
 
 fn worker_loop(conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<DbHandleInner>) {
-    let pg_seq = if inner.pg_mirror.lock().expect("pg mirror lock").is_some() {
+    // Counted also while `database_url` is switched off, so the next start with PostgreSQL
+    // uploads those changes instead of pulling older rows over them.
+    let pg_seq = if inner.pg_mirror.lock().expect("pg mirror lock").is_some()
+        || crate::pg_mirror::was_used(&conn)
+    {
         Some(crate::pg_mirror::read_local_seq(&conn))
     } else {
         None
@@ -3305,6 +3309,40 @@ mod tests {
         assert!(err.contains("could not be imported"), "{err}");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&chars);
+    }
+
+    #[test]
+    fn core_writes_are_counted_while_postgres_is_switched_off() {
+        // A database that was used with PostgreSQL once, then started without `database_url`.
+        let path = temp_db("pg-seq-off");
+        let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
+        db.shutdown().unwrap();
+        drop(db);
+        let conn = Connection::open(&path).unwrap();
+        crate::pg_mirror::local_instance_id(&conn).unwrap();
+        drop(conn);
+        let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
+        db.enqueue_upsert_economy(account("cta:offline", 5));
+        db.flush().unwrap();
+        db.shutdown().unwrap();
+        drop(db);
+        // So the next start with PostgreSQL uploads this change instead of pulling over it.
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(crate::pg_mirror::read_local_seq(&conn), 1);
+        drop(conn);
+
+        // A database never used with PostgreSQL counts nothing.
+        let fresh = temp_db("pg-seq-never");
+        let (mut db, _) = ServerDb::open(&fresh, None, None, None).unwrap();
+        db.enqueue_upsert_economy(account("cta:local", 5));
+        db.flush().unwrap();
+        db.shutdown().unwrap();
+        drop(db);
+        let conn = Connection::open(&fresh).unwrap();
+        assert_eq!(crate::pg_mirror::read_local_seq(&conn), 0);
+        drop(conn);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&fresh);
     }
 
     #[test]
