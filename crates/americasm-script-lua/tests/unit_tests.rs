@@ -7999,3 +7999,73 @@ GlobalState.ws_off = (id == nil and string.find(err, "disabled") ~= nil)
     assert_eq!(host.get_state_bag(BagTarget::Global, "ws_off"), Some(BagValue::Bool(true)));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn client_discord_presence_natives_queue_presence_changes() {
+    use americasm_scripting::{ClientWorldOp, DiscordPresenceOp as Op};
+
+    let root = std::env::temp_dir().join(format!(
+        "americasm_lua_discord_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let res_dir = root.join("discord-rpc");
+    fs::create_dir_all(res_dir.join("client")).unwrap();
+    fs::write(
+        res_dir.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"discord-rpc\"\nversion = \"1.0.0\"\n\n[scripts]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        res_dir.join("client/main.lua"),
+        r#"
+GlobalState.app = SetDiscordAppId(1181000000000000001)
+GlobalState.bad_app = SetDiscordAppId("YourApplicationIDHere")
+SetRichPresence("Jake Miller" .. " [" .. 12 .. "]")
+SetDiscordRichPresenceAsset('LargeIcon')
+SetDiscordRichPresenceAssetText('Coastal Roleplay')
+SetDiscordRichPresenceAssetSmall('badge')
+SetDiscordRichPresenceAssetSmallText('Police')
+SetDiscordRichPresenceAction(0, "Join", "other://connect/203.0.113.9:30120")
+GlobalState.bad_button = SetDiscordRichPresenceAction(2, "Nope", "https://example.com")
+"#,
+    )
+    .unwrap();
+
+    let bundle = ResourceBundle::load_from_dir(&res_dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+
+    assert_eq!(host.get_state_bag(BagTarget::Global, "app"), Some(BagValue::Bool(true)));
+    assert_eq!(host.get_state_bag(BagTarget::Global, "bad_app"), Some(BagValue::Bool(false)));
+    assert_eq!(host.get_state_bag(BagTarget::Global, "bad_button"), Some(BagValue::Bool(false)));
+    let ops: Vec<Op> = host
+        .drain_client_world_ops()
+        .into_iter()
+        .filter_map(|op| match op {
+            ClientWorldOp::DiscordPresence(op) => Some(op),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ops,
+        vec![
+            Op::AppId("1181000000000000001".into()),
+            Op::Text("Jake Miller [12]".into()),
+            Op::LargeImage("LargeIcon".into()),
+            Op::LargeText("Coastal Roleplay".into()),
+            Op::SmallImage("badge".into()),
+            Op::SmallText("Police".into()),
+            Op::Button {
+                index: 0,
+                label: "Join".into(),
+                url: "other://connect/203.0.113.9:30120".into(),
+            },
+        ]
+    );
+    let _ = fs::remove_dir_all(root);
+}

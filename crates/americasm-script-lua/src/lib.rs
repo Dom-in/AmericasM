@@ -15,6 +15,7 @@
 mod blip_lua;
 mod hash_literals;
 mod natives_lua;
+mod discord_lua;
 mod ped_audio_lua;
 pub use natives_lua::{
     EntityHandles, NativeArg, NativeHost, NativeLookup, NativeResult, pack_args, slot_f32,
@@ -950,6 +951,9 @@ impl BridgeState {
                 }
                 ClientWorldOp::SelectWeapon { item } => {
                     let _ = host.select_weapon(&res, item)?;
+                }
+                ClientWorldOp::DiscordPresence(op) => {
+                    host.set_discord_presence(&res, op)?;
                 }
             }
         }
@@ -3596,6 +3600,8 @@ impl LuaScriptRuntime {
             self.install_dui(&globals, lua, &res_arc)?;
             // 8d. Every game native by hash: `InvokeNative` and friends.
             self.install_natives(&globals, lua)?;
+            // 8e. Discord Rich Presence: `SetDiscordAppId`, `SetRichPresence` and friends.
+            self.install_discord_presence(&globals, lua, &res_arc)?;
         }
         // 8c. The world clock and weather: `SetWorldTime`, `SetWorldWeather`, `FreezeWorldTime`
         //     (server only), `GetWorldTime`, `GetWorldWeather` (both sides).

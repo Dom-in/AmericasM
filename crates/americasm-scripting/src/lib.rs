@@ -53,7 +53,7 @@ pub use db::{
 };
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{
-    AppearancePatch, CapabilityPolicy, ClientWorldOp, CoalescedBagQueue,
+    AppearancePatch, CapabilityPolicy, ClientWorldOp, CoalescedBagQueue, DiscordPresenceOp,
     DEFAULT_DEFERRAL_TIMEOUT_MS, DeferralAction, DeferralKind, EntityOrphanMode, InMemoryHostApi,
     LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES, MAX_MARKERS_PER_RESOURCE,
     MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES, MAX_WORLD_TEXTS_PER_RESOURCE,
@@ -508,6 +508,15 @@ pub trait ScriptHostApi: Send + Sync {
     /// Draws one of the local player's own weapons or handheld items (0 = empty hands).
     fn select_weapon(&self, _resource: &str, _item: u32) -> Result<bool, ScriptError> {
         Ok(false)
+    }
+
+    /// Changes the local player's Discord Rich Presence (client scripts only).
+    fn set_discord_presence(
+        &self,
+        _resource: &str,
+        _op: host::DiscordPresenceOp,
+    ) -> Result<(), ScriptError> {
+        Ok(())
     }
 
     /// Submits a shop-gated clothing/barber appearance update (`ReliableMsg::ShopAppearance`).
