@@ -1710,6 +1710,109 @@ fn fas_c_vehicle_ownership_migration_distance_and_disconnect() {
     );
 }
 
+/// #164: a player still behind the loading screen is hidden on everyone else's screen, so a
+/// shot at them is refused and they keep their health; once in, the same shot lands.
+#[test]
+fn players_still_loading_in_cannot_be_hit() {
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        enable_anticheat: false,
+        ..ServerConfig::default()
+    })
+    .expect("bind");
+    let addr = server.local_addr().to_string();
+    let mut alice = ClientTransport::new();
+    let mut bob = ClientTransport::new();
+    alice.connect(&addr, "Alice", 0).unwrap();
+    bob.connect(&addr, "Bob", 0).unwrap();
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        &mut logs,
+        Duration::from_secs(2),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
+    ));
+    let alice_id = alice.local_player_id().unwrap();
+    let bob_id = bob.local_player_id().unwrap();
+
+    let place = |server: &mut Server,
+                 alice: &mut ClientTransport,
+                 bob: &mut ClientTransport,
+                 bob_flags: u32| {
+        alice
+            .send_local_state(&PlayerState {
+                pos: [25.0, 0.0, 0.0],
+                ..PlayerState::default()
+            })
+            .unwrap();
+        bob.send_local_state(&PlayerState {
+            pos: [25.0, 10.0, 0.0],
+            flags: bob_flags,
+            ..PlayerState::default()
+        })
+        .unwrap();
+        // Let the server take both states and the whole lag compensation window pass.
+        let until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < until {
+            server.step(Instant::now());
+            alice.poll();
+            bob.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let shoot = |server: &mut Server,
+                 alice: &mut ClientTransport,
+                 bob: &mut ClientTransport,
+                 shot_seq: u32|
+     -> Option<bool> {
+        alice
+            .send_weapon_fire(&WeaponFireEvent {
+                shooter_id: alice_id,
+                shot_seq,
+                client_time_ms: 0,
+                weapon_hash: 0x1b06_d571,
+                origin: [25.0, 0.0, 0.65],
+                dir: [0.0, 1.0, 0.0],
+                claimed_target: Some(bob_id),
+                claimed_hit_pos: [25.0, 10.0, 0.65],
+                headshot: false,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            server.step(Instant::now());
+            alice.poll();
+            bob.poll();
+            for ev in alice.drain_world_events() {
+                if let WorldSyncEvent::DamageAck(ack) = ev
+                    && ack.shot_seq == shot_seq
+                {
+                    return Some(ack.accepted);
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        None
+    };
+
+    place(&mut server, &mut alice, &mut bob, player_flags::LOADING);
+    let health_before = server.lag_comp().health(bob_id);
+    assert_eq!(shoot(&mut server, &mut alice, &mut bob, 1), Some(false));
+    assert_eq!(server.lag_comp().health(bob_id), health_before);
+
+    place(&mut server, &mut alice, &mut bob, 0);
+    assert_eq!(shoot(&mut server, &mut alice, &mut bob, 2), Some(true));
+    assert!(server.lag_comp().health(bob_id) < health_before);
+
+    alice.disconnect("done");
+    bob.disconnect("done");
+    server.shutdown();
+}
+
 #[test]
 fn fas_c_lag_comp_combat_validation_and_server_respawn() {
     let mut server = Server::bind(ServerConfig {

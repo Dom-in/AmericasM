@@ -401,6 +401,9 @@ pub struct ClientResourceManager {
     pending_sync: BTreeSet<String>,
     sync_job_tx: Option<Sender<SyncJob>>,
     sync_rx: Option<Receiver<SyncBatchResult>>,
+    /// A finished download batch taken off `sync_rx` and not applied yet: the transport poll
+    /// receives it while the world loads, the next script tick loads its resources.
+    ready_batch: Option<SyncBatchResult>,
     syncing: bool,
     last_lua_tick: Option<Instant>,
     downloaded_count: usize,
@@ -470,6 +473,7 @@ impl ClientResourceManager {
             pending_sync: BTreeSet::new(),
             sync_job_tx: None,
             sync_rx: None,
+            ready_batch: None,
             syncing: false,
             last_lua_tick: None,
             pending_script_lines: Vec::new(),
@@ -824,11 +828,24 @@ impl ClientResourceManager {
             }
         };
         let bundles_arc = Arc::clone(&self.shared_bundles);
+        // A refused file reaches the page as a bare 403, so the log is the only place a server
+        // owner can see why a page stays blank (an inline <script>, say). Once per URL.
+        let refused = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
         let resolver: AssetResolver = Arc::new(move |url: &str| {
             let guard = bundles_arc
                 .read()
                 .map_err(|_| NuiError::AssetNotFound(url.to_owned()))?;
-            VirtualHostMapper::resolve_bundle_map(&guard, url)
+            let res = VirtualHostMapper::resolve_bundle_map(&guard, url);
+            if let Err(e) = &res
+                && let mut seen = refused
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                && seen.len() < 256
+                && seen.insert(url.to_owned())
+            {
+                crate::diag_log::log("nui_asset_refused", &format!("url={url} err={e}"));
+            }
+            res
         });
         let attached = self.nui.try_attach_live_webview2_with_dir(
             parent_hwnd,
@@ -1018,6 +1035,7 @@ impl ClientResourceManager {
         self.last_auth_manifest.clear();
         self.failed_resources.clear();
         self.generation = self.generation.wrapping_add(1);
+        self.ready_batch = None;
         crate::diag_log::log("resource_sync_arm", &format!("asset_http={asset_addr}"));
     }
 
@@ -1154,6 +1172,7 @@ impl ClientResourceManager {
             })
             .collect();
         self.generation = self.generation.wrapping_add(1);
+        self.ready_batch = None;
         let job = SyncJob {
             asset_addr,
             cache_dir: self.cache_dir.clone(),
@@ -1290,6 +1309,7 @@ impl ClientResourceManager {
         }
         self.pending_sync.clear();
         self.generation = self.generation.wrapping_add(1);
+        self.ready_batch = None;
         self.syncing = false;
         let _ = self
             .runtime
@@ -1317,26 +1337,21 @@ impl ClientResourceManager {
         self.swap_script_draws();
     }
 
-    pub fn poll_and_tick(
-        &mut self,
-        now: Instant,
-        players: BTreeMap<PlayerId, [f32; 3]>,
-        state_bags: &StateBagStore,
-        shop_zones: &[ShopZone],
-        local_native: Option<&LocalPlayerNativeState>,
-    ) -> ClientScriptFlush {
-        // P1-4: Reset per-resource `InvokeNative*` per-tick call & watchdog-credit budgets once
-        // at the start of every client script tick.
-        self.runtime.reset_native_tick_budget();
-        let mut completed: Option<SyncBatchResult> = None;
+    /// Takes a finished download batch off the sync job without starting anything. The
+    /// transport poll calls this while the world loads: the script tick that runs
+    /// [`Self::poll_and_tick`] only starts once the game's own scripts do, which on a cold
+    /// start is minutes after the downloads end. A resource of the batch with a loading page
+    /// shows it now, so the page covers the world and the spawn.
+    pub(crate) fn receive_sync_batch(&mut self) {
         let mut disconnected = false;
         if let Some(rx) = &self.sync_rx {
             loop {
                 match rx.try_recv() {
                     Ok(batch) => {
+                        // `syncing` stays set until the script tick applies the batch: the
+                        // join reads "downloaded, waiting to load" from it.
                         if batch.generation == self.generation {
-                            completed = Some(batch);
-                            self.syncing = false;
+                            self.ready_batch = Some(batch);
                         }
                     }
                     Err(TryRecvError::Empty) => break,
@@ -1352,7 +1367,90 @@ impl ClientResourceManager {
             self.sync_rx = None;
             self.syncing = false;
         }
-        if let Some(batch) = completed {
+        self.open_loading_screen_early();
+    }
+
+    /// A loading page is up but the NUI browser is not attached yet to show it.
+    pub(crate) fn loading_screen_waits_for_nui(&self) -> bool {
+        self.loadscreen.is_some() && self.nui_attached_hwnd == 0
+    }
+
+    /// Mounts the loading page of the first resource in the received batch that has one,
+    /// before its scripts can run. [`Self::load_verified_bundle`] takes the page over.
+    fn open_loading_screen_early(&mut self) {
+        if self.loadscreen.is_some() || self.loadscreen_done {
+            return;
+        }
+        let Some(batch) = &self.ready_batch else {
+            return;
+        };
+        let found = batch.bundles.iter().find(|bundle| {
+            let nui_allowed =
+                bundle.manifest.resource.api_version < 2 || bundle.manifest.capabilities.nui;
+            nui_allowed
+                && bundle.manifest.nui.loadscreen.is_some()
+                && self.bundle_matches_manifest(bundle)
+        });
+        let Some(bundle) = found.cloned() else {
+            return;
+        };
+        let name = bundle.name().to_owned();
+        let Some(ls) = bundle.manifest.nui.loadscreen.clone() else {
+            return;
+        };
+        let manual = bundle.manifest.nui.loadscreen_manual_shutdown;
+        // The page's files are served from the bundle map.
+        if let Ok(mut guard) = self.shared_bundles.write() {
+            guard.insert(name.clone(), bundle);
+        }
+        let url = format!("{VIRTUAL_HOST_PREFIX}{name}/{ls}");
+        if let Err(e) = self.nui.mount_frame(&name, &url, crate::loadscreen::LAYER) {
+            crate::diag_log::log("nui_mount_err", &format!("resource={name} url={url} err={e}"));
+            return;
+        }
+        self.loadscreen = Some(crate::loadscreen::LoadScreen::new(
+            &name,
+            manual,
+            None,
+            Instant::now(),
+        ));
+        crate::diag_log::log(
+            "loadscreen_open",
+            &format!("resource={name} manual={manual} early=true"),
+        );
+    }
+
+    /// Whether every file of `bundle` matches the server's authenticated manifest.
+    fn bundle_matches_manifest(&self, bundle: &ResourceBundle) -> bool {
+        let Some(expected) = self.last_auth_manifest.get(bundle.name()) else {
+            return false;
+        };
+        bundle
+            .files
+            .iter()
+            .chain(bundle.resolved_imports.iter())
+            .all(|(rel, idx)| {
+                expected.get(rel).is_some_and(|&(exp_hash, exp_size)| {
+                    exp_size == idx.size_bytes
+                        && blake3::Hash::from_bytes(exp_hash).to_hex().as_str() == idx.blake3_hex
+                })
+            })
+    }
+
+    pub fn poll_and_tick(
+        &mut self,
+        now: Instant,
+        players: BTreeMap<PlayerId, [f32; 3]>,
+        state_bags: &StateBagStore,
+        shop_zones: &[ShopZone],
+        local_native: Option<&LocalPlayerNativeState>,
+    ) -> ClientScriptFlush {
+        // P1-4: Reset per-resource `InvokeNative*` per-tick call & watchdog-credit budgets once
+        // at the start of every client script tick.
+        self.runtime.reset_native_tick_budget();
+        self.receive_sync_batch();
+        if let Some(batch) = self.ready_batch.take() {
+            self.syncing = false;
             self.pending_sync.clear();
             self.apply_sync_batch(batch);
         }
@@ -1645,21 +1743,7 @@ impl ClientResourceManager {
         for bundle in batch.bundles {
             let name = bundle.name().to_owned();
             // Stop can arrive while a batch is downloading, even for its last resource.
-            let Some(expected) = self.last_auth_manifest.get(&name) else {
-                continue;
-            };
-            let valid = bundle
-                .files
-                .iter()
-                .chain(bundle.resolved_imports.iter())
-                .all(|(rel, idx)| {
-                    expected.get(rel).is_some_and(|&(exp_hash, exp_size)| {
-                        exp_size == idx.size_bytes
-                            && blake3::Hash::from_bytes(exp_hash).to_hex().as_str()
-                                == idx.blake3_hex
-                    })
-                });
-            if !valid {
+            if !self.bundle_matches_manifest(&bundle) {
                 continue;
             }
             match self.load_verified_bundle(bundle) {
@@ -1840,6 +1924,13 @@ impl ClientResourceManager {
         } else {
             None
         };
+        // A loading page mounted early, from the download batch: it stays, and the resource's
+        // own page waits for it to close.
+        if let Some(ls) = self.loadscreen.as_mut()
+            && ls.resource == name
+        {
+            ls.page_after = nui_mount_spec.take();
+        }
         // The first running resource with a loading page shows it over the world and spawn;
         // its own page (one frame per resource) waits until the loading page closes.
         if nui_allowed
@@ -2753,6 +2844,8 @@ fn run_sync_job(
             .fold(0u64, |acc, &(_, size)| acc.saturating_add(size)),
     );
     let prefetched = prefetch_missing_assets(asset_addr, &auth_manifests, &mut cache);
+    // Files in a row whose download failed even after its retries.
+    let mut failed_in_a_row = 0usize;
 
     for (res_name, auth_files) in &auth_manifests {
         if auth_files.len() > MAX_FILES_PER_RESOURCE {
@@ -2820,6 +2913,13 @@ fn run_sync_job(
             let (disk_path, verified_bytes) = if let Some((p, bytes)) = cached {
                 result.cached_hits += 1;
                 (p, bytes)
+            } else if failed_in_a_row >= MAX_FAILED_FETCHES_IN_A_ROW {
+                // The server stopped answering: don't spend the retries on every file left.
+                result.errors.push(format!(
+                    "{res_name}: {norm_path} skipped, the server stopped answering"
+                ));
+                res_ok = false;
+                continue;
             } else {
                 let url_path = format!("/asset/{expected_hex}");
                 let fetch = fetch_with_throttle_retry(
@@ -2849,6 +2949,7 @@ fn run_sync_job(
                         let stored = cache
                             .put_verified(&expected_hex, &bytes)
                             .map_err(|e| e.to_string());
+                        failed_in_a_row = 0;
                         match stored {
                             Ok(p) => {
                                 result.downloaded_files += 1;
@@ -2878,6 +2979,7 @@ fn run_sync_job(
                         continue;
                     }
                     Err(e) => {
+                        failed_in_a_row += 1;
                         result
                             .errors
                             .push(format!("{res_name}: download error for {norm_path}: {e}"));
@@ -3231,30 +3333,68 @@ fn prefetch_missing_assets(
 /// then show as raw, unstyled HTML over the game.
 const THROTTLE_RETRY_DELAYS_MS: [u64; 6] = [250, 500, 1000, 1500, 2000, 3000];
 
+/// Waits between retries of an asset fetch whose connection failed (timed out, reset, closed
+/// before an answer). On a far or busy server one such hiccup used to end the parallel
+/// download, and every file after it then came one at a time with no second try: a first join
+/// took minutes and resources failed to load (#160).
+const IO_RETRY_DELAYS_MS: [u64; 2] = [500, 1500];
+
+/// After this many files in a row fail all their retries, the rest of a join's downloads are
+/// skipped instead of each waiting out its own timeouts and retries.
+const MAX_FAILED_FETCHES_IN_A_ROW: usize = 3;
+
+/// A connection failure worth another try: the server may answer the next connection.
+fn is_transient_fetch_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
 /// Runs `fetch`, again after a short wait while the server answers `429` (throttled) or `503`
-/// (busy), up to [`THROTTLE_RETRY_DELAYS_MS`]. Runs on the resource-sync thread, never the game's.
+/// (busy), up to [`THROTTLE_RETRY_DELAYS_MS`], and after a failed connection, up to
+/// [`IO_RETRY_DELAYS_MS`]. Runs on the resource-sync thread, never the game's.
 fn fetch_with_throttle_retry(
     mut fetch: impl FnMut() -> io::Result<(u16, Vec<u8>)>,
     mut sleep: impl FnMut(Duration),
 ) -> io::Result<(u16, Vec<u8>)> {
     let mut delays = THROTTLE_RETRY_DELAYS_MS.iter();
+    let mut io_delays = IO_RETRY_DELAYS_MS.iter();
     loop {
         let answer = fetch();
-        match (&answer, delays.next()) {
-            (Ok((429 | 503, _)), Some(ms)) => sleep(Duration::from_millis(*ms)),
-            _ => return answer,
+        let wait = match &answer {
+            Ok((429 | 503, _)) => delays.next(),
+            Err(e) if is_transient_fetch_error(e) => io_delays.next(),
+            _ => None,
+        };
+        match wait {
+            Some(ms) => sleep(Duration::from_millis(*ms)),
+            None => return answer,
         }
     }
 }
+
+/// Connect timeout of one asset request.
+const ASSET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for the next bytes of an asset answer. A busy server queues new connections
+/// for a few seconds before it reads them, and 3 s failed those requests on far servers (#160).
+const ASSET_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn http_get_bounded(
     addr: SocketAddr,
     path: &str,
     max_body_bytes: usize,
 ) -> io::Result<(u16, Vec<u8>)> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let mut stream = TcpStream::connect_timeout(&addr, ASSET_CONNECT_TIMEOUT)?;
+    let _ = stream.set_read_timeout(Some(ASSET_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(ASSET_READ_TIMEOUT));
     let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
@@ -3278,6 +3418,13 @@ fn http_get_bounded(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
+    }
+    if resp.is_empty() {
+        // Closed before any answer, as a busy server does: worth another try.
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "connection closed before an answer",
+        ));
     }
     let split = resp
         .windows(4)
@@ -3316,9 +3463,9 @@ pub fn http_get_with_range_resume(
         if offset >= expected_size || offset >= max_body_bytes {
             break;
         }
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let mut stream = TcpStream::connect_timeout(&addr, ASSET_CONNECT_TIMEOUT)?;
+        let _ = stream.set_read_timeout(Some(ASSET_READ_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(ASSET_READ_TIMEOUT));
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {addr}\r\nRange: bytes={offset}-\r\nConnection: close\r\n\r\n"
         );
@@ -4450,6 +4597,49 @@ mod throttle_retry_tests {
         assert_eq!((got.unwrap().0, calls), (404, 1));
     }
 
+    /// #160: a dropped or timed-out connection gets two more tries before the file counts as
+    /// failed, and an error that is no hiccup is final at once.
+    #[test]
+    fn failed_asset_connections_are_retried_then_given_up() {
+        let mut calls = 0;
+        let mut waited = Vec::new();
+        let got = fetch_with_throttle_retry(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset"))
+                } else {
+                    Ok((200, b"ok".to_vec()))
+                }
+            },
+            |d| waited.push(d.as_millis()),
+        );
+        assert_eq!(got.unwrap(), (200, b"ok".to_vec()));
+        assert_eq!(waited, vec![500, 1500]);
+
+        let mut calls = 0;
+        let got = fetch_with_throttle_retry(
+            || {
+                calls += 1;
+                Err(io::Error::new(io::ErrorKind::TimedOut, "slow"))
+            },
+            |_| {},
+        );
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(calls, IO_RETRY_DELAYS_MS.len() + 1);
+
+        let mut calls = 0;
+        let got = fetch_with_throttle_retry(
+            || {
+                calls += 1;
+                Err(io::Error::new(io::ErrorKind::InvalidData, "too large"))
+            },
+            |_| panic!("no wait for a final error"),
+        );
+        assert!(got.is_err());
+        assert_eq!(calls, 1);
+    }
+
     #[test]
     fn sync_qa_02_client_runtime_prunes_deleted_bags_and_hits_cache_across_ticks() {
         let mut mgr = ClientResourceManager::new();
@@ -4999,8 +5189,9 @@ mod prefetch_tests {
         let (hex, body) = served.iter().next().unwrap();
         cache.put_verified(hex, body).unwrap();
         assert_eq!(missing_assets(&auth, &cache).len(), 7);
-        // A server that hangs up on every connection: each worker's first failure ends the
-        // prefetch, so the 7 missing files cost at most one attempt per worker. Counting
+        // A server that hangs up on every connection: each worker's first file that fails all
+        // its retries ends the prefetch, so the 7 missing files cost at most one file's
+        // attempts per worker. Counting
         // attempts instead of timing a refused connection keeps this independent of how long
         // the OS takes to refuse one (about 2 s on Windows).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5018,7 +5209,7 @@ mod prefetch_tests {
         assert_eq!(stored, 0);
         let attempts = attempts.load(Ordering::Relaxed);
         assert!(
-            attempts <= PREFETCH_WORKERS as u64,
+            attempts <= (PREFETCH_WORKERS * (IO_RETRY_DELAYS_MS.len() + 1)) as u64,
             "{attempts} attempts after the server failed"
         );
     }
@@ -5051,6 +5242,82 @@ mod loadscreen_tests {
 
     fn frame(mgr: &ClientResourceManager, name: &str) -> Option<americasm_nui::MountedNuiFrame> {
         mgr.nui().mounted_frames().into_iter().find(|f| f.resource == name)
+    }
+
+    #[test]
+    fn a_downloaded_loading_page_shows_before_the_script_tick_starts() {
+        let root = std::env::temp_dir().join(format!(
+            "am_loadscreen_early_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let cache_dir = root.join("resource-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let mut mgr = ClientResourceManager::new();
+        mgr.cache_dir = cache_dir.clone();
+        mgr.asset_http_addr = Some("127.0.0.1:1".parse().unwrap());
+        let (jobs, queued) = mpsc::channel();
+        let (results, done) = mpsc::channel();
+        mgr.sync_job_tx = Some(jobs);
+        mgr.sync_rx = Some(done);
+
+        let files: [(&str, &[u8]); 4] = [
+            (
+                "resource.toml",
+                b"[resource]\napi_version = 2\nname = \"early-load\"\nversion = \"1.0.0\"\n[capabilities]\nnui = true\n[scripts]\nclient = [\"client.lua\"]\n[nui]\npage = \"ui/menu.html\"\nloadscreen = \"ui/load.html\"\nfiles = [\"ui/menu.html\", \"ui/load.html\"]\n",
+            ),
+            ("client.lua", b"-- nothing"),
+            ("ui/menu.html", b"<html>menu</html>"),
+            ("ui/load.html", b"<html>loading</html>"),
+        ];
+        let mut store =
+            ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(ServerProfile::default()))
+                .unwrap();
+        let mut manifest = BTreeMap::new();
+        for (rel, bytes) in files {
+            let hash = blake3::hash(bytes);
+            store.put_verified(&hash.to_hex(), bytes).unwrap();
+            manifest.insert(rel.to_owned(), (*hash.as_bytes(), bytes.len() as u64));
+        }
+        let auth = BTreeMap::from([("early-load".to_owned(), manifest)]);
+        assert!(mgr.handle_resource_hot_reload("early-load", &auth));
+        let job = queued.try_iter().last().unwrap();
+        let batch = run_sync_job(
+            job.asset_addr,
+            job.cache_dir,
+            job.profile,
+            job.generation,
+            job.auth_manifests,
+            job.keep_hashes,
+        );
+        assert!(batch.errors.is_empty(), "{:?}", batch.errors);
+        results.send(batch).unwrap();
+
+        // The transport poll receives the batch while the world loads: the page shows, and
+        // nothing of the resource runs yet.
+        mgr.receive_sync_batch();
+        let f = frame(&mgr, "early-load").expect("loading page mounted before the script tick");
+        assert_eq!(f.layer, NuiLayer::Loading);
+        assert!(f.url.ends_with("/early-load/ui/load.html"), "{}", f.url);
+        assert!(mgr.active_bundles.is_empty());
+        // Still syncing until the script tick loads the batch: the join must not read the
+        // received batch as a failed download and fetch it again.
+        assert!(mgr.is_syncing());
+        assert!(mgr.tick_loading_screen(Stage::World, false, Instant::now()));
+
+        // The first script tick loads the resource; its loading page stays up and its own page
+        // waits for it to close.
+        mgr.poll_and_tick(Instant::now(), BTreeMap::new(), &StateBagStore::new(), &[], None);
+        assert!(mgr.active_bundles.contains_key("early-load"));
+        assert!(!mgr.is_syncing());
+        let f = frame(&mgr, "early-load").unwrap();
+        assert!(f.url.ends_with("/early-load/ui/load.html"), "{}", f.url);
+        let after = mgr.loadscreen.as_ref().and_then(|ls| ls.page_after.clone());
+        assert!(after.is_some_and(|(url, _)| url.ends_with("/early-load/ui/menu.html")));
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

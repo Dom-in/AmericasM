@@ -524,12 +524,12 @@ pub fn friendly_error(message: &str) -> FriendlyError {
     } else if has(&["os error 5", "access is denied", "permission denied"]) {
         FriendlyError {
             title: "Windows blocked the change",
-            hint: "Close the game, then try again. If the game folder is inside Program Files, move it to another folder or run Setup as administrator.",
+            hint: "Close the game, then try again. If the launcher folder is inside Program Files, move it to another folder or run Setup as administrator.",
         }
     } else if has(&["os error 112", "not enough space", "disk full"]) {
         FriendlyError {
             title: "Your disk is full",
-            hint: "Free up some space on the drive with the game folder, then try again.",
+            hint: "Free up some space on the drive with the launcher folder, then try again.",
         }
     } else if has(&["game executable not found"]) {
         FriendlyError {
@@ -582,7 +582,7 @@ pub fn friendly_error(message: &str) -> FriendlyError {
     }
 }
 
-const NO_FOLDER_SUMMARY: &str = "Choose the folder where your game is installed.";
+const NO_FOLDER_SUMMARY: &str = "Choose the folder of your launcher (VODKA, larp, ...).";
 
 /// How a detected host is named to players.
 pub fn host_display_name(name: &str) -> String {
@@ -611,7 +611,7 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
         && is_likely_host_runtime_dir(parent)
     {
         return FolderValidation::Invalid {
-            summary: "This is your singleplayer save folder. Choose the game folder one level up."
+            summary: "This is your singleplayer save folder. Choose the launcher folder one level up."
                 .to_owned(),
         };
     }
@@ -671,7 +671,7 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
         } else if has_larp_exe {
             format!("{host_label}. Ready to install.")
         } else {
-            "This looks like a game folder. Ready to install.".to_owned()
+            "This looks like a launcher folder. Ready to install.".to_owned()
         };
         return FolderValidation::Valid {
             has_larp_exe,
