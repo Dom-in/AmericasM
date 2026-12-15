@@ -151,7 +151,14 @@ pub fn ensure_program_exe_from(
                         &sig.version,
                     )
             });
-        if installed_newer {
+        // On the stable channel an experimental Setup run from elsewhere keeps the stable
+        // release that is installed.
+        let keep_stable = crate::updater::read_update_channel()
+            == crate::updater::UpdateChannel::Stable
+            && crate::updater::is_experimental_version(source_version)
+            && AsiReleaseSignature::load_json(&sidecar)
+                .is_ok_and(|sig| !crate::updater::is_experimental_version(&sig.version));
+        if installed_newer || keep_stable {
             return Ok(ProgramExe {
                 path: dest,
                 created: false,
