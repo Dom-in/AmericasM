@@ -2649,6 +2649,24 @@ impl WizardWindowState {
                 COL_BORDER
             };
             draw_flat_box(hdc, &f, COL_BG_INSET, frame_border);
+            // The live window shows the path in its edit control on top of this frame; the
+            // offscreen test captures have no child window, so they draw the path here instead.
+            #[cfg(test)]
+            if self.edit_hwnd.is_null() {
+                draw_text(
+                    hdc,
+                    self.fonts.mono,
+                    COL_TEXT_PRIMARY,
+                    &self.wizard.target_dir.to_string_lossy(),
+                    mk_rect(
+                        f.left + self.s(12),
+                        f.top,
+                        f.right - f.left - self.s(22),
+                        f.bottom - f.top,
+                    ),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
             self.hits.push(HitRegion {
                 id: ControlId::EditPath,
                 rect: f,
