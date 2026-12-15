@@ -302,6 +302,9 @@ fn asset_check_validates_dds_wav_rejects_pe_smuggling_and_vram_overflow() {
     assert_eq!(ok_rep.passed_count(), 2);
     assert_eq!(ok_rep.failed_count(), 0);
     assert_eq!(ok_rep.total_vram_bytes, 131_072); // 512x512 BC1 = (128*128)*8 bytes
+    let js = ok_rep.to_json();
+    assert!(js.contains("\"passed\":2,\"failed\":0"), "{js}");
+    assert!(js.contains("\"total_vram_bytes\":131072"), "{js}");
 
     // 2. Smuggled PE-as-DDS must fail!
     let smuggle_dir = tmp.join("smuggle_stream");
