@@ -35,7 +35,9 @@ Clock and weather, seat requests and jacking, cars handed to a new driver, parke
 Fuel level sync: client scripts can now read and set a car's fuel (`GetVehicleFuelLevel`, `SetVehicleFuelLevel`, `SetVehicleMinFuelLevel`, in percent), but the level is not synced between players. Each client's copy of a car keeps its own tank. A script that wants one shared value should keep it in an entity state bag and set it on every client.
 
 
-Siren sound, horn and indicators: no native for them is known in this game build. That needs reverse engineering first.
+Horn: no native for it is known in this game build. That needs reverse engineering first.
+
+Sirens and indicators: sent and shown on other players' cars, but only from what the driver's client can see: `IsVehicleSirenOn` for the siren (script calls to `SetEmergencyVehicleSirenState` as the fallback) and script calls to `SetVehicleIndicatorLights`. The siren and indicator controls are not in our control table, so a player pressing the key with no script involved is not caught for indicators. Argument order of the two setters is taken from the standard natives and not yet checked in game.
 
 ## In-game check for 1–5 (two clients)
 

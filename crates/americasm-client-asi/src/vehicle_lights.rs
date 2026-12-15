@@ -12,13 +12,23 @@
 //!
 //! The result travels in the existing `vehicle_flags::HEADLIGHTS` / `HIGHBEAMS` bits. Other
 //! clients light their copy with the same two natives (see [`natives_for`]).
+//!
+//! Sirens and turn indicators follow the same way, from client script calls only: the repo's
+//! control table has no siren or indicator control, so there is no input tracking for them. For
+//! the siren, `IsVehicleSirenOn` is read first when the build has it (`AMERICASM_SIREN_READ=0`
+//! turns the read off) and the tracked state is the fallback. They travel in `SIREN_LIGHTS` /
+//! `SIREN_AUDIO` and `INDICATOR_LEFT` / `INDICATOR_RIGHT`; older clients ignore the indicator bits.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use americasm_proto::vehicle_flags;
 
-use crate::native_hashes::{SET_VEHICLE_FULLBEAM, SET_VEHICLE_LIGHTS};
+use crate::native_hashes::{
+    IS_VEHICLE_SIREN_ON, SET_EMERGENCY_VEHICLE_SIREN_STATE, SET_VEHICLE_FULLBEAM,
+    SET_VEHICLE_INDICATOR_LIGHTS, SET_VEHICLE_LIGHTS,
+};
 
 /// `H`.
 const VK_H: usize = 0x48;
@@ -84,26 +94,45 @@ pub fn note_input(keys: &[u64; 4], pad_buttons: u32, suppressed: bool) {
 }
 
 /// A client script's light call on some car: its script handle and what it set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ScriptCall {
     guid: [u64; 2],
     lights: Option<i32>,
     full: Option<bool>,
+    siren: Option<bool>,
+    /// Indicator bit and whether the call switched it on.
+    indicator: Option<(u16, bool)>,
 }
 
 static SCRIPT_CALLS: Mutex<Vec<ScriptCall>> = Mutex::new(Vec::new());
 
-/// Called after a client script's native call went through: keeps `SET_VEHICLE_LIGHTS` and
-/// `SET_VEHICLE_FULLBEAM` calls (first two slots the car's handle, the third the value).
+/// Called after a client script's native call went through: keeps the light, siren and indicator
+/// calls (first two slots the car's handle, then the values).
 pub fn note_script_call(hash: u64, packed: &[u64]) {
-    if (hash != SET_VEHICLE_LIGHTS && hash != SET_VEHICLE_FULLBEAM) || packed.len() < 3 {
+    if packed.len() < 3 {
         return;
     }
     let guid = [packed[0], packed[1]];
-    let call = if hash == SET_VEHICLE_LIGHTS {
-        ScriptCall { guid, lights: Some(packed[2] as u32 as i32), full: None }
-    } else {
-        ScriptCall { guid, lights: None, full: Some(packed[2] & 0xff != 0) }
+    let call = match hash {
+        SET_VEHICLE_LIGHTS => {
+            ScriptCall { guid, lights: Some(packed[2] as u32 as i32), ..Default::default() }
+        }
+        SET_VEHICLE_FULLBEAM => {
+            ScriptCall { guid, full: Some(packed[2] & 0xff != 0), ..Default::default() }
+        }
+        SET_EMERGENCY_VEHICLE_SIREN_STATE => {
+            ScriptCall { guid, siren: Some(packed[2] & 0xff != 0), ..Default::default() }
+        }
+        SET_VEHICLE_INDICATOR_LIGHTS if packed.len() >= 4 => {
+            // Signal 0 is the right indicator, 1 the left one.
+            let bit = if packed[2] as u32 == 1 {
+                vehicle_flags::INDICATOR_LEFT
+            } else {
+                vehicle_flags::INDICATOR_RIGHT
+            };
+            ScriptCall { guid, indicator: Some((bit, packed[3] & 0xff != 0)), ..Default::default() }
+        }
+        _ => return,
     };
     let mut calls = SCRIPT_CALLS.lock().unwrap_or_else(|e| e.into_inner());
     if calls.len() >= 64 {
@@ -117,6 +146,9 @@ pub fn note_script_call(hash: u64, packed: &[u64]) {
 pub struct DriverLights {
     veh_ptr: usize,
     mode: LightMode,
+    /// Siren as the scripts last set it: the fallback when the game cannot be asked.
+    siren: bool,
+    indicators: u16,
 }
 
 impl DriverLights {
@@ -129,6 +161,8 @@ impl DriverLights {
             // Presses made on foot or in the last car do not carry over.
             self.veh_ptr = veh_ptr;
             self.mode = LightMode::Normal;
+            self.siren = false;
+            self.indicators = 0;
             presses = 0;
         }
         let before = self.mode;
@@ -137,7 +171,14 @@ impl DriverLights {
         }
         for call in calls.iter().filter(|c| Some(c.guid) == guid) {
             self.mode = apply_script_call(self.mode, call.lights, call.full);
+            if let Some(on) = call.siren {
+                self.siren = on;
+            }
+            if let Some((bit, on)) = call.indicator {
+                self.indicators = if on { self.indicators | bit } else { self.indicators & !bit };
+            }
         }
+        let siren = read_siren(guid).unwrap_or(self.siren);
         if self.mode != before {
             crate::diag_log::log(
                 "local_veh_lights",
@@ -149,15 +190,68 @@ impl DriverLights {
                 ),
             );
         }
-        self.mode.flags()
+        self.mode.flags() | siren_flags(siren) | self.indicators
     }
 
     /// On foot: the next car starts over.
     pub fn clear(&mut self) {
         self.veh_ptr = 0;
         self.mode = LightMode::Normal;
+        self.siren = false;
+        self.indicators = 0;
         PRESSES.store(0, Ordering::Relaxed);
     }
+}
+
+/// The bits of a running siren (lights and sound travel together).
+pub fn siren_flags(on: bool) -> u16 {
+    if on { vehicle_flags::SIREN_LIGHTS | vehicle_flags::SIREN_AUDIO } else { 0 }
+}
+
+/// `SET_VEHICLE_INDICATOR_LIGHTS` calls (signal, on) that give another player's car the
+/// indicator bits of `flags`: right, then left.
+pub fn indicator_calls(flags: u16) -> [(i32, bool); 2] {
+    [
+        (0, flags & vehicle_flags::INDICATOR_RIGHT != 0),
+        (1, flags & vehicle_flags::INDICATOR_LEFT != 0),
+    ]
+}
+
+/// Whether the game says the car's siren is on, or `None` when it cannot be asked: the read is
+/// switched off, or the native is missing on this build (then it is not tried again). Logs once
+/// which source the siren comes from.
+fn read_siren(guid: Option<[u64; 2]>) -> Option<bool> {
+    use crate::native_invoker::{NativeCallArgs, NativeGuid, SyncInvokeError, invoke_sync};
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static MISSING: AtomicBool = AtomicBool::new(false);
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    let enabled = *ENABLED
+        .get_or_init(|| !std::env::var("AMERICASM_SIREN_READ").is_ok_and(|v| v.trim() == "0"));
+    let guid = guid?;
+    let mut value = None;
+    let mut settled = !enabled || MISSING.load(Ordering::Relaxed);
+    if !settled {
+        let mut args = NativeCallArgs::with_returns(1);
+        args.push_guid(NativeGuid([guid[0], guid[1]]));
+        // SAFETY: script tick thread; `guid` is the handle of the live car the local player drives.
+        match unsafe { invoke_sync(IS_VEHICLE_SIREN_ON, &mut args) } {
+            Ok(v) => {
+                value = Some(v.as_bool());
+                settled = true;
+            }
+            Err(SyncInvokeError::UnknownHash(_)) => {
+                MISSING.store(true, Ordering::Relaxed);
+                settled = true;
+            }
+            // Not up yet or off the script thread: ask again next tick.
+            Err(_) => {}
+        }
+    }
+    if settled && !LOGGED.swap(true, Ordering::Relaxed) {
+        let source = if value.is_some() { "native IsVehicleSirenOn" } else { "script calls" };
+        crate::diag_log::log("local_veh_siren", &format!("source={source}"));
+    }
+    value
 }
 
 fn apply_script_call(mode: LightMode, lights: Option<i32>, full: Option<bool>) -> LightMode {
@@ -214,6 +308,21 @@ mod tests {
     }
 
     #[test]
+    fn siren_and_indicator_bits_map_to_what_receivers_apply() {
+        assert_eq!(siren_flags(false), 0);
+        assert_eq!(siren_flags(true), vehicle_flags::SIREN_LIGHTS | vehicle_flags::SIREN_AUDIO);
+        assert_eq!(indicator_calls(0), [(0, false), (1, false)]);
+        assert_eq!(indicator_calls(vehicle_flags::INDICATOR_RIGHT), [(0, true), (1, false)]);
+        let both = vehicle_flags::INDICATOR_LEFT | vehicle_flags::INDICATOR_RIGHT;
+        assert_eq!(indicator_calls(both | vehicle_flags::HEADLIGHTS), [(0, true), (1, true)]);
+        // The new bits do not collide with the existing ones.
+        let known = vehicle_flags::HEADLIGHTS | vehicle_flags::HIGHBEAMS | vehicle_flags::SIREN_LIGHTS
+            | vehicle_flags::SIREN_AUDIO | vehicle_flags::BRAKE_LIGHTS | vehicle_flags::ENGINE_ON
+            | vehicle_flags::LOCKED;
+        assert_eq!(known & both, 0);
+    }
+
+    #[test]
     fn receivers_light_the_car_with_the_natives() {
         assert_eq!(natives_for(0), (0, false));
         assert_eq!(natives_for(vehicle_flags::HEADLIGHTS), (2, false));
@@ -255,5 +364,20 @@ mod tests {
         // A different car starts at normal.
         note_script_call(SET_VEHICLE_LIGHTS, &[0x11, 0x22, 2]);
         assert_eq!(d.step(0x2000, Some([0x33, 0x44])), 0);
+        // Siren and indicator calls on this car set the bits; another car's are ignored.
+        let car = [0x33, 0x44];
+        let siren = vehicle_flags::SIREN_LIGHTS | vehicle_flags::SIREN_AUDIO;
+        note_script_call(SET_EMERGENCY_VEHICLE_SIREN_STATE, &[0x99, 0x22, 1]);
+        note_script_call(SET_VEHICLE_INDICATOR_LIGHTS, &[0x99, 0x22, 1, 1]);
+        assert_eq!(d.step(0x2000, Some(car)), 0);
+        note_script_call(SET_EMERGENCY_VEHICLE_SIREN_STATE, &[0x33, 0x44, 1]);
+        note_script_call(SET_VEHICLE_INDICATOR_LIGHTS, &[0x33, 0x44, 1, 1]);
+        assert_eq!(d.step(0x2000, Some(car)), siren | vehicle_flags::INDICATOR_LEFT);
+        note_script_call(SET_VEHICLE_INDICATOR_LIGHTS, &[0x33, 0x44, 0, 1]);
+        note_script_call(SET_VEHICLE_INDICATOR_LIGHTS, &[0x33, 0x44, 1, 0]);
+        note_script_call(SET_EMERGENCY_VEHICLE_SIREN_STATE, &[0x33, 0x44, 0]);
+        assert_eq!(d.step(0x2000, Some(car)), vehicle_flags::INDICATOR_RIGHT);
+        // A new car starts with both off.
+        assert_eq!(d.step(0x3000, Some([0x55, 0x66])), 0);
     }
 }
