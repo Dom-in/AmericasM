@@ -247,6 +247,26 @@ impl LoadingStage {
 const COL_ERROR_TEXT: [u8; 4] = [255, 149, 135, 255];
 const RETRY_EXPLANATION: &str = "Some features may not work if you join anyway.";
 
+/// The second line while the world loads. A first start on a fresh install builds the game's
+/// graphics (shader) cache before any script runs: minutes on a fast PC, an hour or more on
+/// some graphics cards. Players who saw only "Loading the world" for that long thought the
+/// join was stuck and quit, which threw the progress away, so a long wait says what it is.
+fn world_loading_hint(secs: u64) -> Option<(String, [u8; 4])> {
+    if secs >= 90 {
+        Some((
+            "First start only: building the graphics cache. Keep the game open.".to_owned(),
+            COL_STATUS_WARN,
+        ))
+    } else if secs >= 12 {
+        Some((
+            "The first start can take a few minutes while graphics load.".to_owned(),
+            COL_TEXT_MUTED,
+        ))
+    } else {
+        None
+    }
+}
+
 /// GlobalState bag key carrying customizable loading screen branding JSON.
 pub const LOADING_SCREEN_BAG_KEY: &str = "americasm:loading_screen";
 
@@ -6898,12 +6918,7 @@ impl StandaloneOverlayUi {
                     "Streaming the area around you. You go in as soon as it's ready.".to_owned(),
                     COL_TEXT_PRIMARY,
                 )),
-                (secs >= 12).then(|| {
-                    (
-                        "The first start can take a few minutes while graphics load.".to_owned(),
-                        COL_TEXT_MUTED,
-                    )
-                }),
+                world_loading_hint(secs),
             ),
             LoadingStage::EnteringWorld => (
                 Some(("Placing your character".to_owned(), COL_TEXT_PRIMARY)),
@@ -12906,5 +12921,20 @@ mod transition_tests {
         assert!(ui.anim_key().is_none());
         assert!((ui.ease(ui.anim.creator_opened, ANIM_OPEN_MS) - 1.0).abs() < f32::EPSILON);
         assert_eq!(mix_rgba([0, 0, 0, 0], [200, 100, 50, 255], 0.5), [100, 50, 25, 128]);
+    }
+}
+
+#[cfg(test)]
+mod world_loading_hint_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_world_load_says_it_is_the_first_start_graphics_cache() {
+        assert_eq!(world_loading_hint(5), None);
+        let early = world_loading_hint(30).unwrap().0;
+        assert!(early.contains("few minutes"), "{early}");
+        let long = world_loading_hint(600).unwrap().0;
+        assert!(long.contains("First start only"), "{long}");
+        assert!(long.contains("Keep the game open"), "{long}");
     }
 }
