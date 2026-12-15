@@ -17,6 +17,7 @@ use americasm_resources::{
 };
 use americasm_script_js::{JsSandboxConfig, JsScriptRuntime};
 use americasm_script_lua::LuaScriptRuntime;
+use americasm_script_node::{NodeCommand, NodeConfig, NodeScriptRuntime};
 use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_script_wasm::{WasmSandboxConfig, WasmScriptRuntime};
 use americasm_scripting::{
@@ -78,6 +79,8 @@ pub enum ResourceRuntimeKind {
     Lua,
     Js,
     Wasm,
+    /// JavaScript or TypeScript in a real Node.js process (`runtime = "node"`).
+    Node,
 }
 
 fn detect_resource_runtime(bundle: &ResourceBundle) -> Result<ResourceRuntimeKind, ScriptError> {
@@ -110,10 +113,11 @@ fn detect_resource_runtime(bundle: &ResourceBundle) -> Result<ResourceRuntimeKin
                 "" | "lua" => Ok(ResourceRuntimeKind::Lua),
                 "js" | "javascript" => Ok(ResourceRuntimeKind::Js),
                 "wasm" | "webassembly" => Ok(ResourceRuntimeKind::Wasm),
+                "node" | "nodejs" | "typescript" | "ts" => Ok(ResourceRuntimeKind::Node),
                 other => Err(ScriptError::Runtime {
                     resource: bundle.name().to_owned(),
                     message: format!(
-                        "unsupported resource runtime '{other}' (expected lua, js, or wasm)"
+                        "unsupported resource runtime '{other}' (expected lua, js, node, or wasm)"
                     ),
                 }),
             };
@@ -130,6 +134,52 @@ fn bridge_invoker<'a>(caller: &'a str, runtime_tag: &'a str) -> &'a str {
     } else {
         caller
     }
+}
+
+/// Runs an export a Node resource called in a resource of another runtime. Node resources
+/// call each other inside Node, so a Node target here is not found.
+fn call_from_node(
+    lua_rt: &mut LuaScriptRuntime,
+    js_rt: &mut JsScriptRuntime,
+    wasm_rt: &mut WasmScriptRuntime,
+    runtimes: &HashMap<String, ResourceRuntimeKind>,
+    host: &InMemoryHostApi,
+    call: (&str, &str, &str, Vec<ScriptValue>),
+) -> Result<ScriptValue, ScriptError> {
+    let (caller, target_res, export_name, args) = call;
+    match runtimes
+        .get(target_res)
+        .copied()
+        .unwrap_or(ResourceRuntimeKind::Lua)
+    {
+        ResourceRuntimeKind::Lua => lua_rt.call_export_from(
+            Some(bridge_invoker(caller, "@node")),
+            target_res,
+            export_name,
+            args,
+            host,
+        ),
+        ResourceRuntimeKind::Js => js_rt.call_export(target_res, export_name, args, host),
+        ResourceRuntimeKind::Wasm => wasm_rt.call_export(target_res, export_name, args, host),
+        ResourceRuntimeKind::Node => Err(ScriptError::ExportNotFound {
+            resource: target_res.to_owned(),
+            export: export_name.to_owned(),
+        }),
+    }
+}
+
+/// Builds the bridge Node uses to call other runtimes' exports, borrowing the manager's fields.
+macro_rules! node_bridge {
+    ($self:ident, $bridge:ident, $host:ident) => {
+        let lua_rt = &mut $self.runtime;
+        let js_rt = &mut $self.js_runtime;
+        let wasm_rt = &mut $self.wasm_runtime;
+        let runtimes = &$self.resource_runtimes;
+        let $host = &$self.host;
+        let mut $bridge = |caller: &str, target: &str, name: &str, args: Vec<ScriptValue>| {
+            call_from_node(lua_rt, js_rt, wasm_rt, runtimes, $host, (caller, target, name, args))
+        };
+    };
 }
 
 /// Runs C# only for the resources `allow_csharp_resources` names.
@@ -163,6 +213,7 @@ pub struct ResourceManager {
     script_ms_remainder: u32,
     js_runtime: JsScriptRuntime,
     wasm_runtime: WasmScriptRuntime,
+    node_runtime: NodeScriptRuntime,
     resource_runtimes: HashMap<String, ResourceRuntimeKind>,
     host: InMemoryHostApi,
     require_signed_resources: bool,
@@ -187,6 +238,7 @@ impl ResourceManager {
             script_ms_remainder: 0,
             js_runtime: JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default()),
             wasm_runtime: WasmScriptRuntime::new(ScriptSide::Server, WasmSandboxConfig::default()),
+            node_runtime: NodeScriptRuntime::new(NodeConfig::default()),
             resource_runtimes: HashMap::new(),
             host,
             require_signed_resources: false,
@@ -283,10 +335,12 @@ impl ResourceManager {
                         ResourceRuntimeKind::Wasm => {
                             wasm_rt.call_export(target_res, export_name, args, host)
                         }
-                        ResourceRuntimeKind::Js => Err(ScriptError::ExportNotFound {
-                            resource: target_res.to_owned(),
-                            export: export_name.to_owned(),
-                        }),
+                        ResourceRuntimeKind::Js | ResourceRuntimeKind::Node => {
+                            Err(ScriptError::ExportNotFound {
+                                resource: target_res.to_owned(),
+                                export: export_name.to_owned(),
+                            })
+                        }
                     }
                 };
             if let Err(e) = self
@@ -321,13 +375,28 @@ impl ResourceManager {
                         ResourceRuntimeKind::Js => {
                             js_rt.call_export(target_res, export_name, args, host)
                         }
-                        ResourceRuntimeKind::Wasm => Err(ScriptError::ExportNotFound {
-                            resource: target_res.to_owned(),
-                            export: export_name.to_owned(),
-                        }),
+                        ResourceRuntimeKind::Wasm | ResourceRuntimeKind::Node => {
+                            Err(ScriptError::ExportNotFound {
+                                resource: target_res.to_owned(),
+                                export: export_name.to_owned(),
+                            })
+                        }
                     }
                 };
             if let Err(e) = self.wasm_runtime.dispatch_event_with_bridge(
+                lua_wasm_ev,
+                host,
+                Some(&mut bridge),
+            ) && first_err.is_none()
+                && relevant(&e)
+            {
+                first_err = Some(e);
+            }
+        }
+
+        if self.node_runtime.has_event_handler(&lua_wasm_ev.name) {
+            node_bridge!(self, bridge, host);
+            if let Err(e) = self.node_runtime.dispatch_event_with_bridge(
                 lua_wasm_ev,
                 host,
                 Some(&mut bridge),
@@ -390,10 +459,12 @@ impl ResourceManager {
                             ResourceRuntimeKind::Wasm => {
                                 wasm_rt.call_export(target_res, export_name, args, host)
                             }
-                            ResourceRuntimeKind::Js => Err(ScriptError::ExportNotFound {
-                                resource: target_res.to_owned(),
-                                export: export_name.to_owned(),
-                            }),
+                            ResourceRuntimeKind::Js | ResourceRuntimeKind::Node => {
+                                Err(ScriptError::ExportNotFound {
+                                    resource: target_res.to_owned(),
+                                    export: export_name.to_owned(),
+                                })
+                            }
                         }
                     };
                 self.js_runtime
@@ -404,6 +475,23 @@ impl ResourceManager {
                     .wasm_runtime
                     .load_resource_with_bridge(bundle, &self.host, None);
                 if res.is_ok() && !bundle.manifest.events.is_empty() {
+                    let _ = self
+                        .js_runtime
+                        .register_external_typed_events(&rname, &bundle.manifest.events);
+                }
+                res
+            }
+            ResourceRuntimeKind::Node => {
+                // Registered first so exports Node calls while loading can find their runtime.
+                self.resource_runtimes
+                    .insert(rname.clone(), ResourceRuntimeKind::Node);
+                node_bridge!(self, bridge, host);
+                let res = self
+                    .node_runtime
+                    .load_resource_with_bridge(bundle, host, Some(&mut bridge));
+                if res.is_err() {
+                    self.resource_runtimes.remove(&rname);
+                } else if !bundle.manifest.events.is_empty() {
                     let _ = self
                         .js_runtime
                         .register_external_typed_events(&rname, &bundle.manifest.events);
@@ -446,6 +534,10 @@ impl ResourceManager {
             }
             ResourceRuntimeKind::Wasm => {
                 let _ = self.wasm_runtime.unload_resource(name);
+                let _ = self.host.dispose_resource(name);
+            }
+            ResourceRuntimeKind::Node => {
+                let _ = self.node_runtime.unload_resource(name);
                 let _ = self.host.dispose_resource(name);
             }
         }
@@ -819,6 +911,7 @@ impl ResourceManager {
         match self.resource_runtimes.get(resource).copied() {
             Some(ResourceRuntimeKind::Js) => self.js_runtime.metrics(resource),
             Some(ResourceRuntimeKind::Wasm) => self.wasm_runtime.metrics(resource),
+            Some(ResourceRuntimeKind::Node) => self.node_runtime.metrics(resource),
             _ => self.runtime.metrics(resource),
         }
     }
@@ -1125,6 +1218,8 @@ impl ResourceManager {
             .iter()
             .map(|(&pid, toks)| (pid, toks.clone()))
             .collect();
+        self.node_runtime
+            .sync_player_federated_identities(federated.clone());
         self.host.set_player_federated_identities(federated);
         self.runtime.sync_player_federated_identities(fed_map);
     }
@@ -1147,9 +1242,23 @@ impl ResourceManager {
         let prev_origin = self
             .host
             .set_active_origin_player(source.is_valid().then_some(source));
-        let res = self
+        let mut res = self
             .runtime
             .dispatch_command_checked(source, is_admin, command, args, raw, &self.host);
+        if matches!(res, Ok(false)) && self.node_runtime.has_command(command) {
+            node_bridge!(self, bridge, host);
+            res = self.node_runtime.dispatch_command_with_bridge(
+                NodeCommand {
+                    source,
+                    is_admin,
+                    command,
+                    args,
+                    raw,
+                },
+                host,
+                Some(&mut bridge),
+            );
+        }
         self.host.set_active_origin_player(prev_origin);
         res
     }
@@ -1240,13 +1349,22 @@ impl ResourceManager {
             source,
             args,
         };
-        let cancelled = self.runtime.dispatch_event_cancellable(&ev, &self.host)?;
+        let mut cancelled = self.runtime.dispatch_event_cancellable(&ev, &self.host)?;
         if self
             .resource_runtimes
             .values()
             .any(|&k| k == ResourceRuntimeKind::Js)
         {
             let _ = self.js_runtime.dispatch_event(&ev, &self.host);
+        }
+        if self.node_runtime.has_event_handler(name) {
+            node_bridge!(self, bridge, host);
+            if let Ok(true) =
+                self.node_runtime
+                    .dispatch_event_with_bridge(&ev, host, Some(&mut bridge))
+            {
+                cancelled = true;
+            }
         }
         Ok(cancelled)
     }
@@ -1263,6 +1381,7 @@ impl ResourceManager {
                 .values()
                 .any(|&k| k == ResourceRuntimeKind::Js)
                 && self.js_runtime.has_event_handler(name))
+            || self.node_runtime.has_event_handler(name)
     }
 
     /// Returns all `ServerInfo` (`sets` / `SetConvarServerInfo` / `SetGameType` / `SetMapName`)
@@ -1285,12 +1404,18 @@ impl ResourceManager {
         self.tick(numerator / rate)
     }
 
-    /// Ticks all running Lua resources (with watchdog isolation & bounded incremental GC).
+    /// Ticks all running Lua resources (with watchdog isolation & bounded incremental GC) and
+    /// Node resources (their writes since the last tick, `setTick` handlers).
     pub fn tick(&mut self, dt_ms: u32) -> Result<(), ScriptError> {
         if self.catalog.running().is_empty() {
             return Ok(());
         }
-        self.runtime.tick(dt_ms, &self.host)
+        let lua = self.runtime.tick(dt_ms, &self.host);
+        node_bridge!(self, bridge, host);
+        let node = self
+            .node_runtime
+            .tick_with_bridge(dt_ms, host, Some(&mut bridge));
+        lua.and(node)
     }
 
     /// Calls an exported Lua, JS, or WASM function directly (enabling cross-language calls).
@@ -1333,10 +1458,12 @@ impl ResourceManager {
                         ResourceRuntimeKind::Wasm => {
                             wasm_rt.call_export(target_res, export_name, cb_args, host)
                         }
-                        ResourceRuntimeKind::Js => Err(ScriptError::ExportNotFound {
-                            resource: target_res.to_owned(),
-                            export: export_name.to_owned(),
-                        }),
+                        ResourceRuntimeKind::Js | ResourceRuntimeKind::Node => {
+                            Err(ScriptError::ExportNotFound {
+                                resource: target_res.to_owned(),
+                                export: export_name.to_owned(),
+                            })
+                        }
                     }
                 };
                 self.js_runtime.call_export_with_bridge(
@@ -1371,13 +1498,26 @@ impl ResourceManager {
                         ResourceRuntimeKind::Js => {
                             js_rt.call_export(target_res, export_name, cb_args, host)
                         }
-                        ResourceRuntimeKind::Wasm => Err(ScriptError::ExportNotFound {
-                            resource: target_res.to_owned(),
-                            export: export_name.to_owned(),
-                        }),
+                        ResourceRuntimeKind::Wasm | ResourceRuntimeKind::Node => {
+                            Err(ScriptError::ExportNotFound {
+                                resource: target_res.to_owned(),
+                                export: export_name.to_owned(),
+                            })
+                        }
                     }
                 };
                 self.wasm_runtime.call_export_with_bridge(
+                    resource,
+                    export,
+                    args,
+                    host,
+                    Some(&mut bridge),
+                )
+            }
+            ResourceRuntimeKind::Node => {
+                node_bridge!(self, bridge, host);
+                self.node_runtime.call_export_with_bridge(
+                    None,
                     resource,
                     export,
                     args,

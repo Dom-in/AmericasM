@@ -13,6 +13,7 @@ americasm-proto.workspace = true
 americasm-resources.workspace = true
 americasm-scripting.workspace = true
 americasm-script-js.workspace = true
+americasm-script-node.workspace = true
 americasm-script-lua.workspace = true
 americasm-script-cs.workspace = true
 mlua.workspace = true

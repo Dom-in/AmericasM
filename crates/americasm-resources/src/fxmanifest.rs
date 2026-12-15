@@ -1040,7 +1040,7 @@ pub fn convert_fxmanifest(
         }
     }
 
-    // Runtime: Lua by default, JS when every script is JavaScript.
+    // Runtime: Lua by default, Node.js when every script is JavaScript or TypeScript.
     let all_scripts: Vec<&String> = manifest
         .scripts
         .shared
@@ -1052,11 +1052,20 @@ pub fn convert_fxmanifest(
         .iter()
         .filter(|p| {
             let l = p.to_ascii_lowercase();
-            l.ends_with(".js") || l.ends_with(".mjs")
+            !l.ends_with(".d.ts")
+                && [".js", ".mjs", ".cjs", ".ts", ".cts"]
+                    .iter()
+                    .any(|ext| l.ends_with(ext))
         })
         .count();
     let runtime = if js_count > 0 && js_count == all_scripts.len() {
-        Some("js")
+        if !manifest.scripts.client.is_empty() {
+            notes.push(
+                "client JavaScript does not run on the game client yet; only the server scripts run (in Node.js)"
+                    .to_owned(),
+            );
+        }
+        Some("node")
     } else {
         if js_count > 0 {
             notes.push(format!(

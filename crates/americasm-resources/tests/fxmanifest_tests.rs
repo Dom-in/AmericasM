@@ -170,7 +170,7 @@ fn stream_folder_is_streamed_without_listing_files() {
 }
 
 #[test]
-fn js_only_resources_select_the_js_runtime() {
+fn js_only_resources_select_the_node_runtime() {
     let root = unique_temp_dir("js");
     write(
         &root,
@@ -180,13 +180,13 @@ fn js_only_resources_select_the_js_runtime() {
     write(&root, "client.js", "");
     write(&root, "server.js", "");
     let conv = convert_fxmanifest_dir(&root, "jsres").unwrap();
-    assert_eq!(conv.runtime, Some("js"));
+    assert_eq!(conv.runtime, Some("node"));
     assert!(
         conv.manifest.imports.is_empty(),
         "JS resources skip the Lua compat imports"
     );
     let text = render_resource_toml(&conv.manifest, conv.runtime, &[]);
-    assert!(text.contains("runtime = \"js\""));
+    assert!(text.contains("runtime = \"node\""));
     let _ = fs::remove_dir_all(&root);
 }
 

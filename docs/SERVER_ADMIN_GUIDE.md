@@ -288,6 +288,8 @@ allow_csharp_resources = ["bank"]
 
 The host needs the .NET 8 runtime, and `americasm-server` needs the `dotnet` folder from the release package next to it. A resource that has C# but is not on the list does not start. The panel upload refuses `.dll` files, so copy C# resources to the server yourself. For writing them, see [CSHARP.md](CSHARP.md).
 
+Resources with `runtime = "node"` (JavaScript or TypeScript) need Node.js 22.13 or newer on the host. The server starts `node` from `PATH`; set `AMERICASM_NODE` to use another one. Run `npm install` in such a resource's folder before starting it. See [NODE.md](NODE.md).
+
 ## 12. Map markers
 
 Enable `americasm-map-markers` to place custom icons on the pause map and minimap without writing a script. Edit `resources/americasm-map-markers/shared/config.lua` and restart the resource to apply changes.

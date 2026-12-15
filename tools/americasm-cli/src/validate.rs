@@ -240,6 +240,9 @@ pub fn validate_path_with_wasm_max_pages(
                         }
                         continue;
                     }
+                    // Node compiles JavaScript and TypeScript (and resolves npm packages) when
+                    // it loads the resource; there is no offline parser for all of it here.
+                    ScriptRuntimeKind::Node => continue,
                     ScriptRuntimeKind::Lua => {}
                 }
                 match fs::read_to_string(&full_path) {
@@ -420,6 +423,7 @@ enum ScriptRuntimeKind {
     Lua,
     Js,
     Wasm,
+    Node,
 }
 
 /// Reads `[resource] runtime = "..."` from `resource.toml` (same rules as the server).
@@ -449,6 +453,7 @@ fn script_runtime(root: &std::path::Path) -> Result<ScriptRuntimeKind, String> {
                 "" | "lua" => Ok(ScriptRuntimeKind::Lua),
                 "js" | "javascript" => Ok(ScriptRuntimeKind::Js),
                 "wasm" | "webassembly" => Ok(ScriptRuntimeKind::Wasm),
+                "node" | "nodejs" | "typescript" | "ts" => Ok(ScriptRuntimeKind::Node),
                 other => Err(format!(
                     "unsupported resource runtime '{other}' (expected lua, js, or wasm)"
                 )),

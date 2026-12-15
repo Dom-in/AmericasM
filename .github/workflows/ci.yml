@@ -26,6 +26,10 @@ jobs:
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "8.0.x"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          # Node resources need 22.13+ for TypeScript; their tests skip without it.
+          node-version: "22.x"
       - name: Build C# runtime and test fixture
         run: |
           dotnet build dotnet/AmericasM.Runtime -c Release -o target/dotnet
@@ -80,6 +84,10 @@ jobs:
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "8.0.x"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          # Node resources need 22.13+ for TypeScript; their tests skip without it.
+          node-version: "22.x"
       - name: Build C# runtime and test fixture
         run: |
           dotnet build dotnet/AmericasM.Runtime -c Release -o target/dotnet
@@ -102,6 +110,7 @@ jobs:
           -p americasm-api-docgen
           -p americasm-cli
           -p americasm-script-js
+          -p americasm-script-node
           -p americasm-script-wasm
           -p americasm-pcap
           -p americasm-bench
@@ -128,6 +137,7 @@ jobs:
           -p americasm-api-docgen
           -p americasm-cli
           -p americasm-script-js
+          -p americasm-script-node
           -p americasm-script-wasm
           -p americasm-pcap
           -p americasm-bench

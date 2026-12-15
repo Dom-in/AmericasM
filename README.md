@@ -133,7 +133,7 @@ See the [server admin guide](docs/SERVER_ADMIN_GUIDE.md) for permissions, bans, 
 
 ## Make a gamemode
 
-Start with a Lua chat command — or check [docs/CSHARP.md](docs/CSHARP.md) for `.NET 8` C# server scripts. Create `resources/my-mode/` with two files:
+Start with a Lua chat command — or check [docs/CSHARP.md](docs/CSHARP.md) for `.NET 8` C# server scripts and [docs/NODE.md](docs/NODE.md) for JavaScript and TypeScript server scripts on Node.js. Create `resources/my-mode/` with two files:
 
 **`resource.toml`**
 
@@ -170,6 +170,7 @@ The [race example](examples/example-race/) shows client/server checkpoint sync. 
 | [Hosting on Pterodactyl](docs/PTERODACTYL.md) | Running the server from a Pterodactyl or Pelican panel with the bundled egg |
 | [Modding & scripting](docs/MODDING_SDK.md) | Writing resources in Lua 5.4, JavaScript, and WASM |
 | [C# server scripting (.NET 8)](docs/CSHARP.md) | Building opt-in `.NET 8` C# resources with `AmericasM.Runtime` |
+| [JavaScript & TypeScript server scripting (Node.js)](docs/NODE.md) | Server resources on Node.js with npm packages and TypeScript |
 | [Lua API reference](docs/AMERICASM_LUA_API.md) | Native functions and events generated from source |
 | [Control natives](docs/FIVEM_CONTROLS.md) | All 361 control IDs, `DisableControlAction`, and math helpers |
 | [Migrating from FiveM](docs/MIGRATING_FROM_FIVEM.md) | What transfers directly and what differs |

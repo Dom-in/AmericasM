@@ -225,6 +225,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "americasm-script-node"
+version = "3.0.0"
+dependencies = [
+ "americasm-proto",
+ "americasm-resources",
+ "americasm-scripting",
+ "tracing",
+]
+
+[[package]]
 name = "americasm-script-wasm"
 version = "3.0.0"
 dependencies = [
@@ -252,6 +262,7 @@ dependencies = [
  "americasm-script-cs",
  "americasm-script-js",
  "americasm-script-lua",
+ "americasm-script-node",
  "americasm-script-wasm",
  "americasm-scripting",
  "anyhow",
