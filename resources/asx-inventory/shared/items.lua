@@ -7,17 +7,17 @@
 -- away instead of eaten. Stacks of the same food keep the soonest expiry.
 -- place = world prop model the item becomes when used; picking the prop up gives the item back.
 ASXItems = {
-    bread = { label = "Bread", weight = 150, stack = 20, consume = true, icon = "croissant.svg", description = "Fills you up.", shelfLife = 172800 },
-    water = { label = "Water", weight = 500, stack = 10, consume = true, icon = "milk.svg", description = "A bottle of water." },
-    sandwich = { label = "Sandwich", weight = 250, stack = 10, consume = true, icon = "sandwich.svg", shelfLife = 43200 },
-    coffee = { label = "Coffee", weight = 300, stack = 10, consume = true, icon = "coffee.svg", shelfLife = 7200 },
+    bread = { hunger = 25, label = "Bread", weight = 150, stack = 20, consume = true, icon = "croissant.svg", description = "Fills you up.", shelfLife = 172800 },
+    water = { thirst = 35, label = "Water", weight = 500, stack = 10, consume = true, icon = "milk.svg", description = "A bottle of water." },
+    sandwich = { hunger = 30, label = "Sandwich", weight = 250, stack = 10, consume = true, icon = "sandwich.svg", shelfLife = 43200 },
+    coffee = { thirst = 15, label = "Coffee", weight = 300, stack = 10, consume = true, icon = "coffee.svg", shelfLife = 7200 },
     -- Restaurant food. Bought at the game's own restaurants and stands, it goes into the pockets.
-    burger = { label = "Burger", weight = 300, stack = 10, consume = true, icon = "hamburger.svg", shelfLife = 14400 },
-    hotdog = { label = "Hot Dog", weight = 200, stack = 10, consume = true, icon = "hamburger.svg", shelfLife = 14400 },
-    pizza_slice = { label = "Pizza Slice", weight = 200, stack = 10, consume = true, icon = "pizza.svg", shelfLife = 21600 },
-    donut = { label = "Donut", weight = 100, stack = 12, consume = true, icon = "donut.svg", shelfLife = 86400 },
-    ice_cream = { label = "Ice Cream", weight = 150, stack = 5, consume = true, icon = "ice-cream-cone.svg", shelfLife = 1800 },
-    soda = { label = "Soda", weight = 350, stack = 10, consume = true, icon = "cup-soda.svg", shelfLife = 21600 },
+    burger = { hunger = 40, label = "Burger", weight = 300, stack = 10, consume = true, icon = "hamburger.svg", shelfLife = 14400 },
+    hotdog = { hunger = 30, label = "Hot Dog", weight = 200, stack = 10, consume = true, icon = "hamburger.svg", shelfLife = 14400 },
+    pizza_slice = { hunger = 25, label = "Pizza Slice", weight = 200, stack = 10, consume = true, icon = "pizza.svg", shelfLife = 21600 },
+    donut = { hunger = 15, label = "Donut", weight = 100, stack = 12, consume = true, icon = "donut.svg", shelfLife = 86400 },
+    ice_cream = { hunger = 10, thirst = 5, label = "Ice Cream", weight = 150, stack = 5, consume = true, icon = "ice-cream-cone.svg", shelfLife = 1800 },
+    soda = { thirst = 25, label = "Soda", weight = 350, stack = 10, consume = true, icon = "cup-soda.svg", shelfLife = 21600 },
     -- Props: using one sets it down in front of you; pick it up again with E next to it.
     camp_chair = { label = "Camping Chair", weight = 3000, stack = 1, icon = "armchair.svg", place = "prop_skid_chair_01" },
     floor_lamp = { label = "Floor Lamp", weight = 4000, stack = 1, icon = "lamp-floor.svg", place = "prop_floor_lamp_01" },

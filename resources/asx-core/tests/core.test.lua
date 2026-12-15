@@ -128,3 +128,10 @@ call("UnloadCharacter", 2, "logout")
 Test.assert(call("DeleteCharacter", 1, bobId) == false, "cannot delete another identity's character")
 Test.assert(call("DeleteCharacter", 2, bobId) == true, "delete own character")
 Test.assertEq(#call("ListCharacters", 2).characters, 0, "character gone")
+
+-- Hunger and thirst fall over time (config decay), never below 0.
+call("SetMetadata", 1, "hunger", 50)
+call("SetMetadata", 1, "thirst", 1)
+Test.advanceTicks(1300, 50)
+Test.assertEq(call("GetMetadata", 1, "hunger"), 49, "hunger decayed one interval")
+Test.assertEq(call("GetMetadata", 1, "thirst"), 0, "thirst floored at 0")

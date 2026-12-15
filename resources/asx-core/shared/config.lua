@@ -15,6 +15,11 @@ ASXConfig = {
         jailed = 0,
         licenses = {},
     },
+    -- Hunger and thirst fall by these points every decayIntervalSeconds (0..100, floored at 0).
+    -- A rate of 0 turns that need off. Stress is not decayed.
+    decayIntervalSeconds = 60,
+    hungerDecay = 1,
+    thirstDecay = 2,
     -- Pockets created with every character (asx-inventory reads these limits).
     pockets = { slots = 40, weight = 30000 },
 
