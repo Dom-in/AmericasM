@@ -168,10 +168,12 @@ pub fn decode_sound(file_name: &str, bytes: &[u8]) -> Result<SoundPcm, String> {
     if bytes.len() as u64 > MAX_SCRIPT_SOUND_FILE_BYTES {
         return Err("sound file is larger than 16 MiB".to_owned());
     }
+    // Downloaded resource files sit in the cache under content-hash names without an extension,
+    // so the file's own header decides when the name does not.
     let lower = file_name.to_ascii_lowercase();
-    let pcm = if lower.ends_with(".ogg") {
+    let pcm = if lower.ends_with(".ogg") || (!lower.ends_with(".wav") && bytes.starts_with(b"OggS")) {
         decode_ogg(bytes)?
-    } else if lower.ends_with(".wav") {
+    } else if lower.ends_with(".wav") || (!lower.ends_with(".ogg") && bytes.starts_with(b"RIFF")) {
         decode_wav(bytes)?
     } else {
         return Err("only .ogg and .wav sounds can be played".to_owned());
@@ -562,6 +564,9 @@ mod tests {
     #[test]
     fn bad_files_are_refused() {
         assert!(decode_sound("a.mp3", b"ID3").is_err());
+        // A cache file named by its content hash plays by its header.
+        assert!(decode_sound("3f9a0c", &wav(1, 24_000, &[1000; 2400])).is_ok());
+        assert!(decode_sound("3f9a0c", b"ID3").is_err());
         assert!(decode_sound("a.wav", b"RIFF....WAVE").is_err());
         assert!(decode_sound("a.ogg", b"not ogg at all").is_err());
         assert!(decode_sound("a.wav", &wav(1, 4_000, &[1; 10])).is_err());

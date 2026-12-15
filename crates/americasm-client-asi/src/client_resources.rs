@@ -1660,7 +1660,7 @@ impl ClientResourceManager {
                     ResourceCacheStore::open(&self.cache_dir, vfs_budget_bytes(self.profile)).ok();
             }
             for file in bundle.files.values() {
-                if file.kind == FileKind::StreamAsset {
+                if file.kind == FileKind::StreamAsset && is_vfs_stream_path(&file.rel_path) {
                     let res = if let Some(cache) = &mut self.vfs_cache {
                         self.vfs.mount_file_pinned(
                             &name,
@@ -4506,6 +4506,33 @@ RegisterCommand("spin", function() CreateThread(function() while true do end end
         // Reported once.
         let flush = manager.drain_flush();
         assert!(!flush.logs.iter().any(|(_, l)| l.contains("STOPPED:")));
+    }
+}
+
+/// Whether a downloaded `[stream]` file belongs in the engine's virtual file table. Only files
+/// under `stream/` with a game asset type go there; anything else a resource streams, such as
+/// the `.ogg` / `.wav` files `PlayPlayerSound` reads straight from the download cache, stays a
+/// plain downloaded file instead of being refused as an unsafe mount.
+fn is_vfs_stream_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    if !lower.starts_with("stream/") {
+        return false;
+    }
+    let is_sound = lower.ends_with(".ogg") || lower.ends_with(".wav");
+    !is_sound || americasm_vfs::AssetCategory::classify_path(rel_path).is_ok()
+}
+
+#[cfg(test)]
+mod vfs_stream_path_tests {
+    use super::is_vfs_stream_path;
+
+    #[test]
+    fn only_game_assets_under_stream_are_mounted() {
+        assert!(is_vfs_stream_path("stream/car.zft"));
+        assert!(is_vfs_stream_path("stream/audio/horn.ogg"));
+        assert!(!is_vfs_stream_path("sounds/ding.wav"));
+        assert!(!is_vfs_stream_path("sounds/loop.ogg"));
+        assert!(!is_vfs_stream_path("stream/sounds/ding.wav"));
     }
 }
 
