@@ -122,6 +122,15 @@ pub mod player_flags {
     pub const CLIMBING: u32 = 1 << 8;
     /// The movement flags above: in the air or getting over something.
     pub const ACTIONS: u32 = JUMPING | FALLING | VAULTING | CLIMBING;
+    /// Still behind the loading screen: the world or the spawn is loading. Other players
+    /// don't show this character yet (#164). Older clients ignore the bit.
+    pub const LOADING: u32 = 1 << 9;
+}
+
+/// Whether other players leave this player out of their world: still loading in, or making
+/// a character on the Creator stage.
+pub fn hidden_from_others(pos: [f32; 3], flags: u32) -> bool {
+    flags & player_flags::LOADING != 0 || crate::on_creator_stage(pos)
 }
 
 /// Unique per-session player identifier (`0` is reserved for server / none).

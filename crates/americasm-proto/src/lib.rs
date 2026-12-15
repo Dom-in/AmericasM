@@ -211,7 +211,8 @@ pub use types::{
     ResourceManifestFile, ResourceManifestPacket, STANDARD_DEFAULT_MAX_PLAYERS,
     STORY_SWITCHES_BAG_KEY, ServerInfo, ServerProfile, SpDisableSwitches, UnreliableMsg,
     decode_admin_bot_add, decode_vehicle_removed, encode_admin_bot_add, encode_vehicle_removed,
-    header_flags, npc_model_for_index, npc_model_name, player_flags, protocol_version_supported,
+    header_flags, hidden_from_others, npc_model_for_index, npc_model_name, player_flags,
+    protocol_version_supported,
 };
 
 /// Where the Character Creator stands a new player's ped while they make their character:
@@ -315,6 +316,18 @@ mod landing_tests {
         assert!(!boot_spawn_recovery(fell, [-5352.7, 3491.5, 120.0]));
         assert!(!boot_spawn_recovery([-5300.0, 3491.5, 16.6], back));
         assert!(!boot_spawn_recovery([-5352.7, 3491.5, 65.0], back));
+    }
+
+    /// #164: a player still behind the loading screen, or on the Creator stage, is left out
+    /// of everyone else's world; walking about in it, they show.
+    #[test]
+    fn loading_players_are_hidden_from_others() {
+        let street = [100.0, 200.0, 30.0];
+        assert!(!hidden_from_others(street, 0));
+        assert!(!hidden_from_others(street, player_flags::SPRINTING));
+        assert!(hidden_from_others(street, player_flags::LOADING));
+        assert!(hidden_from_others(street, player_flags::LOADING | player_flags::IN_VEHICLE));
+        assert_eq!(player_flags::LOADING & player_flags::ACTIONS, 0);
     }
 
     #[test]

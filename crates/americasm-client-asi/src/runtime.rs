@@ -10155,7 +10155,13 @@ fn run_script_tick_inner(paused: bool) {
             }
             LocalVehicleReport::Skip => {}
         }
+        // Behind the loading screen (world, spawn hold): other players wait to show us (#164).
+        let loading = !rt.entered_world_notified;
+        if loading {
+            state.flags |= player_flags::LOADING;
+        }
         let _ = rt.transport.send_local_state(state);
+        state.flags &= !player_flags::LOADING;
     }
 
     tick_mark(line!());
@@ -10212,8 +10218,9 @@ fn run_script_tick_inner(paused: bool) {
                 rt_ref
                     .transport
                     .sample_remote_players_at(render_ms, |pid, ist, peer| {
-                        // Someone making their character stays private, frozen on the Creator stage.
-                        if americasm_proto::on_creator_stage(ist.pos) {
+                        // Someone making their character stays private, frozen on the Creator
+                        // stage, and someone still loading in shows once they are in (#164).
+                        if americasm_proto::hidden_from_others(ist.pos, ist.flags) {
                             return;
                         }
                         remote_peds.push((

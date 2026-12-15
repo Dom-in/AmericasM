@@ -12362,7 +12362,7 @@ pub fn sample_shot_targets_from_peers<'a>(
                 Some(t) => rp.sample_rendered(t),
                 None => rp.sample(fallback_local_ms),
             }?;
-            if americasm_proto::on_creator_stage(ist.pos) {
+            if americasm_proto::hidden_from_others(ist.pos, ist.flags) {
                 return None;
             }
             Some((
@@ -12381,7 +12381,7 @@ pub fn build_rendered_shot_targets(
     let render_ms = transport.render_server_time_ms();
     let mut targets = Vec::with_capacity(transport.remote_players().len());
     transport.sample_remote_players_at(render_ms, |pid, ist, peer| {
-        if americasm_proto::on_creator_stage(ist.pos) {
+        if americasm_proto::hidden_from_others(ist.pos, ist.flags) {
             return;
         }
         targets.push((

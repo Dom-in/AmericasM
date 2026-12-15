@@ -13591,8 +13591,20 @@ impl Server {
                 }
                 ev.shooter_id = client_id;
                 let victim_id = ev.claimed_target.unwrap_or(PlayerId::NONE);
+                // A player still loading in is hidden from everyone else (#164): they can't
+                // shoot, and nobody can hit them.
+                let loading = |id: PlayerId| {
+                    self.clients.get(&id).is_some_and(|c| {
+                        c.has_state && c.latest_state.flags & player_flags::LOADING != 0
+                    })
+                };
+                let hidden_shot =
+                    loading(client_id) || (victim_id.is_valid() && loading(victim_id));
                 // Reject dead shooters immediately (unicast DamageAck to shooter only — `SEC-11`).
-                if self.lag_comp.is_dead(client_id) || self.lag_comp.health(client_id) <= 0.0 {
+                if hidden_shot
+                    || self.lag_comp.is_dead(client_id)
+                    || self.lag_comp.health(client_id) <= 0.0
+                {
                     let reject_ack = DamageAck {
                         shot_seq: ev.shot_seq,
                         shooter_id: client_id,
