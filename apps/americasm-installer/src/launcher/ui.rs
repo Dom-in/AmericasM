@@ -85,6 +85,7 @@ pub enum Id {
     DirectInput,
     Connect,
     SeriesToggle,
+    ExperimentalToggle,
     Recent(usize),
     ChangeFolder,
     ChangeGameFiles,

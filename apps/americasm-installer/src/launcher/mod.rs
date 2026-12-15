@@ -52,7 +52,7 @@ use americasm_installer::hub::{
     set_hub_server_favorite,
 };
 use americasm_installer::{
-    AppDataLayout, auto_detect_install_dirs, backup_player_id, build_game_launch_spec_with_appdata,
+    AppDataLayout, UpdateChannel, read_update_channel, save_update_channel, auto_detect_install_dirs, backup_player_id, build_game_launch_spec_with_appdata,
     default_saved_path_file, export_redacted_crash_bundle, inspect_install,
     is_portable_mode_enabled, load_saved_install_path, player_id_key_path,
     read_appdata_launcher_config, read_launcher_config, read_player_id,
@@ -408,6 +408,8 @@ pub struct State {
     cache_scan_rx: Receiver<(u64, LocalResourceCacheIndex)>,
     cache_scan_gen: u64,
     pub series_s: bool,
+    /// The player follows the experimental update channel.
+    pub experimental: bool,
     pub onboarding_dismissed: bool,
     pub onboarding_active: bool,
     pub force_show_onboarding: bool,
@@ -587,6 +589,7 @@ impl State {
             cache_scan_rx,
             cache_scan_gen: 0,
             series_s,
+            experimental: read_update_channel() == UpdateChannel::Experimental,
             onboarding_dismissed,
             onboarding_active: false,
             force_show_onboarding: false,
@@ -2098,6 +2101,29 @@ impl State {
         self.invalidate();
     }
 
+    fn set_experimental(&mut self, on: bool) {
+        let channel = if on {
+            UpdateChannel::Experimental
+        } else {
+            UpdateChannel::Stable
+        };
+        match save_update_channel(channel) {
+            Ok(_) => {
+                self.experimental = on;
+                self.toast(
+                    if on {
+                        "Experimental builds on. The next Play downloads the newest test build."
+                    } else {
+                        "Experimental builds off. The next Play goes back to the stable release."
+                    },
+                    ToastKind::Success,
+                );
+            }
+            Err(_) => self.toast("Couldn't save the update setting.", ToastKind::Error),
+        }
+        self.invalidate();
+    }
+
     fn copy(&mut self, text: &str, what: &str) {
         if super::copy_text_to_clipboard(self.hwnd, text) {
             self.toast(format!("{what} copied."), ToastKind::Success);
@@ -2600,6 +2626,7 @@ impl State {
                 self.connect(&t);
             }
             Id::SeriesToggle => self.set_series_s(!self.series_s),
+            Id::ExperimentalToggle => self.set_experimental(!self.experimental),
             Id::Recent(i) => {
                 if let Some(e) = self.recents().get(i).map(|e| e.endpoint.clone()) {
                     self.connect(&e);

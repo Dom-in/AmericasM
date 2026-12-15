@@ -1,0 +1,183 @@
+name: Experimental build
+
+# Every push to the development branch publishes a signed experimental build as a GitHub
+# pre-release (tag vX.Y.Z-exp.N, never marked Latest). Players who turn on "Experimental builds"
+# in the launcher's Settings get it on their next Play; everyone else stays on the stable release.
+#
+# Signing uses the secret AMERICASM_RELEASE_SIGNING_KEY_B64 of the "experimental" environment
+# (or of the repository). Without it the build still runs, but nothing is published.
+
+on:
+  push:
+    branches:
+      - dev
+      - dev/3.0
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".github/ISSUE_TEMPLATE/**"
+  workflow_dispatch:
+
+# One build at a time. A push during a build waits; a newer push replaces the waiting one.
+concurrency:
+  group: experimental-build
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Experimental builds kept on the Releases page; older ones are deleted with their tags.
+  KEEP_EXPERIMENTAL: "10"
+
+jobs:
+  windows:
+    name: Experimental build (Windows)
+    runs-on: windows-latest
+    environment: experimental
+    permissions:
+      contents: write
+    env:
+      HAS_RELEASE_SIGNING_KEY: ${{ secrets.AMERICASM_RELEASE_SIGNING_KEY_B64 != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: experimental-win-x86_64
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+      - name: Experimental version
+        # X.Y.Z in Cargo.toml becomes X.Y.(Z+1)-exp.<run>: newer than the stable release the
+        # branch started from, older than the next stable release (X.Y.Z+1), and every build
+        # newer than the one before it.
+        id: version
+        shell: pwsh
+        run: |
+          $m = Select-String -Path Cargo.toml -Pattern '^version = "(\d+)\.(\d+)\.(\d+)"' | Select-Object -First 1
+          if (-not $m) { throw "Could not read the workspace version from Cargo.toml" }
+          $g = $m.Matches[0].Groups
+          $base = "$($g[1].Value).$($g[2].Value).$($g[3].Value)"
+          $ver = "$($g[1].Value).$($g[2].Value).$([int]$g[3].Value + 1)-exp.${{ github.run_number }}"
+          $lines = Get-Content Cargo.toml
+          $i = $m.LineNumber - 1
+          $lines[$i] = "version = `"$ver`""
+          Set-Content Cargo.toml $lines
+          # Bring the workspace crates in Cargo.lock to the new version (nothing else changes).
+          cargo update --workspace
+          if ($LASTEXITCODE -ne 0) { throw "cargo update --workspace failed" }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "base=$base" >> $env:GITHUB_OUTPUT
+          Write-Host "Experimental build $ver (from $base)"
+      - name: Build the C# runtime
+        run: dotnet build dotnet/AmericasM.Runtime -c Release -o target/dotnet
+      - name: Build Windows binaries
+        run: >-
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          -p americasm-client-asi
+          -p americasm-proxy
+          -p americasm-installer
+          -p americasm-server
+          -p americasm-webpanel
+          -p americasm-cli
+          -p americasm-diag
+      - name: Package, sign and verify
+        if: env.HAS_RELEASE_SIGNING_KEY == 'true'
+        shell: pwsh
+        env:
+          AMERICASM_RELEASE_SIGNING_KEY_B64: ${{ secrets.AMERICASM_RELEASE_SIGNING_KEY_B64 }}
+          VER: ${{ steps.version.outputs.version }}
+        run: |
+          $dist = "dist\americasm-windows-x86_64"
+          $out = "dist\release-assets"
+          New-Item -ItemType Directory -Force -Path $dist, $out, "$dist\dotnet" | Out-Null
+          $t = "target\x86_64-pc-windows-msvc\release"
+          Copy-Item "$t\americasm.dll" "$dist\americasm.asi"
+          Copy-Item "$t\americasm_proxy.dll" "$dist\americasm_proxy.dll"
+          Copy-Item "$t\AmericasM-Setup.exe" "$dist\AmericasM-Setup.exe"
+          Copy-Item "$t\americasm-server.exe" "$dist\americasm-server.exe"
+          Copy-Item "$t\americasm-webpanel.exe" "$dist\americasm-webpanel.exe"
+          Copy-Item "$t\americasm-cli.exe" "$dist\americasm-cli.exe"
+          Copy-Item "$t\americasm-diag.exe" "$dist\americasm-diag.exe"
+          Copy-Item "americasm-signatures.toml" "$dist\americasm-signatures.toml"
+          Copy-Item "server.example.toml" "$dist\server.example.toml"
+          Copy-Item -Recurse "resources" "$dist\resources"
+          Copy-Item "target\dotnet\AmericasM.Runtime.*" "$dist\dotnet\"
+          $key = Join-Path $env:RUNNER_TEMP "release-signing.key"
+          [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:AMERICASM_RELEASE_SIGNING_KEY_B64))
+          try {
+            foreach ($f in "americasm.asi", "americasm_proxy.dll", "americasm-signatures.toml", "AmericasM-Setup.exe") {
+              cargo run --locked --release -p americasm-proto --bin americasm-sign -- sign "$dist\$f" --key $key --version $env:VER
+              if ($LASTEXITCODE -ne 0) { throw "signing $f failed" }
+            }
+          } finally {
+            Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
+          }
+          # Every file must verify against the release key compiled into Setup.
+          $pubkey = (Select-String -Path apps\americasm-installer\src\locator.rs -Pattern 'None => "([0-9a-f]{64})"').Matches[0].Groups[1].Value
+          if (-not $pubkey) { throw "release public key not found in locator.rs" }
+          foreach ($f in "americasm.asi", "americasm-signatures.toml", "americasm_proxy.dll", "AmericasM-Setup.exe") {
+            cargo run --locked --release -p americasm-proto --bin americasm-sign -- verify "$dist\$f" --sig "$dist\$f.sig.json" --pubkey $pubkey --version $env:VER
+            if ($LASTEXITCODE -ne 0) { throw "$f does not verify against the release key and version $env:VER" }
+            Copy-Item "$dist\$f", "$dist\$f.sig.json" $out
+          }
+          Compress-Archive -Path "$dist\*" -DestinationPath "$out\americasm-windows-x86_64.zip" -Force
+          # A fresh install from exactly these files must succeed.
+          $fresh = Join-Path $env:RUNNER_TEMP "fresh-install"
+          New-Item -ItemType Directory -Force -Path $fresh | Out-Null
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP "fresh-profile"
+          $env:AMERICASM_SKIP_REGISTRY = "1"
+          $env:AMERICASM_SKIP_URL_PROTOCOL = "1"
+          $p = Start-Process -FilePath "$out\AmericasM-Setup.exe" `
+            -ArgumentList @("install", "--target", "`"$fresh`"", "--asi", "`"$out\americasm.asi`"", "--sig", "`"$out\americasm.asi.sig.json`"", "--pubkey", $pubkey, "--version", $env:VER) `
+            -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "fresh install from the experimental build failed (exit $($p.ExitCode))" }
+          if (-not (Test-Path "$fresh\mods\americasm.asi")) { throw "fresh install did not place mods\americasm.asi" }
+          Get-ChildItem $out | Format-Table Name, Length
+      - name: Publish the experimental pre-release
+        if: env.HAS_RELEASE_SIGNING_KEY == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.version.outputs.version }}
+          BASE: ${{ steps.version.outputs.base }}
+        run: |
+          $tag = "v$env:VER"
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
+          $exp = @($releases | Where-Object { $_.prerelease -and $_.tag_name -match '-exp\.\d+$' })
+          # What changed since the previous experimental build (or the stable release).
+          $prev = if ($exp.Count -gt 0) { $exp[0].tag_name } else { "v$env:BASE" }
+          git rev-parse -q --verify "refs/tags/$prev" | Out-Null
+          $range = if ($LASTEXITCODE -eq 0) { "$prev..$env:GITHUB_SHA" } else { "-30 $env:GITHUB_SHA" }
+          $changes = git log --no-merges --format="- %s" $range.Split(" ") | Select-Object -First 60
+          $notes = @(
+            "**Experimental build.** Turn on *Experimental builds* under Settings > Install & updates in the AmericasM launcher to get it. It may be less stable than the latest release; turn the setting off to go back.",
+            "",
+            "Built from ``$($env:GITHUB_REF_NAME)`` at $($env:GITHUB_SHA.Substring(0, 7)).",
+            "",
+            "### Changes since $prev",
+            ($changes -join "`n")
+          ) -join "`n"
+          $notesFile = Join-Path $env:RUNNER_TEMP "notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding utf8
+          gh release create $tag (Get-ChildItem dist\release-assets).FullName `
+            --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA `
+            --title "AmericasM $env:VER (Experimental)" --notes-file $notesFile `
+            --prerelease --latest=false
+          if ($LASTEXITCODE -ne 0) { throw "publishing $tag failed" }
+          # Keep the newest experimental builds only.
+          $keep = [int]$env:KEEP_EXPERIMENTAL
+          $old = @($exp | Sort-Object { [datetime]$_.created_at } -Descending | Select-Object -Skip ($keep - 1))
+          foreach ($r in $old) {
+            gh release delete $r.tag_name --repo $env:GITHUB_REPOSITORY --yes --cleanup-tag
+          }
+      - name: Signing key missing
+        if: env.HAS_RELEASE_SIGNING_KEY != 'true'
+        run: echo "::warning::AMERICASM_RELEASE_SIGNING_KEY_B64 is not set for the experimental environment, so this build was not published."

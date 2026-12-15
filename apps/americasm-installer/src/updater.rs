@@ -119,6 +119,117 @@ pub struct GitHubUpdateCheck {
     pub skipped_incomplete_version: Option<String>,
 }
 
+/// Which releases the updater follows.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UpdateChannel {
+    /// Only full releases (the "Latest" release on GitHub).
+    #[default]
+    Stable,
+    /// Full releases plus the experimental builds that every push to the development branch
+    /// publishes as GitHub pre-releases. The newest of the two is installed.
+    Experimental,
+}
+
+impl UpdateChannel {
+    /// The value stored in [`UPDATE_CHANNEL_FILENAME`].
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Experimental => "experimental",
+        }
+    }
+
+    /// Reads a stored value; anything unknown is the stable channel.
+    pub fn parse(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("experimental") {
+            Self::Experimental
+        } else {
+            Self::Stable
+        }
+    }
+}
+
+/// Holds the chosen update channel, in `%LOCALAPPDATA%\AmericasM\AmericasM.app\`.
+pub const UPDATE_CHANNEL_FILENAME: &str = "update-channel.txt";
+/// Overrides the stored update channel (`stable` or `experimental`).
+pub const UPDATE_CHANNEL_ENV: &str = "AMERICASM_UPDATE_CHANNEL";
+
+/// Where the chosen update channel is kept.
+pub fn update_channel_path() -> Option<PathBuf> {
+    crate::AppDataLayout::resolve().map(|layout| layout.app_dir.join(UPDATE_CHANNEL_FILENAME))
+}
+
+/// The update channel the player picked (stable when nothing was picked).
+pub fn read_update_channel() -> UpdateChannel {
+    if let Ok(v) = std::env::var(UPDATE_CHANNEL_ENV)
+        && !v.trim().is_empty()
+    {
+        return UpdateChannel::parse(&v);
+    }
+    update_channel_path()
+        .and_then(|path| {
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if is_symlink_or_reparse_point(&meta) || !meta.is_file() || meta.len() > 64 {
+                return None;
+            }
+            fs::read_to_string(path).ok()
+        })
+        .map_or(UpdateChannel::Stable, |raw| UpdateChannel::parse(&raw))
+}
+
+/// Saves the update channel. The next update check (Play, or Verify & repair) follows it.
+pub fn save_update_channel(channel: UpdateChannel) -> Result<PathBuf, InstallerError> {
+    let path = update_channel_path().ok_or_else(|| {
+        InstallerError::Manifest("no AppData folder to keep the update channel in".to_owned())
+    })?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && is_symlink_or_reparse_point(&meta)
+    {
+        return Err(InstallerError::Manifest(
+            "update-channel.txt is a link; refusing to write through it".to_owned(),
+        ));
+    }
+    fs::write(&path, format!("{}\n", channel.as_str()))?;
+    Ok(path)
+}
+
+/// `true` for the version of an experimental build (`3.1.3-exp.42`).
+pub fn is_experimental_version(version: &str) -> bool {
+    let v = version.trim();
+    let v = v.split_once('+').map_or(v, |(core, _)| core);
+    v.split_once('-')
+        .is_some_and(|(_, pre)| pre.split('.').next() == Some("exp"))
+}
+
+/// Whether `release_version` should replace `installed_version` on `channel`: a newer version,
+/// or, on the stable channel, any full release when an experimental build is installed (the way
+/// back from the experimental channel, even though the build's number is higher).
+pub fn channel_wants_release(
+    channel: UpdateChannel,
+    release_version: &str,
+    installed_version: &str,
+) -> bool {
+    match compare_semver(release_version, installed_version) {
+        Ordering::Greater => true,
+        Ordering::Equal => false,
+        Ordering::Less => {
+            channel == UpdateChannel::Stable
+                && is_experimental_version(installed_version)
+                && !is_experimental_version(release_version)
+        }
+    }
+}
+
+/// Draft / pre-release flags of one release in GitHub Releases JSON.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ReleaseFlags {
+    draft: bool,
+    prerelease: bool,
+}
+
 /// Verified artifact bundle staged in memory / temp dir prior to atomic install swap.
 #[derive(Clone, Debug)]
 pub struct StagedUpdatePayload {
@@ -393,6 +504,7 @@ pub fn plan_signed_update_for_release(
         &install_state,
         latest_release,
         force,
+        read_update_channel(),
     ))
 }
 
@@ -400,14 +512,14 @@ fn plan_signed_update_from_state(
     install_state: &crate::SignedInstallState,
     latest_release: &GitHubRelease,
     force: bool,
+    channel: UpdateChannel,
 ) -> UpdatePlanAction {
     match install_state {
         crate::SignedInstallState::Current {
             version,
             asi_blake3_hex,
         } => {
-            let update_available =
-                compare_semver(&latest_release.version, version) == Ordering::Greater;
+            let update_available = channel_wants_release(channel, &latest_release.version, version);
             if !force && !update_available {
                 UpdatePlanAction::AlreadyCurrent {
                     version: version.clone(),
@@ -436,12 +548,31 @@ fn plan_signed_update_from_state(
 }
 
 /// Queries GitHub Releases (`https://api.github.com/repos/Vonsek/AmericasM/releases/latest` by
-/// default) over strict WinHTTP TLS and compares the latest tag against `current_version`.
+/// default) over strict WinHTTP TLS and compares the latest tag against `current_version`, on the
+/// update channel the player picked ([`read_update_channel`]).
 pub fn check_github_latest_release(
     current_version: &str,
     api_url: Option<&str>,
 ) -> Result<GitHubUpdateCheck, InstallerError> {
+    check_github_release_for_channel(current_version, api_url, read_update_channel())
+}
+
+/// [`check_github_latest_release`] for an explicit update channel. The experimental channel
+/// reads the release list (pre-releases included) and falls back to the stable check when the
+/// list cannot be read.
+pub fn check_github_release_for_channel(
+    current_version: &str,
+    api_url: Option<&str>,
+    channel: UpdateChannel,
+) -> Result<GitHubUpdateCheck, InstallerError> {
     let url = api_url.unwrap_or(DEFAULT_GITHUB_RELEASES_URL);
+    if channel == UpdateChannel::Experimental
+        && let Some(list_url) = release_list_url_for(url)
+        && let Ok(list_raw) = fetch_release_json(&list_url)
+        && let Ok(check) = resolve_experimental_release_check(current_version, &list_raw)
+    {
+        return Ok(check);
+    }
     match fetch_release_json(url) {
         Ok(latest_raw) => {
             resolve_github_release_check(current_version, &latest_raw, || {
@@ -633,7 +764,8 @@ pub fn resolve_github_release_check(
             release.version
         )));
     }
-    let update_available = compare_semver(&release.version, current_version) == Ordering::Greater;
+    let update_available =
+        channel_wants_release(UpdateChannel::Stable, &release.version, current_version);
     Ok(GitHubUpdateCheck {
         current_version: current_version
             .trim()
@@ -645,6 +777,35 @@ pub fn resolve_github_release_check(
         update_available,
         release,
         skipped_incomplete_version,
+    })
+}
+
+/// Pure core of the experimental channel: picks the newest complete release from the release
+/// list JSON, experimental pre-releases included (a full release wins when its number is higher).
+pub fn resolve_experimental_release_check(
+    current_version: &str,
+    list_raw: &str,
+) -> Result<GitHubUpdateCheck, InstallerError> {
+    let list = parse_github_release_list_json_for(list_raw, UpdateChannel::Experimental)?;
+    let release = newest_complete_release(&list).cloned().ok_or_else(|| {
+        InstallerError::Manifest(
+            "no complete release or experimental build of this release line is available"
+                .to_owned(),
+        )
+    })?;
+    let update_available =
+        channel_wants_release(UpdateChannel::Experimental, &release.version, current_version);
+    Ok(GitHubUpdateCheck {
+        current_version: current_version
+            .trim()
+            .strip_prefix('v')
+            .unwrap_or(current_version.trim())
+            .to_owned(),
+        latest_version: release.version.clone(),
+        tag_name: release.tag_name.clone(),
+        update_available,
+        release,
+        skipped_incomplete_version: None,
     })
 }
 
@@ -712,8 +873,9 @@ pub fn perform_signed_github_update_with_progress(
         | crate::SignedInstallState::Unknown { .. } => "0.0.0".to_owned(),
     };
     on_progress(18, "Checking for the latest version...");
-    let check = check_github_latest_release(&current_version, api_url)?;
-    match plan_signed_update_from_state(&install_state, &check.release, force) {
+    let channel = read_update_channel();
+    let check = check_github_release_for_channel(&current_version, api_url, channel)?;
+    match plan_signed_update_from_state(&install_state, &check.release, force, channel) {
         UpdatePlanAction::AlreadyCurrent { version, .. } => {
             on_progress(90, &format!("Already up to date (version {version})."));
             return Ok(None);
@@ -815,7 +977,7 @@ pub fn perform_signed_github_update_with_progress(
 
     // An older release (the fallback when the newest one is incomplete) keeps the Setup that is
     // running: replacing it would downgrade the launcher behind the Play shortcut.
-    let setup_pair = if !release_replaces_running_setup(&check.latest_version) {
+    let setup_pair = if !release_replaces_running_setup_on(channel, &check.latest_version) {
         None
     } else if let Some(exe_asset) = find_asset(&check.release.assets, &[SETUP_EXE_FILENAME]) {
         if let Some(exe_sig) = find_detached_sig_asset(&check.release.assets, &exe_asset.name) {
@@ -1213,6 +1375,12 @@ pub fn apply_verified_staged_update(
     // explicit `install`.
     if let Some(floor) = verified_release_floor(target_dir, &expected_pubkey)
         && compare_semver(&asi_sig.version, &floor) == Ordering::Less
+        && !stable_return_allowed(
+            read_update_channel(),
+            &floor,
+            &asi_sig.version,
+            verified_stable_floor(target_dir, &expected_pubkey).as_deref(),
+        )
     {
         return Err(InstallerError::Manifest(format!(
             "refusing signed downgrade from v{floor} to v{}; use `install` to roll back explicitly",
@@ -1245,6 +1413,34 @@ pub fn apply_verified_staged_update(
 /// Copy of the installed module's signature in `data-mp\`: a second signed record of the
 /// installed version, so a lost sidecar does not lower the downgrade floor.
 pub const RELEASE_FLOOR_FILENAME: &str = "americasm-release-floor.sig.json";
+
+/// Copy of the signature of the last full (non-experimental) release installed, in `data-mp\`.
+/// Leaving the experimental channel may go back to this release or a newer one, never older.
+pub const STABLE_FLOOR_FILENAME: &str = "americasm-stable-floor.sig.json";
+
+/// The newest full release installed in `target_dir` that a file signed with `pubkey` vouches
+/// for ([`STABLE_FLOOR_FILENAME`]).
+pub fn verified_stable_floor(target_dir: &Path, pubkey: &[u8; 32]) -> Option<String> {
+    let sig =
+        AsiReleaseSignature::load_json(&target_dir.join(DATA_MP_SUBDIR).join(STABLE_FLOOR_FILENAME))
+            .ok()?;
+    (sidecar_is_authentic(&sig, ASI_FILENAME, pubkey) && !is_experimental_version(&sig.version))
+        .then_some(sig.version)
+}
+
+/// The one signed downgrade the updater makes by itself: on the stable channel, from an
+/// experimental build to a full release no older than the last full release installed here.
+pub fn stable_return_allowed(
+    channel: UpdateChannel,
+    floor: &str,
+    target_version: &str,
+    stable_floor: Option<&str>,
+) -> bool {
+    channel == UpdateChannel::Stable
+        && is_experimental_version(floor)
+        && !is_experimental_version(target_version)
+        && stable_floor.is_none_or(|f| compare_semver(target_version, f) != Ordering::Less)
+}
 
 /// `true` when `sig` is a signature by `pubkey` over its own version, file name and hash: proof
 /// that this release key published that version.
@@ -1357,6 +1553,7 @@ pub(crate) fn commit_verified_release_with(
     let data_mp_dir = target_dir.join(DATA_MP_SUBDIR);
     let receipt_path = data_mp_dir.join(INSTALL_RECEIPT_FILENAME);
     let floor_path = data_mp_dir.join(RELEASE_FLOOR_FILENAME);
+    let stable_floor_path = data_mp_dir.join(STABLE_FLOOR_FILENAME);
     let journal_path = target_dir.join(UPDATE_JOURNAL_FILENAME);
 
     for p in [
@@ -1375,6 +1572,7 @@ pub(crate) fn commit_verified_release_with(
         &data_mp_dir,
         &receipt_path,
         &floor_path,
+        &stable_floor_path,
         &journal_path,
     ] {
         ensure_outside_sp_data(target_dir, p)?;
@@ -1429,6 +1627,9 @@ pub(crate) fn commit_verified_release_with(
     plan.push((marker_path, marker_content.into_bytes(), false));
     plan.push((receipt_path, receipt_json.into_bytes(), false));
     plan.push((floor_path, asi_sig.to_json().into_bytes(), false));
+    if !is_experimental_version(&asi_sig.version) {
+        plan.push((stable_floor_path, asi_sig.to_json().into_bytes(), false));
+    }
     let clean_version = asi_sig
         .version
         .trim()
@@ -2085,6 +2286,15 @@ pub fn parse_github_release_json(raw: &str) -> Result<GitHubRelease, InstallerEr
 /// Parses the GitHub Releases API `GET /repos/<owner>/<repo>/releases` JSON array. Drafts,
 /// pre-releases and entries without a tag are left out; the order of the API is kept.
 pub fn parse_github_release_list_json(raw: &str) -> Result<Vec<GitHubRelease>, InstallerError> {
+    parse_github_release_list_json_for(raw, UpdateChannel::Stable)
+}
+
+/// [`parse_github_release_list_json`] for an update channel: the experimental channel also keeps
+/// the experimental pre-releases (tags like `v3.1.3-exp.42`). Drafts are always left out.
+pub fn parse_github_release_list_json_for(
+    raw: &str,
+    channel: UpdateChannel,
+) -> Result<Vec<GitHubRelease>, InstallerError> {
     if raw.len() > MAX_GITHUB_RELEASE_JSON_BYTES {
         return Err(InstallerError::Manifest(
             "GitHub release list JSON exceeds 2 MiB limit".to_owned(),
@@ -2100,9 +2310,12 @@ pub fn parse_github_release_list_json(raw: &str) -> Result<Vec<GitHubRelease>, I
     } else {
         loop {
             p.skip_ws();
-            let (release, unstable) = p.parse_release_object()?;
+            let (release, flags) = p.parse_release_object()?;
             if let Some(release) = release
-                && !unstable
+                && !flags.draft
+                && (!flags.prerelease
+                    || (channel == UpdateChannel::Experimental
+                        && is_experimental_version(&release.version)))
             {
                 out.push(release);
             }
@@ -2166,7 +2379,15 @@ pub fn newest_complete_release(releases: &[GitHubRelease]) -> Option<&GitHubRele
 /// release of the same or a newer version. An older one (the fallback when the newest release is
 /// incomplete) would downgrade the launcher behind the Play shortcut.
 pub fn release_replaces_running_setup(release_version: &str) -> bool {
-    compare_semver(release_version, env!("CARGO_PKG_VERSION")) != Ordering::Less
+    release_replaces_running_setup_on(UpdateChannel::Stable, release_version)
+}
+
+/// [`release_replaces_running_setup`] on an update channel: on the stable channel a full release
+/// also replaces an experimental Setup, the way back from the experimental channel.
+pub fn release_replaces_running_setup_on(channel: UpdateChannel, release_version: &str) -> bool {
+    let running = env!("CARGO_PKG_VERSION");
+    compare_semver(release_version, running) != Ordering::Less
+        || channel_wants_release(channel, release_version, running)
 }
 
 /// The release-list endpoint that belongs to a `.../releases/latest` endpoint.
@@ -2213,13 +2434,13 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    /// Parses one release object. Returns the release (or `None` without a tag) and whether it
-    /// is a draft or a pre-release.
-    fn parse_release_object(&mut self) -> Result<(Option<GitHubRelease>, bool), InstallerError> {
+    /// Parses one release object. Returns the release (or `None` without a tag) and its
+    /// draft / pre-release flags.
+    fn parse_release_object(&mut self) -> Result<(Option<GitHubRelease>, ReleaseFlags), InstallerError> {
         self.expect_byte(b'{')?;
         let mut tag_name: Option<String> = None;
         let mut assets: Vec<GitHubReleaseAsset> = Vec::new();
-        let mut unstable = false;
+        let mut flags = ReleaseFlags::default();
         let mut old_line = false;
 
         self.skip_ws();
@@ -2248,10 +2469,12 @@ impl<'a> JsonCursor<'a> {
                             self.skip_value(1)?;
                         }
                     }
-                    "draft" | "prerelease" => {
-                        if self.bytes[self.pos..].starts_with(b"true") {
-                            unstable = true;
-                        }
+                    "draft" => {
+                        flags.draft = self.bytes[self.pos..].starts_with(b"true");
+                        self.skip_value(1)?;
+                    }
+                    "prerelease" => {
+                        flags.prerelease = self.bytes[self.pos..].starts_with(b"true");
                         self.skip_value(1)?;
                     }
                     _ => {
@@ -2275,7 +2498,7 @@ impl<'a> JsonCursor<'a> {
         }
 
         let Some(tag_name) = tag_name.filter(|s| !s.trim().is_empty()) else {
-            return Ok((None, unstable));
+            return Ok((None, flags));
         };
         let version = tag_name
             .trim()
@@ -2290,7 +2513,7 @@ impl<'a> JsonCursor<'a> {
                 assets,
                 old_line,
             }),
-            unstable,
+            flags,
         ))
     }
 
@@ -3107,5 +3330,106 @@ mod tests {
             a.browser_download_url
                 .starts_with("https://github.com/Vonsek/AmericasM/releases/download/v2.0.1/")
         }));
+    }
+
+    fn list_entry(tag: &str, prerelease: bool, draft: bool) -> String {
+        let base = format!("https://github.com/Vonsek/AmericasM/releases/download/{tag}");
+        let assets = [
+            ASI_FILENAME,
+            ASI_SIDECAR_FILENAME,
+            SIGNATURES_TOML_FILENAME,
+            SIGNATURES_TOML_SIG_FILENAME,
+            crate::PROXY_RELEASE_FILENAME,
+            "americasm_proxy.dll.sig.json",
+        ]
+        .iter()
+        .map(|n| format!(r#"{{"name":"{n}","browser_download_url":"{base}/{n}"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+        format!(
+            r#"{{"tag_name":"{tag}","draft":{draft},"prerelease":{prerelease},"published_at":"2026-12-15T22:00:00Z","assets":[{assets}]}}"#
+        )
+    }
+
+    #[test]
+    fn experimental_versions_are_recognised() {
+        assert!(is_experimental_version("3.1.3-exp.42"));
+        assert!(is_experimental_version("v3.1.3-exp.1+abc"));
+        assert!(!is_experimental_version("3.1.2"));
+        assert!(!is_experimental_version("3.2.0-rc.1"));
+        assert!(!is_experimental_version("3.2.0-expert"));
+        assert_eq!(UpdateChannel::parse(" Experimental\n"), UpdateChannel::Experimental);
+        assert_eq!(UpdateChannel::parse("beta"), UpdateChannel::Stable);
+    }
+
+    #[test]
+    fn channel_decides_when_a_release_replaces_the_install() {
+        use UpdateChannel::{Experimental, Stable};
+        // Newer always wins, on both channels.
+        assert!(channel_wants_release(Stable, "3.1.3", "3.1.2"));
+        assert!(channel_wants_release(Experimental, "3.1.3-exp.7", "3.1.3-exp.6"));
+        assert!(channel_wants_release(Experimental, "3.1.3", "3.1.3-exp.9"));
+        // Same version: nothing to do.
+        assert!(!channel_wants_release(Experimental, "3.1.3-exp.7", "3.1.3-exp.7"));
+        // Back on stable, a full release replaces a (higher numbered) experimental build ...
+        assert!(channel_wants_release(Stable, "3.1.2", "3.1.3-exp.9"));
+        // ... but the experimental channel keeps it, and stable never goes back otherwise.
+        assert!(!channel_wants_release(Experimental, "3.1.2", "3.1.3-exp.9"));
+        assert!(!channel_wants_release(Stable, "3.1.1", "3.1.2"));
+    }
+
+    #[test]
+    fn leaving_experimental_never_goes_below_the_last_stable_release() {
+        use UpdateChannel::{Experimental, Stable};
+        assert!(stable_return_allowed(Stable, "3.1.3-exp.9", "3.1.2", Some("3.1.2")));
+        assert!(stable_return_allowed(Stable, "3.1.3-exp.9", "3.1.2", None));
+        assert!(!stable_return_allowed(Stable, "3.1.3-exp.9", "3.1.1", Some("3.1.2")));
+        assert!(!stable_return_allowed(Experimental, "3.1.3-exp.9", "3.1.2", Some("3.1.2")));
+        assert!(!stable_return_allowed(Stable, "3.1.3", "3.1.2", Some("3.1.2")));
+        assert!(!stable_return_allowed(Stable, "3.1.3-exp.9", "3.1.3-exp.8", None));
+    }
+
+    #[test]
+    fn experimental_channel_picks_the_newest_build_and_stable_ignores_it() {
+        let list = format!(
+            "[{},{},{},{}]",
+            list_entry("v3.1.3-exp.12", true, true),
+            list_entry("v3.1.3-exp.11", true, false),
+            list_entry("v3.2.0-rc.1", true, false),
+            list_entry("v3.1.2", false, false),
+        );
+        let exp = resolve_experimental_release_check("3.1.2", &list).unwrap();
+        assert_eq!(exp.latest_version, "3.1.3-exp.11", "drafts and non-experimental pre-releases are skipped");
+        assert!(exp.update_available);
+
+        let stable = parse_github_release_list_json(&list).unwrap();
+        assert_eq!(stable.len(), 1);
+        assert_eq!(stable[0].version, "3.1.2");
+
+        // A full release newer than every experimental build wins on the experimental channel.
+        let list = format!(
+            "[{},{}]",
+            list_entry("v3.1.4", false, false),
+            list_entry("v3.1.3-exp.11", true, false),
+        );
+        let exp = resolve_experimental_release_check("3.1.3-exp.11", &list).unwrap();
+        assert_eq!(exp.latest_version, "3.1.4");
+        assert!(exp.update_available);
+    }
+
+    #[test]
+    fn only_full_releases_raise_the_stable_floor() {
+        let target = temp_dir("stable_floor");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey = signer.verifying_key_bytes();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&pubkey);
+        let stable = make_signed_payload(&signer, "3.1.2", b"MZ-STABLE-3-1-2");
+        apply_verified_staged_update(&target, &stable, &pubkey_hex).unwrap();
+        assert_eq!(verified_stable_floor(&target, &pubkey).as_deref(), Some("3.1.2"));
+        let exp = make_signed_payload(&signer, "3.1.3-exp.4", b"MZ-EXPERIMENTAL-3-1-3-4");
+        apply_verified_staged_update(&target, &exp, &pubkey_hex).unwrap();
+        assert_eq!(verified_stable_floor(&target, &pubkey).as_deref(), Some("3.1.2"));
+        assert_eq!(verified_release_floor(&target, &pubkey).as_deref(), Some("3.1.3-exp.4"));
+        let _ = fs::remove_dir_all(&target);
     }
 }
