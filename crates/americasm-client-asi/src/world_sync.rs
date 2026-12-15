@@ -3782,6 +3782,42 @@ impl StandaloneWorldSync {
                 senders.push((id, rv.veh_ptr));
             }
         }
+        // Other players' bullets on the cars we report (their copies can't take damage).
+        for shot in transport.drain_vehicle_shots() {
+            let Some(&(_, ptr)) = senders.iter().find(|&&(sid, _)| sid == shot.net_id) else {
+                continue;
+            };
+            let Some(guid) = (unsafe { entity_ptr_to_native_guid(base, cv, ptr) }) else {
+                continue;
+            };
+            let Some(have) = (unsafe { vc::read_sample(guid) }) else {
+                continue;
+            };
+            let mut ops = vec![
+                vc::ConditionOp::BodyHealth((have.body_health - shot.body).max(0.0)),
+                vc::ConditionOp::EngineHealth((have.engine_health - shot.engine).max(0.0)),
+            ];
+            if let Some(t) = shot.tyre
+                && i32::from(t) < vc::PART_SLOTS
+                && have.tyre_burst_mask & (1u8 << t) == 0
+            {
+                ops.push(vc::ConditionOp::BurstTyre(i32::from(t)));
+            }
+            let done = unsafe { vc::apply_ops(guid, &ops, true) };
+            crate::diag_log::log(
+                "car_shot_taken",
+                &format!(
+                    "car={} by={} body={:.3}->{:.3} engine={:.3}->{:.3} tyre={:?} calls={done}",
+                    shot.net_id.raw(),
+                    shot.attacker.raw(),
+                    have.body_health,
+                    (have.body_health - shot.body).max(0.0),
+                    have.engine_health,
+                    (have.engine_health - shot.engine).max(0.0),
+                    shot.tyre,
+                ),
+            );
+        }
         self.condition_sent
             .retain(|id, _| senders.iter().any(|&(sid, _)| sid == *id));
         self.condition_clocks

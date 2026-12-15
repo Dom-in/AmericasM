@@ -573,6 +573,7 @@ pub struct ClientTransport {
     pending_npc_despawns: Vec<NetEntityId>,
     /// Server -> owner authoritative incoming NPC damage forwards.
     pending_npc_damage: Vec<crate::shared_npc::NpcDamageWire>,
+    pending_vehicle_shots: Vec<crate::vehicle_shot::VehicleShotWire>,
     /// Server -> this player's game: script audio commands (`EVENT_SCRIPT_AUDIO`), in order.
     pending_script_audio: Vec<crate::script_audio::ScriptAudioCmd>,
     /// Epoch-stamped ownership transfers relevant to shared NPCs (`EVENT_LMP3_OWNERSHIP_EPOCH`).
@@ -716,6 +717,7 @@ impl ClientTransport {
             pending_npc_assignments: Vec::new(),
             pending_npc_despawns: Vec::new(),
             pending_npc_damage: Vec::new(),
+            pending_vehicle_shots: Vec::new(),
             pending_script_audio: Vec::new(),
             pending_npc_ownership_transfers: Vec::new(),
             last_server_restarting: None,
@@ -1059,6 +1061,7 @@ impl ClientTransport {
         self.pending_npc_assignments.clear();
         self.pending_npc_despawns.clear();
         self.pending_npc_damage.clear();
+        self.pending_vehicle_shots.clear();
         self.pending_script_audio.clear();
         self.pending_npc_ownership_transfers.clear();
         self.rx_wire_bytes = 0;
@@ -1808,6 +1811,11 @@ impl ClientTransport {
         std::mem::take(&mut self.pending_npc_damage)
     }
 
+    /// Drains server -> owner hits on cars this game drives or owns (`EVENT_LMP3_VEHICLE_SHOT`).
+    pub fn drain_vehicle_shots(&mut self) -> Vec<crate::vehicle_shot::VehicleShotWire> {
+        std::mem::take(&mut self.pending_vehicle_shots)
+    }
+
     /// Drains script audio commands for this player's game, oldest first.
     pub fn drain_script_audio(&mut self) -> Vec<crate::script_audio::ScriptAudioCmd> {
         std::mem::take(&mut self.pending_script_audio)
@@ -1885,6 +1893,27 @@ impl ClientTransport {
             return Ok(());
         };
         self.send_net_event(crate::shared_npc::EVENT_LMP3_NPC_DAMAGE, &payload)
+    }
+
+    /// Reports a hit on another player's car (`shooter -> server`). No-op without
+    /// `V3_VEHICLE_EXTENDED`, which the owner needs to show the damage.
+    pub fn send_vehicle_shot(
+        &mut self,
+        shot: &crate::vehicle_shot::VehicleShotWire,
+    ) -> Result<(), TransportError> {
+        if self.local_player_id.is_none() {
+            return Err(TransportError::NotConnected);
+        }
+        if !self
+            .negotiated_lmp3_caps
+            .contains(crate::lmp3::Lmp3Capabilities::V3_VEHICLE_EXTENDED)
+        {
+            return Ok(());
+        }
+        let Some(payload) = shot.encode() else {
+            return Ok(());
+        };
+        self.send_net_event(crate::vehicle_shot::EVENT_LMP3_VEHICLE_SHOT, &payload)
     }
 
     /// Sends a resource-based reliable `NetEvent` with an explicit routing target.
@@ -3482,6 +3511,20 @@ impl ClientTransport {
                         }
                         return;
                     }
+                    if name == crate::vehicle_shot::EVENT_LMP3_VEHICLE_SHOT {
+                        // Only the server forwards hits, after checking them.
+                        if sender_id == PlayerId::SERVER
+                            && let Some(shot) =
+                                crate::vehicle_shot::VehicleShotWire::decode(&payload)
+                        {
+                            push_bounded_vec(
+                                &mut self.pending_vehicle_shots,
+                                shot,
+                                MAX_PENDING_WORLD_EVENTS,
+                            );
+                        }
+                        return;
+                    }
                     if name == crate::vehicle_ext::EVENT_LMP3_VEHICLE_EXT {
                         if let Ok(delta) =
                             crate::vehicle_ext::VehicleExtendedDelta::decode(&payload)
@@ -4021,6 +4064,7 @@ impl ClientTransport {
         self.pending_npc_assignments.clear();
         self.pending_npc_despawns.clear();
         self.pending_npc_damage.clear();
+        self.pending_vehicle_shots.clear();
         self.pending_script_audio.clear();
         self.pending_npc_ownership_transfers.clear();
         self.rx_wire_bytes = 0;

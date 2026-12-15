@@ -3274,6 +3274,8 @@ pub struct Server {
     pending_vehicle_removals: Vec<NetEntityId>,
     /// Authoritative change-only extended vehicle damage/appearance state (`V3_VEHICLE_EXTENDED`).
     vehicle_extended: HashMap<NetEntityId, VehicleExtendedState>,
+    /// Per-shooter rate of hits on cars (`EVENT_LMP3_VEHICLE_SHOT`).
+    vehicle_shot_rates: HashMap<PlayerId, americasm_proto::vehicle_shot::ShotRate>,
     /// Checks explosion reports before they are passed on (`explosion_sync`).
     explosion_guard: americasm_proto::explosion_sync::RelayGuard,
     /// Optional server allowlist of validated livery archetype hashes (`V3_VEHICLE_EXTENDED`).
@@ -4278,6 +4280,7 @@ impl Server {
             vehicle_relay_stamps: HashMap::new(),
             pending_vehicle_removals: Vec::new(),
             vehicle_extended: HashMap::new(),
+            vehicle_shot_rates: HashMap::new(),
             explosion_guard: Default::default(),
             allowed_livery_hashes: BTreeSet::new(),
             rx_packets: 0,
@@ -14889,6 +14892,15 @@ impl Server {
             return;
         }
 
+        // A bullet on another player's car: checked here, then the car's driver (or owner when
+        // parked) takes the damage on the real car and the condition sync shows it.
+        if target == EventTarget::Server
+            && name == americasm_proto::vehicle_shot::EVENT_LMP3_VEHICLE_SHOT
+        {
+            self.handle_vehicle_shot(sender_id, &payload, now);
+            return;
+        }
+
         // A hit on a script-spawned server ped: checked and applied here, never forwarded.
         if target == EventTarget::Server && name == americasm_proto::EVENT_SERVER_PED_DAMAGE {
             let mut events = Vec::new();
@@ -18646,10 +18658,84 @@ impl Server {
         }
     }
 
+    fn handle_vehicle_shot(&mut self, sender_id: PlayerId, payload: &[u8], now: Instant) {
+        use americasm_proto::vehicle_shot::{
+            EVENT_LMP3_VEHICLE_SHOT, VehicleShotWire, validate,
+        };
+        let Some(report) = VehicleShotWire::decode(payload) else {
+            return;
+        };
+        let lag_alive = !self.lag_comp.is_dead(sender_id) && self.lag_comp.health(sender_id) > 0.0;
+        let Some((shooter_pos, shooter_alive, weapon, bucket)) =
+            self.clients.get(&sender_id).filter(|c| c.has_state).map(|c| {
+                (
+                    c.latest_state.pos,
+                    lag_alive && (c.latest_state.flags & player_flags::DEAD) == 0,
+                    c.latest_state.weapon_hash,
+                    c.routing_bucket,
+                )
+            })
+        else {
+            return;
+        };
+        let Some(veh) = self.entity_authority.vehicle(report.net_id) else {
+            return;
+        };
+        if self.entity_authority.bucket_of(report.net_id) != bucket {
+            return;
+        }
+        let car_pos = veh.pos;
+        let driver = veh
+            .seat_occupants
+            .iter()
+            .find(|&&(seat, _)| seat == 0)
+            .map(|&(_, pid)| pid);
+        let Some(owner) = driver.or_else(|| self.entity_authority.owner_of(report.net_id)) else {
+            return;
+        };
+        // Our own car is real in our game and takes the bullet there.
+        if owner == sender_id || !self.clients.contains_key(&owner) {
+            return;
+        }
+        let Some(forward) =
+            validate(&report, sender_id, shooter_pos, shooter_alive, weapon, car_pos)
+        else {
+            return;
+        };
+        let now_ms = self.elapsed_ms_u64(now);
+        if self.vehicle_shot_rates.len() > 4_096 {
+            self.vehicle_shot_rates
+                .retain(|_, r| now_ms.saturating_sub(r.window_start_ms()) < 1_000);
+        }
+        if !self
+            .vehicle_shot_rates
+            .entry(sender_id)
+            .or_default()
+            .allow(now_ms)
+        {
+            return;
+        }
+        let Some(fwd_payload) = forward.encode() else {
+            return;
+        };
+        let _ = self.queue_client_reliable(
+            owner,
+            ReliableLane::Events,
+            ReliableMsg::NetEvent {
+                sender_id: PlayerId::SERVER,
+                target: EventTarget::Player(owner),
+                name: EVENT_LMP3_VEHICLE_SHOT.to_owned(),
+                payload: fwd_payload,
+            },
+            now,
+        );
+    }
+
     fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
         self.explosion_guard.forget_player(client_id.raw());
         self.server_ped_damage.forget(client_id);
         self.script_sound_windows.remove(&client_id);
+        self.vehicle_shot_rates.remove(&client_id);
         self.end_client_session(client_id, reason, now, false);
     }
 

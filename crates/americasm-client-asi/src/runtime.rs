@@ -9834,6 +9834,60 @@ fn run_script_tick_inner(paused: bool) {
                     ),
                 );
             }
+            // Another player's car in the way (copies of their cars can't take damage here):
+            // the server forwards the hit to whoever drives it.
+            let player_dist = hit.map_or(f32::INFINITY, |(_, hpos, _)| {
+                (0..3).map(|k| (hpos[k] - origin[k]).powi(2)).sum::<f32>().sqrt()
+            });
+            let car_hit = rt
+                .transport
+                .vehicles()
+                .values()
+                .filter(|v| {
+                    v.owner != local_pid
+                        && v.seat_occupants.iter().all(|&(_, pid)| pid != local_pid)
+                })
+                .filter_map(|v| {
+                    americasm_proto::vehicle_shot::ray_hits_car(
+                        origin,
+                        dir,
+                        max_range,
+                        v.pos,
+                        v.rot_quat,
+                    )
+                    .map(|(t, local)| (t, v.net_id, local))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            let hit = match car_hit {
+                Some((t, net_id, local_hit)) if t < player_dist => {
+                    let _ = rt.transport.send_vehicle_shot(
+                        &americasm_proto::vehicle_shot::VehicleShotWire {
+                            net_id,
+                            attacker: local_pid,
+                            weapon_hash,
+                            local_hit,
+                            body: 0.0,
+                            engine: 0.0,
+                            tyre: None,
+                        },
+                    );
+                    if seq <= 50 || seq.is_multiple_of(10) {
+                        crate::diag_log::log(
+                            "shot_car",
+                            &format!(
+                                "seq={seq} car={} local=[{:.2},{:.2},{:.2}] dist={t:.1}",
+                                net_id.raw(),
+                                local_hit[0],
+                                local_hit[1],
+                                local_hit[2]
+                            ),
+                        );
+                    }
+                    // The car stops the bullet before any player behind it.
+                    None
+                }
+                _ => hit,
+            };
             let (claimed_target, claimed_hit_pos, headshot) = match hit {
                 Some((tid, hpos, hs)) => (Some(tid), hpos, hs),
                 None => (None, [0.0; 3], false),

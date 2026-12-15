@@ -35,6 +35,7 @@ pub mod types;
 pub mod explosion_sync;
 pub mod vehicle_condition;
 pub mod vehicle_ext;
+pub mod vehicle_shot;
 pub mod weapon_drops;
 
 pub use action_sync::{
