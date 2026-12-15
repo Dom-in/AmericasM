@@ -371,7 +371,7 @@ pub fn validate_script_weather_name(name: &str) -> Result<u32, ScriptError> {
 
 /// Validates a script weather transition duration (seconds, finite, `0.0..=3600.0`).
 pub fn validate_script_transition_secs(secs: f32) -> Result<f32, ScriptError> {
-    if !secs.is_finite() || secs < 0.0 || secs > MAX_SCRIPT_WEATHER_TRANSITION_SECS {
+    if !secs.is_finite() || !(0.0..=MAX_SCRIPT_WEATHER_TRANSITION_SECS).contains(&secs) {
         return Err(ScriptError::InvalidPayload(format!(
             "invalid weather transition duration {secs}: must be finite in 0.0..={MAX_SCRIPT_WEATHER_TRANSITION_SECS}"
         )));
@@ -391,7 +391,7 @@ pub fn validate_script_time(hour: i64, minute: i64, second: i64) -> Result<(u8, 
 
 /// Validates a script clock time-scale multiplier (`0.0..=60.0`, finite).
 pub fn validate_script_time_scale(scale: f32) -> Result<f32, ScriptError> {
-    if !scale.is_finite() || scale < 0.0 || scale > MAX_SCRIPT_TIME_SCALE {
+    if !scale.is_finite() || !(0.0..=MAX_SCRIPT_TIME_SCALE).contains(&scale) {
         return Err(ScriptError::InvalidPayload(format!(
             "invalid instance time scale {scale}: must be finite in 0.0..={MAX_SCRIPT_TIME_SCALE}"
         )));

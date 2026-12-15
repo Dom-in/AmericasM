@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use mlua::{
     Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Thread, Value, VmState,
@@ -60,6 +60,9 @@ pub const MAX_STRING_PATTERN_STEPS: u64 =
 
 /// Maximum capture groups `(...)` allowed per Lua pattern.
 pub const MAX_STRING_PATTERN_CAPTURES: usize = 4;
+
+/// Maximum `os.date` format length.
+pub const MAX_OS_DATE_FORMAT_LEN: usize = 256;
 
 /// Maximum output byte length permitted by `string.rep` and `string.gsub`.
 pub const MAX_STRING_REP_BYTES: usize = 1_048_576;
@@ -401,12 +404,23 @@ pub fn create_sandboxed_vm(
     config: LuaSandboxConfig,
 ) -> Result<(Lua, Arc<WatchdogState>), mlua::Error> {
     // Allow ONLY pure safe standard libraries — NEVER load OS, IO, PACKAGE, or DEBUG!
-    let safe_libs =
-        StdLib::COROUTINE | StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH;
+    // OS is loaded only so `os.date` and `os.difftime` can be kept below; the rest of the
+    // library is dropped with the global before any script runs.
+    let safe_libs = StdLib::COROUTINE
+        | StdLib::TABLE
+        | StdLib::STRING
+        | StdLib::UTF8
+        | StdLib::MATH
+        | StdLib::OS;
     let lua = Lua::new_with(safe_libs, LuaOptions::default())?;
 
     // Explicitly strip any dangerous or non-deterministic globals (defense in depth).
     let globals = lua.globals();
+    let stock_os: Table = globals.get("os")?;
+    let stock_date: Function = stock_os.get("date")?;
+    let stock_difftime: Function = stock_os.get("difftime")?;
+    let stock_time: Function = stock_os.get("time")?;
+    drop(stock_os);
     for forbidden in [
         "os",
         "io",
@@ -421,24 +435,32 @@ pub fn create_sandboxed_vm(
         globals.set(forbidden, Value::Nil)?;
     }
 
-    // Provide a tiny read-only `os` table exposing ONLY `os.time()` and `os.clock()`
+    // Provide a tiny read-only `os` table exposing ONLY `os.time`, `os.clock`, `os.date` and `os.difftime`
     // (zero filesystem, process, or environment access!).
     let start_instant = Instant::now();
     let safe_os = lua.create_table()?;
-    safe_os.set(
-        "time",
-        lua.create_function(|_, ()| {
-            let secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            Ok(secs as i64)
-        })?,
-    )?;
+    // The stock `os.time` also turns a date table into a timestamp (`os.time{year=..}`).
+    safe_os.set("time", stock_time)?;
     safe_os.set(
         "clock",
         lua.create_function(move |_, ()| Ok(start_instant.elapsed().as_secs_f64()))?,
     )?;
+    // `os.date` and `os.difftime` read only the clock. FiveM scripts use them a lot (log
+    // stamps, daily resets), so they are kept, with the format capped so one call stays cheap.
+    safe_os.set(
+        "date",
+        lua.create_function(move |_, args: MultiValue| {
+            if let Some(Value::String(format)) = args.front()
+                && format.as_bytes().len() > MAX_OS_DATE_FORMAT_LEN
+            {
+                return Err(mlua::Error::runtime(format!(
+                    "os.date: format is longer than {MAX_OS_DATE_FORMAT_LEN} characters"
+                )));
+            }
+            stock_date.call::<MultiValue>(args)
+        })?,
+    )?;
+    safe_os.set("difftime", stock_difftime)?;
     globals.set("os", safe_os)?;
 
     // Configure Lua 5.4 generational GC (low pause latency per performance design guidelines §3.3).

@@ -44,7 +44,7 @@ restart my-gamemode   # Notify connected players of the changes
 ## 2. Run a Lua script
 
 Each resource runs in its own Lua 5.4 VM. These are the defaults in `crates/americasm-script-lua`.
-- The sandbox accepts Lua source text. It removes `io`, `package`, `debug`, `dofile`, `loadfile`, `load`, `require`, `collectgarbage`, `os.execute`, `os.remove`, `os.getenv` and `os.exit`. You can still call `os.time()` and `os.clock()`.
+- The sandbox accepts Lua source text. It removes `io`, `package`, `debug`, `dofile`, `loadfile`, `load`, `require`, `collectgarbage`, `os.execute`, `os.remove`, `os.getenv` and `os.exit`. You can still call `os.time()`, `os.clock()`, `os.date()` and `os.difftime()`.
 - The default memory limit is 16 MiB per VM. The CPU watchdog warns at 0.5 ms per tick and interrupts a script when it detects that the script has exceeded 2 ms. Lua uses generational garbage collection with a 16 KiB step per tick.
 - Use `RegisterNetEvent` and `AddEventHandler` to listen for events. Send events locally with `TriggerEvent`, to the server with `TriggerServerEvent` or to a client with `TriggerClientEvent`.
 - Keep values a client sends to the server small: under about 16 KiB in total. The server accepts at most 12 events a second from each client (24 at once), so the client sends script events at most 8 a second and queues the rest. A larger value split into parts still arrives in order, but slowly (1 MiB takes about 3 minutes), and F8 says so. For large data, keep it on the server and let the client send only small requests or changes.

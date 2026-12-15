@@ -233,8 +233,8 @@ The fixes after the combined pass have passed the headless suites but have not b
 - Mitigation in the script: the server runs AboveNormal and the game BelowNormal. ASX also registers each trunk only once per server run.
 - 3.0.0 reports "a single slow moment no longer kills a script". If that change is on the combined branch, this risk drops. Run 4, at the priorities above, had no quarantine.
 
-**`os.date` does not exist in the scripting sandbox.**
-- The sandbox's `os` table has `time` and `clock` only.
+**`os.date` did not exist in the scripting sandbox (fixed in 3.3).**
+- The sandbox's `os` table had `time` and `clock` only. Since 3.3 it also has `date` and `difftime`, and `os.time` takes a date table.
 - `asx-core/shared/validate.lua` now works out the date from `os.time()` (`477817f`).
 - `asx-livecheck` crashed on `os.date` in run 3 before that fix.
 
