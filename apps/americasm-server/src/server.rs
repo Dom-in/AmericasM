@@ -62,6 +62,14 @@ use americasm_proto::{
 };
 // Drivers' inputs relayed beside the vehicle snapshots.
 use americasm_proto::{VehicleInputs, append_vehicle_inputs_ext, vehicle_inputs_ext_len};
+// Shared on-foot NPC replication (`V3_SHARED_NPCS`).
+use americasm_proto::{
+    EVENT_LMP3_NPC_ASSIGN, EVENT_LMP3_NPC_DAMAGE, EVENT_LMP3_NPC_DESPAWN, LocalNpcBatch,
+    NpcDamageWire, encode_npc_assignments, encode_npc_despawns,
+};
+use crate::shared_npc::{
+    AuthoritativeSharedNpc, SharedNpcManager, ViewerNpcState, ViewerSnapshotScratch,
+};
 // Deleted vehicles leave every client at once.
 use americasm_proto::{
     EVENT_VEHICLE_REMOVED, MAX_VEHICLES_REMOVED_PER_EVENT, encode_vehicle_removed,
@@ -2574,6 +2582,8 @@ struct ClientSlot {
     /// Set once the handshake build descriptor was taken (it is exempt from the event budget once).
     build_info_seen: bool,
     federated_identities: Vec<String>,
+    /// Per-viewer shared NPC replication & damage rate-limit tracking (`V3_SHARED_NPCS`).
+    viewer_npcs: ViewerNpcState,
 }
 
 /// Hard per-client cap on tracked `V3_ENTITY_SPAWN_ACK` IDs to bound memory under floods.
@@ -2628,6 +2638,13 @@ impl ClientSlot {
     fn uses_vehicle_timestamp(&self) -> bool {
         self.negotiated_lmp3_caps
             .contains(Lmp3Capabilities::V3_VEHICLE_TIMESTAMP)
+    }
+
+    /// Returns `true` when this peer negotiated `V3_SHARED_NPCS` shared on-foot NPC replication.
+    #[inline]
+    fn uses_shared_npcs(&self) -> bool {
+        self.negotiated_lmp3_caps
+            .contains(Lmp3Capabilities::V3_SHARED_NPCS)
     }
 
     /// Returns `true` when this peer is eligible to receive ownership of `net_id`:
@@ -3100,6 +3117,8 @@ pub struct Server {
     discover_ip_buckets: HashMap<IpAddr, (TokenBucket, Instant)>,
     state_bags: StateBagStore,
     entity_authority: EntityAuthority,
+    shared_npcs: SharedNpcManager,
+    shared_npc_egress_bytes: u64,
     lag_comp: LagCompensator,
     world_state: WorldStateManager,
     sp_switches: SpDisableSwitches,
@@ -3245,6 +3264,9 @@ pub struct Server {
     scratch_ordered_msgs: Vec<ReliableMsg>,
     scratch_migrations: Vec<OwnershipTransfer>,
     scratch_timed_out: Vec<PlayerId>,
+    scratch_npc_peers: Vec<(PlayerId, [f32; 3], u32, bool)>,
+    scratch_npc_viewers: Vec<PlayerId>,
+    scratch_npc_snapshot: ViewerSnapshotScratch,
     scratch_mirror_ids: Vec<PlayerId>,
     scratch_mirror_vehs: Vec<(PlayerId, NetEntityId)>,
     scratch_prio_candidates: Vec<(usize, u32, f32, bool, bool)>,
@@ -4074,6 +4096,7 @@ impl Server {
         let (clip_written_tx, clip_written_rx) = mpsc::channel::<String>();
         // `config` moves into the struct below, so its PvP switch is read first.
         let enable_pvp = config.enable_pvp;
+        let max_players = config.max_players;
 
         let mut server = Self {
             config,
@@ -4091,6 +4114,8 @@ impl Server {
             discover_global_bucket: TokenBucket::new(100.0, 100.0, now),
             discover_ip_buckets: HashMap::new(),
             state_bags,
+            shared_npcs: SharedNpcManager::with_max_players(max_players),
+            shared_npc_egress_bytes: 0,
             entity_authority,
             lag_comp: LagCompensator::new(),
             world_state,
@@ -4198,6 +4223,9 @@ impl Server {
             scratch_ordered_msgs: Vec::with_capacity(8),
             scratch_migrations: Vec::with_capacity(8),
             scratch_timed_out: Vec::with_capacity(8),
+            scratch_npc_peers: Vec::with_capacity(64),
+            scratch_npc_viewers: Vec::with_capacity(64),
+            scratch_npc_snapshot: ViewerSnapshotScratch::with_capacity(),
             scratch_mirror_ids: Vec::new(),
             scratch_mirror_vehs: Vec::new(),
             scratch_prio_candidates: Vec::with_capacity(128),
@@ -10577,6 +10605,7 @@ impl Server {
                 build_info: None,
                 build_info_seen: false,
                 federated_identities: Vec::new(),
+                viewer_npcs: ViewerNpcState::default(),
             },
         );
         self.addr_to_id.insert(src, player_id);
@@ -10840,6 +10869,10 @@ impl Server {
                     self.handle_voice_frame(client_id, frame, now);
                     return;
                 }
+                PacketPayload::Unreliable(UnreliableMsg::LocalNpcBatch(batch)) => {
+                    self.handle_local_npc_batch(client_id, batch, now);
+                    return;
+                }
                 PacketPayload::Unreliable(UnreliableMsg::Keepalive {
                     nonce,
                     client_time_ms,
@@ -10859,6 +10892,7 @@ impl Server {
                 PacketPayload::Unreliable(
                     UnreliableMsg::StateSnapshot { .. }
                     | UnreliableMsg::VehicleSnapshot { .. }
+                    | UnreliableMsg::CompactNpcSnapshot { .. }
                     | UnreliableMsg::KeepaliveAck { .. },
                 )
                 | PacketPayload::AckOnly => {
@@ -13870,6 +13904,58 @@ impl Server {
             return;
         }
 
+        // LMP3.1 `V3_SHARED_NPCS`: attacker -> server -> owner authoritative NPC damage routing.
+        if target == EventTarget::Server && name == EVENT_LMP3_NPC_DAMAGE {
+            if let Some(report) = NpcDamageWire::decode(&payload) {
+                let server_tick = u64::from(self.server_tick);
+                let tick_rate_hz = u32::from(self.config.tick_rate_hz.max(1));
+                let lag_alive =
+                    !self.lag_comp.is_dead(sender_id) && self.lag_comp.health(sender_id) > 0.0;
+                let routed = self
+                    .clients
+                    .get_mut(&sender_id)
+                    .filter(|c| c.uses_shared_npcs() && c.has_state)
+                    .and_then(|c| {
+                        let attacker_alive =
+                            lag_alive && (c.latest_state.flags & player_flags::DEAD) == 0;
+                        let attacker_weapon = c.latest_state.weapon_hash;
+                        self.shared_npcs
+                            .validate_and_route_damage(
+                                sender_id,
+                                c.latest_state.pos,
+                                c.routing_bucket,
+                                attacker_alive,
+                                attacker_weapon,
+                                &report,
+                                server_tick,
+                                tick_rate_hz,
+                                &mut c.viewer_npcs,
+                            )
+                            .ok()
+                    });
+                if let Some((owner_id, forward)) = routed
+                    && let Some(fwd_payload) = forward.encode()
+                {
+                    let bytes = fwd_payload.len() as u64;
+                    if self.queue_client_reliable(
+                        owner_id,
+                        ReliableLane::Events,
+                        ReliableMsg::NetEvent {
+                            sender_id: PlayerId::SERVER,
+                            target: EventTarget::Player(owner_id),
+                            name: EVENT_LMP3_NPC_DAMAGE.to_owned(),
+                            payload: fwd_payload,
+                        },
+                        now,
+                    ) {
+                        self.shared_npc_egress_bytes =
+                            self.shared_npc_egress_bytes.saturating_add(bytes);
+                    }
+                }
+            }
+            return;
+        }
+
         // LMP3.1 `V3_VEHICLE_EXTENDED`: change-only extended vehicle damage/appearance relay.
         if target == EventTarget::Server && name == EVENT_LMP3_VEHICLE_EXT {
             if let Ok(mut incoming) = VehicleExtendedDelta::decode(&payload)
@@ -16774,6 +16860,203 @@ impl Server {
                     .saturating_add(client.egress_bytes_sent.saturating_sub(before_bytes));
             }
         }
+        self.broadcast_shared_npcs(now);
+    }
+
+    /// Returns the count of currently active server-authoritative shared on-foot NPCs.
+    pub fn shared_npc_count(&self) -> usize {
+        self.shared_npcs.len()
+    }
+
+    /// Returns a read-only view of an active shared on-foot NPC by `NetEntityId`.
+    pub fn shared_npc(&self, net_id: NetEntityId) -> Option<&AuthoritativeSharedNpc> {
+        self.shared_npcs.get(net_id)
+    }
+
+    /// Cumulative shared NPC stale-epoch rejections (T-008 fencing).
+    pub fn shared_npc_stale_epoch_rejects(&self) -> u64 {
+        self.shared_npcs.stale_epoch_rejects_total
+    }
+
+    /// Cumulative shared NPC ownership migrations.
+    pub fn shared_npc_migrations(&self) -> u64 {
+        self.shared_npcs.migrations_total
+    }
+
+    /// Cumulative wire bytes transmitted for shared NPC replication snapshots/events.
+    pub fn shared_npc_egress_bytes(&self) -> u64 {
+        self.shared_npc_egress_bytes
+    }
+
+    /// Cumulative validated shared NPC damage reports routed to authoritative owners.
+    pub fn shared_npc_damage_routed(&self) -> u64 {
+        self.shared_npcs.damage_routed_total
+    }
+
+    fn handle_local_npc_batch(
+        &mut self,
+        client_id: PlayerId,
+        batch: LocalNpcBatch,
+        now: Instant,
+    ) {
+        let Some((bucket, owner_pos)) = self
+            .clients
+            .get(&client_id)
+            .filter(|c| c.uses_shared_npcs() && c.has_state)
+            .map(|c| (c.routing_bucket, c.latest_state.pos))
+        else {
+            return;
+        };
+        let server_tick = u64::from(self.server_tick);
+        let mut next_id = self.next_vehicle_id;
+        let vehicles = &self.vehicles;
+        let outcome = {
+            let shared_npcs = &mut self.shared_npcs;
+            let auth = &mut self.entity_authority;
+            shared_npcs.ingest_local_batch(
+                client_id,
+                bucket,
+                owner_pos,
+                &batch,
+                server_tick,
+                auth,
+                |auth_ref| loop {
+                    let candidate = NetEntityId(next_id);
+                    next_id = next_id.wrapping_add(1);
+                    if next_id == 0 {
+                        next_id = 1;
+                    }
+                    if candidate.is_valid()
+                        && !vehicles.contains_key(&candidate)
+                        && auth_ref.vehicle(candidate).is_none()
+                        && auth_ref.ownership_lease(candidate).is_none()
+                    {
+                        return candidate;
+                    }
+                },
+            )
+        };
+        self.next_vehicle_id = next_id;
+        if !outcome.assignments.is_empty() {
+            for payload in encode_npc_assignments(&outcome.assignments) {
+                let bytes = payload.len() as u64;
+                if self.queue_client_reliable(
+                    client_id,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::SERVER,
+                        target: EventTarget::Player(client_id),
+                        name: EVENT_LMP3_NPC_ASSIGN.to_owned(),
+                        payload,
+                    },
+                    now,
+                ) {
+                    self.shared_npc_egress_bytes =
+                        self.shared_npc_egress_bytes.saturating_add(bytes);
+                }
+            }
+        }
+    }
+
+    fn broadcast_shared_npcs(&mut self, now: Instant) {
+        if self.shared_npcs.is_empty() {
+            return;
+        }
+        let server_tick = self.server_tick;
+        let server_tick_u64 = u64::from(server_tick);
+        let server_time_ms = self.elapsed_ms_u32(now);
+        let tick_rate_hz = u32::from(self.config.tick_rate_hz.max(1));
+
+        // Run migration & corpse/stale cleanup every 5 ticks (~200 ms at 25 Hz).
+        if server_tick.is_multiple_of(5) {
+            self.scratch_npc_peers.clear();
+            for c in self.clients.values() {
+                if c.has_state {
+                    self.scratch_npc_peers.push((
+                        c.player_id,
+                        c.latest_state.pos,
+                        c.routing_bucket,
+                        c.uses_shared_npcs(),
+                    ));
+                }
+            }
+            let maint = self.shared_npcs.migrate_and_prune(
+                server_tick_u64,
+                tick_rate_hz,
+                &self.scratch_npc_peers,
+                &mut self.entity_authority,
+            );
+            for (bucket, transfer) in maint.transfers {
+                self.onesync_epoch_migrations_total =
+                    self.onesync_epoch_migrations_total.saturating_add(1);
+                self.broadcast_ownership_epoch_transfer(bucket, &transfer, now);
+            }
+        }
+
+        // Build and send scoped LOD-paced `CompactNpcSnapshot` + despawns per `V3_SHARED_NPCS`
+        // viewer using reusable scratch buffers (zero per-tick per-viewer allocations).
+        self.scratch_npc_viewers.clear();
+        for c in self.clients.values() {
+            if c.has_state && c.uses_shared_npcs() {
+                self.scratch_npc_viewers.push(c.player_id);
+            }
+        }
+        for idx in 0..self.scratch_npc_viewers.len() {
+            let viewer_id = self.scratch_npc_viewers[idx];
+            let Some(c) = self.clients.get_mut(&viewer_id) else {
+                continue;
+            };
+            self.shared_npcs.build_viewer_snapshot_into(
+                viewer_id,
+                c.latest_state.pos,
+                c.routing_bucket,
+                server_tick_u64,
+                tick_rate_hz,
+                &mut c.viewer_npcs,
+                &mut self.scratch_npc_snapshot,
+            );
+            if !self.scratch_npc_snapshot.despawns.is_empty() {
+                for payload in encode_npc_despawns(&self.scratch_npc_snapshot.despawns) {
+                    let bytes = payload.len() as u64;
+                    if self.queue_client_reliable(
+                        viewer_id,
+                        ReliableLane::Events,
+                        ReliableMsg::NetEvent {
+                            sender_id: PlayerId::SERVER,
+                            target: EventTarget::Player(viewer_id),
+                            name: EVENT_LMP3_NPC_DESPAWN.to_owned(),
+                            payload,
+                        },
+                        now,
+                    ) {
+                        self.shared_npc_egress_bytes =
+                            self.shared_npc_egress_bytes.saturating_add(bytes);
+                    }
+                }
+            }
+            if !self.scratch_npc_snapshot.updates.is_empty() {
+                let updates = self.scratch_npc_snapshot.updates.clone();
+                let pkt = match self.clients.get_mut(&viewer_id) {
+                    Some(c) => c.reliable.build_unreliable(
+                        UnreliableMsg::CompactNpcSnapshot {
+                            server_tick,
+                            server_time_ms,
+                            npcs: updates,
+                        },
+                    ),
+                    None => continue,
+                };
+                self.send_to_client_id(viewer_id, &pkt);
+                let delta = self.wire_tx_buf.len() as u64;
+                if let Some(c) = self.clients.get_mut(&viewer_id) {
+                    c.egress_bytes_sent = c.egress_bytes_sent.saturating_add(delta);
+                }
+                self.shared_npc_egress_bytes =
+                    self.shared_npc_egress_bytes.saturating_add(delta);
+                self.sync_egress_bytes_total =
+                    self.sync_egress_bytes_total.saturating_add(delta);
+            }
+        }
     }
 
     fn evict_timed_out(&mut self, now: Instant) {
@@ -17424,6 +17707,57 @@ impl Server {
                 self.onesync_epoch_migrations_total.saturating_add(1);
             let bucket = self.entity_authority.bucket_of(transfer.net_id);
             self.broadcast_ownership_epoch_transfer(bucket, &transfer, now);
+        }
+        // Migrate or clean up any shared on-foot NPCs owned by the departing peer.
+        if !self.shared_npcs.is_empty() {
+            let npc_peers: Vec<(PlayerId, [f32; 3], u32, bool)> = self
+                .clients
+                .values()
+                .filter(|c| c.has_state)
+                .map(|c| {
+                    (
+                        c.player_id,
+                        c.latest_state.pos,
+                        c.routing_bucket,
+                        c.uses_shared_npcs(),
+                    )
+                })
+                .collect();
+            let npc_maint = self.shared_npcs.on_owner_disconnect(
+                client_id,
+                &npc_peers,
+                u64::from(self.server_tick),
+                &mut self.entity_authority,
+            );
+            for (bucket, transfer) in npc_maint.transfers {
+                self.onesync_epoch_migrations_total =
+                    self.onesync_epoch_migrations_total.saturating_add(1);
+                self.broadcast_ownership_epoch_transfer(bucket, &transfer, now);
+            }
+            if !npc_maint.despawned.is_empty() {
+                let payloads = encode_npc_despawns(&npc_maint.despawned);
+                let viewers: Vec<PlayerId> = self
+                    .clients
+                    .values()
+                    .filter(|c| c.uses_shared_npcs())
+                    .map(|c| c.player_id)
+                    .collect();
+                for vid in viewers {
+                    for payload in &payloads {
+                        let _ = self.queue_client_reliable(
+                            vid,
+                            ReliableLane::Events,
+                            ReliableMsg::NetEvent {
+                                sender_id: PlayerId::SERVER,
+                                target: EventTarget::Player(vid),
+                                name: EVENT_LMP3_NPC_DESPAWN.to_owned(),
+                                payload: payload.clone(),
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
         }
         // Every ending the server decides is told to the client: kicks, bans and anticheat
         // kicks used to drop the session silently, so the kicked game kept running (and kept
@@ -18465,6 +18799,8 @@ impl Server {
             if candidate.is_valid()
                 && !self.vehicles.contains_key(&candidate)
                 && self.entity_authority.vehicle(candidate).is_none()
+                && self.entity_authority.ownership_lease(candidate).is_none()
+                && !self.shared_npcs.contains(candidate)
             {
                 return candidate;
             }

@@ -544,6 +544,18 @@ pub struct ClientTransport {
     entity_owner_epochs: BTreeMap<NetEntityId, u32>,
     /// Change-only extended vehicle states tracked for `V3_VEHICLE_EXTENDED` peers.
     vehicle_extended: BTreeMap<NetEntityId, crate::vehicle_ext::VehicleExtendedState>,
+    /// Replicated shared on-foot NPC states received via `CompactNpcSnapshot` (`V3_SHARED_NPCS`).
+    shared_npcs: BTreeMap<NetEntityId, crate::shared_npc::SharedNpcState>,
+    /// Last accepted server broadcast tick per shared NPC (ignores out-of-order older packets).
+    shared_npc_last_tick: BTreeMap<NetEntityId, u32>,
+    /// Server -> owner `(local_id -> net_id, owner_epoch)` confirmations.
+    pending_npc_assignments: Vec<crate::shared_npc::NpcAssignment>,
+    /// Server -> viewer shared NPC despawn / out-of-scope removals.
+    pending_npc_despawns: Vec<NetEntityId>,
+    /// Server -> owner authoritative incoming NPC damage forwards.
+    pending_npc_damage: Vec<crate::shared_npc::NpcDamageWire>,
+    /// Epoch-stamped ownership transfers relevant to shared NPCs (`EVENT_LMP3_OWNERSHIP_EPOCH`).
+    pending_npc_ownership_transfers: Vec<crate::lmp3::OwnershipEpochWire>,
     /// Most recent graceful server-restart holding directive & signed reconnect priority token
     /// (retained across disconnect so the holding screen can present it on reconnect).
     last_server_restarting: Option<crate::lmp3::ServerRestarting>,
@@ -670,6 +682,12 @@ impl ClientTransport {
             negotiated_lmp3_caps: crate::lmp3::Lmp3Capabilities::NONE,
             entity_owner_epochs: BTreeMap::new(),
             vehicle_extended: BTreeMap::new(),
+            shared_npcs: BTreeMap::new(),
+            shared_npc_last_tick: BTreeMap::new(),
+            pending_npc_assignments: Vec::new(),
+            pending_npc_despawns: Vec::new(),
+            pending_npc_damage: Vec::new(),
+            pending_npc_ownership_transfers: Vec::new(),
             last_server_restarting: None,
             pending_reconnect_token: None,
             doors: BTreeMap::new(),
@@ -997,6 +1015,12 @@ impl ClientTransport {
         self.negotiated_lmp3_caps = crate::lmp3::Lmp3Capabilities::NONE;
         self.entity_owner_epochs.clear();
         self.vehicle_extended.clear();
+        self.shared_npcs.clear();
+        self.shared_npc_last_tick.clear();
+        self.pending_npc_assignments.clear();
+        self.pending_npc_despawns.clear();
+        self.pending_npc_damage.clear();
+        self.pending_npc_ownership_transfers.clear();
         self.rx_wire_bytes = 0;
         self.replay_window_drops = 0;
         self.doors.clear();
@@ -1709,6 +1733,85 @@ impl ClientTransport {
             return Ok(());
         };
         self.send_net_event(crate::lmp3::EVENT_LMP3_VEHICLE_EPOCH_UPDATE, &payload)
+    }
+
+    /// Returns the latest replicated shared NPCs received via `CompactNpcSnapshot` (`V3_SHARED_NPCS`).
+    pub fn shared_npcs(&self) -> &BTreeMap<NetEntityId, crate::shared_npc::SharedNpcState> {
+        &self.shared_npcs
+    }
+
+    /// Drains server -> owner `NpcAssignment` confirmations (`local_id -> net_id, owner_epoch`).
+    pub fn drain_npc_assignments(&mut self) -> Vec<crate::shared_npc::NpcAssignment> {
+        std::mem::take(&mut self.pending_npc_assignments)
+    }
+
+    /// Drains server -> viewer shared NPC despawn notifications.
+    pub fn drain_npc_despawns(&mut self) -> Vec<NetEntityId> {
+        std::mem::take(&mut self.pending_npc_despawns)
+    }
+
+    /// Drains server -> owner incoming shared NPC damage forwards (`EVENT_LMP3_NPC_DAMAGE`).
+    pub fn drain_npc_damage(&mut self) -> Vec<crate::shared_npc::NpcDamageWire> {
+        std::mem::take(&mut self.pending_npc_damage)
+    }
+
+    /// Drains epoch-stamped ownership transfers relevant to shared NPCs.
+    pub fn drain_npc_ownership_transfers(&mut self) -> Vec<crate::lmp3::OwnershipEpochWire> {
+        std::mem::take(&mut self.pending_npc_ownership_transfers)
+    }
+
+    /// Sends an unreliable batch of owned on-foot NPCs to the server (`V3_SHARED_NPCS`).
+    /// No-op when `V3_SHARED_NPCS` has not been negotiated with the server.
+    pub fn send_local_npc_batch(
+        &mut self,
+        batch: &crate::shared_npc::LocalNpcBatch,
+    ) -> Result<(), TransportError> {
+        if self.local_player_id.is_none() {
+            return Err(TransportError::NotConnected);
+        }
+        if !self
+            .negotiated_lmp3_caps
+            .contains(crate::lmp3::Lmp3Capabilities::V3_SHARED_NPCS)
+        {
+            return Ok(());
+        }
+        if batch.npcs.is_empty() {
+            return Ok(());
+        }
+        let mut capped = batch.clone();
+        if capped.npcs.len() > crate::shared_npc::MAX_NPCS_PER_LOCAL_BATCH {
+            capped
+                .npcs
+                .truncate(crate::shared_npc::MAX_NPCS_PER_LOCAL_BATCH);
+        }
+        if capped.tick_ms == 0 {
+            capped.tick_ms = self.local_tick_ms();
+        }
+        let pkt = self
+            .reliable
+            .build_unreliable(UnreliableMsg::LocalNpcBatch(capped));
+        self.send_packet(&pkt)
+    }
+
+    /// Sends a reliable damage report for a remote shared NPC copy (`attacker -> server`).
+    /// No-op when `V3_SHARED_NPCS` has not been negotiated.
+    pub fn send_npc_damage(
+        &mut self,
+        dmg: &crate::shared_npc::NpcDamageWire,
+    ) -> Result<(), TransportError> {
+        if self.local_player_id.is_none() {
+            return Err(TransportError::NotConnected);
+        }
+        if !self
+            .negotiated_lmp3_caps
+            .contains(crate::lmp3::Lmp3Capabilities::V3_SHARED_NPCS)
+        {
+            return Ok(());
+        }
+        let Some(payload) = dmg.encode() else {
+            return Ok(());
+        };
+        self.send_net_event(crate::shared_npc::EVENT_LMP3_NPC_DAMAGE, &payload)
     }
 
     /// Sends a resource-based reliable `NetEvent` with an explicit routing target.
@@ -2733,11 +2836,54 @@ impl ClientTransport {
                     );
                 }
             }
+            PacketPayload::Unreliable(UnreliableMsg::CompactNpcSnapshot {
+                server_tick,
+                npcs,
+                ..
+            }) => {
+                if self.status != ConnectionStatus::Connected {
+                    return;
+                }
+                for mut npc in npcs {
+                    if !npc.net_id.is_valid() {
+                        continue;
+                    }
+                    if let Some(&prev_tick) = self.shared_npc_last_tick.get(&npc.net_id)
+                        && server_tick.wrapping_sub(prev_tick) >= 0x8000_0000
+                    {
+                        continue;
+                    }
+                    self.shared_npc_last_tick.insert(npc.net_id, server_tick);
+                    if let Some(prev) = self.shared_npcs.get(&npc.net_id) {
+                        if !npc.owner.is_valid() {
+                            npc.owner = prev.owner;
+                        }
+                        if npc.owner_epoch == 0 {
+                            npc.owner_epoch = prev.owner_epoch;
+                        }
+                        if npc.model == 0 {
+                            npc.model = prev.model;
+                        }
+                    }
+                    if npc.owner_epoch != 0 {
+                        let cur = self
+                            .entity_owner_epochs
+                            .get(&npc.net_id)
+                            .copied()
+                            .unwrap_or(0);
+                        if npc.owner_epoch >= cur {
+                            self.entity_owner_epochs.insert(npc.net_id, npc.owner_epoch);
+                        }
+                    }
+                    self.shared_npcs.insert(npc.net_id, npc);
+                }
+            }
             PacketPayload::Unreliable(
                 UnreliableMsg::LocalState(_)
                 | UnreliableMsg::LocalStateAcked { .. }
                 | UnreliableMsg::LocalVehicleState(_)
                 | UnreliableMsg::LocalVehicleStateStamped { .. }
+                | UnreliableMsg::LocalNpcBatch(_)
                 | UnreliableMsg::Keepalive { .. },
             )
             | PacketPayload::AckOnly => {}
@@ -3104,7 +3250,68 @@ impl ClientTransport {
                                 if let Some(veh) = self.vehicles.get_mut(&ev.net_id) {
                                     veh.owner = ev.new_owner;
                                 }
+                                let is_npc = if let Some(npc) = self.shared_npcs.get_mut(&ev.net_id)
+                                {
+                                    npc.owner = ev.new_owner;
+                                    npc.owner_epoch = ev.owner_epoch;
+                                    true
+                                } else {
+                                    !self.vehicles.contains_key(&ev.net_id)
+                                };
+                                if is_npc {
+                                    push_bounded_vec(
+                                        &mut self.pending_npc_ownership_transfers,
+                                        ev,
+                                        MAX_PENDING_WORLD_EVENTS,
+                                    );
+                                }
                             }
+                        }
+                        return;
+                    }
+                    if name == crate::shared_npc::EVENT_LMP3_NPC_ASSIGN {
+                        if let Some(assigns) = crate::shared_npc::decode_npc_assignments(&payload) {
+                            for assign in assigns {
+                                let cur = self
+                                    .entity_owner_epochs
+                                    .get(&assign.net_id)
+                                    .copied()
+                                    .unwrap_or(0);
+                                if assign.owner_epoch >= cur {
+                                    self.entity_owner_epochs
+                                        .insert(assign.net_id, assign.owner_epoch);
+                                }
+                                push_bounded_vec(
+                                    &mut self.pending_npc_assignments,
+                                    assign,
+                                    MAX_PENDING_WORLD_EVENTS,
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    if name == crate::shared_npc::EVENT_LMP3_NPC_DESPAWN {
+                        if let Some(ids) = crate::shared_npc::decode_npc_despawns(&payload) {
+                            for id in ids {
+                                self.shared_npcs.remove(&id);
+                                self.shared_npc_last_tick.remove(&id);
+                                self.entity_owner_epochs.remove(&id);
+                                push_bounded_vec(
+                                    &mut self.pending_npc_despawns,
+                                    id,
+                                    MAX_PENDING_WORLD_EVENTS,
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    if name == crate::shared_npc::EVENT_LMP3_NPC_DAMAGE {
+                        if let Some(dmg) = crate::shared_npc::NpcDamageWire::decode(&payload) {
+                            push_bounded_vec(
+                                &mut self.pending_npc_damage,
+                                dmg,
+                                MAX_PENDING_WORLD_EVENTS,
+                            );
                         }
                         return;
                     }
@@ -3639,6 +3846,12 @@ impl ClientTransport {
         self.negotiated_lmp3_caps = crate::lmp3::Lmp3Capabilities::NONE;
         self.entity_owner_epochs.clear();
         self.vehicle_extended.clear();
+        self.shared_npcs.clear();
+        self.shared_npc_last_tick.clear();
+        self.pending_npc_assignments.clear();
+        self.pending_npc_despawns.clear();
+        self.pending_npc_damage.clear();
+        self.pending_npc_ownership_transfers.clear();
         self.rx_wire_bytes = 0;
         self.replay_window_drops = 0;
         self.doors.clear();

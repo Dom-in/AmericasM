@@ -3292,6 +3292,10 @@ pub struct StandaloneWorldSync {
     ped_sync_bucket: Option<u32>,
     /// `StateBagStore::mutation_epoch` that `replicated_peds` was last built from.
     ped_sync_epoch: Option<u64>,
+    /// Shared on-foot ambient NPC ownership, remote copy replication, damage routing & crowd thinning.
+    shared_npcs: crate::shared_npcs::SharedNpcClient,
+    /// Dedicated async ped model requests for remote shared NPC copies (isolated from player avatars).
+    pending_npc_models: HashMap<u64, PendingPedModel>,
     /// Whether the S11 `ServerPedBodySupport::MetadataOnly` notice was logged this session.
     server_ped_matrix_logged: bool,
     onesync_pop_mode: String,
@@ -3305,6 +3309,11 @@ pub struct StandaloneWorldSync {
     scratch_expired_models: Vec<(u64, u32)>,
     scratch_live_vehs: HashSet<NetEntityId>,
     scratch_stale_vehs: Vec<NetEntityId>,
+    scratch_npc_excluded: HashSet<usize>,
+    scratch_npc_scanned: Vec<crate::shared_npcs::ScannedAmbientPed>,
+    scratch_npc_vanished: Vec<NetEntityId>,
+    scratch_npc_expired_models: Vec<u64>,
+    scratch_npc_hit_candidates: Vec<(NetEntityId, u8, u32, [f32; 3])>,
     /// Remote vehicles on the server timeline: render time, per-vehicle snapshot stamps and the
     /// snapshot interval, refreshed every frame by [`set_vehicle_timeline`](Self::set_vehicle_timeline).
     veh_timeline: VehicleTimeline,
@@ -5436,6 +5445,513 @@ impl StandaloneWorldSync {
         self.sync_replicated_peds_for_bucket(state_bags, local_bucket);
     }
 
+    /// Number of locally owned on-foot ambient NPCs currently tracked by `V3_SHARED_NPCS`.
+    pub fn shared_owned_npc_count(&self) -> usize {
+        self.shared_npcs.owned_count()
+    }
+
+    /// Number of remote shared NPC copies currently spawned in this game instance.
+    pub fn shared_remote_npc_count(&self) -> usize {
+        self.shared_npcs.remote_copy_count()
+    }
+
+    /// Mutable access to the shared NPC state machine (for damage routing & crowd thinning).
+    pub fn shared_npcs_mut(&mut self) -> &mut crate::shared_npcs::SharedNpcClient {
+        &mut self.shared_npcs
+    }
+
+    /// Current smoothed local ambient ped density multiplier (`0.0..=1.0`) applied by crowd thinning.
+    pub fn shared_npc_crowd_density(&self) -> f32 {
+        self.shared_npcs.current_crowd_density_multiplier()
+    }
+
+    /// Applies local ambient crowd thinning near other players so total visible NPC density
+    /// (owned + replicated remote copies) stays steady around 24 instead of multiplying by player
+    /// count. Invokes `SET_PED_DENSITY_MULTIPLIER_THIS_FRAME`,
+    /// `SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME`, and
+    /// `SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME` natives on the main script thread
+    /// (strictly gated behind `V3_SHARED_NPCS`).
+    ///
+    /// # Safety
+    /// Main script thread only.
+    pub unsafe fn apply_shared_npc_crowd_thinning(
+        &mut self,
+        local_pos: [f32; 3],
+        remote_player_positions: &[[f32; 3]],
+        dt_secs: f32,
+    ) -> f32 {
+        unsafe {
+            self.apply_shared_npc_crowd_thinning_iter(
+                local_pos,
+                remote_player_positions.iter().copied(),
+                dt_secs,
+            )
+        }
+    }
+
+    /// Allocation-free iterator variant of [`Self::apply_shared_npc_crowd_thinning`] for the
+    /// per-frame main-thread hot path.
+    ///
+    /// # Safety
+    /// Main script thread only.
+    pub unsafe fn apply_shared_npc_crowd_thinning_iter(
+        &mut self,
+        local_pos: [f32; 3],
+        remote_player_positions: impl Iterator<Item = [f32; 3]>,
+        dt_secs: f32,
+    ) -> f32 {
+        let mult = self.shared_npcs.step_crowd_thinning_iter(
+            local_pos,
+            remote_player_positions,
+            dt_secs,
+        );
+        if mult < 0.999 {
+            let mut ped_args = crate::native_hashes::args_set_density_multiplier(mult);
+            let _ = unsafe {
+                crate::native_invoker::invoke_sync_optional(
+                    crate::native_hashes::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+                    &mut ped_args,
+                )
+            };
+            let mut amb_args = crate::native_hashes::args_set_density_multiplier(mult);
+            let _ = unsafe {
+                crate::native_invoker::invoke_sync_optional(
+                    crate::native_hashes::SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+                    &mut amb_args,
+                )
+            };
+            let mut scen_args = crate::native_hashes::args_set_density_multiplier(mult);
+            let _ = unsafe {
+                crate::native_invoker::invoke_sync_optional(
+                    crate::native_hashes::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+                    &mut scen_args,
+                )
+            };
+        }
+        mult
+    }
+
+    /// Applies incoming server-routed damage (`EVENT_LMP3_NPC_DAMAGE`) to locally owned NPCs
+    /// authoritatively on the owner's game (via verified `engine_set_ped_health` / `FORCE_PED_DEATH`),
+    /// returning the count of applied hits.
+    ///
+    /// # Safety
+    /// Main script thread only while `title` is valid.
+    pub unsafe fn apply_incoming_shared_npc_damage(
+        &mut self,
+        title: DiscoveredTitle,
+        incoming: &[americasm_proto::NpcDamageWire],
+    ) -> usize {
+        if incoming.is_empty() {
+            return 0;
+        }
+        let cv = title.combat_veh_sync;
+        let base = title.base;
+        let mut applied = 0usize;
+        for dmg in incoming {
+            let Some(action) = self.shared_npcs.apply_incoming_owner_damage(dmg) else {
+                continue;
+            };
+            if !is_valid_ped_entity(action.ped_ptr, action.handle, action.vtable) {
+                continue;
+            }
+            if action.lethal {
+                unsafe { apply_npc_death_to_ped(base, &cv, action.ped_ptr) };
+            } else {
+                let _ = unsafe {
+                    engine_set_ped_health(
+                        base,
+                        &cv,
+                        action.ped_ptr,
+                        f32::from(action.new_health),
+                        false,
+                    )
+                };
+            }
+            applied += 1;
+        }
+        applied
+    }
+
+    /// Polls live remote NPC copies for local hits (`read_ped_ecs_damage_record` +
+    /// `HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY` + health delta), restores the remote copy's visual
+    /// health to the owner's authoritative value so the copy never dies unilaterally, clears
+    /// last-damage entity, and returns `NpcDamageWire` reports to send to the server.
+    ///
+    /// # Safety
+    /// Main script thread only while `title` and `local_ped` are valid.
+    pub unsafe fn poll_remote_npc_damage_hits(
+        &mut self,
+        title: DiscoveredTitle,
+        local_pid: PlayerId,
+        local_ped: usize,
+        held_weapon: u32,
+        now: Instant,
+    ) -> Vec<americasm_proto::NpcDamageWire> {
+        let mut reports = Vec::new();
+        if self.shared_npcs.remote_copy_count() == 0 || !is_plausible_user_ptr(local_ped) {
+            return reports;
+        }
+        let base = title.base;
+        let ext = title.extended_sync;
+        let cv = title.combat_veh_sync;
+        let mem = crate::process_mem::SelfProcessMemory::new();
+        let local_handle = read_u32_safe(local_ped + ENTITY_HANDLE_OFF).unwrap_or(0);
+        if local_handle == 0 {
+            return reports;
+        }
+        let local_guid = unsafe { entity_ptr_to_native_guid(base, &cv, local_ped) };
+
+        self.scratch_npc_hit_candidates.clear();
+        for (&net_id, copy) in self.shared_npcs.remote_copies_mut() {
+            if !is_valid_ped_entity(copy.ped_ptr, copy.handle, copy.vtable)
+                || (copy.auth_flags & americasm_proto::npc_flags::DEAD) != 0
+                || copy.auth_health == 0
+                || is_in_spawn_visibility_grace(copy.spawned_at, now, copy.ticks_since_spawn)
+            {
+                continue;
+            }
+            let cur_hp = unsafe { engine_read_ped_health(base, &cv, copy.ped_ptr) };
+            let prev_hp = copy.last_engine_health;
+            copy.last_engine_health = cur_hp;
+
+            // Strictly require a measured health drop before attributing damage or reading sticky
+            // `+0x470` ECS damage records (no fallback damage when health is unchanged).
+            if !has_measured_engine_health_drop(prev_hp, cur_hp) {
+                continue;
+            }
+
+            let ecs_rec = read_ped_ecs_damage_record(&mem, base, &ext, copy.handle);
+            let ecs_hit_by_local = ecs_rec
+                .and_then(|r| r.other_source(copy.handle))
+                .is_some_and(|src| src == local_handle);
+
+            let copy_guid = unsafe { entity_ptr_to_native_guid(base, &cv, copy.ped_ptr) };
+            let native_hit_by_local = match (copy_guid, local_guid) {
+                (Some(cg), Some(lg)) => {
+                    let mut args =
+                        crate::native_hashes::args_has_entity_been_damaged_by_entity(cg, lg);
+                    unsafe {
+                        crate::native_invoker::invoke_sync_optional(
+                            crate::native_hashes::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY,
+                            &mut args,
+                        )
+                    }
+                    .is_some_and(|r| r.as_bool())
+                }
+                _ => false,
+            };
+
+            if !ecs_hit_by_local && !native_hit_by_local {
+                continue;
+            }
+
+            let max_hp =
+                unsafe { engine_read_ped_max_health(base, &cv, copy.ped_ptr) }.unwrap_or(100.0);
+            let dead_thresh =
+                unsafe { engine_read_ped_dead_threshold(base, &cv, copy.ped_ptr) };
+            let Some(damage_hp) =
+                measure_remote_npc_damage_drop(prev_hp, cur_hp, dead_thresh, max_hp)
+            else {
+                continue;
+            };
+            let weapon_hash = ecs_rec
+                .and_then(|r| r.cause_hash)
+                .filter(|&h| h != 0)
+                .unwrap_or(held_weapon);
+            let hit_pos = read_entity_pos(copy.ped_ptr)
+                .filter(|p| is_valid_world_pos(*p))
+                .unwrap_or_else(|| copy.interp.sample(now).0);
+
+            if let Some(cg) = copy_guid {
+                let mut clear_args =
+                    crate::native_hashes::args_clear_entity_last_damage_entity(cg);
+                let _ = unsafe {
+                    crate::native_invoker::invoke_sync_optional(
+                        crate::native_hashes::CLEAR_ENTITY_LAST_DAMAGE_ENTITY,
+                        &mut clear_args,
+                    )
+                };
+            }
+            // Keep remote copy alive at authoritative health until the owner confirms damage/death.
+            let _ = unsafe {
+                engine_set_ped_health(
+                    base,
+                    &cv,
+                    copy.ped_ptr,
+                    f32::from(copy.auth_health.max(1)),
+                    false,
+                )
+            };
+            copy.last_engine_health = unsafe { engine_read_ped_health(base, &cv, copy.ped_ptr) };
+            self.scratch_npc_hit_candidates
+                .push((net_id, damage_hp, weapon_hash, hit_pos));
+        }
+
+        for i in 0..self.scratch_npc_hit_candidates.len() {
+            let (net_id, dmg, weapon_hash, hit_pos) = self.scratch_npc_hit_candidates[i];
+            if let Some(wire) = self.shared_npcs.record_local_hit_on_remote_copy(
+                net_id,
+                local_pid,
+                dmg,
+                weapon_hash,
+                hit_pos,
+                now,
+            ) {
+                reports.push(wire);
+            }
+        }
+        reports
+    }
+
+    /// Executes one frame of shared on-foot NPC replication (`V3_SHARED_NPCS`):
+    /// 1. Applies server ownership assignments & epoch transfers (adopting migrated copies in place).
+    /// 2. Reconciles remote NPC copies (spawning missing copies, interpolating live poses,
+    ///    replicating deaths, and destroying despawned/out-of-scope copies).
+    /// 3. Scans verified `PED_POOL` for up to 24 nearest on-foot local ambient peds within 120 m
+    ///    (excluding `local_ped`, remote player avatars, and remote NPC copies) and returns an
+    ///    owner -> server `LocalNpcBatch` when due.
+    ///
+    /// # Safety
+    /// Must run exclusively on the game's main script tick thread while `title` is valid.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn step_shared_npcs(
+        &mut self,
+        title: DiscoveredTitle,
+        local_pid: PlayerId,
+        local_ped: usize,
+        local_pos: [f32; 3],
+        remote_states: &BTreeMap<NetEntityId, americasm_proto::SharedNpcState>,
+        assigns: &[americasm_proto::NpcAssignment],
+        despawns: &[NetEntityId],
+        transfers: &[americasm_proto::OwnershipEpochWire],
+        now: Instant,
+        tick_ms: u32,
+    ) -> Option<americasm_proto::LocalNpcBatch> {
+        let ws = title.world_sync?;
+        let core = title.resolved;
+        let ext = title.extended_sync;
+        let cv = title.combat_veh_sync;
+        let w3d = title.world_3d_sync;
+        let base = title.base;
+
+        // 1. Apply server assignments & ownership transfers (seamless adoption on migration).
+        self.shared_npcs.apply_assignments(assigns);
+        let adopted = self
+            .shared_npcs
+            .apply_ownership_transfers(local_pid, transfers);
+        for (_, ped_ptr, _handle) in adopted {
+            if is_plausible_user_ptr(ped_ptr)
+                && let Some(guid) = unsafe { entity_ptr_to_native_guid(base, &cv, ped_ptr) }
+            {
+                let mut inv = crate::native_hashes::args_set_entity_invincible(guid, false);
+                let _ = unsafe {
+                    crate::native_invoker::invoke_sync_optional(
+                        crate::native_hashes::SET_ENTITY_INVINCIBLE,
+                        &mut inv,
+                    )
+                };
+                let mut rag = crate::native_hashes::args_set_ped_can_ragdoll(guid, true);
+                let _ = unsafe {
+                    crate::native_invoker::invoke_sync_optional(
+                        crate::native_hashes::SET_PED_CAN_RAGDOLL,
+                        &mut rag,
+                    )
+                };
+            }
+        }
+
+        // 2. Expire stuck pending NPC model requests (> 8 s).
+        self.scratch_npc_expired_models.clear();
+        for (&h, req) in &self.pending_npc_models {
+            if now.saturating_duration_since(req.started) >= MODEL_REQ_TIMEOUT {
+                self.scratch_npc_expired_models.push(h);
+            }
+        }
+        for i in 0..self.scratch_npc_expired_models.len() {
+            let hash = self.scratch_npc_expired_models[i];
+            if let Some(mut req) = self.pending_npc_models.remove(&hash) {
+                unsafe { engine_ped_model_release(base, &ws, &mut req.req) };
+            }
+        }
+
+        // 3. Reconcile remote NPC copies (despawn stale, spawn missing, interpolate live).
+        let plan = self.shared_npcs.reconcile_remote_targets(
+            local_pid,
+            local_pos,
+            remote_states,
+            despawns,
+            now,
+        );
+        for (_, ped_ptr, handle, vtable) in plan.to_despawn {
+            if is_valid_ped_entity(ped_ptr, handle, vtable) {
+                unsafe { engine_destroy_ped(base, &ws, ped_ptr) };
+            }
+        }
+        for st in plan.to_spawn {
+            if let Some((ped_ptr, handle, vtable)) =
+                unsafe { self.try_spawn_remote_npc_ped(base, &core, &ws, &ext, &w3d, &st, now) }
+            {
+                let is_dead = (st.flags & americasm_proto::npc_flags::DEAD) != 0 || st.health == 0;
+                let pvp_plan = plan_remote_ped_pvp(true, is_dead);
+                let _ = unsafe { engine_apply_remote_ped_pvp(base, &cv, ped_ptr, pvp_plan) };
+                if is_dead {
+                    unsafe { apply_npc_death_to_ped(base, &cv, ped_ptr) };
+                }
+                self.shared_npcs
+                    .register_remote_copy(&st, ped_ptr, handle, vtable, now);
+            }
+        }
+
+        // Drive live remote NPC copies smoothly via `NpcInterpBuffer`.
+        self.scratch_npc_vanished.clear();
+        for (&net_id, copy) in self.shared_npcs.remote_copies_mut() {
+            if !is_valid_ped_entity(copy.ped_ptr, copy.handle, copy.vtable) {
+                self.scratch_npc_vanished.push(net_id);
+                continue;
+            }
+            if is_in_spawn_visibility_grace(copy.spawned_at, now, copy.ticks_since_spawn) {
+                copy.ticks_since_spawn = copy.ticks_since_spawn.saturating_add(1);
+                continue;
+            }
+            copy.ticks_since_spawn = copy.ticks_since_spawn.saturating_add(1);
+
+            let is_dead =
+                (copy.auth_flags & americasm_proto::npc_flags::DEAD) != 0 || copy.auth_health == 0;
+            if is_dead {
+                if !copy.death_applied {
+                    copy.death_applied = true;
+                    unsafe { apply_npc_death_to_ped(base, &cv, copy.ped_ptr) };
+                }
+                continue;
+            }
+
+            let (sample_pos, sample_hdg) = copy.interp.sample(now);
+            let cur_pos = read_entity_pos(copy.ped_ptr).unwrap_or(sample_pos);
+            let drift_sq = dist_sq_3d(cur_pos, sample_pos);
+            let warp = drift_sq > 4.0 * 4.0;
+            if drift_sq > 0.02 * 0.02 {
+                unsafe {
+                    engine_set_ped_pos(base, &ws, copy.ped_ptr, sample_pos, warp, warp);
+                }
+            }
+            unsafe { engine_set_ped_heading(base, &ws, copy.ped_ptr, sample_hdg) };
+            let vel = copy.interp.target_vel();
+            write_ped_velocity(base, &ext, copy.handle, vel, false);
+        }
+        for i in 0..self.scratch_npc_vanished.len() {
+            let net_id = self.scratch_npc_vanished[i];
+            self.shared_npcs.remove_remote_copy(net_id);
+        }
+
+        // 4. Run the native `PED_POOL` ambient scan strictly at the 10 Hz batch rate (reusing
+        //    scratch collections for zero per-frame heap allocations).
+        if !self.shared_npcs.should_scan_owned_batch(now) {
+            return None;
+        }
+        self.scratch_npc_excluded.clear();
+        if local_ped >= MIN_USER_ADDR {
+            self.scratch_npc_excluded.insert(local_ped);
+        }
+        for av in self.avatars.values() {
+            if av.ped_ptr >= MIN_USER_ADDR {
+                self.scratch_npc_excluded.insert(av.ped_ptr);
+            }
+        }
+        for (_, av) in &self.departing_avatars {
+            if av.ped_ptr >= MIN_USER_ADDR {
+                self.scratch_npc_excluded.insert(av.ped_ptr);
+            }
+        }
+        self.shared_npcs
+            .insert_remote_copy_ptrs(&mut self.scratch_npc_excluded);
+
+        let ped_pool_global = base + core.ped_pool;
+        self.scratch_npc_scanned.clear();
+        unsafe {
+            scan_ped_pool_on_foot_live_into(
+                base,
+                ped_pool_global,
+                &ext,
+                &cv,
+                local_pos,
+                &self.scratch_npc_excluded,
+                &mut self.scratch_npc_scanned,
+            );
+        }
+        self.shared_npcs.prepare_owned_batch(
+            local_pos,
+            &self.scratch_npc_scanned,
+            &self.scratch_npc_excluded,
+            now,
+            tick_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn try_spawn_remote_npc_ped(
+        &mut self,
+        base: usize,
+        core: &ResolvedHostCore,
+        ws: &ResolvedWorldSync,
+        ext: &ResolvedExtendedSync,
+        w3d: &ResolvedWorld3dSync,
+        st: &americasm_proto::SharedNpcState,
+        now: Instant,
+    ) -> Option<(usize, u32, usize)> {
+        let model_hash = st.model;
+        if model_hash == 0 {
+            return None;
+        }
+        if let Some(pending) = self.pending_npc_models.get(&model_hash) {
+            if !unsafe { engine_ped_model_req_is_loaded(base, ws, &pending.req) }
+                || !unsafe { engine_have_assets_loaded(base, ws, pending.fw_model_id) }
+            {
+                return None;
+            }
+            let raw_var12 = unsafe { engine_ped_model_req_resolve_var12(base, ws, &pending.req) };
+            let var12 = normalize_streamed_var12(raw_var12);
+            let fw_model_id = pending.fw_model_id;
+            let spawned = unsafe {
+                engine_spawn_ped(base, core, ws, fw_model_id, &var12, st.pos, st.heading)
+            };
+            if spawned.is_some()
+                && let Some(mut req) = self.pending_npc_models.remove(&model_hash)
+            {
+                unsafe { engine_ped_model_release(base, ws, &mut req.req) };
+            }
+            return spawned;
+        }
+        if self.pending_npc_models.len() >= MAX_PENDING_MODEL_REQUESTS {
+            return None;
+        }
+        let (_, fw_model_id, mtype) = unsafe { engine_get_model_info_from_hash(base, ws, model_hash) }?;
+        if mtype != MODEL_TYPE_PED {
+            return None;
+        }
+        let var12 = unsafe {
+            engine_start_ped_variation(
+                base,
+                ws,
+                ext.ped_gen_random_variation,
+                w3d,
+                fw_model_id,
+                model_hash,
+            )
+        };
+        let mut req = Box::new(PedModelRequestBuf::zeroed());
+        unsafe { engine_ped_model_request_async(base, ws, &mut req, fw_model_id, &var12) };
+        self.pending_npc_models.insert(
+            model_hash,
+            PendingPedModel {
+                fw_model_id,
+                req,
+                started: now,
+            },
+        );
+        None
+    }
+
     /// How many world props stand in the world as engine objects.
     pub fn engine_prop_count(&self) -> usize {
         self.engine_props.len()
@@ -5679,6 +6195,14 @@ impl StandaloneWorldSync {
         }
         for (_, mut req) in self.pending_ped_models.drain() {
             unsafe { engine_ped_model_release(title.base, &ws, &mut req.req) };
+        }
+        for (_, mut req) in self.pending_npc_models.drain() {
+            unsafe { engine_ped_model_release(title.base, &ws, &mut req.req) };
+        }
+        for (ped_ptr, handle, vtable) in self.shared_npcs.clear() {
+            if is_valid_ped_entity(ped_ptr, handle, vtable) {
+                unsafe { engine_destroy_ped(title.base, &ws, ped_ptr) };
+            }
         }
         if let Some(mut swap) = self.pending_local_swap.take()
             && swap.fw_model_id != INVALID_MODEL_ID
@@ -6238,6 +6762,8 @@ impl StandaloneWorldSync {
         self.vehicles.clear();
         self.seat_fence.clear();
         self.pending_ped_models.clear();
+        self.pending_npc_models.clear();
+        let _ = self.shared_npcs.clear();
         self.ped_spawn_cooldown.clear();
         self.pending_veh_models.clear();
         self.veh_spawn_cooldown.clear();
@@ -8801,6 +9327,287 @@ fn read_vehicle_model_hash(veh: usize) -> Option<u64> {
         .filter(|&p| p >= MIN_USER_ADDR && is_readable_range(p + 0x60, 8))?;
     let hash = unsafe { std::ptr::read_unaligned((model_info + 0x60) as *const u64) };
     (hash != 0).then_some(hash)
+}
+
+/// Triggers death & ragdoll on a live ped via verified `SET_PED_CAN_RAGDOLL` + `FORCE_PED_DEATH`
+/// natives (and drops health pools below dead threshold when available).
+///
+/// # Safety
+/// Main script thread only, with `ped_ptr` pointing to a live `CPed`.
+unsafe fn apply_npc_death_to_ped(base: usize, cv: &ResolvedCombatVehicleSync, ped_ptr: usize) {
+    if !is_plausible_user_ptr(ped_ptr) {
+        return;
+    }
+    if let Some(guid) = unsafe { entity_ptr_to_native_guid(base, cv, ped_ptr) } {
+        let mut rag = crate::native_hashes::args_set_ped_can_ragdoll(guid, true);
+        let _ = unsafe {
+            crate::native_invoker::invoke_sync_optional(
+                crate::native_hashes::SET_PED_CAN_RAGDOLL,
+                &mut rag,
+            )
+        };
+        let mut inv = crate::native_hashes::args_set_entity_invincible(guid, false);
+        let _ = unsafe {
+            crate::native_invoker::invoke_sync_optional(
+                crate::native_hashes::SET_ENTITY_INVINCIBLE,
+                &mut inv,
+            )
+        };
+        let mut die = crate::native_hashes::args_force_ped_death(guid);
+        let _ = unsafe {
+            crate::native_invoker::invoke_sync_optional(
+                crate::native_hashes::FORCE_PED_DEATH,
+                &mut die,
+            )
+        };
+    }
+}
+
+/// Minimum raw engine health drop required before reporting remote NPC damage.
+const REMOTE_NPC_MIN_HEALTH_DROP: f32 = 0.25;
+
+/// Returns `true` strictly when both engine health readings are present, finite, and decreased by
+/// more than [`REMOTE_NPC_MIN_HEALTH_DROP`]. Prevents sticky `+0x470` ECS damage records from
+/// emitting phantom hits once visual health has been restored.
+#[inline]
+pub(crate) fn has_measured_engine_health_drop(prev_hp: Option<f32>, cur_hp: Option<f32>) -> bool {
+    matches!(
+        (prev_hp, cur_hp),
+        (Some(before), Some(after))
+            if before.is_finite()
+                && after.is_finite()
+                && before > after + REMOTE_NPC_MIN_HEALTH_DROP
+    )
+}
+
+/// Converts a measured engine health drop on a remote NPC copy into server damage (`1..=100`).
+/// Returns `None` whenever health did not actually decrease (never falls back to a fixed constant).
+#[inline]
+pub(crate) fn measure_remote_npc_damage_drop(
+    prev_hp: Option<f32>,
+    cur_hp: Option<f32>,
+    dead_threshold: f32,
+    max_hp: f32,
+) -> Option<u8> {
+    if !has_measured_engine_health_drop(prev_hp, cur_hp) {
+        return None;
+    }
+    let (before, after) = (prev_hp?, cur_hp?);
+    let scale = EngineHealthScale {
+        dead_threshold,
+        max: max_hp,
+    };
+    let delta_srv = scale.to_server(before) - scale.to_server(after);
+    if !delta_srv.is_finite() || delta_srv <= 0.0 {
+        return None;
+    }
+    Some(delta_srv.round().clamp(1.0, 100.0) as u8)
+}
+
+/// Ambient RAGE population types eligible for shared-NPC ownership (read from `CEntity +0xE8`,
+/// bits `18..21` via [`entity_pop_type`]). Explicitly excludes `7` (`POPTYPE_MISSION` / script),
+/// `6` (`POPTYPE_PERMANENT` / player), `3` (`POPTYPE_RANDOM_PATROL` / law patrol), and replay/tool.
+const PED_POP_TYPE_RANDOM_SCENARIO: u32 = 4;
+const PED_POP_TYPE_RANDOM_AMBIENT: u32 = 5;
+const PED_POP_TYPE_AMBIENT_DEFAULT: u32 = 0xD;
+
+/// Returns `true` strictly for ambient on-foot civilian peds eligible for `V3_SHARED_NPCS`
+/// replication, skipping mission/script peds (`pop_type == 7`), permanent/player peds, patrol/law
+/// peds (`pop_type == 3`), story/player/police catalog models, and police/protagonist
+/// `CPedModelInfo +0x228` archetypes.
+pub(crate) fn is_ambient_shared_npc_candidate(
+    pop_type: u32,
+    model_hash: u64,
+    archetype_228: Option<u32>,
+) -> bool {
+    if model_hash == 0 {
+        return false;
+    }
+    // 1. Population type must be ambient (never mission/script=7, permanent=6, patrol=3, unknown=0).
+    if !matches!(
+        pop_type,
+        PED_POP_TYPE_RANDOM_SCENARIO | PED_POP_TYPE_RANDOM_AMBIENT | PED_POP_TYPE_AMBIENT_DEFAULT
+    ) {
+        return false;
+    }
+    // 2. Skip player bodies, story protagonists, and police/story/player ped catalog entries.
+    if model_hash == crate::loco_archetype::STORY_LUCIA_MODEL
+        || model_hash == crate::loco_archetype::STORY_JASON_MODEL
+        || model_hash == crate::loco_archetype::MP_BASE_MALE_MODEL
+        || model_hash == crate::loco_archetype::MP_BASE_FEMALE_MODEL
+        || americasm_proto::ped_catalog::is_creator_body(model_hash)
+    {
+        return false;
+    }
+    if let Some(info) = americasm_proto::ped_catalog::ped_model_info(model_hash)
+        && matches!(
+            info.group,
+            americasm_proto::ped_catalog::PedGroup::Player
+                | americasm_proto::ped_catalog::PedGroup::Story
+                | americasm_proto::ped_catalog::PedGroup::Police
+        )
+    {
+        return false;
+    }
+    // 3. Skip law-enforcement / player `CPedModelInfo +0x228` archetypes when readable.
+    if let Some(arch) = archetype_228
+        && (arch == crate::metaped_wardrobe::joaat("cop")
+            || arch == crate::metaped_wardrobe::joaat("swat")
+            || arch == crate::metaped_wardrobe::joaat("army")
+            || arch == crate::metaped_wardrobe::joaat("security_guard")
+            || arch == HUMANOID_ARCHETYPE_228_PLAYER_ZERO
+            || arch == crate::metaped_wardrobe::joaat("player_one")
+            || arch == crate::metaped_wardrobe::joaat("player_two"))
+    {
+        return false;
+    }
+    true
+}
+
+/// Reads `(model_hash, optional CPedModelInfo +0x228 archetype)` from a live `CPed`.
+/// Uses the `CEntity +0x20 -> model_info +0x60` path (gated behind `V3_SHARED_NPCS`).
+fn read_ped_model_and_archetype(ped: usize) -> Option<(u64, Option<u32>)> {
+    let model_info = read_usize_safe(ped + 0x20)
+        .map(|p| untag_ptr(p as u64))
+        .filter(|&p| p >= MIN_USER_ADDR && is_readable_range(p + 0x60, 8))?;
+    let hash = unsafe { std::ptr::read_unaligned((model_info + 0x60) as *const u64) };
+    if hash == 0 {
+        return None;
+    }
+    let arch_228 = is_readable_range(model_info + 0x228, 4)
+        .then(|| unsafe { std::ptr::read_unaligned((model_info + 0x228) as *const u32) });
+    Some((hash, arch_228))
+}
+
+/// Scans `PED_POOL` (`fwPool<CPed>`) safely for live on-foot ambient peds within
+/// `OWNED_NPC_KEEP_RADIUS_M` (135 m, matching hysteresis) of `local_pos`, excluding
+/// `excluded_ptrs`, mission/script/patrol peds, and police/story/player models, appending into
+/// reusable `out` without allocating per frame.
+///
+/// # Safety
+/// Main script thread only, with valid `base`, `ped_pool_global`, `ext`, and `cv`.
+unsafe fn scan_ped_pool_on_foot_live_into(
+    base: usize,
+    ped_pool_global: usize,
+    ext: &ResolvedExtendedSync,
+    cv: &ResolvedCombatVehicleSync,
+    local_pos: [f32; 3],
+    excluded_ptrs: &HashSet<usize>,
+    out: &mut Vec<crate::shared_npcs::ScannedAmbientPed>,
+) {
+    let Some(pool_ptr) = read_usize_safe(ped_pool_global)
+        .map(|p| untag_ptr(p as u64))
+        .filter(|&p| p >= MIN_USER_ADDR)
+    else {
+        return;
+    };
+    if !is_readable_range(pool_ptr, 0x38) {
+        return;
+    }
+    let storage = read_usize_safe(pool_ptr)
+        .map(|p| untag_ptr(p as u64))
+        .unwrap_or(0);
+    let stride = read_u32_safe(pool_ptr + 0x08).unwrap_or(0) as usize;
+    let cap = read_u32_safe(pool_ptr + 0x0c).unwrap_or(0) as usize;
+    let flags_ptr = read_usize_safe(pool_ptr + 0x28)
+        .map(|p| untag_ptr(p as u64))
+        .unwrap_or(0);
+    let alloc_mask = read_u32_safe(pool_ptr + 0x30).unwrap_or(0);
+    if storage < MIN_USER_ADDR
+        || flags_ptr < MIN_USER_ADDR
+        || !(0xA0..=0x4000).contains(&stride)
+        || cap == 0
+        || cap > 4096
+        || alloc_mask == 0
+    {
+        return;
+    }
+    let scan_cap = cap.min(512);
+    if !is_readable_range(flags_ptr, scan_cap * 4) {
+        return;
+    }
+    let max_dist_sq = crate::shared_npcs::OWNED_NPC_KEEP_RADIUS_M
+        * crate::shared_npcs::OWNED_NPC_KEEP_RADIUS_M;
+    for idx in 0..scan_cap {
+        let slot_flags = unsafe { std::ptr::read_unaligned((flags_ptr + idx * 4) as *const u32) };
+        if ((!slot_flags) & alloc_mask) != 0 {
+            continue;
+        }
+        let ped = storage + idx * stride;
+        if excluded_ptrs.contains(&ped) {
+            continue;
+        }
+        if !is_readable_range(ped, ENTITY_POP_FLAGS_OFF + 4)
+            || read_u8_safe(ped + ENTITY_TYPE_OFF) != Some(ENTITY_TYPE_PED)
+        {
+            continue;
+        }
+        let Some(pop_type) = read_u32_safe(ped + ENTITY_POP_FLAGS_OFF).map(entity_pop_type) else {
+            continue;
+        };
+        let Some(handle) = read_u32_safe(ped + ENTITY_HANDLE_OFF).filter(|&h| h != 0) else {
+            continue;
+        };
+        let Some(vtable) = read_usize_safe(ped).filter(|&v| v >= MIN_USER_ADDR) else {
+            continue;
+        };
+        let Some(pos) = read_entity_pos(ped).filter(|p| is_valid_world_pos(*p)) else {
+            continue;
+        };
+        if dist_sq_3d(local_pos, pos) > max_dist_sq {
+            continue;
+        }
+        // Strictly on-foot NPCs only (skip drivers/passengers in vehicles or unreadable seats).
+        if read_ped_seat_state(base, ext, ped, handle) != PedSeatState::OnFoot {
+            continue;
+        }
+        let Some((model, arch_228)) = read_ped_model_and_archetype(ped) else {
+            continue;
+        };
+        // Skip mission/script/patrol/police/story/player peds: strictly ambient civilians only.
+        if !is_ambient_shared_npc_candidate(pop_type, model, arch_228) {
+            continue;
+        }
+        let heading = read_entity_heading(ped).unwrap_or(0.0);
+        let vel = read_ped_velocity(base, ext, handle).unwrap_or([0.0; 3]);
+        let dead = unsafe { engine_is_ped_dead_or_fatal_with_ecs(base, ext, cv, ped, Some(handle)) };
+        let health = if dead {
+            0
+        } else {
+            let eng_hp = unsafe { engine_read_ped_health(base, cv, ped) };
+            let eng_max = unsafe { engine_read_ped_max_health(base, cv, ped) }.unwrap_or(100.0);
+            let dead_thresh = unsafe { engine_read_ped_dead_threshold(base, cv, ped) };
+            eng_hp.map_or(100, |hp| {
+                EngineHealthScale {
+                    dead_threshold: dead_thresh,
+                    max: eng_max,
+                }
+                .to_server(hp)
+                .round()
+                .clamp(1.0, 100.0) as u8
+            })
+        };
+        let mut flags = 0u8;
+        let speed_sq = vel[0] * vel[0] + vel[1] * vel[1];
+        if dead {
+            flags |= americasm_proto::npc_flags::DEAD;
+        } else if speed_sq >= 3.8 * 3.8 {
+            flags |= americasm_proto::npc_flags::RUNNING;
+        } else if speed_sq >= 0.25 * 0.25 {
+            flags |= americasm_proto::npc_flags::WALKING;
+        }
+        out.push(crate::shared_npcs::ScannedAmbientPed {
+            ped_ptr: ped,
+            handle,
+            vtable,
+            model,
+            pos,
+            heading,
+            vel,
+            health,
+            flags,
+        });
+    }
 }
 
 /// Whether server vehicle `vid` is the car the local player drives (`car_model`, `car_pos`):
@@ -22064,6 +22871,126 @@ mod layout_tests {
             driver_exit_grace_duration(u32::MAX),
             Duration::from_millis(800)
         );
+    }
+
+    #[test]
+    fn t021_fix1_damage_report_requires_measured_health_drop_and_ignores_sticky_record() {
+        // Missing baseline or unreadable health must NEVER fall back to 25 dmg.
+        assert_eq!(measure_remote_npc_damage_drop(None, Some(100.0), 80.0, 100.0), None);
+        assert_eq!(measure_remote_npc_damage_drop(Some(100.0), None, 80.0, 100.0), None);
+        assert_eq!(measure_remote_npc_damage_drop(None, None, 80.0, 100.0), None);
+
+        // Sticky +0x470 damage record after visual health restore (equal HP) emits ZERO reports.
+        for _ in 0..10 {
+            assert_eq!(
+                measure_remote_npc_damage_drop(Some(100.0), Some(100.0), 80.0, 100.0),
+                None
+            );
+            assert_eq!(
+                measure_remote_npc_damage_drop(Some(99.9), Some(99.8), 80.0, 100.0),
+                None,
+                "sub-threshold noise must not fire"
+            );
+        }
+
+        // Measured health drop on [80..100] alive band: 5 engine HP = 25 server damage.
+        assert_eq!(
+            measure_remote_npc_damage_drop(Some(100.0), Some(95.0), 80.0, 100.0),
+            Some(25)
+        );
+        // After visual health restore back to 100.0, subsequent sticky polls return None.
+        assert_eq!(
+            measure_remote_npc_damage_drop(Some(100.0), Some(100.0), 80.0, 100.0),
+            None
+        );
+        // Health increase (regen/restore) never emits damage.
+        assert_eq!(
+            measure_remote_npc_damage_drop(Some(90.0), Some(100.0), 80.0, 100.0),
+            None
+        );
+    }
+
+    #[test]
+    fn t021_fix4_scanner_skips_mission_script_and_police_peds() {
+        let civilian_model = americasm_proto::ped_catalog::PED_MODELS
+            .iter()
+            .find(|m| m.group == americasm_proto::ped_catalog::PedGroup::Men)
+            .expect("civilian ped model in catalog")
+            .key;
+        let police_model = americasm_proto::ped_catalog::PED_MODELS
+            .iter()
+            .find(|m| m.group == americasm_proto::ped_catalog::PedGroup::Police)
+            .expect("police ped model in catalog")
+            .key;
+        let story_model = americasm_proto::ped_catalog::PED_MODELS
+            .iter()
+            .find(|m| m.group == americasm_proto::ped_catalog::PedGroup::Story)
+            .expect("story ped model in catalog")
+            .key;
+        let unlisted_civ = 0x1234_5678_9ABC_DEF0u64;
+
+        // Ambient random (5) & scenario (4) civilians pass.
+        assert!(is_ambient_shared_npc_candidate(
+            PED_POP_TYPE_RANDOM_AMBIENT,
+            civilian_model,
+            Some(HUMANOID_ARCHETYPE_228_STANDARD_PED),
+        ));
+        assert!(is_ambient_shared_npc_candidate(
+            PED_POP_TYPE_RANDOM_SCENARIO,
+            unlisted_civ,
+            Some(crate::metaped_wardrobe::joaat("civmale")),
+        ));
+
+        // Mission/script (7), permanent/player (6), patrol (3), unknown (0), replay (8) MUST skip.
+        for non_ambient_pop in [0u32, 1, 2, 3, 6, VEH_POP_TYPE_MISSION, 8, 9, 10] {
+            assert!(
+                !is_ambient_shared_npc_candidate(
+                    non_ambient_pop,
+                    civilian_model,
+                    Some(HUMANOID_ARCHETYPE_228_STANDARD_PED),
+                ),
+                "pop_type={non_ambient_pop} must be rejected"
+            );
+        }
+
+        // Police, story, and player models MUST skip even if marked random ambient.
+        assert!(!is_ambient_shared_npc_candidate(
+            PED_POP_TYPE_RANDOM_AMBIENT,
+            police_model,
+            Some(HUMANOID_ARCHETYPE_228_STANDARD_PED),
+        ));
+        assert!(!is_ambient_shared_npc_candidate(
+            PED_POP_TYPE_RANDOM_AMBIENT,
+            story_model,
+            Some(HUMANOID_ARCHETYPE_228_STANDARD_PED),
+        ));
+        assert!(!is_ambient_shared_npc_candidate(
+            PED_POP_TYPE_RANDOM_AMBIENT,
+            crate::loco_archetype::STORY_LUCIA_MODEL,
+            None,
+        ));
+        assert!(!is_ambient_shared_npc_candidate(
+            PED_POP_TYPE_RANDOM_AMBIENT,
+            americasm_proto::ped_catalog::CREATOR_BODIES[0],
+            None,
+        ));
+
+        // Unlisted models carrying police/swat/player archetypes at +0x228 MUST skip.
+        for bad_arch in [
+            crate::metaped_wardrobe::joaat("cop"),
+            crate::metaped_wardrobe::joaat("swat"),
+            crate::metaped_wardrobe::joaat("army"),
+            HUMANOID_ARCHETYPE_228_PLAYER_ZERO,
+        ] {
+            assert!(
+                !is_ambient_shared_npc_candidate(
+                    PED_POP_TYPE_RANDOM_AMBIENT,
+                    unlisted_civ,
+                    Some(bad_arch),
+                ),
+                "archetype 0x{bad_arch:08X} must be rejected"
+            );
+        }
     }
 }
 

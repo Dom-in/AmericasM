@@ -743,6 +743,44 @@ pub fn args_set_ped_can_ragdoll(ped: NativeGuid, enabled: bool) -> NativeCallArg
     a
 }
 
+/// Builds args for `FORCE_PED_DEATH(ped)`.
+pub fn args_force_ped_death(ped: NativeGuid) -> NativeCallArgs {
+    let mut a = NativeCallArgs::new();
+    a.push_guid(ped);
+    a
+}
+
+/// Builds args for `HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(entity, damager, p2) -> bool`.
+pub fn args_has_entity_been_damaged_by_entity(
+    entity: NativeGuid,
+    damager: NativeGuid,
+) -> NativeCallArgs {
+    let mut a = NativeCallArgs::with_returns(1);
+    a.push_guid(entity).push_guid(damager).push_bool(true);
+    a
+}
+
+/// Builds args for `CLEAR_ENTITY_LAST_DAMAGE_ENTITY(entity)`.
+pub fn args_clear_entity_last_damage_entity(entity: NativeGuid) -> NativeCallArgs {
+    let mut a = NativeCallArgs::new();
+    a.push_guid(entity);
+    a
+}
+
+/// Builds args for `SET_PED_DENSITY_MULTIPLIER_THIS_FRAME` /
+/// `SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME` /
+/// `SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME` (`multiplier` clamped `0.0..=1.0`).
+pub fn args_set_density_multiplier(multiplier: f32) -> NativeCallArgs {
+    let m = if multiplier.is_finite() {
+        multiplier.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let mut a = NativeCallArgs::new();
+    a.push_f32(m);
+    a
+}
+
 /// Builds args for `HIDE_PED_WEAPONS(ped, mode, instantly)` (mode `2`, instantly `true` holsters cleanly).
 pub fn args_hide_ped_weapons(ped: NativeGuid, mode: i32, instantly: bool) -> NativeCallArgs {
     let mut a = NativeCallArgs::new();
@@ -919,5 +957,11 @@ mod tests {
         );
         assert!(!bullet.is_overflowed());
         assert_eq!(bullet.len(), 16);
+
+        let dens = args_set_density_multiplier(0.35);
+        assert_eq!(dens.len(), 1);
+        assert!((f32::from_bits(dens.as_slice()[0] as u32) - 0.35).abs() < 1e-6);
+        let dens_nan = args_set_density_multiplier(f32::NAN);
+        assert_eq!(f32::from_bits(dens_nan.as_slice()[0] as u32), 1.0);
     }
 }

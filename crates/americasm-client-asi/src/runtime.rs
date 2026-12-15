@@ -10204,6 +10204,66 @@ fn run_script_tick_inner(paused: bool) {
                 }
             }
 
+            // Shared on-foot NPC replication (`V3_SHARED_NPCS`): nearest 24 on-foot ambient NPCs
+            // within 120 m owned and streamed to server, remote copies spawned and interpolated,
+            // and hits on remote NPC copies routed attacker -> server -> owner.
+            if !in_creator
+                && rt_ref
+                    .transport
+                    .negotiated_lmp3_caps()
+                    .contains(americasm_proto::Lmp3Capabilities::V3_SHARED_NPCS)
+                && let Some(lid) = rt_ref.transport.local_player_id()
+            {
+                let incoming_npc_dmg = rt_ref.transport.drain_npc_damage();
+                if !incoming_npc_dmg.is_empty() {
+                    let _ = unsafe {
+                        rt_ref
+                            .world_sync
+                            .apply_incoming_shared_npc_damage(title, &incoming_npc_dmg)
+                    };
+                }
+                let npc_assigns = rt_ref.transport.drain_npc_assignments();
+                let npc_despawns = rt_ref.transport.drain_npc_despawns();
+                let npc_transfers = rt_ref.transport.drain_npc_ownership_transfers();
+                let tick_ms = rt_ref.transport.local_tick_ms();
+                let batch_opt = unsafe {
+                    rt_ref.world_sync.step_shared_npcs(
+                        title,
+                        lid,
+                        local_ped,
+                        lp.pos,
+                        rt_ref.transport.shared_npcs(),
+                        &npc_assigns,
+                        &npc_despawns,
+                        &npc_transfers,
+                        now,
+                        tick_ms,
+                    )
+                };
+                if let Some(batch) = batch_opt {
+                    let _ = rt_ref.transport.send_local_npc_batch(&batch);
+                }
+                let outgoing_npc_dmg = unsafe {
+                    rt_ref.world_sync.poll_remote_npc_damage_hits(
+                        title,
+                        lid,
+                        local_ped,
+                        rt_ref.held_weapon,
+                        now,
+                    )
+                };
+                for dmg in outgoing_npc_dmg {
+                    let _ = rt_ref.transport.send_npc_damage(&dmg);
+                }
+                let _ = unsafe {
+                    rt_ref.world_sync.apply_shared_npc_crowd_thinning_iter(
+                        lp.pos,
+                        rt_ref.scratch_remote_peds.iter().map(|(_, st)| st.pos),
+                        1.0 / 60.0,
+                    )
+                };
+            }
+
             // 48 kHz Opus voice TX/RX proximity spatial pump (strictly MP-connected, lazy WASAPI).
             if rt_ref.enable_voice {
                 let local_id = rt_ref.transport.local_player_id();
@@ -14888,6 +14948,10 @@ mod f06_production_wiring_tests {
         assert!(
             rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED),
             "client must negotiate V3_VEHICLE_EXTENDED now that car condition sync is wired"
+        );
+        assert!(
+            !rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_SHARED_NPCS),
+            "V3_SHARED_NPCS must remain OFF by default until live 2-client verification passes"
         );
         // Buffered ACKs were drained & flushed on `EVENT_LMP3_ACK`!
         assert!(rt.world_sync.take_pending_spawn_acks().is_empty());

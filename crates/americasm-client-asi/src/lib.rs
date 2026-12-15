@@ -73,6 +73,7 @@ pub mod session_switch;
 pub mod settings_mirror;
 pub mod settings_mouse;
 pub mod settings_tabs;
+pub mod shared_npcs;
 pub mod sig_cache;
 pub mod sp_isolation;
 pub mod spawn_budget;
