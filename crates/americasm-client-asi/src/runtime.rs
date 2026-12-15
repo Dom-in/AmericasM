@@ -21,9 +21,11 @@ use americasm_proto::client::LifeEvent;
 use americasm_proto::combat_sync::{EVENT_REMOTE_SHOT, EVENT_VITALS, RemoteShot, Vitals};
 use americasm_proto::{
     AnimSync, BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, ClientEvent,
-    ClientTransport, ConnectionStatus, ForceTeleport, KnownServersStore, Lmp3Capabilities,
-    MpConfig, NetEntityId, PlayerDied, PlayerId, PlayerState, ProtocolNegotiation, ServerRespawn,
-    VehicleState, VoiceRange, WeaponFireEvent, WorldSyncEvent, angular_velocity_between,
+    ClientTransport, ConnectionStatus, EVENT_WEAPON_DROP_REMOVE, EVENT_WEAPON_DROP_REQUEST,
+    EVENT_WEAPON_DROP_SPAWN, EVENT_WEAPON_DROP_SYNC, EVENT_WEAPON_PICKUP_REQUEST, ForceTeleport,
+    KnownServersStore, Lmp3Capabilities, MpConfig, NetEntityId, PlayerDied, PlayerId, PlayerState,
+    ProtocolNegotiation, ServerRespawn, VehicleState, VoiceRange, WeaponDrop, WeaponDropRemove,
+    WeaponDropSyncChunk, WeaponFireEvent, WorldSyncEvent, angular_velocity_between,
     decode_capability_tlv, negotiate_capabilities, normalize_server_endpoint, player_flags,
     quat_from_rotation_columns, vehicle_flags,
 };
@@ -984,6 +986,97 @@ fn stop_photo_mode(
     notify_photo_mode(rt, false);
     crate::diag_log::log("photo_mode", &format!("active=false reason={reason}"));
     crate::overlay_d3d12::push_console_log(format!("PHOTO MODE OFF ({reason})"));
+}
+
+/// Ground weapon drops: reconciles world props via `EnginePropMirror`, prunes expired entries,
+/// and dispatches debounced C2S drop (`drop` keybind, default `G`) and pickup (`E` within 1.5 m).
+fn tick_weapon_drops(
+    rt: &mut AsiRuntime,
+    title: DiscoveredTitle,
+    local_ped: usize,
+    local_state: Option<&PlayerState>,
+    now: Instant,
+) {
+    rt.weapon_drops.prune_expired(now);
+
+    let Some(lp) = local_state else {
+        return;
+    };
+    let local_bucket = rt.world_sync.current_routing_bucket();
+    if !rt.weapon_drops.is_empty() || rt.world_sync.weapon_drop_prop_count() > 0 {
+        let drop_props = rt.weapon_drops.cached_world_props(local_bucket);
+        unsafe {
+            rt.world_sync
+                .tick_weapon_drop_props(title, local_ped, lp.pos, drop_props, now);
+        }
+    }
+
+    #[cfg(windows)]
+    let foreground = game_window_is_foreground();
+    #[cfg(not(windows))]
+    let foreground = false;
+    let ui_busy = crate::overlay_d3d12::is_gameplay_input_suppressed();
+    let creator_open = crate::overlay_d3d12::is_creator_open();
+
+    let drop_vk = rt
+        .keybinds
+        .vk_for_action(crate::keybinds::ACTION_DROP_WEAPON)
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(crate::weapon_drops::VK_DROP_WEAPON_DEFAULT);
+    let drop_key_shared = rt
+        .keybinds
+        .other_action_on_same_key(crate::keybinds::ACTION_DROP_WEAPON)
+        .is_some();
+
+    let drop_pressed = rt
+        .weapon_drop_key_edge
+        .pressed(foreground && photo_key_down(drop_vk));
+    let pickup_pressed = rt
+        .weapon_pickup_key_edge
+        .pressed(foreground && photo_key_down(crate::weapon_drops::VK_WEAPON_PICKUP));
+
+    let can_interact = rt.world_ready
+        && !ui_busy
+        && !creator_open
+        && rt.photo.is_none()
+        && !rt.local_downed
+        && (lp.flags & (player_flags::DEAD | player_flags::IN_VEHICLE)) == 0;
+    if !can_interact {
+        return;
+    }
+
+    if drop_pressed && !drop_key_shared {
+        let mut held = normalize_weapon_hash(lp.weapon_hash);
+        if held == 0 {
+            held = normalize_weapon_hash(rt.held_weapon);
+        }
+        if held != 0 {
+            let item = americasm_proto::game_weapons::game_item_for(held);
+            let ammo_i32 = rt
+                .weapon_ammo_ledger
+                .get(&item)
+                .copied()
+                .unwrap_or(rt.local_weapon_ammo)
+                .max(0);
+            let ammo = u32::try_from(ammo_i32).unwrap_or(0);
+            if let Some(req) = rt
+                .weapon_drops
+                .try_build_drop_request(held, ammo, Vec::new(), now)
+            {
+                let _ = rt
+                    .transport
+                    .send_net_event(EVENT_WEAPON_DROP_REQUEST, &req.encode());
+            }
+        }
+    }
+
+    if pickup_pressed
+        && let Some(req) = rt.weapon_drops.try_build_pickup_request(lp.pos, now)
+    {
+        let _ = rt
+            .transport
+            .send_net_event(EVENT_WEAPON_PICKUP_REQUEST, &req.encode());
+    }
 }
 
 /// Photo mode: `F6` / F8 `photo` / chat `/photo` toggles a free camera around the frozen local
@@ -2313,6 +2406,10 @@ pub struct AsiRuntime {
     /// After photo mode ends on a key, keep the game's keyboard gated until that key is up, so
     /// the release of `Esc` does not reach the game as a fresh press and open the pause menu.
     photo_release_vk: Option<i32>,
+    /// Server-replicated ground weapon drops + keybind edges (`drop` and `E` pickup).
+    weapon_drops: crate::weapon_drops::WeaponDropClientState,
+    weapon_drop_key_edge: crate::photo_mode::KeyEdge,
+    weapon_pickup_key_edge: crate::photo_mode::KeyEdge,
     netdump: ClientNetdumpRecorder,
     netdump_tick: u32,
     /// F06 persistent per-server player blocking state (voice + text + settings page).
@@ -2948,6 +3045,9 @@ impl AsiRuntime {
         self.local_weapon_ammo = LOCAL_WEAPON_DEFAULT_AMMO;
         self.granted_weapons.clear();
         self.weapon_ammo_ledger.clear();
+        self.weapon_drops.clear();
+        self.weapon_drop_key_edge = crate::photo_mode::KeyEdge::default();
+        self.weapon_pickup_key_edge = crate::photo_mode::KeyEdge::default();
         self.pending_body_loadout_sync = false;
         self.hook_fired_weapons.clear();
         self.local_shot_seq = 0;
@@ -3271,6 +3371,9 @@ impl AsiRuntime {
             capture_key_edge: crate::photo_mode::KeyEdge::default(),
             capture_requested: false,
             photo_release_vk: None,
+            weapon_drops: crate::weapon_drops::WeaponDropClientState::new(),
+            weapon_drop_key_edge: crate::photo_mode::KeyEdge::default(),
+            weapon_pickup_key_edge: crate::photo_mode::KeyEdge::default(),
             netdump: ClientNetdumpRecorder::default(),
             netdump_tick: 0,
             player_blocks: crate::player_blocks::ClientBlockManager::new(),
@@ -6050,6 +6153,24 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 if sender_id == PlayerId::SERVER && name == EVENT_REMOTE_SHOT {
                     if let Some(shot) = RemoteShot::decode(&payload) {
                         rt.world_sync.queue_remote_shot(shot);
+                    }
+                    continue;
+                }
+                if sender_id == PlayerId::SERVER && name == EVENT_WEAPON_DROP_SYNC {
+                    if let Some(chunk) = WeaponDropSyncChunk::decode(&payload) {
+                        rt.weapon_drops.apply_sync(chunk, Instant::now());
+                    }
+                    continue;
+                }
+                if sender_id == PlayerId::SERVER && name == EVENT_WEAPON_DROP_SPAWN {
+                    if let Some(drop) = WeaponDrop::decode(&payload) {
+                        rt.weapon_drops.apply_spawn(drop, Instant::now());
+                    }
+                    continue;
+                }
+                if sender_id == PlayerId::SERVER && name == EVENT_WEAPON_DROP_REMOVE {
+                    if let Some(rem) = WeaponDropRemove::decode(&payload) {
+                        let _ = rt.weapon_drops.apply_remove(rem);
                     }
                     continue;
                 }
@@ -8866,6 +8987,7 @@ fn run_script_tick_inner(paused: bool) {
         }
 
         tick_photo_mode(&mut rt, title, local_ped, local_state.as_ref(), now);
+        tick_weapon_drops(&mut rt, title, local_ped, local_state.as_ref(), now);
         tick_capture_key(&mut rt, title, local_state.as_ref());
         flush_cam_trace();
 
@@ -9629,7 +9751,7 @@ fn run_script_tick_inner(paused: bool) {
                         }
                     });
                 }
-                let world_texts = rt_ref
+                let mut world_texts: Vec<WorldTextRender> = rt_ref
                     .resources
                     .active_world_texts()
                     .into_iter()
@@ -9640,6 +9762,7 @@ fn run_script_tick_inner(paused: bool) {
                         max_dist: t.max_dist,
                     })
                     .collect();
+                world_texts.extend(rt_ref.weapon_drops.to_world_texts(lp.pos));
                 let mut nametags = Vec::with_capacity(rt_ref.scratch_remote_peds.len());
                 let remote_meta = rt_ref.transport.remote_players();
                 let bags = rt_ref.transport.state_bags();

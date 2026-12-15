@@ -302,6 +302,10 @@ pub struct ClientGuard {
     session_packet_bucket: TokenBucket,
     /// OneSync ambient promotions (a legit population owner sends at most 6 per second).
     ambient_promote_bucket: TokenBucket,
+    /// Per-client ground weapon drop request budget (burst 4, 2/sec).
+    weapon_drop_bucket: TokenBucket,
+    /// Per-client ground weapon pickup request budget (burst 6, 3/sec).
+    weapon_pickup_bucket: TokenBucket,
     /// Messages dropped for going over a rate limit in the current [`FLOOD_WINDOW`].
     flood_drops: u32,
     flood_window_start: Instant,
@@ -353,6 +357,8 @@ impl ClientGuard {
                 now,
             ),
             ambient_promote_bucket: TokenBucket::new(12.0, 6.0, now),
+            weapon_drop_bucket: TokenBucket::new(4.0, 2.0, now),
+            weapon_pickup_bucket: TokenBucket::new(6.0, 3.0, now),
             flood_drops: 0,
             flood_window_start: now,
             snap_noncompliant: false,
@@ -400,6 +406,16 @@ impl ClientGuard {
     /// Per-client OneSync ambient vehicle promotion budget (burst 12, 6/sec).
     pub fn allow_ambient_promote(&mut self, now: Instant) -> bool {
         self.ambient_promote_bucket.allow(1.0, now)
+    }
+
+    /// Per-client ground weapon drop request budget (burst 4, 2/sec).
+    pub fn allow_weapon_drop(&mut self, now: Instant) -> bool {
+        self.weapon_drop_bucket.allow(1.0, now)
+    }
+
+    /// Per-client ground weapon pickup request budget (burst 6, 3/sec).
+    pub fn allow_weapon_pickup(&mut self, now: Instant) -> bool {
+        self.weapon_pickup_bucket.allow(1.0, now)
     }
 
     /// Per-client `ReliableMsg::Ping` token bucket (burst 4, 2/sec) preventing Pong amplification.

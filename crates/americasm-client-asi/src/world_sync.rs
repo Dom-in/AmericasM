@@ -3285,6 +3285,8 @@ pub struct StandaloneWorldSync {
     prop_sync_epoch: Option<u64>,
     /// Engine objects standing for `replicated_props` near the local player.
     engine_props: crate::world_props::EnginePropMirror,
+    /// Engine objects standing for active ground weapon drops near the local player.
+    weapon_drop_props: crate::world_props::EnginePropMirror,
     replicated_peds: BTreeMap<NetEntityId, ReplicatedServerPed>,
     /// Cached `"ped:meta"` state-bag revisions (S10).
     ped_bag_revisions: HashMap<NetEntityId, u64>,
@@ -5957,6 +5959,47 @@ impl StandaloneWorldSync {
         self.engine_props.len()
     }
 
+    /// Last reconciled local routing bucket (cached by `sync_replicated_props_for_bucket`).
+    #[must_use]
+    pub fn current_routing_bucket(&self) -> u32 {
+        self.prop_sync_bucket.unwrap_or(0)
+    }
+
+    /// How many ground weapon drop props currently stand in the world as engine objects.
+    #[must_use]
+    pub fn weapon_drop_prop_count(&self) -> usize {
+        self.weapon_drop_props.len()
+    }
+
+    /// Reconciles active ground weapon drops as real engine objects via [`crate::world_props::EnginePropMirror`].
+    ///
+    /// # Safety
+    /// Must run on the game's main script tick thread while `title` is valid.
+    pub unsafe fn tick_weapon_drop_props(
+        &mut self,
+        title: DiscoveredTitle,
+        local_ped: usize,
+        local_pos: [f32; 3],
+        drop_props: &BTreeMap<NetEntityId, ReplicatedWorldProp>,
+        now: Instant,
+    ) {
+        let Some(ws) = title.world_sync else {
+            return;
+        };
+        if local_ped >= MIN_USER_ADDR {
+            unsafe {
+                self.weapon_drop_props.tick(
+                    title.base,
+                    &ws,
+                    &title.world_3d_sync,
+                    drop_props,
+                    local_pos,
+                    now,
+                )
+            };
+        }
+    }
+
     /// OneSync ambient vehicle sync (1 Hz on main script thread):
     /// - When `is_pop_owner == true` (empty fresh zone): promotes up to 6 nearby local parked
     ///   cars a sweep within [`AMBIENT_SHARE_RADIUS_M`] to the server so all players see the exact
@@ -6233,7 +6276,9 @@ impl StandaloneWorldSync {
         self.wardrobe_mgr.clear();
         unsafe {
             self.engine_props
-                .remove_all(title.base, &title.world_3d_sync)
+                .remove_all(title.base, &title.world_3d_sync);
+            self.weapon_drop_props
+                .remove_all(title.base, &title.world_3d_sync);
         };
         self.replicated_props.clear();
         self.prop_bag_revisions.clear();
@@ -6786,6 +6831,7 @@ impl StandaloneWorldSync {
         self.local_appearance_ped_ptr = 0;
         self.wardrobe_mgr.clear();
         self.engine_props.forget_all();
+        self.weapon_drop_props.forget_all();
         self.replicated_props.clear();
         self.prop_bag_revisions.clear();
         self.prop_sync_bucket = None;

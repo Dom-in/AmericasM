@@ -27,7 +27,7 @@ public static class ServerNatives
     /// <param name="parent">Parent principal (e.g. `'group.mod'`).</param>
     public static bool AddPrincipal(string child, string parent) => Natives.Call<bool>("AddPrincipal", child, parent)!;
 
-    /// <summary>Cancels the currently dispatching cancellable hook (such as OnEntityCreating or OnWeaponDamage).</summary>
+    /// <summary>Cancels the currently dispatching cancellable hook (such as OnEntityCreating, OnWeaponDamage, OnWeaponDrop, or OnWeaponPickup).</summary>
     public static void CancelEvent() => Natives.Call("CancelEvent");
 
     /// <summary>Deletes a persistent KVP entry owned by the calling resource. Returns true if the key existed.</summary>

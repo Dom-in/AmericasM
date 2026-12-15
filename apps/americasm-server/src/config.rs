@@ -1360,6 +1360,8 @@ const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "admin_audit_path",
     "admin_audit_file",
     "disable_sp_economy",
+    "drop_weapon_on_death",
+    "weapon_drop_expiry_secs",
     "isolate_character_creator_bucket",
     "builtin_character_creator",
     "max_egress_bytes_per_sec",
@@ -1599,6 +1601,21 @@ fn validate_typed_toml_value(
                 ));
             }
         }
+        "weapon_drop_expiry_secs" => {
+            if !unq
+                .parse::<u64>()
+                .is_ok_and(|s| s >= americasm_proto::MIN_WEAPON_DROP_EXPIRY_SECS)
+            {
+                return Err(err(
+                    "a whole number of seconds (>= 5)",
+                    format!(
+                        "Set '{key}' to at least {} seconds (for example: {key} = {}).",
+                        americasm_proto::MIN_WEAPON_DROP_EXPIRY_SECS,
+                        americasm_proto::DEFAULT_WEAPON_DROP_EXPIRY_SECS
+                    ),
+                ));
+            }
+        }
         "max_egress_bytes_per_sec" | "godmode_damage_threshold" => {
             if unq.parse::<u32>().is_err() {
                 return Err(err(
@@ -1644,6 +1661,7 @@ fn validate_typed_toml_value(
         "allow_loopback_admin"
         | "enable_wan_discovery"
         | "disable_sp_economy"
+        | "drop_weapon_on_death"
         | "isolate_character_creator_bucket"
         | "builtin_character_creator"
         | "whitelist_only"
@@ -2400,6 +2418,12 @@ pub struct ServerConfig {
     pub admin_audit_path: Option<PathBuf>,
     /// When `true`, server owns economy & weapon loadouts (rejects firing unowned weapons!).
     pub disable_sp_economy: bool,
+    /// When `true`, a player dying while holding a weapon drops it on the ground for others to
+    /// pick up. Defaults to `false` so servers with `disable_sp_economy = true` never permanently
+    /// revoke owned weapons on death unless the server owner explicitly opts in.
+    pub drop_weapon_on_death: bool,
+    /// Lifetime in seconds before an unclaimed ground weapon drop despawns automatically.
+    pub weapon_drop_expiry_secs: u64,
     /// When `true`, players without a persisted character start in a private Creator routing bucket
     /// (`10_000 + player_id`) and automatically return to bucket `0` once `CharacterCreate` succeeds.
     pub isolate_character_creator_bucket: bool,
@@ -2678,6 +2702,8 @@ impl Default for ServerConfig {
             economy_path: None,
             admin_audit_path: None,
             disable_sp_economy: false,
+            drop_weapon_on_death: false,
+            weapon_drop_expiry_secs: americasm_proto::DEFAULT_WEAPON_DROP_EXPIRY_SECS,
             isolate_character_creator_bucket: false,
             builtin_character_creator: true,
             expected_game_build_hash: None,
@@ -3010,6 +3036,17 @@ impl ServerConfig {
                     if let Some(b) = parse_bool(unquoted) {
                         cfg.disable_sp_economy = b;
                         saw_disable_sp_economy = true;
+                    }
+                }
+                "drop_weapon_on_death" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.drop_weapon_on_death = b;
+                    }
+                }
+                "weapon_drop_expiry_secs" => {
+                    if let Ok(secs) = unquoted.parse::<u64>() {
+                        cfg.weapon_drop_expiry_secs =
+                            secs.max(americasm_proto::MIN_WEAPON_DROP_EXPIRY_SECS);
                     }
                 }
                 "isolate_character_creator_bucket" => {

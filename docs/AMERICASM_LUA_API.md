@@ -1311,7 +1311,7 @@ TriggerClientEvent('cta:notify', -1, 'Welcome to Harbor City!')
 
 ### `CancelEvent() -> nil` (`shared`)
 
-Cancels the currently dispatching cancellable hook (such as OnEntityCreating or OnWeaponDamage).
+Cancels the currently dispatching cancellable hook (such as OnEntityCreating, OnWeaponDamage, OnWeaponDrop, or OnWeaponPickup).
 
 ```lua
 AddEventHandler('OnEntityCreating', function(src, kind, model) CancelEvent() end)

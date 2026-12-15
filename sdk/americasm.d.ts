@@ -919,7 +919,7 @@ declare function NetworkGetEntityOwner(entity: number): number;
 declare function SetPlayerAppearance(src: number, patch: Record<string, any>): boolean;
 
 /**
- * [shared] Cancels the currently dispatching cancellable hook (such as OnEntityCreating or OnWeaponDamage).
+ * [shared] Cancels the currently dispatching cancellable hook (such as OnEntityCreating, OnWeaponDamage, OnWeaponDrop, or OnWeaponPickup).
  */
 declare function CancelEvent(): void;
 

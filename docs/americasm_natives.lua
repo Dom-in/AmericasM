@@ -609,7 +609,7 @@ function NetworkGetEntityOwner(entity) end
 ---@return boolean
 function SetPlayerAppearance(src, patch) end
 
---- [shared] Cancels the currently dispatching cancellable hook (such as OnEntityCreating or OnWeaponDamage).
+--- [shared] Cancels the currently dispatching cancellable hook (such as OnEntityCreating, OnWeaponDamage, OnWeaponDrop, or OnWeaponPickup).
 function CancelEvent() end
 
 --- [shared] Returns true if CancelEvent() was invoked during the current event dispatch.

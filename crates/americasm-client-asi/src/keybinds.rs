@@ -21,6 +21,7 @@ pub const ACTION_VOICE_PTT: &str = "voice_ptt";
 pub const ACTION_SCOREBOARD: &str = "scoreboard";
 pub const ACTION_CHAT: &str = "chat";
 pub const ACTION_PHOTO_MODE: &str = "photo_mode";
+pub const ACTION_DROP_WEAPON: &str = "drop";
 
 /// Single registered key mapping entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,6 +68,11 @@ impl KeybindRegistry {
             (ACTION_SCOREBOARD, "Hold Player Scoreboard", "Z"),
             (ACTION_CHAT, "Open In-Game Chat", "T"),
             (ACTION_PHOTO_MODE, "Toggle Photo Mode", "F6"),
+            (
+                ACTION_DROP_WEAPON,
+                "Drop Held Weapon",
+                crate::weapon_drops::DEFAULT_DROP_WEAPON_KEY,
+            ),
             (
                 crate::command_palette::ACTION_COMMAND_PALETTE,
                 "Open Command Palette",
