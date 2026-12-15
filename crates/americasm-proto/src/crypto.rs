@@ -15,7 +15,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
@@ -714,7 +714,7 @@ impl SessionCipher {
         let nonce = make_aead_nonce(nonce_val);
         let tag = self
             .tx_cipher
-            .encrypt_in_place_detached(&nonce, &aad, &mut out[payload_start..])
+            .encrypt_inout_detached(&nonce, &aad, (&mut out[payload_start..]).into())
             .map_err(|_| CryptoError::AuthenticationFailed)?;
         out.extend_from_slice(&tag);
         Ok(())
@@ -739,14 +739,15 @@ impl SessionCipher {
 
         let ct_len = ciphertext_and_tag.len() - LMP2_TAG_SIZE;
         let ct = &ciphertext_and_tag[..ct_len];
-        let tag = Tag::from_slice(&ciphertext_and_tag[ct_len..]);
+        let tag = Tag::try_from(&ciphertext_and_tag[ct_len..])
+            .map_err(|_| CryptoError::MalformedFrame)?;
 
         plaintext_out.clear();
         plaintext_out.extend_from_slice(ct);
 
         let aead_nonce = make_aead_nonce(nonce);
         self.rx_cipher
-            .decrypt_in_place_detached(&aead_nonce, aad, plaintext_out, tag)
+            .decrypt_inout_detached(&aead_nonce, aad, plaintext_out.as_mut_slice().into(), &tag)
             .map_err(|_| CryptoError::AuthenticationFailed)?;
 
         self.replay.commit(nonce);
@@ -1028,7 +1029,7 @@ fn derive_session_keys(
 fn make_aead_nonce(counter: u64) -> Nonce {
     let mut bytes = [0u8; 12];
     bytes[4..12].copy_from_slice(&counter.to_le_bytes());
-    *Nonce::from_slice(&bytes)
+    Nonce::from(bytes)
 }
 
 #[inline]
