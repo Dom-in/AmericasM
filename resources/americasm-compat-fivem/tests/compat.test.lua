@@ -69,6 +69,10 @@ Test.assertEq(Test.callServerExport("americasm-compat-fivem", "GetVehicleNumberP
 Test.assertEq(Test.callClientExport("americasm-compat-fivem", "GetVehicleNumberPlateText", 5), "",
     "a handle that is not a vehicle has no plate")
 
+-- Shared fuel: a tank change under 0.5% is not reported or applied; 0.5% or more is.
+Test.assertEq(Test.callClientExport("americasm-compat-fivem", "FuelShareDue", 50.0, 50.4), false, "fuel change under 0.5% is ignored")
+Test.assertEq(Test.callClientExport("americasm-compat-fivem", "FuelShareDue", 50.0, 49.5), true, "fuel change of 0.5% is shared")
+
 -- Motion from position samples: 0.5 m per 100 ms reads 5 m/s; a teleport or a sample older
 -- than a second restarts the measurement instead of reporting a wrong speed.
 local function step(m, x, t)

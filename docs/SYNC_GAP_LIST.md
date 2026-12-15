@@ -13,6 +13,7 @@ Items 1–5 are on `dev/3.0`. Nothing below has been checked in game yet.
 | 3 | Dirt: set by scripts (car wash, mechanic), shown on every copy. | Done on the client side. The game has no known way to read dirt, so only scripts can set it. Server scripts set it with `SetVehicleDirt(netId, 0..15)` (FiveM name `SetVehicleDirtLevel`); the server stores it and sends it to late joiners. |
 | 4 | Wrecked cars blow up for everyone, including late joiners (quietly for them). | Done. Small protocol change: all clients need this build. |
 | 5 | Burnouts show on other players' screens. | Done. |
+| 13 | Fuel level: one tank per car, shared by every client. | Done at script level in the FiveM compat layer: `SetVehicleFuelLevel` and the driver's tank (reported on a change of 0.5% or more, at most once a second) write the car's `entity:custom:fuel` state bag in percent, and every client applies it (waiting until the car is on that client). Not in the vehicle protocol. |
 
 ## Still to do, in priority order
 
@@ -31,8 +32,6 @@ Items 1–5 are on `dev/3.0`. Nothing below has been checked in game yet.
 Clock and weather, seat requests and jacking, cars handed to a new driver, parked cars staying put, clothes and appearance, emotes, voice, shots played on the shooter's character, pause menu not freezing the world.
 
 ## Blocked
-
-Fuel level sync: client scripts can now read and set a car's fuel (`GetVehicleFuelLevel`, `SetVehicleFuelLevel`, `SetVehicleMinFuelLevel`, in percent), but the level is not synced between players. Each client's copy of a car keeps its own tank. A script that wants one shared value should keep it in an entity state bag and set it on every client.
 
 
 Siren sound, horn and indicators: no native for them is known in this game build. That needs reverse engineering first.
