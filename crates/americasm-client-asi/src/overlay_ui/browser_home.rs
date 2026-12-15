@@ -3,7 +3,8 @@
 
 use super::browser_shell::{
     draw_capacity_bar, draw_card_frame, draw_icon, draw_pill_badge, draw_ping_indicator,
-    draw_text_ellipsis, draw_text_input_field, NavIcon,
+    draw_description_or_address, draw_text_box, draw_text_input_field, text_fits_box, wrapped_line_step,
+    NavIcon,
 };
 use super::hero_art::{HeroSurfaceKind, blit_cached_hero};
 use super::*;
@@ -401,22 +402,34 @@ impl StandaloneOverlayUi {
 
             let mid_y = rect.y + 40;
             draw_server_monogram(canvas, x, mid_y, 42, &shown_name);
-            draw_text_ellipsis(
+            // A long name wraps onto two lines (then shrinks); the address and the player bar
+            // move down to make room. A name too long even for that gets the room down to
+            // the player line above the buttons.
+            let two_lines = 2 * wrapped_line_step(17);
+            let name_room = if text_fits_box(canvas, FONT, &shown_name, w - 54, two_lines, 17, 600) {
+                two_lines
+            } else {
+                (rect.y + rect.h - 52 - 8 - 32 - 18 - (mid_y + 1)).max(two_lines)
+            };
+            let name_h = draw_text_box(
                 canvas,
                 x + 54,
                 mid_y + 1,
                 w - 54,
+                name_room,
                 &shown_name,
                 FONT,
                 17,
                 600,
                 COL_TEXT_CRISP,
             );
-            draw_text_ellipsis(
+            let ep_y = mid_y + 1 + name_h.max(23);
+            let ep_h = draw_text_box(
                 canvas,
                 x + 54,
-                mid_y + 24,
+                ep_y,
                 w - 54,
+                wrapped_line_step(12),
                 &shown_ep,
                 OverlayFont::Consolas,
                 12,
@@ -425,7 +438,7 @@ impl StandaloneOverlayUi {
             );
 
             // Live capacity bar.
-            let cap_y = mid_y + 54;
+            let cap_y = (mid_y + 54).max(ep_y + ep_h + 12);
             let (players, max_players) = live.as_ref().map_or((0, 0), |s| (s.players, s.max_players));
             let pop_text = if max_players > 0 {
                 format!("{players} / {max_players} players")
@@ -603,40 +616,38 @@ impl StandaloneOverlayUi {
             let is_fav = self.favorites.contains(&norm_key)
                 || self.favorites.contains(&srv.endpoint.to_ascii_lowercase());
 
-            // Top header: monogram + name + ellipsized subtitle.
+            // Top header: monogram + name + description (or address).
             let hy = cr.y + 16;
             draw_server_monogram(canvas, x, hy, 40, &shown_name);
-            draw_text_ellipsis(
+            let name_h = draw_text_box(
                 canvas,
                 x + 52,
                 hy,
                 w - 52,
+                2 * wrapped_line_step(16),
                 &shown_name,
                 FONT,
                 16,
                 600,
                 COL_TEXT_CRISP,
             );
-            let subtitle = srv
-                .description
-                .as_deref()
-                .filter(|d| !d.trim().is_empty())
-                .map(|d| d.lines().next().unwrap_or(d).to_owned())
-                .unwrap_or_else(|| self.display_server_endpoint(&srv.endpoint).into_owned());
-            draw_text_ellipsis(
+            let name_extra = (name_h - wrapped_line_step(16)).max(0);
+            // The description gets the room down to the tags above the player line.
+            let sub_y = hy + 22 + name_extra;
+            let stat_y = cr.y + cr.h - 86;
+            let sub_h = draw_description_or_address(
                 canvas,
                 x + 52,
-                hy + 22,
+                sub_y,
                 w - 52,
-                &subtitle,
-                FONT,
-                12,
-                400,
+                stat_y - 8 - 30 - sub_y,
+                srv.description.as_deref(),
+                &self.display_server_endpoint(&srv.endpoint),
                 COL_TEXT_SECONDARY,
             );
 
             // Tag pills row (up to 3 compact tags).
-            let tag_y = hy + 52;
+            let tag_y = (hy + 52 + name_extra).max(sub_y + sub_h + 8);
             let mut tx = x;
             for tag in srv.tags.iter().filter(|t| !t.trim().is_empty()).take(3) {
                 let (tw, _) = OverlayCanvas::measure_text(tag, FONT, 11, 600);
@@ -654,7 +665,6 @@ impl StandaloneOverlayUi {
             }
 
             // Players + ping + capacity bar.
-            let stat_y = cr.y + cr.h - 86;
             let pop = format!("{} / {} players", srv.players, srv.max_players);
             canvas.draw_text_clipped(x, stat_y, w - 82, &pop, FONT, 12, 600, COL_TEXT_PRIMARY);
             draw_ping_indicator(
@@ -843,11 +853,12 @@ impl StandaloneOverlayUi {
             600,
             COL_TEXT_CRISP,
         );
-        draw_text_ellipsis(
+        draw_text_box(
             canvas,
             x,
             y + 52,
             w,
+            2 * wrapped_line_step(13),
             "Run americasm-server --init to launch an encrypted dedicated server.",
             FONT,
             13,
@@ -927,39 +938,41 @@ impl StandaloneOverlayUi {
         let header_y = y + if tight { 20 } else { 26 };
         let mono_sz = if tight { 36 } else { 44 };
         draw_server_monogram(canvas, x, header_y, mono_sz, &shown_name);
-        draw_text_ellipsis(
+        let name_px = if tight { 16 } else { 19 };
+        let btn_h = if tight { 32 } else { 36 };
+        let btn_y = rect.y + rect.h - btn_h - 12;
+        // A long name wraps onto two lines (then shrinks), as far as the player line allows.
+        let name_room = (btn_y - 30 - header_y - 8).min(2 * wrapped_line_step(name_px));
+        let name_h = draw_text_box(
             canvas,
             x + mono_sz + 12,
             header_y,
             w - mono_sz - 12,
+            name_room,
             &shown_name,
             FONT,
-            if tight { 16 } else { 19 },
+            name_px,
             600,
             COL_TEXT_CRISP,
         );
-        let subtitle = srv
-            .description
-            .as_deref()
-            .filter(|d| !d.trim().is_empty())
-            .map(|d| d.lines().next().unwrap_or(d).to_owned())
-            .unwrap_or_else(|| self.display_server_endpoint(&srv.endpoint).into_owned());
-        draw_text_ellipsis(
-            canvas,
-            x + mono_sz + 12,
-            header_y + if tight { 20 } else { 25 },
-            w - mono_sz - 12,
-            &subtitle,
-            FONT,
-            12,
-            400,
-            COL_TEXT_SECONDARY,
-        );
+        let name_extra = (name_h - wrapped_line_step(name_px)).max(0);
+        let sub_y = header_y + if tight { 20 } else { 25 } + name_extra;
+        let stat_y = (header_y + mono_sz + 10).max(sub_y + 24).min(btn_y - 30);
+        // The description preview only shows when it has a line of its own above the players.
+        if sub_y + 16 <= stat_y - 4 {
+            draw_description_or_address(
+                canvas,
+                x + mono_sz + 12,
+                sub_y,
+                w - mono_sz - 12,
+                stat_y - 4 - sub_y,
+                srv.description.as_deref(),
+                &self.display_server_endpoint(&srv.endpoint),
+                COL_TEXT_SECONDARY,
+            );
+        }
 
         // Live capacity bar + ping indicator.
-        let btn_h = if tight { 32 } else { 36 };
-        let btn_y = rect.y + rect.h - btn_h - 12;
-        let stat_y = (header_y + mono_sz + 10).min(btn_y - 30);
         let pop = format!("{} / {} players", srv.players, srv.max_players);
         canvas.draw_text_clipped(x, stat_y, w - 88, &pop, FONT, 12, 600, COL_TEXT_PRIMARY);
         draw_ping_indicator(

@@ -12173,12 +12173,6 @@ pub(crate) fn note_text_cut(text: &str) {
     TEXT_CUTS.with(|c| c.borrow_mut().push(text.to_owned()));
 }
 
-/// Like [`note_text_cut`], for a one-line preview shortened with an ellipsis on purpose.
-#[cfg(test)]
-pub(crate) fn note_text_shortened(text: &str) {
-    TEXT_CUTS.with(|c| c.borrow_mut().push(format!("[shortened] {text}")));
-}
-
 #[cfg(test)]
 pub(crate) fn take_text_cuts() -> Vec<String> {
     TEXT_CUTS.with(|c| std::mem::take(&mut *c.borrow_mut()))

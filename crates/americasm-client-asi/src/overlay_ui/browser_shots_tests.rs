@@ -426,16 +426,20 @@ fn render_browser_shots() {
     );
 }
 
+/// A server name at the longest length a listing accepts (128 bytes).
+const LONGEST_NAME: &str = "Harbor City Roleplay | Serious RP | Custom Economy | Proximity Voice | Weekly Events | Whitelisted | EU + NA | Join Our Discord!";
+
 /// Servers with the longest names, descriptions, tags and addresses a listing realistically
 /// carries, for the cut-off checks below.
 fn long_text_servers() -> Vec<ServerListing> {
     let mut servers = sample_showcase_servers();
-    servers[0].name = "Harbor City Roleplay | Serious RP | Custom Economy | Voice".to_owned();
+    servers[0].name = LONGEST_NAME.to_owned();
+    assert_eq!(LONGEST_NAME.len(), 128);
     servers[0].endpoint = "play.harbor-city-roleplay-community.example:30120".to_owned();
-    servers[0].description = Some(
-        "Grounded serious roleplay across the whole bay with player-run businesses, active police, fire and EMS departments, custom housing, a full economy, 3D proximity voice and weekly community events run by a friendly staff team."
-            .to_owned(),
-    );
+    // The longest description a listing accepts (500 characters).
+    let mut description = "Grounded serious roleplay across the whole bay with player-run businesses, active police, fire and EMS departments, custom housing, a full economy, 3D proximity voice and weekly community events run by a friendly staff team. ".repeat(3);
+    description.truncate(500);
+    servers[0].description = Some(description.trim_end().to_owned());
     servers[0].tags = vec![
         "roleplay".to_owned(),
         "whitelisted-application".to_owned(),
@@ -443,15 +447,15 @@ fn long_text_servers() -> Vec<ServerListing> {
         "custom-economy".to_owned(),
         "serious-roleplay".to_owned(),
     ];
-    servers[1].name = "Coastline Drift, Freeroam & Nightly Beachfront Car Meets EU".to_owned();
+    servers[1].name = "Coastline Drift, Freeroam & Nightly Beachfront Car Meets EU | Tandem Drifting | Touge Leaderboards | Custom Tuning | 24/7 Open".to_owned();
     servers[2].name = "Bayview Metropolitan Roleplay Community (Whitelisted)".to_owned();
     servers
 }
 
 /// Renders every startup screen with long text at common resolutions, writes PNGs to
-/// `OVERLAY_SHOTS` (or a temp folder) and fails on any label that is still cut or shortened
-/// after shrinking. Text measurement depends on the fonts of the machine running it, so run it
-/// on Windows for final numbers.
+/// `OVERLAY_SHOTS` (or a temp folder) and fails on any label that is still cut, or that would
+/// need a "...", after wrapping and shrinking. Text measurement depends on the fonts of the
+/// machine running it, so run it on Windows for final numbers.
 #[test]
 #[ignore = "writes PNG screenshots at six resolutions; run with --ignored"]
 fn long_text_is_never_cut_on_startup_screens() {
@@ -462,7 +466,7 @@ fn long_text_is_never_cut_on_startup_screens() {
     let hud = InWorldHudSnapshot::default();
     let long_theme = LoadingScreenTheme {
         enabled: true,
-        title: "Harbor City Roleplay | Serious RP | Custom Economy".to_owned(),
+        title: LONGEST_NAME.to_owned(),
         subtitle: "200-Slot Serious Roleplay · 3D Proximity Voice · Custom Economy · Weekly Events"
             .to_owned(),
         accent_rgba: COL_ACCENT_BRAND,
@@ -513,7 +517,7 @@ fn long_text_is_never_cut_on_startup_screens() {
         ui.accessibility.reduced_motion = true;
         ui.record_recent_server(
             "play.harbor-city-roleplay-community.example:30120",
-            "Harbor City Roleplay | Serious RP | Custom Economy | Voice",
+            LONGEST_NAME,
             ServerProfile::High,
         );
         shoot(&mut ui, "home");
@@ -537,7 +541,7 @@ fn long_text_is_never_cut_on_startup_screens() {
 
         ui.begin_loading(
             "play.harbor-city-roleplay-community.example:30120",
-            "Harbor City Roleplay | Serious RP | Custom Economy | Voice",
+            LONGEST_NAME,
         );
         ui.set_loading_resource_progress(13, 18);
         ui.set_loading_theme(Some(long_theme.clone()));
@@ -558,18 +562,12 @@ fn long_text_is_never_cut_on_startup_screens() {
         let mut ui = populated_showcase_ui();
         ui.disconnect_card = Some(DisconnectCard {
             endpoint: "play.harbor-city-roleplay-community.example:30120".to_owned(),
-            server_name: "Harbor City Roleplay | Serious RP | Custom Economy | Voice".to_owned(),
+            server_name: LONGEST_NAME.to_owned(),
             reason: "You were kicked by an admin: please read the server rules on our Discord before joining again. Repeated breaks of rule 2 lead to a ban. Appeal at harbor-city-roleplay-community.example/appeals."
                 .to_owned(),
         });
         shoot(&mut ui, "disconnect");
     }
-    let (shortened, cut): (Vec<_>, Vec<_>) =
-        report.into_iter().partition(|line| line.contains("[shortened]"));
-    for line in &shortened {
-        eprintln!("{line}");
-    }
-    let report = cut;
     assert!(
         report.is_empty(),
         "text cut off ({} labels):\n{}",
