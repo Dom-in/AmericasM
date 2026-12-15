@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use americasm_proto::{MAX_VOICE_PAYLOAD_BYTES, PlayerId, VoiceFrame};
+use americasm_proto::{MAX_VOICE_PAYLOAD_BYTES, PlayerId, VoiceFrame, VoiceRange};
 
 use crate::player_blocks::ServerBlockRegistry;
 use crate::security::TokenBucket;
@@ -95,6 +95,11 @@ pub struct VoiceRouter {
     identity_sanctions: HashMap<String, OperatorSanction>,
     listener_mutes: HashMap<PlayerId, HashSet<PlayerId>>,
     radio_freqs: HashMap<PlayerId, u32>,
+    /// Proximity range the server set for a speaker; it replaces the range the client sends.
+    forced_ranges: HashMap<PlayerId, VoiceRange>,
+    /// Phone call each player is in (the other party). A call carries audio only once both
+    /// sides name each other, so a call that still rings carries none.
+    call_partners: HashMap<PlayerId, PlayerId>,
     /// Players each speaker's proximity voice also reaches at any distance (script voice
     /// targets: radio members, phone call parties).
     voice_targets: HashMap<PlayerId, Vec<PlayerId>>,
@@ -118,6 +123,8 @@ impl VoiceRouter {
             identity_sanctions: HashMap::new(),
             listener_mutes: HashMap::new(),
             radio_freqs: HashMap::new(),
+            forced_ranges: HashMap::new(),
+            call_partners: HashMap::new(),
             voice_targets: HashMap::new(),
             rate_buckets: HashMap::new(),
             max_bytes_per_sec,
@@ -131,6 +138,8 @@ impl VoiceRouter {
         self.identity_sanctions.clear();
         self.listener_mutes.clear();
         self.radio_freqs.clear();
+        self.forced_ranges.clear();
+        self.call_partners.clear();
         self.voice_targets.clear();
         self.rate_buckets.clear();
     }
@@ -138,6 +147,9 @@ impl VoiceRouter {
     fn clear_session_state(&mut self, id: PlayerId) {
         self.session_muted.remove(&id);
         self.radio_freqs.remove(&id);
+        self.forced_ranges.remove(&id);
+        self.call_partners.remove(&id);
+        self.call_partners.retain(|_, partner| *partner != id);
         self.voice_targets.remove(&id);
         self.voice_targets.retain(|_, targets| {
             targets.retain(|t| *t != id);
@@ -298,6 +310,46 @@ impl VoiceRouter {
         self.radio_freqs.get(&id).copied().unwrap_or(0)
     }
 
+    /// Sets the proximity range the server allows `id` (`None` = use the range the client
+    /// sends). A set range replaces the client's range on every proximity frame.
+    pub fn set_forced_range(&mut self, id: PlayerId, range: Option<VoiceRange>) {
+        match range {
+            Some(r) => {
+                self.forced_ranges.insert(id, r);
+            }
+            None => {
+                self.forced_ranges.remove(&id);
+            }
+        }
+    }
+
+    pub fn forced_range(&self, id: PlayerId) -> Option<VoiceRange> {
+        self.forced_ranges.get(&id).copied()
+    }
+
+    /// Records the phone call `id` is in (`None` = not in a call). Audio flows only while both
+    /// players name each other.
+    pub fn set_call_partner(&mut self, id: PlayerId, partner: Option<PlayerId>) {
+        match partner {
+            Some(p) if p != id && p.is_valid() => {
+                self.call_partners.insert(id, p);
+            }
+            _ => {
+                self.call_partners.remove(&id);
+            }
+        }
+    }
+
+    pub fn call_partner(&self, id: PlayerId) -> Option<PlayerId> {
+        self.call_partners.get(&id).copied()
+    }
+
+    /// The other party of `id`'s call once both sides have joined it.
+    pub fn connected_call_partner(&self, id: PlayerId) -> Option<PlayerId> {
+        let partner = self.call_partner(id)?;
+        (self.call_partner(partner) == Some(id)).then_some(partner)
+    }
+
     /// Sets the players `id`'s proximity voice also reaches at any distance and in any routing
     /// bucket (empty = none). Drops `id` itself, invalid ids and repeats, and keeps at most
     /// [`MAX_VOICE_TARGETS`].
@@ -378,10 +430,21 @@ impl VoiceRouter {
             return Ok(());
         }
 
+        // The other party of a connected phone call hears the speaker at any distance.
+        if let Some(partner) = self.connected_call_partner(speaker_id)
+            && !self.is_listener_muting(partner, speaker_id)
+            && listeners.iter().any(|&(lid, _, _)| lid == partner)
+        {
+            out.push(partner);
+        }
+
         // Voice targets hear proximity voice at any distance, in any bucket.
         if let Some(targets) = self.voice_targets.get(&speaker_id) {
             for &(lid, _, _) in listeners {
-                if targets.contains(&lid) && !self.is_listener_muting(lid, speaker_id) {
+                if targets.contains(&lid)
+                    && !self.is_listener_muting(lid, speaker_id)
+                    && !out.contains(&lid)
+                {
                     out.push(lid);
                 }
             }
@@ -394,7 +457,8 @@ impl VoiceRouter {
             }
             return Err(VoiceDropReason::PositionUnknown);
         };
-        let max_dist = frame.range.max_distance_m();
+        let range = self.forced_range(speaker_id).unwrap_or(frame.range);
+        let max_dist = range.max_distance_m();
         let max_dist_sq = max_dist * max_dist;
         for &(lid, lpos_opt, l_bucket) in listeners {
             if lid == speaker_id
@@ -589,6 +653,61 @@ mod tests {
         let many: Vec<PlayerId> = (10..200).map(PlayerId).collect();
         router.set_voice_targets(PlayerId(1), &many);
         assert_eq!(router.voice_targets(PlayerId(1)).len(), MAX_VOICE_TARGETS);
+    }
+
+    #[test]
+    fn server_range_overrides_client_range_and_calls_need_both_sides() {
+        let mut router = VoiceRouter::default();
+        let now = Instant::now();
+        let frame = VoiceFrame {
+            speaker_id: PlayerId(1),
+            seq: 1,
+            codec_id: 0,
+            sample_rate: 48_000,
+            channels: 1,
+            range: VoiceRange::Shout,
+            radio_freq: 0,
+            data: vec![1; 60],
+        };
+        // 2 is 8 m away; 3 is far away in another bucket.
+        let listeners = [
+            (PlayerId(1), Some([0.0; 3]), 0),
+            (PlayerId(2), Some([8.0, 0.0, 0.0]), 0),
+            (PlayerId(3), Some([900.0, 0.0, 0.0]), 4),
+        ];
+        let mut out = Vec::new();
+        let mut route = |router: &mut VoiceRouter| {
+            router
+                .route_recipients_in_bucket_into(
+                    PlayerId(1),
+                    Some([0.0; 3]),
+                    0,
+                    &frame,
+                    &listeners,
+                    now,
+                    &mut out,
+                )
+                .unwrap();
+            out.clone()
+        };
+        assert_eq!(route(&mut router), [PlayerId(2)]);
+        router.set_forced_range(PlayerId(1), Some(VoiceRange::Whisper));
+        assert!(route(&mut router).is_empty(), "server whisper wins over client shout");
+        router.set_forced_range(PlayerId(1), None);
+
+        // A ringing call carries nothing; a connected one reaches the other party only.
+        router.set_call_partner(PlayerId(1), Some(PlayerId(3)));
+        assert_eq!(route(&mut router), [PlayerId(2)]);
+        router.set_call_partner(PlayerId(3), Some(PlayerId(1)));
+        assert_eq!(router.connected_call_partner(PlayerId(1)), Some(PlayerId(3)));
+        assert_eq!(route(&mut router), [PlayerId(3), PlayerId(2)]);
+        router.set_call_partner(PlayerId(3), None);
+        assert_eq!(route(&mut router), [PlayerId(2)]);
+
+        // A player leaving ends their call for the other party too.
+        router.set_call_partner(PlayerId(3), Some(PlayerId(1)));
+        router.remove_player(PlayerId(3));
+        assert_eq!(router.call_partner(PlayerId(1)), None);
     }
 
     #[test]

@@ -132,6 +132,9 @@ const MAX_RECV_PER_POLL: usize = 4096;
 const MAX_PENDING_BAG_DELTAS: usize = 512;
 const MAX_PENDING_WORLD_EVENTS: usize = 512;
 const MAX_PENDING_VOICE_FRAMES: usize = 256;
+
+/// Player State Bag key the server sets to the other party of the player's phone call.
+const VOICE_CALL_BAG_KEY: &str = "voice:call";
 const MAX_CLIENT_DOORS: usize = 2048;
 
 /// Maximum simultaneous remote players tracked by a [`ClientTransport`] (memory DoS guard).
@@ -1279,6 +1282,19 @@ impl ClientTransport {
         self.receive_voice = enabled;
         if !enabled {
             self.pending_voice_frames.clear();
+        }
+    }
+
+    /// Whether the server put the local player in a phone call with `speaker` (the local
+    /// player's `voice:call` State Bag names them). Call audio crosses routing buckets.
+    fn is_call_partner(&self, speaker: PlayerId) -> bool {
+        let Some(me) = self.local_player_id else {
+            return false;
+        };
+        match self.state_bags.get(BagTarget::Player(me), VOICE_CALL_BAG_KEY) {
+            Some(BagValue::Int(id)) => *id == i64::from(speaker.0),
+            Some(BagValue::Float(f)) => *f == f64::from(speaker.0),
+            _ => false,
         }
     }
 
@@ -2824,10 +2840,11 @@ impl ClientTransport {
                 }
                 if Some(frame.speaker_id) != self.local_player_id
                     && frame.speaker_id.is_valid()
-                    && self
+                    && (self
                         .recently_left
                         .get(&frame.speaker_id)
                         .is_none_or(|left| left.allows_voice(&frame))
+                        || self.is_call_partner(frame.speaker_id))
                 {
                     push_bounded_vec(
                         &mut self.pending_voice_frames,
