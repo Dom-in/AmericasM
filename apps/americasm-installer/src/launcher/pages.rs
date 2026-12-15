@@ -2826,7 +2826,7 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         Some(Icon::Back),
         BtnKind::Ghost,
     );
-    button_rtl(
+    let addr_left = button_rtl(
         st,
         g,
         Id::CopyAddr,
@@ -2834,6 +2834,17 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         y,
         40.0,
         "Copy address",
+        Some(Icon::Copy),
+        BtnKind::Secondary,
+    );
+    button_rtl(
+        st,
+        g,
+        Id::CopyJoinLink,
+        addr_left - 10.0,
+        y,
+        40.0,
+        "Copy join link",
         Some(Icon::Copy),
         BtnKind::Secondary,
     );
