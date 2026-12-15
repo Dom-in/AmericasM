@@ -2,7 +2,7 @@
 //! See docs/PORTWATCH_HOSTS.md for the snapshot and the limits of these checks.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use americasm_installer::host::{
     HostSource, check_host_runtimes, detect_host, scan_host_program,
@@ -129,12 +129,17 @@ fn source_layouts_route_saves_and_only_send_supported_run_options() {
                     root.clone()
                 };
                 assert_eq!(spec.larp_exe, expected.join(name));
-                for (suffix, subdir) in [("DATA_DIR", "data-mp"), ("CACHE_DIR", "cache")] {
-                    assert_eq!(
-                        spec.env[&format!("{prefix}_{suffix}")],
-                        root.join(subdir).to_string_lossy(),
-                        "{name}"
-                    );
+                assert_eq!(
+                    spec.env[&format!("{prefix}_DATA_DIR")],
+                    root.join("data-mp").to_string_lossy(),
+                    "{name}"
+                );
+                // VODKA and Hyperport refuse a cache inside their folder; others keep `cache\`.
+                let cache = Path::new(&spec.env[&format!("{prefix}_CACHE_DIR")]).to_path_buf();
+                if matches!(name, "vodka.exe" | "hyperport.exe") {
+                    assert!(!cache.starts_with(&root), "{name}: {}", cache.display());
+                } else {
+                    assert_eq!(cache, root.join("cache"), "{name}");
                 }
                 let console = if series_s { "series-s" } else { "series-x" };
                 let mut args = vec!["--execute", "--console", console];

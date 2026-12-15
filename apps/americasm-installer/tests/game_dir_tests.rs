@@ -114,7 +114,8 @@ fn install_and_repair_keep_the_runtime_shader_cache_in_one_place() {
 
     install(&rel, &target);
     let spec = build_game_launch_spec(&target).unwrap();
-    assert_eq!(spec.env["LARP_CACHE_DIR"], cache.to_string_lossy());
+    // VODKA refuses a cache inside its own folder, so the launch cache lives outside it.
+    assert!(!Path::new(&spec.env["LARP_CACHE_DIR"]).starts_with(&target));
     assert!(!legacy.exists(), "setup created an unused shader cache");
 
     fs::create_dir_all(&legacy).unwrap();
