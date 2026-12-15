@@ -21270,13 +21270,15 @@ mod tests {
     }
 
     fn bench_state(seated: bool) -> PlayerState {
-        let mut s = PlayerState::default();
-        s.player_id = PlayerId(7);
-        s.pos = [123.456, -78.9, 12.5];
-        s.vel = [3.0, 1.0, 0.0];
-        s.heading = 1.2;
-        s.ped_model = 0xABCD;
-        s.weapon_hash = 5;
+        let mut s = PlayerState {
+            player_id: PlayerId(7),
+            pos: [123.456, -78.9, 12.5],
+            vel: [3.0, 1.0, 0.0],
+            heading: 1.2,
+            ped_model: 0xABCD,
+            weapon_hash: 5,
+            ..PlayerState::default()
+        };
         if seated {
             s.veh_net_id = NetEntityId(9);
             s.veh_model = 77;
