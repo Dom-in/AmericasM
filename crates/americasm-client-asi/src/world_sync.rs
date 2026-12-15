@@ -16360,7 +16360,7 @@ mod layout_tests {
         assert_eq!(ambient_share_verdict(true, 0, false), Drop);
         assert_eq!(ambient_share_verdict(true, 0, true), Drop);
         // Shared as far out as the others create shared parked cars.
-        assert!(AMBIENT_SHARE_RADIUS_M >= IDLE_VEH_STREAM_IN_RADIUS_M);
+        const { assert!(AMBIENT_SHARE_RADIUS_M >= IDLE_VEH_STREAM_IN_RADIUS_M) };
     }
 
     #[test]
