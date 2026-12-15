@@ -574,19 +574,9 @@ function Compat.PerformHttpRequest(url, cbOrMethod, method, data, headers)
     if type(nativeHttp) ~= "function" then
         return Compat.Unsupported("PerformHttpRequest", "enable [capabilities] http and allow_http_resources")
     end
-    if type(cbOrMethod) ~= "function" then
-        return nativeHttp(url, cbOrMethod, method, data)
-    end
-    local cb = cbOrMethod
-    Compat.CreateThread(function()
-        local ok, body = nativeHttp(url, method or "GET", data, headers)
-        if ok then
-            cb(200, body, {}, nil)
-        else
-            cb(0, nil, {}, tostring(body))
-        end
-    end)
-    return true
+    -- The native call takes both forms and hands the callback the real status, body and
+    -- headers, so every argument goes straight through.
+    return nativeHttp(url, cbOrMethod, method, data, headers)
 end
 
 -- ============================================================================

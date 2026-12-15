@@ -133,7 +133,7 @@ These settings belong in `[capabilities]` in the version 2 manifest.
 | `entity_spawn = true` | `SpawnWorldProp`, `DeleteWorldProp`, `SpawnServerPed`, `DeleteServerPed` |
 | `ped_damage = true` | Players can shoot this resource's server peds; `SetPedHealth`, `GetPedHealth`, `SetPedMaxHealth`, `GetPedMaxHealth`, `SetPedInvincible`, `IsPedDead`, and the `pedDamaged` / `pedDied` events |
 | `audio = true` | `SetPlayerGameVolume`, `SetPlayerAudioMuted`, `GetPlayerGameVolume`, `IsPlayerAudioMuted`, `PlayPlayerSound`, `StopPlayerSound`, `StopAllPlayerSounds` |
-| `http = true` | `PerformHttpRequest` (also requires server `allow_http_resources` + `webhook_allowed_hosts`) |
+| `http = true` | `PerformHttpRequest` (both the FiveM callback form and the queued form) and `WebSocketConnect` (also requires server `allow_http_resources` + `webhook_allowed_hosts`, `websocket_allowed_hosts` or `private_backend_hosts`) |
 | `ace_mutate = true` | `AddAce`, `RemoveAce`, `AddPrincipal`, `RemovePrincipal` (also requires `allow_ace_mutate_resources`) |
 
 ---

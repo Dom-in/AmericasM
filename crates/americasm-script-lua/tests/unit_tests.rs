@@ -7772,3 +7772,230 @@ end)
     let _ = fs::remove_dir_all(&callee_dir);
     let _ = fs::remove_dir_all(&caller_dir);
 }
+
+#[test]
+fn perform_http_request_callback_form_gets_status_body_and_headers() {
+    use americasm_scripting::{HttpBridge, HttpResponse};
+    use std::sync::{Arc, Mutex};
+
+    type Done = Box<dyn FnOnce(HttpResponse) + Send>;
+    #[derive(Default)]
+    struct MockFetch {
+        pending: Mutex<Vec<(String, String, Vec<(String, String)>, Done)>>,
+    }
+    impl HttpBridge for MockFetch {
+        fn perform_request(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &[(String, String)],
+        ) -> Result<String, String> {
+            Ok("queued".to_owned())
+        }
+        fn request(
+            &self,
+            _resource: &str,
+            url: &str,
+            method: &str,
+            _body: &str,
+            headers: &[(String, String)],
+            done: Done,
+        ) -> Result<(), String> {
+            if url.contains("blocked") {
+                return Err("SSRF blocked".to_owned());
+            }
+            self.pending.lock().unwrap().push((
+                url.to_owned(),
+                method.to_owned(),
+                headers.to_vec(),
+                done,
+            ));
+            Ok(())
+        }
+    }
+
+    let mock = Arc::new(MockFetch::default());
+    let (dir, bundle) = make_resource(
+        "http_cb",
+        "core-link",
+        r#"
+AddEventHandler("test:fetch", function()
+    local id, err = PerformHttpRequest("http://127.0.0.1:3000/api", function(status, body, headers, errorData)
+        GlobalState.cb_status = status
+        GlobalState.cb_body = body
+        GlobalState.cb_header = headers["X-Core"]
+        GlobalState.cb_err = errorData or "none"
+    end, "POST", '{"a":1}', { Authorization = "Bearer t" })
+    GlobalState.req_id = id
+    local id2, err2 = PerformHttpRequest("http://blocked/", function() end)
+    GlobalState.blocked = (id2 == nil and err2 == "SSRF blocked")
+    -- The old queued form still works and returns (ok, message).
+    local ok, msg = PerformHttpRequest("https://hooks.example.com/x", "POST", "{}")
+    GlobalState.legacy = ok and msg == "queued"
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    host.set_http_bridge(Some(mock.clone()));
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    rt.tick(25, &host).unwrap();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "test:fetch".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    assert_eq!(host.get_state_bag(BagTarget::Global, "blocked"), Some(BagValue::Bool(true)));
+    assert_eq!(host.get_state_bag(BagTarget::Global, "legacy"), Some(BagValue::Bool(true)));
+    let (url, method, headers, done) = mock.pending.lock().unwrap().pop().unwrap();
+    assert_eq!((url.as_str(), method.as_str()), ("http://127.0.0.1:3000/api", "POST"));
+    assert_eq!(headers, vec![("Authorization".to_owned(), "Bearer t".to_owned())]);
+    // Nothing runs until the answer arrives and the next tick delivers it.
+    rt.tick(25, &host).unwrap();
+    assert_eq!(host.get_state_bag(BagTarget::Global, "cb_status"), None);
+    done(HttpResponse {
+        status: 200,
+        body: b"{\"ok\":true}".to_vec(),
+        headers: vec![("X-Core".to_owned(), "1".to_owned())],
+        error: None,
+    });
+    rt.tick(25, &host).unwrap();
+    assert_eq!(host.get_state_bag(BagTarget::Global, "cb_status"), Some(BagValue::Int(200)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "cb_body"),
+        Some(BagValue::Str("{\"ok\":true}".to_owned()))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "cb_header"),
+        Some(BagValue::Str("1".to_owned()))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "cb_err"),
+        Some(BagValue::Str("none".to_owned()))
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn websocket_bindings_deliver_events_and_close_on_stop() {
+    use americasm_scripting::{WebSocketBridge, WebSocketEvent};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct MockWs {
+        log: Mutex<Vec<String>>,
+        events: Mutex<Vec<(String, WebSocketEvent)>>,
+    }
+    impl WebSocketBridge for MockWs {
+        fn connect(&self, resource: &str, url: &str, h: &[(String, String)]) -> Result<u64, String> {
+            self.log.lock().unwrap().push(format!("connect {resource} {url} {}", h.len()));
+            Ok(7)
+        }
+        fn send(&self, _: &str, id: u64, data: &[u8], binary: bool) -> Result<(), String> {
+            self.log.lock().unwrap().push(format!(
+                "send {id} {} {binary}",
+                String::from_utf8_lossy(data)
+            ));
+            Ok(())
+        }
+        fn close(&self, _: &str, id: u64, code: u16, reason: &str) -> Result<(), String> {
+            self.log.lock().unwrap().push(format!("close {id} {code} {reason}"));
+            Ok(())
+        }
+        fn close_resource(&self, resource: &str) {
+            self.log.lock().unwrap().push(format!("close_resource {resource}"));
+        }
+        fn drain_events(&self, max: usize) -> Vec<(String, WebSocketEvent)> {
+            let mut e = self.events.lock().unwrap();
+            let n = e.len().min(max);
+            e.drain(..n).collect()
+        }
+    }
+
+    let mock = Arc::new(MockWs::default());
+    let (dir, bundle) = make_resource(
+        "ws",
+        "core-ws",
+        r#"
+local sock = WebSocketConnect("wss://core.example.com/live", { Authorization = "Bearer t" })
+GlobalState.ws_id = sock
+AddEventHandler("onWebSocketOpen", function(id)
+    GlobalState.opened = id
+    WebSocketSend(id, "hello")
+end)
+AddEventHandler("onWebSocketMessage", function(id, data, isBinary)
+    GlobalState.msg = data
+    GlobalState.bin = isBinary
+    local ok, err = WebSocketSend(id, "\255\254", false)
+    GlobalState.bad_text = (not ok) and err ~= nil
+    WebSocketClose(id, 1000, "done")
+end)
+AddEventHandler("onWebSocketClose", function(id, code, reason)
+    GlobalState.closed = code
+    GlobalState.reason = reason
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.set_websocket_bridge(Some(mock.clone()));
+    rt.load_resource(&bundle, &host).unwrap();
+    assert_eq!(host.get_state_bag(BagTarget::Global, "ws_id"), Some(BagValue::Int(7)));
+    mock.events.lock().unwrap().extend([
+        ("core-ws".to_owned(), WebSocketEvent::Open { id: 7 }),
+        (
+            "core-ws".to_owned(),
+            WebSocketEvent::Message { id: 7, data: b"{\"x\":1}".to_vec(), binary: false },
+        ),
+        ("core-ws".to_owned(), WebSocketEvent::Close { id: 7, code: 1000, reason: "bye".to_owned() }),
+        ("gone-resource".to_owned(), WebSocketEvent::Open { id: 9 }),
+    ]);
+    rt.tick(25, &host).unwrap();
+    assert_eq!(host.get_state_bag(BagTarget::Global, "opened"), Some(BagValue::Int(7)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "msg"),
+        Some(BagValue::Str("{\"x\":1}".to_owned()))
+    );
+    assert_eq!(host.get_state_bag(BagTarget::Global, "bin"), Some(BagValue::Bool(false)));
+    assert_eq!(host.get_state_bag(BagTarget::Global, "bad_text"), Some(BagValue::Bool(true)));
+    assert_eq!(host.get_state_bag(BagTarget::Global, "closed"), Some(BagValue::Int(1000)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "reason"),
+        Some(BagValue::Str("bye".to_owned()))
+    );
+    rt.unload_resource_with_host("core-ws", &host).unwrap();
+    let log = mock.log.lock().unwrap().clone();
+    assert_eq!(
+        log,
+        vec![
+            "connect core-ws wss://core.example.com/live 1",
+            "send 7 hello false",
+            "close 7 1000 done",
+            "close_resource core-ws",
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn websocket_connect_is_refused_without_a_bridge() {
+    let (dir, bundle) = make_resource(
+        "ws_off",
+        "core-ws-off",
+        r#"
+local id, err = WebSocketConnect("wss://core.example.com/")
+GlobalState.ws_off = (id == nil and string.find(err, "disabled") ~= nil)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    assert_eq!(host.get_state_bag(BagTarget::Global, "ws_off"), Some(BagValue::Bool(true)));
+    let _ = fs::remove_dir_all(&dir);
+}
