@@ -2090,6 +2090,10 @@ pub struct AsiRuntime {
     last_respawn_exec: Option<(Instant, [f32; 3], f32)>,
     /// Watches the landing after a teleport (the area may not be streamed in yet).
     landing_guard: Option<crate::world_sync::LandingGuard>,
+    /// The server's story switches last applied (`None`: the local config's own).
+    story_bits_applied: Option<String>,
+    /// The local config's switches, kept to go back to when a server sends none.
+    local_switches: americasm_proto::SpDisableSwitches,
     /// A ped that stayed engine-dead through a respawn is being recreated: since when, and the
     /// respawn spot to put the new ped on.
     death_loop_fix: Option<(Instant, [f32; 3], f32)>,
@@ -3081,6 +3085,8 @@ impl AsiRuntime {
             local_ped_retries: 0,
             last_respawn_exec: None,
             landing_guard: None,
+            story_bits_applied: None,
+            local_switches: americasm_proto::SpDisableSwitches::default(),
             death_loop_fix: None,
             downed_frozen_ped: 0,
             local_engine_dead: false,
@@ -3511,6 +3517,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
 
         let ini_path = rt.effective_config_path();
         rt.config = MpConfig::load_or_default(&ini_path);
+        rt.local_switches = rt.config.switches;
         let env_server = std::env::var("AMERICASM_SERVER")
             .ok()
             .or_else(|| std::env::var("CTA_SERVER").ok());
@@ -6931,6 +6938,29 @@ fn run_script_tick_inner(paused: bool) {
     {
         // SAFETY: the live camera director; the u32 was checked writable just above.
         unsafe { ((dir + GAMEPLAY_DIR_IDLE_MS_OFF) as *mut u32).write_unaligned(0) };
+    }
+    // The server's story switches (`server.toml` `[story]`) win over the local config, so every
+    // player on a server runs the same rules.
+    let story_bits = match rt.transport.state_bags().get(
+        americasm_proto::state_bag::BagTarget::Global,
+        americasm_proto::STORY_SWITCHES_BAG_KEY,
+    ) {
+        Some(americasm_proto::state_bag::BagValue::Str(s)) => Some(s.clone()),
+        _ => None,
+    };
+    if story_bits != rt.story_bits_applied {
+        let mut switches = rt.local_switches;
+        if let Some(bits) = &story_bits {
+            switches.apply_bits(bits);
+        }
+        rt.config.switches = switches;
+        crate::diag_log::log("story_switches", story_bits.as_deref().unwrap_or("local"));
+        rt.story_bits_applied = story_bits;
+        if rt.world_ready {
+            BLOCK_STORY_SCRIPTS.store(switches.disable_story_missions, Ordering::Relaxed);
+            crate::pause_ui::sync_switches(true, &switches);
+            crate::story_purge::sync_switches(true, &switches);
+        }
     }
     // The server's `[characters]` rules for the Creator's character list.
     if crate::overlay_d3d12::is_creator_open()

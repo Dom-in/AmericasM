@@ -72,6 +72,11 @@ Siren sound, horn and indicators: no native for them is known in this game build
 
 17. With asx-core running, A opens a long bank history and a big inventory, buys a car and withdraws cash. Everything shows complete, A is not disconnected, and the server log has no `reliable queue overflow`, `dropped client script event` or `dropped script events` line.
 
+## In-game check for story switches
+
+18. Server with `[story] disable_cutscenes = false` and `disable_character_switch = false`, client `multiplayer.ini` left as it is. The client log shows `story_switches` with a `0` in those places, and the switch wheel works. Change `disable_character_switch` back to `true` from the admin panel while A is in the game: the wheel goes away without a rejoin.
+19. Find what runs highlight and focus mode. Start one client with `AMERICASM_JUST_NO_SCRIPT=log` (every game script runs). Press both sticks: do loot and doors glow, and do alarmed doors show red? Try focus mode too. If they work, save the `just_no_script observe prog_hash=` lines from the log. Then, with the normal setting, start candidate hashes one at a time with `AMERICASM_HUD_SCRIPT=<hash>` until highlight works. Report the hash, or report that nothing works with every script running.
+
 ## Beyond sync
 
 | # | Gap | Technique | Status |

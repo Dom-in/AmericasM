@@ -1550,6 +1550,9 @@ impl WebPanelServer {
             "server_controls_respawn",
             "disable_sp_criminal_profile",
             "disable_sp_story_hud",
+            "disable_highlight_mode",
+            "disable_alarm_highlight",
+            "disable_focus_mode",
         ];
 
         let mut pairs = Vec::new();

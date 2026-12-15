@@ -90,6 +90,19 @@ freeze_clock = false
 enable_economy = true
 enable_voice = true
 
+[story]
+# Story and singleplayer features, the same for every player on this server.
+# true hides the feature, false brings the game's own version back.
+# Highlight mode: press both sticks and loot and doors glow.
+disable_highlight_mode = true
+# Red glow on alarmed doors while highlight mode is on.
+disable_alarm_highlight = true
+# Focus mode. It never slows time in multiplayer.
+disable_focus_mode = true
+# Every other switch from the admin panel's world policy can go here too, for example:
+# disable_cutscenes = true
+# disable_character_switch = true
+
 [resources]
 # Directory containing modular Lua 5.4 resource packages.
 resources_dir = "resources"

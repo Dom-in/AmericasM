@@ -178,10 +178,10 @@ pub use types::{
     MAX_VEHICLES_REMOVED_PER_EVENT, MIN_SUPPORTED_PROTOCOL_VERSION, NPC_MODELS, NetEntityId,
     PACKET_HEADER_SIZE, PLAYER_STATE_WIRE_SIZE, PROTOCOL_MAGIC, PROTOCOL_VERSION, Packet,
     PacketHeader, PacketPayload, PeerInfo, PlayerId, PlayerState, ReliableLane, ReliableMsg,
-    ResourceManifestFile, ResourceManifestPacket, STANDARD_DEFAULT_MAX_PLAYERS, ServerInfo,
-    ServerProfile, SpDisableSwitches, UnreliableMsg, decode_admin_bot_add, decode_vehicle_removed,
-    encode_admin_bot_add, encode_vehicle_removed, header_flags, npc_model_for_index,
-    npc_model_name, player_flags, protocol_version_supported,
+    ResourceManifestFile, ResourceManifestPacket, STANDARD_DEFAULT_MAX_PLAYERS,
+    STORY_SWITCHES_BAG_KEY, ServerInfo, ServerProfile, SpDisableSwitches, UnreliableMsg,
+    decode_admin_bot_add, decode_vehicle_removed, encode_admin_bot_add, encode_vehicle_removed,
+    header_flags, npc_model_for_index, npc_model_name, player_flags, protocol_version_supported,
 };
 
 /// Where the Character Creator stands a new player's ped while they make their character:

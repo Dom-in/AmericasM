@@ -46,7 +46,7 @@ impl SpDisableSwitches {
         MpConfig::parse(text).switches
     }
 
-    /// Formats all 21 switches under an `[sp_switches]` INI section.
+    /// Formats all 24 switches under an `[sp_switches]` INI section.
     pub fn to_ini_section(&self) -> String {
         format!(
             "[sp_switches]\n\
@@ -70,7 +70,10 @@ impl SpDisableSwitches {
              disable_achievements = {}\n\
              block_platform_online = {}\n\
              server_controls_time_weather = {}\n\
-             server_controls_population = {}\n",
+             server_controls_population = {}\n\
+             disable_highlight_mode = {}\n\
+             disable_alarm_highlight = {}\n\
+             disable_focus_mode = {}\n",
             self.disable_story_missions,
             self.disable_cutscenes,
             self.disable_intro_prologue,
@@ -92,6 +95,9 @@ impl SpDisableSwitches {
             self.block_platform_online,
             self.server_controls_time_weather,
             self.server_controls_population,
+            self.disable_highlight_mode,
+            self.disable_alarm_highlight,
+            self.disable_focus_mode,
         )
     }
 }
@@ -213,6 +219,11 @@ impl MpConfig {
                 "disable_pause_on_menu_or_focus" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.switches.disable_pause_on_menu_or_focus = b;
+                    }
+                }
+                "disable_highlight_mode" | "disable_alarm_highlight" | "disable_focus_mode" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.switches.set(&key, b);
                     }
                 }
                 "disable_slowmo_special_ability" => {

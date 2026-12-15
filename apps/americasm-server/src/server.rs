@@ -3808,10 +3808,19 @@ impl Server {
         let client_timeout = Duration::from_millis(config.client_timeout_ms);
         let initial_bot = config.initial_bot_mode;
 
-        let sp_switches = SpDisableSwitches {
+        let mut sp_switches = SpDisableSwitches {
             disable_sp_economy: config.disable_sp_economy,
             ..SpDisableSwitches::default()
         };
+        for (name, on) in &config.story_switches {
+            sp_switches.set(name, *on);
+        }
+        state_bags.apply_authoritative(
+            BagTarget::Global,
+            americasm_proto::STORY_SWITCHES_BAG_KEY,
+            BagValue::Str(sp_switches.to_bits()),
+            true,
+        );
 
         let mut entity_authority = EntityAuthority::with_max_players(config.max_players);
         let mut max_persisted_vid = 0u32;
@@ -4814,6 +4823,14 @@ impl Server {
             self.broadcast_reliable(ReliableMsg::WorldEnvState(env), None, now);
         }
 
+        if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+            BagTarget::Global,
+            americasm_proto::STORY_SWITCHES_BAG_KEY,
+            BagValue::Str(self.sp_switches.to_bits()),
+            true,
+        ) {
+            self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+        }
         let policy_json = self.sp_switches_json(false);
         let bag_json = self.sp_switches_bag_json();
         if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
@@ -4857,7 +4874,7 @@ impl Server {
         let sw = &self.sp_switches;
         let prefix = if include_ok { r#""ok":true,"# } else { "" };
         format!(
-            r#"{{{prefix}"profile":"{}","disable_story_missions":{},"disable_cutscenes":{},"disable_intro_prologue":{},"disable_sp_autosave":{},"disable_character_switch":{},"disable_story_phone_sms":{},"disable_mission_markers_blips":{},"disable_sp_random_events":{},"disable_sp_criminal_profile":{},"disable_sp_story_hud":{},"disable_pause_on_menu_or_focus":{},"disable_slowmo_special_ability":{},"disable_wanted":{},"disable_sp_economy":{},"disable_sp_shops_garages":{},"disable_sp_stats":{},"server_controls_respawn":{},"disable_achievements":{},"block_platform_online":{},"server_controls_time_weather":{},"server_controls_population":{}}}"#,
+            r#"{{{prefix}"profile":"{}","disable_story_missions":{},"disable_cutscenes":{},"disable_intro_prologue":{},"disable_sp_autosave":{},"disable_character_switch":{},"disable_story_phone_sms":{},"disable_mission_markers_blips":{},"disable_sp_random_events":{},"disable_sp_criminal_profile":{},"disable_sp_story_hud":{},"disable_pause_on_menu_or_focus":{},"disable_slowmo_special_ability":{},"disable_wanted":{},"disable_sp_economy":{},"disable_sp_shops_garages":{},"disable_sp_stats":{},"server_controls_respawn":{},"disable_achievements":{},"block_platform_online":{},"server_controls_time_weather":{},"server_controls_population":{},"disable_highlight_mode":{},"disable_alarm_highlight":{},"disable_focus_mode":{}}}"#,
             self.config.profile,
             sw.disable_story_missions,
             sw.disable_cutscenes,
@@ -4880,6 +4897,9 @@ impl Server {
             sw.block_platform_online,
             sw.server_controls_time_weather,
             sw.server_controls_population,
+            sw.disable_highlight_mode,
+            sw.disable_alarm_highlight,
+            sw.disable_focus_mode,
         )
     }
 

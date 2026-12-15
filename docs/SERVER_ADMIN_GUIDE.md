@@ -131,6 +131,21 @@ With `disable_sp_economy = true`, the server tracks accounts by `cta:` ID. Revie
 | `start` / `stop` / `restart` / `ensure <res>`, `refresh`, `resources` | Manage resources while players stay connected |
 | `bot add [mirror\|orbit\|crowd]` / `bot stress <n>` / `bot clear` | Solo & 64/128-player stress-test bots |
 
+### Story and singleplayer switches
+
+The `[story]` section of `server.toml` decides which of the game's story and singleplayer features players get. Every player on the server gets the same set, whatever their own `multiplayer.ini` says, and a change made from the admin panel or API reaches players already in the game. Leave a switch out to keep its default.
+
+| Switch | Default | What `false` does |
+|---|---|---|
+| `disable_highlight_mode` | `true` | Brings back highlight mode (both sticks: loot and doors glow) |
+| `disable_alarm_highlight` | `true` | Alarmed doors glow red in highlight mode |
+| `disable_focus_mode` | `true` | Brings back focus mode, without slow motion |
+| `disable_cutscenes`, `disable_character_switch`, `disable_story_phone_sms`, `disable_sp_story_hud` and the rest | see the panel | The panel's world policy lists all 24 |
+
+A typo or a value other than `true` or `false` stops the server at start with the line to fix.
+
+Highlight, alarm and focus mode reach every player already, but the game side that turns them back on is still being built. Until then, setting them to `false` does nothing.
+
 ---
 
 ## 5. RCON, the server directory and the admin API

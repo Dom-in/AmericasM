@@ -442,6 +442,19 @@ freeze_clock = false
 enable_economy = true
 enable_voice = true
 
+[story]
+# Story and singleplayer features, the same for every player on this server.
+# true hides the feature, false brings the game's own version back.
+# Highlight mode: press both sticks and loot and doors glow.
+disable_highlight_mode = true
+# Red glow on alarmed doors while highlight mode is on.
+disable_alarm_highlight = true
+# Focus mode. It never slows time in multiplayer.
+disable_focus_mode = true
+# Every other switch from the admin panel's world policy can go here too, for example:
+# disable_cutscenes = true
+# disable_character_switch = true
+
 [resources]
 # Directory containing modular Lua 5.4 resource packages.
 resources_dir = "resources"
@@ -1888,6 +1901,7 @@ pub fn validate_server_toml(file_label: &str, text: &str) -> Result<ServerConfig
             "characters" => KNOWN_CHARACTERS_KEYS,
             "loading_screen" => KNOWN_LOADING_SCREEN_KEYS,
             "scripting" => KNOWN_SCRIPTING_KEYS,
+            "story" => americasm_proto::SpDisableSwitches::NAMES,
             _ => KNOWN_SERVER_TOML_KEYS,
         };
 
@@ -1907,6 +1921,17 @@ pub fn validate_server_toml(file_label: &str, text: &str) -> Result<ServerConfig
                 key: Some(key_trimmed.to_owned()),
                 message: format!("unknown setting '{key_trimmed}'"),
                 fix,
+            });
+        }
+
+        if current_section == "story" && !matches!(unquote(val), "true" | "false") {
+            return Err(ConfigError {
+                file: file_label.to_owned(),
+                line: line_no,
+                column: val_col,
+                key: Some(key_trimmed.to_owned()),
+                message: format!("'{key_trimmed}' must be true or false"),
+                fix: format!("Set '{key_trimmed}' to true or false in {file_label}."),
             });
         }
 
@@ -2453,6 +2478,9 @@ pub struct ServerConfig {
     pub replicated_convars: BTreeMap<String, String>,
     /// Server-info metadata convars loaded from `server.toml` `[server_info_convars]` or `server.cfg` `sets <key> <val>`.
     pub server_info_convars: BTreeMap<String, String>,
+    /// `server.toml` `[story]`: story and singleplayer switches (`SpDisableSwitches` names),
+    /// sent to every player.
+    pub story_switches: BTreeMap<String, bool>,
     /// Server directory visibility mode (`private` | `public` | `public-whitelisted`).
     pub visibility: ServerVisibility,
     /// World gameplay preset (`rp-starter` | `freeroam` | `blank-sandbox` | `custom`).
@@ -2678,6 +2706,7 @@ impl Default for ServerConfig {
             convars: BTreeMap::new(),
             replicated_convars: BTreeMap::new(),
             server_info_convars: BTreeMap::new(),
+            story_switches: BTreeMap::new(),
             visibility: ServerVisibility::Private,
             preset: WorldPreset::Freeroam,
             enable_police: true,
@@ -2773,6 +2802,14 @@ impl ServerConfig {
                     let k = unquote(raw_key.trim()).trim().to_owned();
                     if !k.is_empty() {
                         cfg.replicated_convars.insert(k, unquoted.to_owned());
+                    }
+                    continue;
+                }
+                "story" => {
+                    if americasm_proto::SpDisableSwitches::NAMES.contains(&key.as_str())
+                        && let Ok(b) = unquoted.parse::<bool>()
+                    {
+                        cfg.story_switches.insert(key, b);
                     }
                     continue;
                 }
@@ -4088,6 +4125,22 @@ fn parse_bool(s: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn story_section_sets_switches_and_rejects_typos() {
+        let text = "[story]\ndisable_highlight_mode = false\ndisable_focus_mode = true\n";
+        let cfg = validate_server_toml("server.toml", text).expect("valid [story]");
+        assert_eq!(
+            cfg.story_switches.get("disable_highlight_mode"),
+            Some(&false)
+        );
+        assert_eq!(cfg.story_switches.get("disable_focus_mode"), Some(&true));
+
+        let typo = validate_server_toml("server.toml", "[story]\ndisable_highlite_mode = false\n");
+        assert!(typo.is_err());
+        let not_bool = validate_server_toml("server.toml", "[story]\ndisable_focus_mode = 1\n");
+        assert!(not_bool.is_err());
+    }
 
     /// `blank-sandbox` writes `enabled_resources = []`. That must mean "start nothing", even when
     /// resources_dir is full of folders, and the example must list exactly the bundled set.

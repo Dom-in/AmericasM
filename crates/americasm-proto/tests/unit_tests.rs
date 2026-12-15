@@ -575,6 +575,9 @@ fn sp_disable_switches_defaults_and_full_matrix_roundtrip() {
             block_platform_online: false,
             server_controls_time_weather: false,
             server_controls_population: true,
+            disable_highlight_mode: false,
+            disable_alarm_highlight: true,
+            disable_focus_mode: false,
         },
         ..MpConfig::default()
     };
@@ -2703,4 +2706,32 @@ fn signed_heartbeat_optional_metadata_backwards_compat_and_sanitization() {
             .count(),
         MAX_SERVER_DESCRIPTION_CHARS
     );
+}
+
+#[test]
+fn story_switch_bits_round_trip_and_tolerate_other_versions() {
+    let mut sw = SpDisableSwitches {
+        disable_highlight_mode: false,
+        disable_wanted: true,
+        ..SpDisableSwitches::default()
+    };
+    let bits = sw.to_bits();
+    assert_eq!(bits.len(), SpDisableSwitches::NAMES.len());
+    let mut back = SpDisableSwitches::default();
+    back.apply_bits(&bits);
+    assert_eq!(back, sw);
+
+    // An older server sends fewer switches: the rest keep their value.
+    let mut old = SpDisableSwitches::default();
+    old.apply_bits(&bits[..21]);
+    assert!(old.disable_highlight_mode);
+    assert!(old.disable_wanted);
+    // A newer server sends more: extra characters are ignored.
+    let mut new = SpDisableSwitches::default();
+    new.apply_bits(&format!("{bits}1x0"));
+    assert_eq!(new, sw);
+
+    assert!(sw.set("disable_focus_mode", false));
+    assert_eq!(sw.get("disable_focus_mode"), Some(false));
+    assert!(!sw.set("no_such_switch", true));
 }

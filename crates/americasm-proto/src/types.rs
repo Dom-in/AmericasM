@@ -293,6 +293,14 @@ pub struct SpDisableSwitches {
     // --- World, Time, Weather & Population (Ambient NPC/Traffic ON by default!) ---
     pub server_controls_time_weather: bool,
     pub server_controls_population: bool,
+
+    // --- Story abilities (off in MP unless the server turns them on) ---
+    /// Hides the highlight mode (both sticks: loot and doors glow).
+    pub disable_highlight_mode: bool,
+    /// Hides the red tint on alarmed doors in highlight mode.
+    pub disable_alarm_highlight: bool,
+    /// Hides focus mode. When on, it never slows time, so players stay in sync.
+    pub disable_focus_mode: bool,
 }
 
 impl Default for SpDisableSwitches {
@@ -319,9 +327,51 @@ impl Default for SpDisableSwitches {
             block_platform_online: true,
             server_controls_time_weather: true,
             server_controls_population: false,
+            disable_highlight_mode: true,
+            disable_alarm_highlight: true,
+            disable_focus_mode: true,
         }
     }
 }
+
+/// Lists every switch as `(name, field)` once, for name lookup and the compact bag form.
+macro_rules! sp_switch_fields {
+    ($m:ident) => {
+        $m!(
+            disable_story_missions,
+            disable_cutscenes,
+            disable_intro_prologue,
+            disable_sp_autosave,
+            disable_character_switch,
+            disable_story_phone_sms,
+            disable_mission_markers_blips,
+            disable_sp_random_events,
+            disable_sp_criminal_profile,
+            disable_sp_story_hud,
+            disable_pause_on_menu_or_focus,
+            disable_slowmo_special_ability,
+            disable_wanted,
+            disable_sp_economy,
+            disable_sp_shops_garages,
+            disable_sp_stats,
+            server_controls_respawn,
+            disable_achievements,
+            block_platform_online,
+            server_controls_time_weather,
+            server_controls_population,
+            disable_highlight_mode,
+            disable_alarm_highlight,
+            disable_focus_mode
+        )
+    };
+}
+
+macro_rules! sp_switch_names {
+    ($($f:ident),*) => { &[$(stringify!($f)),*] };
+}
+
+/// Global state bag key holding the server's switches in [`SpDisableSwitches::to_bits`] form.
+pub const STORY_SWITCHES_BAG_KEY: &str = "world:story_switches";
 
 impl SpDisableSwitches {
     /// Returns true if any story/mission/phone/blip/random-event suppression switch is enabled.
@@ -350,6 +400,49 @@ impl SpDisableSwitches {
         self.disable_sp_random_events = disable;
         self.disable_sp_criminal_profile = disable;
         self.disable_sp_story_hud = disable;
+    }
+
+    /// Every switch name, in the order [`Self::to_bits`] writes them. New switches go at the end.
+    pub const NAMES: &'static [&'static str] = sp_switch_fields!(sp_switch_names);
+
+    /// Reads a switch by name.
+    pub fn get(&self, name: &str) -> Option<bool> {
+        macro_rules! get_field {
+            ($($f:ident),*) => {
+                match name { $(stringify!($f) => Some(self.$f),)* _ => None }
+            };
+        }
+        sp_switch_fields!(get_field)
+    }
+
+    /// Sets a switch by name. Returns `false` for an unknown name.
+    pub fn set(&mut self, name: &str, value: bool) -> bool {
+        macro_rules! set_field {
+            ($($f:ident),*) => {
+                match name { $(stringify!($f) => { self.$f = value; true })* _ => false }
+            };
+        }
+        sp_switch_fields!(set_field)
+    }
+
+    /// One `0`/`1` per switch in [`Self::NAMES`] order, small enough for a state bag string.
+    pub fn to_bits(&self) -> String {
+        Self::NAMES
+            .iter()
+            .map(|n| if self.get(n) == Some(true) { '1' } else { '0' })
+            .collect()
+    }
+
+    /// Applies a [`Self::to_bits`] string. Switches past its end, and any character other
+    /// than `0` or `1`, keep their current value, so older and newer servers both work.
+    pub fn apply_bits(&mut self, bits: &str) {
+        for (name, c) in Self::NAMES.iter().zip(bits.chars()) {
+            match c {
+                '0' => self.set(name, false),
+                '1' => self.set(name, true),
+                _ => continue,
+            };
+        }
     }
 }
 
