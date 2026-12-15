@@ -63,8 +63,7 @@ use crate::world_sync::{
     compute_local_player_flags, detect_seat_with_driver, engine_equip_ped_weapon,
     engine_is_ped_dead_or_fatal, engine_is_ped_dead_or_fatal_with_ecs, engine_read_ped_health,
     engine_read_ped_weapon_hash, engine_remove_native_blip, engine_set_ped_downed,
-    engine_set_ped_health, is_valid_world_pos, normalize_weapon_hash, read_vehicle_lights_comp,
-    read_vehicle_steer_angle, vehicle_light_flags_from_bits,
+    engine_set_ped_health, is_valid_world_pos, normalize_weapon_hash, read_vehicle_steer_angle,
 };
 
 /// Failed tries to put the local player's full health back to 100, per ped. A fix that holds
@@ -5969,25 +5968,11 @@ fn export_diagnostics_from_runtime() {
     }
 }
 
+/// Light setting of the car the local player drives (see [`crate::vehicle_lights`]).
+static DRIVER_LIGHTS: Mutex<Option<crate::vehicle_lights::DriverLights>> = Mutex::new(None);
+
 /// Client script output (`print`, errors, stops): all of it in the F8 console, a bounded number of
 /// lines per second in the log file.
-/// Logs the raw light bits of the car the local player drives whenever they change, so a live
-/// test can confirm which bits the headlight and high-beam switches set on this game build.
-fn log_local_vehicle_light_bits(bits: u32) {
-    static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
-    if LAST.swap(bits, Ordering::Relaxed) != bits {
-        let flags = vehicle_light_flags_from_bits(bits);
-        crate::diag_log::log(
-            "local_veh_lights",
-            &format!(
-                "bits=0x{bits:08x} headlights={} high_beams={}",
-                flags & vehicle_flags::HEADLIGHTS != 0,
-                flags & vehicle_flags::HIGHBEAMS != 0
-            ),
-        );
-    }
-}
-
 fn show_script_lines(lines: Vec<(String, String)>) {
     static GATE: Mutex<Option<crate::script_log::FileLineGate>> = Mutex::new(None);
     let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -9905,13 +9890,22 @@ fn run_script_tick_inner(paused: bool) {
                 }
                 // Headlights and high beams as the driver's game shows them, so other players
                 // see them too (their games apply them in `engine_apply_vehicle_visuals`).
-                let light_bits = local_veh_ptr.and_then(|p| {
+                // The game's own light state cannot be read, so the client follows the headlight
+                // control and script light calls on this car.
+                if let Some(p) = local_veh_ptr {
                     // SAFETY: script tick thread; `p` is the live car the local player drives.
-                    unsafe { read_vehicle_lights_comp(title.base, &title.combat_veh_sync, p) }
-                });
-                if let Some(bits) = light_bits {
-                    vflags |= vehicle_light_flags_from_bits(bits);
-                    log_local_vehicle_light_bits(bits);
+                    let guid = unsafe {
+                        crate::world_sync::entity_ptr_to_native_guid(
+                            title.base,
+                            &title.combat_veh_sync,
+                            p,
+                        )
+                    };
+                    vflags |= DRIVER_LIGHTS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert_default()
+                        .step(p, guid.map(|g| g.0));
                 }
                 // Full orientation (pitch and roll on slopes and in turns) and velocities measured
                 // from successive poses, so observers can dead-reckon and the server can relay
@@ -10464,9 +10458,13 @@ fn run_script_tick_inner(paused: bool) {
                 .resources
                 .set_control_input_state(pressed_edges, input_suppressed);
             // FiveM-style `IsControlPressed(group, control)`: this frame's keys, pad and wheel.
-            rt_ref
-                .resources
-                .feed_control_frame(&crate::script_controls::poll_frame(input_suppressed));
+            let control_frame = crate::script_controls::poll_frame(input_suppressed);
+            crate::vehicle_lights::note_input(
+                &control_frame.keys,
+                control_frame.pad_buttons,
+                control_frame.suppressed,
+            );
+            rt_ref.resources.feed_control_frame(&control_frame);
             run_script_key_mappings(rt_ref, input_suppressed, force_release_holds);
 
             // Attach live WebView2 NUI compositor to the captured game HWND with isolated
