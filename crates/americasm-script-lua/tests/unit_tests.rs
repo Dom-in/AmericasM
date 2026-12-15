@@ -8069,3 +8069,18 @@ GlobalState.bad_button = SetDiscordRichPresenceAction(2, "Nope", "https://exampl
     );
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn runtime_errors_name_file_and_line_with_a_hint() {
+    let (dir, bundle) = make_resource(
+        "errhint",
+        "err-hint",
+        "local veh = nil\nlocal x = 1\nprint(veh.plate)\n",
+    );
+    let host = InMemoryHostApi::default();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    let err = rt.load_resource(&bundle, &host).unwrap_err().to_string();
+    assert!(err.contains("err-hint/server/main.lua:3:"), "{err}");
+    assert!(err.contains("Hint: a value used here is nil"), "{err}");
+    let _ = fs::remove_dir_all(dir);
+}
