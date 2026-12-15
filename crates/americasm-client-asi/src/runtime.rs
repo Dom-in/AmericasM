@@ -2013,6 +2013,25 @@ pub const EVENT_LMP3_HELLO: &str = "__americasm:lmp3:hello";
 pub const EVENT_LMP3_ACK: &str = "__americasm:lmp3:ack";
 
 /// Encodes client `Lmp3Capabilities` for `"__americasm:lmp3:hello"` (`0x<hex>`).
+/// Capabilities this client advertises. Shared NPCs are left out unless the tester asked for
+/// them, because their engine calls have not passed a two-player check in the game yet.
+pub fn client_lmp3_caps_for(shared_npcs_opt_in: bool) -> Lmp3Capabilities {
+    if shared_npcs_opt_in {
+        Lmp3Capabilities::CLIENT_IMPLEMENTED | Lmp3Capabilities::V3_SHARED_NPCS
+    } else {
+        Lmp3Capabilities::CLIENT_IMPLEMENTED
+    }
+}
+
+/// Capabilities this client advertises in this run (`AMERICASM_SHARED_NPCS=1` turns shared NPCs
+/// on for testing; they are off otherwise).
+pub fn client_lmp3_caps() -> Lmp3Capabilities {
+    static OPT_IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    client_lmp3_caps_for(*OPT_IN.get_or_init(|| {
+        std::env::var("AMERICASM_SHARED_NPCS").is_ok_and(|v| v.trim() == "1")
+    }))
+}
+
 pub fn encode_lmp3_hello_payload(caps: Lmp3Capabilities) -> Vec<u8> {
     format!("0x{:x}", caps.bits()).into_bytes()
 }
@@ -6036,7 +6055,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 // V3_OWNERSHIP_EPOCH | V3_ENTITY_SPAWN_ACK | V3_VEHICLE_TIMESTAMP`) over the
                 // encrypted LMP2 channel so unwired bits (`V3_VEHICLE_EXTENDED`) are never burned
                 // on shipping V3.0 clients (`R2-P1-1`). Legacy V2 servers ignore this event cleanly.
-                let hello_payload = encode_lmp3_hello_payload(Lmp3Capabilities::CLIENT_IMPLEMENTED);
+                let hello_payload = encode_lmp3_hello_payload(client_lmp3_caps());
                 let _ = rt
                     .transport
                     .send_net_event(EVENT_LMP3_HELLO, &hello_payload);
@@ -6110,9 +6129,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 payload,
             } => {
                 if sender_id == PlayerId::SERVER && name == EVENT_LMP3_ACK {
-                    if let Some(neg) =
-                        apply_lmp3_ack(Lmp3Capabilities::CLIENT_IMPLEMENTED, &payload)
-                    {
+                    if let Some(neg) = apply_lmp3_ack(client_lmp3_caps(), &payload) {
                         rt.negotiated_lmp3_caps = neg.active_caps;
                         rt.lmp3_negotiated = true;
                         flush_pending_spawn_acks_if_ready(rt);
@@ -15078,6 +15095,28 @@ mod f06_production_wiring_tests {
         );
         // Buffered ACKs were drained & flushed on `EVENT_LMP3_ACK`!
         assert!(rt.world_sync.take_pending_spawn_acks().is_empty());
+    }
+
+    #[test]
+    fn shared_npcs_are_advertised_only_when_the_tester_opts_in() {
+        let default_caps = client_lmp3_caps_for(false);
+        assert_eq!(default_caps, Lmp3Capabilities::CLIENT_IMPLEMENTED);
+        assert!(!default_caps.contains(Lmp3Capabilities::V3_SHARED_NPCS));
+
+        let opted_in = client_lmp3_caps_for(true);
+        assert!(opted_in.contains(Lmp3Capabilities::V3_SHARED_NPCS));
+        assert_eq!(
+            opted_in.bits() & !Lmp3Capabilities::V3_SHARED_NPCS.bits(),
+            Lmp3Capabilities::CLIENT_IMPLEMENTED.bits(),
+            "the switch adds shared NPCs and nothing else"
+        );
+
+        // A server that supports shared NPCs only runs them with a client that asked.
+        let server_ack = encode_lmp3_hello_payload(Lmp3Capabilities::IMPLEMENTED);
+        let off = apply_lmp3_ack(default_caps, &server_ack).expect("ack");
+        assert!(!off.active_caps.contains(Lmp3Capabilities::V3_SHARED_NPCS));
+        let on = apply_lmp3_ack(opted_in, &server_ack).expect("ack");
+        assert!(on.active_caps.contains(Lmp3Capabilities::V3_SHARED_NPCS));
     }
 
     impl RestartHoldBackend for crate::restart_hold::RestartHoldState {
