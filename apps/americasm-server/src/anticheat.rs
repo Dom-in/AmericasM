@@ -1873,6 +1873,14 @@ impl QueueGraceTable {
         before - self.holds.len()
     }
 
+    /// Identities whose slot hold has not expired yet.
+    pub fn active_holders(&self, now: Instant) -> impl Iterator<Item = &str> + '_ {
+        self.holds
+            .iter()
+            .filter(move |&(_, &exp)| now < exp)
+            .map(|(id, _)| id.as_str())
+    }
+
     /// Counts currently active (unexpired) slot holds.
     pub fn active_count(&self, now: Instant) -> usize {
         self.holds.values().filter(|&&exp| now < exp).count()

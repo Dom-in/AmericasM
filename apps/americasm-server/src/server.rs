@@ -118,6 +118,14 @@ use crate::voice_router::VoiceRouter;
 use crate::webhook::{WebhookDispatcher, WebhookHandle};
 use crate::world_state::WorldStateManager;
 
+/// What a joining player can claim against a full server (see `Server::join_fits_capacity`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotClaim {
+    None,
+    CrashGrace,
+    RestartPriority,
+}
+
 /// Maximum incoming UDP datagrams processed per `step()` call.
 const MAX_RECV_PER_STEP: usize = 4096;
 
@@ -7711,6 +7719,46 @@ impl Server {
         true
     }
 
+    fn join_slot_claim(&self, crash_grace: bool, restart_priority: bool) -> SlotClaim {
+        if restart_priority {
+            SlotClaim::RestartPriority
+        } else if crash_grace {
+            SlotClaim::CrashGrace
+        } else {
+            SlotClaim::None
+        }
+    }
+
+    /// Whether one more player fits under `max_players`.
+    ///
+    /// A crash-grace hold (a player dropped without a kick) keeps the slot for its owner for a
+    /// few minutes: everyone else must leave room for the holds still waiting, and the owner
+    /// takes the slot the hold kept free. The slot count itself is never passed that way; before
+    /// this, a full server that dropped players for lag let them all back in on their holds and
+    /// went over the limit. Only a signed restart-priority token (handed out by a graceful
+    /// restart) still admits its owner on a full server, as promised in the restart notice.
+    fn join_fits_capacity(&self, slot: SlotClaim, now: Instant) -> bool {
+        let max = usize::from(self.config.max_players);
+        let online = self.total_player_count();
+        match slot {
+            SlotClaim::RestartPriority => true,
+            SlotClaim::CrashGrace => online < max,
+            SlotClaim::None => {
+                online < max && online.saturating_add(self.crash_grace_reserved(now)) < max
+            }
+        }
+    }
+
+    /// Crash-grace holds still waiting for their owner, not counting restart-priority holders
+    /// (those get in on their token and do not keep a slot free).
+    fn crash_grace_reserved(&self, now: Instant) -> usize {
+        let now_unix = BanList::now_unix_secs();
+        self.queue_grace
+            .active_holders(now)
+            .filter(|id| !self.has_priority_reconnect_slot(id, now_unix))
+            .count()
+    }
+
     #[inline]
     fn has_priority_reconnect_slot(&self, identity_id: &str, now_unix_secs: u64) -> bool {
         self.reconnect_priority_slots
@@ -9702,17 +9750,11 @@ impl Server {
                 // Check server capacity (unless reconnecting from same socket, holding a crash-grace
                 // slot, or holding a verified graceful-restart priority slot).
                 let is_existing = self.addr_to_id.contains_key(&src);
-                let has_crash_grace = self
-                    .queue_grace
-                    .has_active_grace(res.identity_id.as_str(), now)
-                    || self.has_priority_reconnect_slot(
-                        res.identity_id.as_str(),
-                        BanList::now_unix_secs(),
-                    );
-                if !is_existing
-                    && !has_crash_grace
-                    && self.total_player_count() >= usize::from(self.config.max_players)
-                {
+                let slot = self.join_slot_claim(
+                    self.queue_grace.has_active_grace(res.identity_id.as_str(), now),
+                    self.has_priority_reconnect_slot(res.identity_id.as_str(), BanList::now_unix_secs()),
+                );
+                if !is_existing && !self.join_fits_capacity(slot, now) {
                     let reject = encode_handshake_reject(client_random, "server full");
                     self.send_wire_bytes(src, &reject);
                     return;
@@ -9856,15 +9898,12 @@ impl Server {
             return;
         }
 
-        // Peek only: `finalize_client_join` consumes the hold and re-checks capacity (grace-01).
-        let has_crash_grace = self
-            .queue_grace
-            .has_active_grace(pending.identity_id.as_str(), now)
-            || self.has_priority_reconnect_slot(
-                pending.identity_id.as_str(),
-                BanList::now_unix_secs(),
-            );
-        if self.total_player_count() >= usize::from(self.config.max_players) && !has_crash_grace {
+        // Peek only: `finalize_client_join` consumes the hold and re-checks capacity.
+        let slot = self.join_slot_claim(
+            self.queue_grace.has_active_grace(pending.identity_id.as_str(), now),
+            self.has_priority_reconnect_slot(pending.identity_id.as_str(), BanList::now_unix_secs()),
+        );
+        if !self.join_fits_capacity(slot, now) {
             let mut ch = ReliableChannel::new();
             let disc = ch.queue_reliable(
                 ReliableMsg::Disconnect {
@@ -10179,11 +10218,12 @@ impl Server {
             .reconnect_priority_slots
             .remove(pending.identity_id.as_str())
             .is_some_and(|exp| exp >= now_unix);
-        let has_crash_grace = self
+        let had_crash_grace = self
             .queue_grace
-            .consume_grace(pending.identity_id.as_str(), now)
-            || has_priority_slot;
-        if self.total_player_count() >= usize::from(self.config.max_players) && !has_crash_grace {
+            .consume_grace(pending.identity_id.as_str(), now);
+        let has_crash_grace = had_crash_grace || has_priority_slot;
+        let slot = self.join_slot_claim(had_crash_grace, has_priority_slot);
+        if !self.join_fits_capacity(slot, now) {
             let mut ch = ReliableChannel::new();
             let disc = ch.queue_reliable(
                 ReliableMsg::Disconnect {
