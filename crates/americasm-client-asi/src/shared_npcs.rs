@@ -239,6 +239,47 @@ pub struct RemoteNpcCopy {
     pub death_applied: bool,
     pub last_engine_health: Option<f32>,
     pub last_damage_report_at: Option<Instant>,
+    /// The copy's last-damage record still named the local player after the previous health drop
+    /// was settled. The game keeps that record until something else overwrites it, so on its own
+    /// it no longer proves that the next drop is the local player's doing.
+    pub stale_local_damage_record: bool,
+}
+
+/// What the game says about who last hurt a remote NPC copy, read when its health drops.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RemoteNpcHitEvidence {
+    /// The copy's last-damage record names the local player.
+    pub record_names_local: bool,
+    /// Answer of the game's "damaged by this entity" check for the local player, `None` when the
+    /// check could not run. It is cleared every time a drop is settled, so a "yes" is always new.
+    pub flag_names_local: Option<bool>,
+}
+
+impl RemoteNpcCopy {
+    /// Decides whether a measured health drop on this copy was the local player's doing.
+    ///
+    /// `flag_proven` says the "damaged by" check has answered "yes" at least once this session,
+    /// so its "no" can be believed. Until then the last-damage record is the only evidence and
+    /// is taken as it stands.
+    pub fn local_player_caused_drop(
+        &self,
+        evidence: RemoteNpcHitEvidence,
+        flag_proven: bool,
+    ) -> bool {
+        match evidence.flag_names_local {
+            Some(true) => true,
+            Some(false) if flag_proven => {
+                evidence.record_names_local && !self.stale_local_damage_record
+            }
+            _ => evidence.record_names_local,
+        }
+    }
+
+    /// Records what the last-damage record says once a drop has been dealt with: the copy's
+    /// health is back at the owner's value and the damage state has been cleared.
+    pub fn settle_health_drop(&mut self, record_still_names_local: bool) {
+        self.stale_local_damage_record = record_still_names_local;
+    }
 }
 
 /// Action plan emitted by [`SharedNpcClient::reconcile_remote_targets`].
@@ -273,6 +314,8 @@ pub struct SharedNpcClient {
     next_local_id: u32,
     last_scan_at: Option<Instant>,
     last_batch_sent_at: Option<Instant>,
+    /// The game's "damaged by" check has answered "yes" for the local player at least once.
+    hit_flag_proven: bool,
     crowd_thinning: CrowdThinningController,
     // Reusable scratch buffers (zero per-frame allocations in steady state).
     scratch_ranked: Vec<(f32, ScannedAmbientPed)>,
@@ -299,6 +342,7 @@ impl SharedNpcClient {
             next_local_id: 1,
             last_scan_at: None,
             last_batch_sent_at: None,
+            hit_flag_proven: false,
             crowd_thinning: CrowdThinningController::new(),
             scratch_ranked: Vec::with_capacity(MAX_OWNED_NPCS_PER_PLAYER * 2),
             scratch_selected_handles: HashSet::with_capacity(MAX_OWNED_NPCS_PER_PLAYER),
@@ -315,6 +359,7 @@ impl SharedNpcClient {
         self.remote_copy_ptrs.clear();
         self.last_scan_at = None;
         self.last_batch_sent_at = None;
+        self.hit_flag_proven = false;
         self.crowd_thinning.reset();
         self.scratch_ranked.clear();
         self.scratch_selected_handles.clear();
@@ -341,6 +386,18 @@ impl SharedNpcClient {
     #[inline]
     pub fn owned_count(&self) -> usize {
         self.active_owned_count
+    }
+
+    /// `true` once the game's "damaged by" check has answered "yes" for the local player.
+    #[inline]
+    pub fn hit_flag_proven(&self) -> bool {
+        self.hit_flag_proven
+    }
+
+    /// Notes that the game's "damaged by" check answered "yes" for the local player.
+    #[inline]
+    pub fn note_hit_flag_proven(&mut self) {
+        self.hit_flag_proven = true;
     }
 
     #[inline]
@@ -401,6 +458,7 @@ impl SharedNpcClient {
                 death_applied: (state.flags & npc_flags::DEAD) != 0,
                 last_engine_health: None,
                 last_damage_report_at: None,
+                stale_local_damage_record: false,
             },
         ) && prev.ped_ptr != 0
             && prev.ped_ptr != ped_ptr
@@ -1619,5 +1677,102 @@ mod tests {
             }
         }
         assert_eq!(cli.owned_count(), 1);
+    }
+
+    fn copy_with_stale_record(stale: bool) -> RemoteNpcCopy {
+        let now = Instant::now();
+        RemoteNpcCopy {
+            net_id: NetEntityId(7),
+            owner: PlayerId(2),
+            owner_epoch: 1,
+            model: 0xA1,
+            ped_ptr: 0x1000,
+            handle: 0x20,
+            vtable: 0x30,
+            spawned_at: now,
+            ticks_since_spawn: 10,
+            interp: NpcInterpBuffer::new([0.0; 3], 0.0, [0.0; 3], now),
+            auth_health: 100,
+            auth_flags: 0,
+            death_applied: false,
+            last_engine_health: Some(100.0),
+            last_damage_report_at: None,
+            stale_local_damage_record: stale,
+        }
+    }
+
+    #[test]
+    fn t021_leftover_damage_state_does_not_credit_a_later_drop_to_the_local_player() {
+        let mut copy = copy_with_stale_record(false);
+
+        // 1. The local player shoots the copy: the flag and the record both name them.
+        let shot = RemoteNpcHitEvidence {
+            record_names_local: true,
+            flag_names_local: Some(true),
+        };
+        assert!(copy.local_player_caused_drop(shot, false));
+        // The drop is settled. The flag is cleared, the record still names the local player.
+        copy.settle_health_drop(true);
+
+        // 2. Something else lowers the copy's health and writes no new record (for example fire).
+        //    The cleared flag says "no", and the leftover record must not count on its own.
+        let leftover = RemoteNpcHitEvidence {
+            record_names_local: true,
+            flag_names_local: Some(false),
+        };
+        assert!(
+            !copy.local_player_caused_drop(leftover, true),
+            "a leftover record must not credit a later drop to the local player"
+        );
+        copy.settle_health_drop(true);
+
+        // 3. The local player shoots again: the fresh flag credits them again.
+        assert!(copy.local_player_caused_drop(shot, true));
+        copy.settle_health_drop(true);
+
+        // 4. A car driven by someone else hits the copy: the record now names the car.
+        let other = RemoteNpcHitEvidence {
+            record_names_local: false,
+            flag_names_local: Some(false),
+        };
+        assert!(!copy.local_player_caused_drop(other, true));
+        copy.settle_health_drop(false);
+        assert!(!copy.stale_local_damage_record);
+    }
+
+    #[test]
+    fn t021_hit_attribution_falls_back_to_the_record_until_the_flag_is_proven() {
+        // The flag check could not run: the record is the only evidence, leftover or not.
+        let no_flag = RemoteNpcHitEvidence {
+            record_names_local: true,
+            flag_names_local: None,
+        };
+        assert!(copy_with_stale_record(false).local_player_caused_drop(no_flag, false));
+        assert!(copy_with_stale_record(true).local_player_caused_drop(no_flag, true));
+
+        // The flag has never said "yes" this session, so its "no" proves nothing yet: a second
+        // shot by the local player must still count.
+        let unproven_no = RemoteNpcHitEvidence {
+            record_names_local: true,
+            flag_names_local: Some(false),
+        };
+        assert!(copy_with_stale_record(true).local_player_caused_drop(unproven_no, false));
+        // A fresh record counts even once the flag is proven.
+        assert!(copy_with_stale_record(false).local_player_caused_drop(unproven_no, true));
+
+        // Nothing names the local player: never credited.
+        let nobody = RemoteNpcHitEvidence {
+            record_names_local: false,
+            flag_names_local: None,
+        };
+        assert!(!copy_with_stale_record(false).local_player_caused_drop(nobody, false));
+
+        // The session-wide "proven" mark is kept by the client and reset with it.
+        let mut cli = SharedNpcClient::new();
+        assert!(!cli.hit_flag_proven());
+        cli.note_hit_flag_proven();
+        assert!(cli.hit_flag_proven());
+        let _ = cli.clear();
+        assert!(!cli.hit_flag_proven());
     }
 }

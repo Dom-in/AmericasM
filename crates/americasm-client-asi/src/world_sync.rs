@@ -5576,9 +5576,10 @@ impl StandaloneWorldSync {
     }
 
     /// Polls live remote NPC copies for local hits (`read_ped_ecs_damage_record` +
-    /// `HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY` + health delta), restores the remote copy's visual
-    /// health to the owner's authoritative value so the copy never dies unilaterally, clears
-    /// last-damage entity, and returns `NpcDamageWire` reports to send to the server.
+    /// `HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY` + health delta) and returns `NpcDamageWire` reports
+    /// to send to the server. After every measured drop, whoever caused it, the copy goes back
+    /// to the owner's authoritative health so it never dies unilaterally, and the last-damage
+    /// state is cleared so the next drop is judged on its own.
     ///
     /// # Safety
     /// Main script thread only while `title` and `local_ped` are valid.
@@ -5605,6 +5606,8 @@ impl StandaloneWorldSync {
         let local_guid = unsafe { entity_ptr_to_native_guid(base, &cv, local_ped) };
 
         self.scratch_npc_hit_candidates.clear();
+        let flag_proven = self.shared_npcs.hit_flag_proven();
+        let mut flag_proven_now = false;
         for (&net_id, copy) in self.shared_npcs.remote_copies_mut() {
             if !is_valid_ped_entity(copy.ped_ptr, copy.handle, copy.vtable)
                 || (copy.auth_flags & americasm_proto::npc_flags::DEAD) != 0
@@ -5624,12 +5627,12 @@ impl StandaloneWorldSync {
             }
 
             let ecs_rec = read_ped_ecs_damage_record(&mem, base, &ext, copy.handle);
-            let ecs_hit_by_local = ecs_rec
+            let record_names_local = ecs_rec
                 .and_then(|r| r.other_source(copy.handle))
                 .is_some_and(|src| src == local_handle);
 
             let copy_guid = unsafe { entity_ptr_to_native_guid(base, &cv, copy.ped_ptr) };
-            let native_hit_by_local = match (copy_guid, local_guid) {
+            let flag_names_local = match (copy_guid, local_guid) {
                 (Some(cg), Some(lg)) => {
                     let mut args =
                         crate::native_hashes::args_has_entity_been_damaged_by_entity(cg, lg);
@@ -5639,43 +5642,47 @@ impl StandaloneWorldSync {
                             &mut args,
                         )
                     }
-                    .is_some_and(|r| r.as_bool())
+                    .map(|r| r.as_bool())
                 }
-                _ => false,
+                _ => None,
+            };
+            if flag_names_local == Some(true) {
+                flag_proven_now = true;
+            }
+            let by_local = copy.local_player_caused_drop(
+                crate::shared_npcs::RemoteNpcHitEvidence {
+                    record_names_local,
+                    flag_names_local,
+                },
+                flag_proven || flag_proven_now,
+            );
+
+            let hit = if by_local {
+                let max_hp =
+                    unsafe { engine_read_ped_max_health(base, &cv, copy.ped_ptr) }.unwrap_or(100.0);
+                let dead_thresh =
+                    unsafe { engine_read_ped_dead_threshold(base, &cv, copy.ped_ptr) };
+                measure_remote_npc_damage_drop(prev_hp, cur_hp, dead_thresh, max_hp).map(
+                    |damage_hp| {
+                        let weapon_hash = ecs_rec
+                            .and_then(|r| r.cause_hash)
+                            .filter(|&h| h != 0)
+                            .unwrap_or(held_weapon);
+                        let hit_pos = read_entity_pos(copy.ped_ptr)
+                            .filter(|p| is_valid_world_pos(*p))
+                            .unwrap_or_else(|| copy.interp.sample(now).0);
+                        (damage_hp, weapon_hash, hit_pos)
+                    },
+                )
+            } else {
+                None
             };
 
-            if !ecs_hit_by_local && !native_hit_by_local {
-                continue;
-            }
-
-            let max_hp =
-                unsafe { engine_read_ped_max_health(base, &cv, copy.ped_ptr) }.unwrap_or(100.0);
-            let dead_thresh =
-                unsafe { engine_read_ped_dead_threshold(base, &cv, copy.ped_ptr) };
-            let Some(damage_hp) =
-                measure_remote_npc_damage_drop(prev_hp, cur_hp, dead_thresh, max_hp)
-            else {
-                continue;
-            };
-            let weapon_hash = ecs_rec
-                .and_then(|r| r.cause_hash)
-                .filter(|&h| h != 0)
-                .unwrap_or(held_weapon);
-            let hit_pos = read_entity_pos(copy.ped_ptr)
-                .filter(|p| is_valid_world_pos(*p))
-                .unwrap_or_else(|| copy.interp.sample(now).0);
-
-            if let Some(cg) = copy_guid {
-                let mut clear_args =
-                    crate::native_hashes::args_clear_entity_last_damage_entity(cg);
-                let _ = unsafe {
-                    crate::native_invoker::invoke_sync_optional(
-                        crate::native_hashes::CLEAR_ENTITY_LAST_DAMAGE_ENTITY,
-                        &mut clear_args,
-                    )
-                };
-            }
-            // Keep remote copy alive at authoritative health until the owner confirms damage/death.
+            // Whoever caused the drop, the owner decides this NPC's health: put the copy back at
+            // the owner's value. The damage state is cleared before and after that step, so
+            // nothing left over from this drop, or from the restore itself, can credit a later
+            // drop from another cause to the local player.
+            unsafe { clear_ped_last_damage_state(copy_guid) };
             let _ = unsafe {
                 engine_set_ped_health(
                     base,
@@ -5685,9 +5692,21 @@ impl StandaloneWorldSync {
                     false,
                 )
             };
+            unsafe { clear_ped_last_damage_state(copy_guid) };
             copy.last_engine_health = unsafe { engine_read_ped_health(base, &cv, copy.ped_ptr) };
-            self.scratch_npc_hit_candidates
-                .push((net_id, damage_hp, weapon_hash, hit_pos));
+            let record_still_names_local =
+                read_ped_ecs_damage_record(&mem, base, &ext, copy.handle)
+                    .and_then(|r| r.other_source(copy.handle))
+                    .is_some_and(|src| src == local_handle);
+            copy.settle_health_drop(record_still_names_local);
+
+            if let Some((damage_hp, weapon_hash, hit_pos)) = hit {
+                self.scratch_npc_hit_candidates
+                    .push((net_id, damage_hp, weapon_hash, hit_pos));
+            }
+        }
+        if flag_proven_now {
+            self.shared_npcs.note_hit_flag_proven();
         }
 
         for i in 0..self.scratch_npc_hit_candidates.len() {
@@ -9411,6 +9430,23 @@ unsafe fn apply_npc_death_to_ped(base: usize, cv: &ResolvedCombatVehicleSync, pe
 
 /// Minimum raw engine health drop required before reporting remote NPC damage.
 const REMOTE_NPC_MIN_HEALTH_DROP: f32 = 0.25;
+
+/// Clears what the game remembers about who last damaged the entity behind `guid`.
+///
+/// # Safety
+/// Main script thread only.
+unsafe fn clear_ped_last_damage_state(guid: Option<crate::native_invoker::NativeGuid>) {
+    let Some(guid) = guid else {
+        return;
+    };
+    let mut args = crate::native_hashes::args_clear_entity_last_damage_entity(guid);
+    let _ = unsafe {
+        crate::native_invoker::invoke_sync_optional(
+            crate::native_hashes::CLEAR_ENTITY_LAST_DAMAGE_ENTITY,
+            &mut args,
+        )
+    };
+}
 
 /// Returns `true` strictly when both engine health readings are present, finite, and decreased by
 /// more than [`REMOTE_NPC_MIN_HEALTH_DROP`]. Prevents sticky `+0x470` ECS damage records from
