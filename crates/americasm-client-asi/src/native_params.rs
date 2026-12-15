@@ -350,6 +350,7 @@ pub(crate) static NAMED_NATIVE_PARAMS: &[(u64, u32, u32, u32)] = &[
     (0x272EFAD142263DCA, 0x0, 0x0, 0x0), // IsPedCurrentWeaponHolstered
     (0x273014C35F437051, 0x0, 0x0, 0x0), // IsPedReadyToRender
     (0x27306B56B7FA2D4E, 0x0, 0x0, 0x0), // ViGetEntityBonePositionPacked
+    (0x27AF2B2CB362AC7B, 0x0, 0x0, 0x0), // SetPetrolLevelFraction
     (0x27C7F9A4BADBE634, 0x0, 0x0, 0x0), // TaskShockingEventReact
     (0x27C85A0306D96E51, 0x0, 0x0, 0x0), // GetVehiclePedIsEntering
     (0x27D3446F29D227B9, 0x0, 0x0, 0x0), // IsExplosionInSphere
@@ -890,6 +891,7 @@ pub(crate) static NAMED_NATIVE_PARAMS: &[(u64, u32, u32, u32)] = &[
     (0x6AD351829D60F5F1, 0x0, 0x0, 0x0), // SetVehicleLights
     (0x6B1BD1794A92BE59, 0x0, 0x0, 0x0), // AddAmbientAvoidanceRestriction
     (0x6B56EBD5447CE98C, 0x0, 0x0, 0x0), // GetScriptPlacementKey
+    (0x6B5AE56CDDA2D72A, 0x0, 0x0, 0x0), // SetMinPetrolLevelFraction
     (0x6B5F7DA74ACAD48B, 0x0, 0x0, 0x0), // UiPromptSetControlAction
     (0x6B68FAC1EAB5C3AD, 0x0, 0x0, 0x0), // IsEntityAttachedToEntity
     (0x6B750F9DB61BFB7C, 0x0, 0x0, 0x0), // IsWeaponKit_2
@@ -1307,6 +1309,7 @@ pub(crate) static NAMED_NATIVE_PARAMS: &[(u64, u32, u32, u32)] = &[
     (0x9CF4DA51AF6643AA, 0x0, 0x0, 0x0), // GetPickupObject
     (0x9D152BCB9D354824, 0x0, 0x0, 0x0), // CollectableCategoryGetNumCollectables
     (0x9D26A0FB82422FB7, 0x0, 0x0, 0x0), // GetPedRelationshipGroupHash
+    (0x9D3825FF88C2ACF0, 0xC, 0x0, 0x0), // GetVehiclePetrolCapacityAndLevel
     (0x9D4A0F7F49EFE541, 0x0, 0x0, 0x0), // GetClockSeconds
     (0x9D5FCC36F5C8DF0E, 0x0, 0x0, 0x0), // RequestCollisionAtCoord
     (0x9D606DF3D4562840, 0x0, 0x0, 0x0), // GetPedSeeingRange

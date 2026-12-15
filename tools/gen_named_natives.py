@@ -24,6 +24,15 @@ DROP_CONFIDENCE = {"unnamed", "guide-order-conflict", "verified-deny"}
 KNOWN_NAMES = {
     "0x6E20D1C36CF323AE": "SMASH_VEHICLE_WINDOW",
     "0x224E1DBA852E7778": "SET_GAMEPLAY_CAM_WORLD_HEADING",
+    # Fuel: VISE (MIT) docs/re-deep/vehicle-physics-controls-1.0.2.1.md, static RE of this build,
+    # and Kerosene (MIT) research/vehicles/NOTES.md, refuel and infinite fuel checked in game.
+    "0x27AF2B2CB362AC7B": "_SET_PETROL_LEVEL_FRACTION",
+    "0x6B5AE56CDDA2D72A": "_SET_MIN_PETROL_LEVEL_FRACTION",
+    "0x9D3825FF88C2ACF0": "_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL",
+}
+# Parameter types for KNOWN_NAMES natives the database only types as Any.
+KNOWN_PARAMS = {
+    "0x9D3825FF88C2ACF0": ["Vehicle", "float*", "float*"],
 }
 MAX_ARGS = 24
 MAX_POINTERS = 8
@@ -95,6 +104,9 @@ def build(db):
             if not name or name.startswith("_0x") or vi.get("confidence") in DROP_CONFIDENCE:
                 continue
             params = nat.get("params", [])
+            known_types = KNOWN_PARAMS.get(hash_text.upper().replace("0X", "0x"))
+            if known_types is not None and len(known_types) == len(params):
+                params = [dict(p, type=t) for p, t in zip(params, known_types)]
             cells = vi.get("cells", [])
             if len(cells) != len(params):
                 continue
