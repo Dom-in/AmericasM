@@ -46,6 +46,35 @@ impl AssetCheckReport {
         self.outcomes.iter().all(|o| o.status.is_ok())
     }
 
+    /// Machine-readable report for CI (`asset-check --json`).
+    pub fn to_json(&self) -> String {
+        use crate::stress::json_escape as esc;
+        let files: Vec<String> = self
+            .outcomes
+            .iter()
+            .map(|o| {
+                let (ok, err) = match &o.status {
+                    Ok(_) => (true, "null".to_owned()),
+                    Err(e) => (false, format!("\"{}\"", esc(e))),
+                };
+                format!(
+                    "{{\"path\":\"{}\",\"ok\":{ok},\"vram_bytes\":{},\"error\":{err}}}",
+                    esc(&o.virtual_path),
+                    o.estimated_vram_bytes
+                )
+            })
+            .collect();
+        format!(
+            "{{\"resource\":\"{}\",\"passed\":{},\"failed\":{},\"total_vram_bytes\":{},\"max_vram_mb\":{},\"files\":[{}]}}",
+            esc(&self.resource_name),
+            self.passed_count(),
+            self.failed_count(),
+            self.total_vram_bytes,
+            self.max_vram_mb,
+            files.join(",")
+        )
+    }
+
     /// Total estimated VRAM footprint in MiB (`bytes / 1048576.0`).
     pub fn total_vram_mb(&self) -> f64 {
         (self.total_vram_bytes as f64) / (1024.0 * 1024.0)
