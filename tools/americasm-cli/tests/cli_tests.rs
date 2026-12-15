@@ -451,3 +451,30 @@ fn scaffold_ts_template_references_dts_and_validates_cleanly() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn validate_json_reports_errors_and_exit_code() {
+    let tmp = unique_tmp_dir("validate_json");
+    fs::create_dir_all(&tmp).expect("mkdir");
+    let res = scaffold_resource("json-bad-nui", TemplateKind::Nui, &tmp).expect("scaffold");
+    fs::write(
+        res.root_dir.join("ui/index.html"),
+        "<!DOCTYPE html><html><body><script>alert(1)</script></body></html>",
+    )
+    .expect("write html");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_americasm-cli"))
+        .arg("validate")
+        .arg(&res.root_dir)
+        .arg("--resources-dir")
+        .arg(workspace_resources_dir())
+        .arg("--json")
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(1));
+    let s = String::from_utf8(out.stdout).expect("utf8");
+    assert!(s.starts_with('{') && s.trim_end().ends_with('}'), "{s}");
+    assert!(s.contains("\"ok\":false"), "{s}");
+    assert!(s.contains("\"resources_checked\":1"), "{s}");
+    assert!(s.contains("NUI CSP violation"), "{s}");
+    let _ = fs::remove_dir_all(&tmp);
+}

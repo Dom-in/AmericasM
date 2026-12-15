@@ -48,6 +48,9 @@ enum Commands {
         /// Optional additional resources directory used to resolve external dependencies & @dep imports.
         #[arg(long)]
         resources_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output (same exit codes as text mode).
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Detect resource conflicts (commands, keybinds, callbacks, exports, deps, names, NUI) with CI exit codes.
     Conflicts {
@@ -467,7 +470,16 @@ fn main() -> ExitCode {
         Commands::Validate {
             path,
             resources_dir,
+            json,
         } => match validate_path(&path, resources_dir.as_deref()) {
+            Ok(report) if json => {
+                println!("{}", report.to_json());
+                if report.is_ok() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
             Ok(report) => {
                 for warning in &report.warnings {
                     eprintln!("WARN: {warning}");
