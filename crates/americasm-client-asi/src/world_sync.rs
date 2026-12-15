@@ -29,7 +29,8 @@ pub use self::remote_ped::{
     PED_SENDER_JUMP_FLAGS, PedHeightAction, PedHeightFollow, ped_guard_slot_names, resolve_on_foot_ground_z,
 };
 use self::remote_ped::{
-    PED_GUARD_EVERY, PED_HEIGHT_WRITE_EPS_M, RemoteEmoteTracker, engine_walk_step, recent_takeoff,
+    PED_GUARD_EVERY, PED_HEIGHT_WRITE_EPS_M, RemoteEmoteTracker, engine_walk_step,
+    is_stranded_simplified_ped, recent_takeoff,
 };
 pub use self::sp_suppression::{
     CAR_DRIVE_ANG_VEL_MAX_ERR_RAD, CAR_DRIVE_GAP_GAIN, CAR_DRIVE_WARP_DIST_M,
@@ -7299,6 +7300,7 @@ impl StandaloneWorldSync {
                     !is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
                         || (st.ped_model != 0 && av.ped_model != st.ped_model)
                         || av.outfit != self.remote_outfits.get(&pid).copied().unwrap_or(0)
+                        || is_stranded_avatar(pid, av, st.pos, local_pos, now)
                 }
                 None => true,
             };
@@ -11552,6 +11554,38 @@ unsafe fn engine_set_veh_pos(
         0.0,
     ]);
     unsafe { f(veh as *mut u8, &v, 1, 1, u8::from(warp)) };
+}
+
+/// A remote body left far away without its guard components while its player is near us
+/// ([`is_stranded_simplified_ped`]). Logs `remote_ped_stranded` when it is.
+fn is_stranded_avatar(
+    pid: PlayerId,
+    av: &RemoteAvatar,
+    net_pos: [f32; 3],
+    local_pos: [f32; 3],
+    now: Instant,
+) -> bool {
+    if av.missing_comps == 0 {
+        return false;
+    }
+    let body = read_entity_pos(av.ped_ptr);
+    let age = now.saturating_duration_since(av.spawned_at);
+    let stranded = is_stranded_simplified_ped(av.missing_comps, age, body, net_pos, local_pos);
+    if stranded {
+        crate::diag_log::log(
+            "remote_ped_stranded",
+            &format!(
+                "pid={} handle=0x{:08x} missing=[{}] body={} net={} local={}",
+                pid.raw(),
+                av.handle,
+                ped_guard_slot_names(av.missing_comps),
+                fmt_pos(body),
+                fmt_pos(Some(net_pos)),
+                fmt_pos(Some(local_pos)),
+            ),
+        );
+    }
+    stranded
 }
 
 /// Most entities of each kind one F9 capture logs.
