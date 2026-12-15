@@ -430,6 +430,19 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
     if v == Verdict::Skip && index < 64 && LET_THROUGH.load(Ordering::Relaxed) & (1 << index) != 0 {
         v = Verdict::Watch;
     }
+    if v == Verdict::Skip
+        && acts_on_one_entity(g.name)
+        && let Ok(local_ref) = LOCAL_REF.lock().map(|r| *r)
+        && story_call_spares_player(
+            g.name,
+            &cells[..n],
+            LOCAL_PED.load(Ordering::Relaxed),
+            local_ref,
+            LOCAL_SEATED.load(Ordering::Relaxed),
+        )
+    {
+        v = Verdict::Watch;
+    }
     match v {
         Verdict::Run => return,
         Verdict::Skip => {
@@ -479,6 +492,63 @@ static ENGINE_LET_THROUGH: AtomicU32 = AtomicU32::new(0);
 /// Tells the guard which character is the local player's (0: none).
 pub fn set_local_ped(ped: usize) {
     LOCAL_PED.store(ped, Ordering::Relaxed);
+}
+
+/// The script reference (two cells) of the local player's character, and which character it
+/// was read from: a model swap makes a new character with a new reference.
+static LOCAL_REF: Mutex<(usize, [u64; 2])> = Mutex::new((0, [0; 2]));
+/// The local player sits in a vehicle: then no story move of any entity is let through, since
+/// the one moved can be the player's car.
+static LOCAL_SEATED: AtomicBool = AtomicBool::new(true);
+
+/// True when the reference of the character `ped` is not known yet.
+pub fn local_ref_needed(ped: usize) -> bool {
+    ped != 0 && LOCAL_REF.lock().is_ok_and(|r| r.0 != ped)
+}
+
+/// Tells the guard the script reference of the local player's character `ped`.
+pub fn set_local_ref(ped: usize, cells: [u64; 2]) {
+    if let Ok(mut r) = LOCAL_REF.lock() {
+        *r = (ped, cells);
+    }
+}
+
+/// Tells the guard whether the local player sits in a vehicle.
+pub fn set_local_seated(seated: bool) {
+    LOCAL_SEATED.store(seated, Ordering::Relaxed);
+}
+
+/// Natives whose first two cells name the one entity they act on.
+fn acts_on_one_entity(name: &str) -> bool {
+    name.starts_with("set_entity_coords")
+        || matches!(
+            name,
+            "set_ped_coords_b" | "resurrect_ped" | "clear_ped_tasks_immediately"
+        )
+}
+
+/// True when a story call to `name` acts on some entity other than the player (issue #136).
+/// The story script moves its own characters away from the spawn, and brings them back when
+/// they die; dropping that left one standing on the spawn, where players landed on it and
+/// killed it, and the story's failure screen followed. Never while the player is seated, never
+/// before the player's reference is known, and never for the player.
+pub fn story_call_spares_player(
+    name: &str,
+    cells: &[u64],
+    local_ped: usize,
+    local_ref: (usize, [u64; 2]),
+    seated: bool,
+) -> bool {
+    if seated || local_ped == 0 || local_ref.0 != local_ped || local_ref.1 == [0, 0] {
+        return false;
+    }
+    if !acts_on_one_entity(name) {
+        return false;
+    }
+    match (cells.first(), cells.get(1)) {
+        (Some(&a), Some(&b)) => [a, b] != [0, 0] && [a, b] != local_ref.1,
+        _ => false,
+    }
 }
 
 /// Moves of the player's character by the story script dropped inside the engine so far.
@@ -883,6 +953,27 @@ pub unsafe fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn story_moves_of_its_own_characters_run_but_never_the_players() {
+        let me = [0x1e6f_1a2f_9f27_54a3, 0x2_00bc_6b21_859d];
+        let other = [0x1e6f_1a2f_9f27_54a3, 0x2_008d_6b21_859c];
+        let at = [other[0], other[1], 0xc5ac_e398_c512_dfa3, 0x40df_eb6c];
+        let name = "set_entity_coords_no_offset";
+        assert!(story_call_spares_player(name, &at, 7, (7, me), false));
+        assert!(story_call_spares_player("resurrect_ped", &other, 7, (7, me), false));
+        // The player, a seated player, an unknown or stale reference, other natives.
+        let mine = [me[0], me[1], at[2], at[3]];
+        assert!(!story_call_spares_player(name, &mine, 7, (7, me), false));
+        assert!(!story_call_spares_player(name, &at, 7, (7, me), true));
+        assert!(!story_call_spares_player(name, &at, 7, (0, [0; 2]), false));
+        assert!(!story_call_spares_player(name, &at, 8, (7, me), false));
+        assert!(!story_call_spares_player(name, &at, 0, (0, me), false));
+        assert!(!story_call_spares_player(name, &[0, 0, 1, 2], 7, (7, me), false));
+        assert!(!story_call_spares_player("set_time_scale", &at, 7, (7, me), false));
+        assert!(!story_call_spares_player("network_resurrect_local_player_b", &at, 7, (7, me), false));
+        assert!(!story_call_spares_player(name, &[other[0]], 7, (7, me), false));
+    }
 
     #[test]
     fn only_the_story_scripts_own_calls_are_dropped() {

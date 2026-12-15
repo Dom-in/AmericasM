@@ -7439,6 +7439,20 @@ fn run_script_tick_inner(paused: bool) {
         && compute_local_ped_slot(ped_pool_global, local_ped).is_some();
     LOCAL_PED_FOR_FIRE.store(if in_play { local_ped } else { 0 }, Ordering::Relaxed);
     crate::story_guard::set_local_ped(if rt.world_ready && in_play { local_ped } else { 0 });
+    if rt.world_ready
+        && in_play
+        && crate::story_guard::local_ref_needed(local_ped)
+        // SAFETY: client tick on the game's script thread, with the live local ped.
+        && let Some(guid) = unsafe {
+            crate::world_sync::entity_ptr_to_native_guid(
+                title.base,
+                &title.combat_veh_sync,
+                local_ped,
+            )
+        }
+    {
+        crate::story_guard::set_local_ref(local_ped, guid.0);
+    }
     if !rt.world_ready {
         let occ = if in_play {
             ped_pool_occupied_count(ped_pool_global)
@@ -7697,6 +7711,13 @@ fn run_script_tick_inner(paused: bool) {
     } else {
         (None, None)
     };
+    crate::story_guard::set_local_seated(
+        !in_play
+            || local_veh_ptr.is_some()
+            || local_state
+                .as_ref()
+                .is_none_or(|lp| (lp.flags & player_flags::IN_VEHICLE) != 0),
+    );
     tick_mark(line!());
     // The server's highlight and focus mode switches, on the player's own character.
     if rt.world_ready && in_play {
