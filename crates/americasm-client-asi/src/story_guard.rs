@@ -540,8 +540,14 @@ pub fn note_local_swap() {
     LAST_LOCAL_SWAP_MS.store(guard_ms().max(1), Ordering::Relaxed);
 }
 
+/// True when the player's character changed in the last few seconds.
+pub fn recently_swapped() -> bool {
+    let swapped = LAST_LOCAL_SWAP_MS.load(Ordering::Relaxed);
+    swapped != 0 && guard_ms().saturating_sub(swapped) < AFTER_SWAP_HOLD_MS
+}
+
 /// The local player's character as the game has it right now (0: unknown).
-fn live_local_ped() -> usize {
+pub fn live_local_ped() -> usize {
     let slot = LOCAL_PLAYER_SLOT.load(Ordering::Relaxed);
     if slot == 0 {
         return 0;

@@ -9034,6 +9034,20 @@ fn run_script_tick_inner(paused: bool) {
             synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
         }
 
+        // The story script's own characters stay out of the way (issue #136).
+        if rt.world_ready
+            && in_play
+            && local_veh_ptr.is_none()
+            && let Some(ref lp) = local_state
+            && (lp.flags & player_flags::IN_VEHICLE) == 0
+        {
+            // SAFETY: client tick on the game's script thread, with a valid `title`.
+            unsafe {
+                rt.world_sync
+                    .clear_story_characters(title, local_ped, lp.pos, now);
+            }
+        }
+
         // The story script's timed start takes a seated player out of the car on its way to
         // placing them. The guard drops that inside the engine; should the seat be lost all the
         // same, the player is put back in it here, before the server hears of it.
