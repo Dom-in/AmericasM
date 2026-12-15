@@ -24942,8 +24942,14 @@ mod tests {
         let look_len = 1 + 4 + 64 * 4;
         assert!(client_bag_value_limit("entity:look") >= look_len);
         assert!(client_bag_value_limit("entity:look") <= americasm_proto::MAX_BAG_BYTES_LEN);
-        assert_eq!(client_bag_value_limit("entity:anim"), MAX_CLIENT_BAG_VALUE_BYTES);
-        assert_eq!(client_bag_value_limit("player:anim"), MAX_CLIENT_BAG_VALUE_BYTES);
+        assert_eq!(
+            client_bag_value_limit("entity:anim"),
+            MAX_CLIENT_BAG_VALUE_BYTES
+        );
+        assert_eq!(
+            client_bag_value_limit("player:anim"),
+            MAX_CLIENT_BAG_VALUE_BYTES
+        );
     }
 
     #[test]
