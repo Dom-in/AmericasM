@@ -37,7 +37,7 @@ use americasm_proto::{
     SenderTimeline, ServerHandshakeContext, ServerInfo, ServerProfile, ServerRespawn,
     ServerRestarting, SessionCipher, SignedHeartbeat, SpDisableSwitches, StateBagDelta,
     StateBagStore, UnreliableMsg, VehicleEpochUpdateWire, VehicleExtendedDelta,
-    VehicleExtendedState, VehicleState, VoiceFrame, WorldEnvState,
+    VehicleExtendedState, VehicleState, VoiceFrame, VoiceRange, WorldEnvState,
     append_compact_player_state_wire, append_compact_player_state_wire_v3,
     append_compact_vehicle_state_wire, begin_compact_state_snapshot,
     begin_compact_state_snapshot_v3, begin_compact_vehicle_snapshot, decode_admin_bot_add,
@@ -1269,6 +1269,20 @@ const RESPAWN_TELEPORT_GRACE: Duration = Duration::from_secs(5);
 
 /// Player State Bag key holding the radio channel the player is tuned to (`0`/absent = off).
 const VOICE_RADIO_FREQ_BAG_KEY: &str = "voice:radio_freq";
+
+/// Player State Bag key holding the proximity range the server allows the player
+/// (`"whisper" | "normal" | "shout"`; absent = the range the client sends).
+pub const VOICE_RANGE_BAG_KEY: &str = "voice:range";
+
+/// Player State Bag key holding the server id of the other party of the player's phone call
+/// (`0`/absent = none). Audio flows once both players name each other.
+pub const VOICE_CALL_BAG_KEY: &str = "voice:call";
+
+/// State Bag keys that steer voice routing. Clients cannot write them (`voice:*` is not on the
+/// client allowlist); scripts and admins can.
+fn is_voice_route_bag_key(key: &str) -> bool {
+    key == VOICE_RADIO_FREQ_BAG_KEY || key == VOICE_RANGE_BAG_KEY || key == VOICE_CALL_BAG_KEY
+}
 
 /// Share of each tick's egress refill that vehicles may not spend while players share the
 /// recipient's routing bucket, so a street full of moving cars can never starve player motion.
@@ -6998,7 +7012,7 @@ impl Server {
     /// `state_bags`) and queues the replicated ones; radio channel changes retune voice routing.
     fn apply_script_state_bags(&mut self, bags: Vec<(BagTarget, String, BagValue, bool)>) {
         for (target, key, val, replicated) in bags {
-            let radio = key == VOICE_RADIO_FREQ_BAG_KEY;
+            let voice_key = is_voice_route_bag_key(&key).then(|| key.clone());
             if let Some(delta) = self
                 .state_bags
                 .apply_authoritative_if_changed(target, key, val, replicated)
@@ -7007,8 +7021,8 @@ impl Server {
                 self.pending_state_bag_deltas
                     .insert((delta.target, delta.key.clone()), delta);
             }
-            if radio {
-                self.sync_voice_radio_freq(target);
+            if let Some(key) = voice_key {
+                self.sync_voice_route_bag(target, &key);
             }
         }
     }
@@ -12983,22 +12997,66 @@ impl Server {
         }
     }
 
-    /// Tunes the voice router to a player's current `voice:radio_freq` State Bag: a whole
-    /// non-negative number is the channel; anything else (null, removed, negative) is off.
-    fn sync_voice_radio_freq(&mut self, target: BagTarget) {
+    /// Sets a player's State Bag value from the server side, as a script's `SetStateBag`
+    /// would, including the voice routing it steers (radio channel, range, phone call).
+    pub fn set_player_state_bag(
+        &mut self,
+        player_id: PlayerId,
+        key: impl Into<String>,
+        value: BagValue,
+        replicated: bool,
+    ) {
+        self.apply_script_state_bags(vec![(
+            BagTarget::Player(player_id),
+            key.into(),
+            value,
+            replicated,
+        )]);
+    }
+
+    /// Follows a player's voice State Bag in the voice router: `voice:radio_freq` (a whole
+    /// non-negative number is the channel, anything else is off), `voice:range` (a range name,
+    /// anything else lets the client choose) and `voice:call` (a player id, anything else is no
+    /// call).
+    fn sync_voice_route_bag(&mut self, target: BagTarget, key: &str) {
         let BagTarget::Player(pid) = target else {
             return;
         };
-        let freq = match self.state_bags.get(target, VOICE_RADIO_FREQ_BAG_KEY) {
-            Some(BagValue::Int(v)) => u32::try_from(*v).unwrap_or(0),
-            Some(BagValue::Float(f))
-                if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f <= f64::from(u32::MAX) =>
-            {
-                *f as u32
+        let whole = |v: Option<&BagValue>| -> u32 {
+            match v {
+                Some(BagValue::Int(v)) => u32::try_from(*v).unwrap_or(0),
+                Some(BagValue::Float(f))
+                    if f.is_finite()
+                        && *f >= 0.0
+                        && f.fract() == 0.0
+                        && *f <= f64::from(u32::MAX) =>
+                {
+                    *f as u32
+                }
+                _ => 0,
             }
-            _ => 0,
         };
-        self.voice_router.set_radio_freq(pid, freq);
+        let value = self.state_bags.get(target, key);
+        match key {
+            VOICE_RADIO_FREQ_BAG_KEY => self.voice_router.set_radio_freq(pid, whole(value)),
+            VOICE_RANGE_BAG_KEY => {
+                let range = match value {
+                    Some(BagValue::Str(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                        "whisper" => Some(VoiceRange::Whisper),
+                        "normal" => Some(VoiceRange::Normal),
+                        "shout" => Some(VoiceRange::Shout),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                self.voice_router.set_forced_range(pid, range);
+            }
+            VOICE_CALL_BAG_KEY => {
+                let partner = u16::try_from(whole(value)).ok().map(PlayerId);
+                self.voice_router.set_call_partner(pid, partner);
+            }
+            _ => {}
+        }
     }
 
     fn handle_voice_frame(&mut self, client_id: PlayerId, mut frame: VoiceFrame, now: Instant) {
@@ -13007,6 +13065,11 @@ impl Server {
             return;
         }
         frame.speaker_id = client_id;
+        if frame.radio_freq == 0
+            && let Some(range) = self.voice_router.forced_range(client_id)
+        {
+            frame.range = range;
+        }
         let (speaker_pos, speaker_bucket) = match self.clients.get(&client_id) {
             Some(c) => (c.has_state.then_some(c.latest_state.pos), c.routing_bucket),
             None => return,
@@ -15400,7 +15463,10 @@ impl Server {
         // Route unprivileged client writes through per-player & global client quotas so a
         // single client can NEVER exhaust server-authoritative State Bags (`SEC-10`).
         if is_admin {
-            let (target, radio) = (delta.target, delta.key == VOICE_RADIO_FREQ_BAG_KEY);
+            let (target, voice_key) = (
+                delta.target,
+                is_voice_route_bag_key(&delta.key).then(|| delta.key.clone()),
+            );
             if let Some(canonical) = self.state_bags.try_apply_authoritative_if_changed(
                 delta.target,
                 delta.key,
@@ -15411,8 +15477,8 @@ impl Server {
                 self.pending_state_bag_deltas
                     .insert((canonical.target, canonical.key.clone()), canonical);
             }
-            if radio {
-                self.sync_voice_radio_freq(target);
+            if let Some(key) = voice_key {
+                self.sync_voice_route_bag(target, &key);
             }
         } else {
             let max_value_bytes = client_bag_value_limit(&delta.key);

@@ -145,7 +145,7 @@ pub use security::{
 pub use server::{
     AntiCheatViolationRecord, EVENT_LMP3_ACK, EVENT_LMP3_HELLO, EVENT_LMP3_SCOPE,
     EVENT_LMP3_TELEMETRY, EVENT_SERVER_POLICY, PlayerListEntry, Server, ServerCommand, ServerStats,
-    encode_lmp3_caps_payload, is_allowed_client_relay_event, is_client_writable_entity_bag_key,
+    VOICE_CALL_BAG_KEY, VOICE_RANGE_BAG_KEY, encode_lmp3_caps_payload, is_allowed_client_relay_event, is_client_writable_entity_bag_key,
     is_client_writable_player_bag_key, parse_lmp3_caps_payload,
 };
 pub use storage_pg::{

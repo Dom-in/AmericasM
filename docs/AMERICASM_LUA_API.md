@@ -3330,6 +3330,10 @@ Proximity (Whisper/Normal/Shout) & Radio Frequency Voice HUD synchronized via St
 | `exports["americasm-voice-ui"].SetPlayerRange` | `(src: integer, rangeId: string)` | `table` | Sets a player's proximity voice range (whisper, normal, shout). |
 | `exports["americasm-voice-ui"].SetPlayerRangeLocked` | `(src: integer, locked: boolean, rangeId: string?, reason: string?)` | `table` | Locks or unlocks a player's proximity voice range by server policy. |
 | `exports["americasm-voice-ui"].SetPlayerRadio` | `(src: integer, freq: integer)` | `table` | Tunes a player to a radio channel (0 = off). |
+| `exports["americasm-voice-ui"].StartCall` | `(caller: integer, callee: integer)` | `table` | Rings callee from caller (one-to-one phone call; no audio until answered). |
+| `exports["americasm-voice-ui"].AcceptCall` | `(src: integer)` | `table` | Answers the call ringing for src; both parties then hear each other at any distance. |
+| `exports["americasm-voice-ui"].EndCall` | `(src: integer)` | `table` | Hangs up or rejects src's call for both parties. |
+| `exports["americasm-voice-ui"].GetCall` | `(src: integer)` | `table` | Returns src's call: `{ state = idle \| ringing \| active, peer, outgoing }`. See [BUILTIN_VOICE.md](BUILTIN_VOICE.md). |
 
 #### Client Exports
 
