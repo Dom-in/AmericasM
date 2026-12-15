@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in AmericasM doesn't work as it should.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: summary
+    attributes:
+      label: Short summary
+      placeholder: Car disappears when a friend gets in
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version and server
+      description: The version is at the bottom of the launcher.
+      placeholder: e.g. 3.1.3 on the official server
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Join the server
+        2. Get in a car with a friend
+        3. ...
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Press Win + R, paste %LOCALAPPDATA%\AmericasM\logs and press Enter.
+        Drag americasm.log (and americasm-play.log if it's there) into this box.
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Screenshots, video, or anything else that helps.
+    validations:
+      required: false
