@@ -145,9 +145,37 @@ local function spawn(src, plate, x, y, z, heading)
     return a, b
 end
 
+local tempSeq = 0
+
+--- Service vehicle for a job garage: spawned and tracked, never written to asx_vehicles.
+local function spawnTemp(src, model, x, y, z, heading)
+    local xPlayer = ASX.GetPlayerFromId(tonumber(src) or -1)
+    local def = ASXVehicles[model]
+    if xPlayer == nil or def == nil then
+        return false, "invalid vehicle"
+    end
+    tempSeq = tempSeq + 1
+    local plate = ("SV%05d"):format(tempSeq % 100000)
+    local bucket = type(GetPlayerRoutingBucket) == "function" and GetPlayerRoutingBucket(src) or 0
+    local okSpawn, netId = pcall(SpawnServerVehicle, def.hash, x, y, z, math.rad(heading or 0), {
+        plate = plate, locked = false, owner_identity = xPlayer.citizenid, routing_bucket = bucket, persist = false,
+    })
+    if not okSpawn or type(netId) ~= "number" or netId <= 0 then
+        return false, "the vehicle could not be brought out here"
+    end
+    spawned[plate] = { netId = netId, owner = xPlayer.citizenid, locked = false, temp = true, pos = { x = x, y = y, z = z } }
+    SetStateBag("entity:" .. netId, "asx:plate", plate, true)
+    return true, plate
+end
+
 local function despawn(plate, state, garage, fee)
     if not validPlate(plate) or (state ~= "stored" and state ~= "impound") or busy[plate] then
         return false, "invalid request"
+    end
+    if spawned[plate] and spawned[plate].temp then
+        pcall(DeleteServerVehicle, spawned[plate].netId)
+        spawned[plate] = nil
+        return true
     end
     fee = math.tointeger(tonumber(fee or 0)) or 0
     busy[plate] = true
@@ -351,6 +379,10 @@ end)
 exports("Spawn", function(...)
     if not trusted() then return result(false, "caller not allowed") end
     return result(spawn(...))
+end)
+exports("SpawnTemp", function(...)
+    if not trusted() then return result(false, "caller not allowed") end
+    return result(spawnTemp(...))
 end)
 exports("Despawn", function(...)
     if not trusted() then return result(false, "caller not allowed") end
