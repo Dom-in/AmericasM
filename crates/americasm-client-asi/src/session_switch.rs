@@ -290,6 +290,94 @@ impl SessionSwitchCoordinator {
     }
 }
 
+/// How far across the ground the player may be from the clean spawn and still count as placed.
+pub const PLACEMENT_RADIUS_M: f32 = 5.0;
+/// Ticks in a row the player must stay on the clean spawn before the placement counts as done.
+pub const PLACEMENT_SETTLED_TICKS: u8 = 3;
+/// Shortest wait between two placement retries, so an engine teleport has time to apply.
+pub const PLACEMENT_RETRY_GAP: Duration = Duration::from_millis(250);
+/// Most retries before the placement gives up and lets the player go.
+pub const PLACEMENT_MAX_RETRIES: u8 = 8;
+/// Longest a placement may hold the player's state back from the next server.
+pub const PLACEMENT_MAX_HOLD: Duration = Duration::from_secs(5);
+
+/// What the script tick does next for a [`SessionPlacement`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PlacementAction {
+    /// The player is on the spot, or a retry was just made: check again next tick.
+    Hold,
+    /// The player is not on the spot (still seated, or the teleport did not apply): unseat and
+    /// teleport again.
+    Retry,
+    /// The player stayed on the spot for [`PLACEMENT_SETTLED_TICKS`] ticks.
+    Done,
+    /// Retries or time ran out.
+    GiveUp,
+}
+
+/// Makes sure that leaving a server really moves the player off the spot where they were.
+///
+/// The session reset teleports the player to a clean spawn once. An engine teleport is not
+/// always applied: a seated player is still in the old car, and a ped that the next server's
+/// character swaps in is created where the old one still was. Either way the player would
+/// join the next server where they left the last one. This checks the real position on the
+/// following ticks and puts the player back on the clean spawn until they stay there.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SessionPlacement {
+    pub target: [f32; 3],
+    pub heading: f32,
+    started: Instant,
+    last_try: Instant,
+    retries: u8,
+    settled: u8,
+}
+
+impl SessionPlacement {
+    pub fn new(target: [f32; 3], heading: f32, now: Instant) -> Self {
+        Self {
+            target,
+            heading,
+            started: now,
+            last_try: now,
+            retries: 0,
+            settled: 0,
+        }
+    }
+
+    pub fn retries(&self) -> u8 {
+        self.retries
+    }
+
+    /// One tick with the player's live position and whether they are seated in a vehicle.
+    pub fn step(&mut self, pos: [f32; 3], in_vehicle: bool, now: Instant) -> PlacementAction {
+        let (dx, dy) = (pos[0] - self.target[0], pos[1] - self.target[1]);
+        let on_spot = !in_vehicle
+            && dx.is_finite()
+            && dy.is_finite()
+            && dx * dx + dy * dy <= PLACEMENT_RADIUS_M * PLACEMENT_RADIUS_M;
+        if on_spot {
+            self.settled = self.settled.saturating_add(1);
+            return if self.settled >= PLACEMENT_SETTLED_TICKS {
+                PlacementAction::Done
+            } else {
+                PlacementAction::Hold
+            };
+        }
+        self.settled = 0;
+        if self.retries >= PLACEMENT_MAX_RETRIES
+            || now.saturating_duration_since(self.started) >= PLACEMENT_MAX_HOLD
+        {
+            return PlacementAction::GiveUp;
+        }
+        if now.saturating_duration_since(self.last_try) < PLACEMENT_RETRY_GAP {
+            return PlacementAction::Hold;
+        }
+        self.retries += 1;
+        self.last_try = now;
+        PlacementAction::Retry
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,5 +520,74 @@ mod tests {
         assert_eq!(coord.phase(), SwitchPhase::Draining);
         coord.abort_to_idle();
         assert_eq!(coord.phase(), SwitchPhase::Idle);
+    }
+
+    const SPAWN: [f32; 3] = [-2309.5, -718.0, 10.25];
+    const OLD_SERVER_SPOT: [f32; 3] = [1200.0, 3400.0, 40.0];
+
+    #[test]
+    fn placement_puts_back_a_player_still_on_the_old_servers_spot() {
+        let t0 = Instant::now();
+        let mut p = SessionPlacement::new(SPAWN, 0.0, t0);
+        // The first teleport did not apply: still where they left the last server.
+        assert_eq!(p.step(OLD_SERVER_SPOT, false, t0), PlacementAction::Hold);
+        let t1 = t0 + PLACEMENT_RETRY_GAP;
+        assert_eq!(p.step(OLD_SERVER_SPOT, false, t1), PlacementAction::Retry);
+        assert_eq!(p.retries(), 1);
+        // No second teleport before the gap has passed.
+        assert_eq!(
+            p.step(OLD_SERVER_SPOT, false, t1 + Duration::from_millis(16)),
+            PlacementAction::Hold
+        );
+        // Once on the spot for a few ticks the placement is done.
+        let t2 = t1 + Duration::from_millis(50);
+        assert_eq!(p.step(SPAWN, false, t2), PlacementAction::Hold);
+        assert_eq!(p.step(SPAWN, false, t2), PlacementAction::Hold);
+        assert_eq!(p.step(SPAWN, false, t2), PlacementAction::Done);
+    }
+
+    #[test]
+    fn placement_never_counts_a_seated_player_as_placed() {
+        let t0 = Instant::now();
+        let mut p = SessionPlacement::new(SPAWN, 0.0, t0);
+        // Seated in the old server's car right on the spawn: still not done.
+        for _ in 0..PLACEMENT_SETTLED_TICKS {
+            assert_ne!(p.step(SPAWN, true, t0), PlacementAction::Done);
+        }
+        assert_eq!(
+            p.step(SPAWN, true, t0 + PLACEMENT_RETRY_GAP),
+            PlacementAction::Retry
+        );
+    }
+
+    #[test]
+    fn placement_gives_up_after_its_retries_or_time() {
+        let t0 = Instant::now();
+        let mut p = SessionPlacement::new(SPAWN, 0.0, t0);
+        let mut now = t0;
+        for _ in 0..PLACEMENT_MAX_RETRIES {
+            now += PLACEMENT_RETRY_GAP;
+            assert_eq!(p.step(OLD_SERVER_SPOT, false, now), PlacementAction::Retry);
+        }
+        now += PLACEMENT_RETRY_GAP;
+        assert_eq!(p.step(OLD_SERVER_SPOT, false, now), PlacementAction::GiveUp);
+
+        let mut late = SessionPlacement::new(SPAWN, 0.0, t0);
+        assert_eq!(
+            late.step(OLD_SERVER_SPOT, false, t0 + PLACEMENT_MAX_HOLD),
+            PlacementAction::GiveUp
+        );
+    }
+
+    #[test]
+    fn placement_rejects_a_non_finite_position() {
+        let t0 = Instant::now();
+        let mut p = SessionPlacement::new(SPAWN, 0.0, t0);
+        for _ in 0..PLACEMENT_SETTLED_TICKS {
+            assert_ne!(
+                p.step([f32::NAN, f32::NAN, 0.0], false, t0),
+                PlacementAction::Done
+            );
+        }
     }
 }
