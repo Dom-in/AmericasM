@@ -441,12 +441,15 @@ impl SpDisableSwitches {
 
     /// The game controls each `disable_native_*` switch hides from the game when set
     /// (scripts still read them, so a scripted replacement can use the same key).
-    pub fn native_blocked_controls(&self) -> impl Iterator<Item = i64> {
+    ///
+    /// The radio panel's control is hidden only while the player is `in_vehicle`: on foot its
+    /// key and button belong to other things (taking cover, for one) that must keep working.
+    pub fn native_blocked_controls(&self, in_vehicle: bool) -> impl Iterator<Item = i64> {
         [
             // INPUT_SELECT_WEAPON
             (self.disable_native_weapon_wheel, 37),
             // INPUT_VEH_RADIO_WHEEL
-            (self.disable_native_radio_panel, 85),
+            (self.disable_native_radio_panel && in_vehicle, 85),
             // INPUT_PHONE
             (self.disable_native_phone, 27),
         ]

@@ -2739,12 +2739,27 @@ fn story_switch_bits_round_trip_and_tolerate_other_versions() {
     assert!(!sw.set("no_such_switch", true));
 
     // The game's own systems are on by default; turning one off hides its control.
-    assert_eq!(
-        SpDisableSwitches::default()
-            .native_blocked_controls()
-            .count(),
-        0
-    );
+    for in_vehicle in [false, true] {
+        assert_eq!(
+            SpDisableSwitches::default()
+                .native_blocked_controls(in_vehicle)
+                .count(),
+            0
+        );
+    }
     sw.disable_native_weapon_wheel = true;
-    assert_eq!(sw.native_blocked_controls().collect::<Vec<_>>(), vec![37]);
+    assert_eq!(
+        sw.native_blocked_controls(false).collect::<Vec<_>>(),
+        vec![37]
+    );
+    // The radio panel's control is hidden in a car only: on foot its key takes cover.
+    sw.disable_native_radio_panel = true;
+    assert_eq!(
+        sw.native_blocked_controls(false).collect::<Vec<_>>(),
+        vec![37]
+    );
+    assert_eq!(
+        sw.native_blocked_controls(true).collect::<Vec<_>>(),
+        vec![37, 85]
+    );
 }

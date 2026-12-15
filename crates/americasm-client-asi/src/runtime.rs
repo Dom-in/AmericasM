@@ -10205,7 +10205,8 @@ fn run_script_tick_inner(paused: bool) {
                 );
                 // The server's `disable_native_*` switches: hide those game systems' keys from
                 // the game so a scripted replacement can take them.
-                for id in rt_ref.config.switches.native_blocked_controls() {
+                let in_vehicle = (lp.flags & player_flags::IN_VEHICLE) != 0;
+                for id in rt_ref.config.switches.native_blocked_controls(in_vehicle) {
                     block_masks.block_controls(&[id]);
                 }
             }
