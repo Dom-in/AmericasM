@@ -3,6 +3,9 @@
 //! `voice:radio_freq` bag names, otherwise on proximity, so the server decides who hears it
 //! (radio, phone call or nobody). It prints every change of its own voice bags.
 //!
+//! An optional fourth argument `x,y,z` places it there instead, for example next to the game
+//! player for the proximity levels.
+//!
 //!   cargo run -p americasm-voice --example live_voice_peer -- 127.0.0.1:30240 120 VoicePeer
 
 use std::time::{Duration, Instant};
@@ -29,6 +32,13 @@ fn main() {
     let server = args.next().unwrap_or_else(|| "127.0.0.1:30240".to_owned());
     let secs: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(120);
     let nick = args.next().unwrap_or_else(|| "VoicePeer".to_owned());
+    let pos = args
+        .next()
+        .and_then(|s| {
+            let v: Vec<f32> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            (v.len() == 3).then(|| [v[0], v[1], v[2]])
+        })
+        .unwrap_or([-3_000.0, -3_000.0, 30.0]);
 
     let mut client = ClientTransport::new();
     client.set_identity(PlayerIdentity::generate().expect("identity"));
@@ -64,7 +74,7 @@ fn main() {
             next_state = now + Duration::from_millis(100);
             let _ = client.send_local_state(&PlayerState {
                 player_id: me,
-                pos: [-3_000.0, -3_000.0, 30.0],
+                pos,
                 ..PlayerState::default()
             });
         }

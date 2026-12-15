@@ -10956,6 +10956,18 @@ fn run_script_tick_inner(paused: bool) {
                 let mut talking: Vec<PlayerId> = rt_ref.active_speakers.keys().copied().collect();
                 talking.sort_unstable_by_key(|p| p.0);
                 if talking != rt_ref.last_talking {
+                    // Who is audible and how much voice arrived, so a live check with a scripted
+                    // voice peer can confirm proximity, radio and call routing from the log.
+                    let rx = rt_ref.voice.as_ref().map(|v| v.status());
+                    crate::diag_log::log(
+                        "voice_rx",
+                        &format!(
+                            "talking={:?} rx_frames={} playback_live={}",
+                            talking.iter().map(|p| p.0).collect::<Vec<_>>(),
+                            rx.as_ref().map_or(0, |s| s.rx_frames),
+                            rx.as_ref().is_some_and(|s| s.playback_live)
+                        ),
+                    );
                     let args = crate::voice_listen::talking_args(&talking);
                     rt_ref.last_talking = talking;
                     let talk_flush = rt_ref
