@@ -164,6 +164,7 @@ The [race example](examples/example-race/) shows client/server checkpoint sync. 
 | --- | --- |
 | [Server administration](docs/SERVER_ADMIN_GUIDE.md) | Permissions, moderation, RCON, admin API, PostgreSQL, and metrics |
 | [Hosting on a Linux VPS](docs/VPS_HOSTING.md) | Running the server, directory, and web panel under systemd |
+| [Hosting on Pterodactyl](docs/PTERODACTYL.md) | Running the server from a Pterodactyl or Pelican panel with the bundled egg |
 | [Modding & scripting](docs/MODDING_SDK.md) | Writing resources in Lua 5.4, JavaScript, and WASM |
 | [C# server scripting (.NET 8)](docs/CSHARP.md) | Building opt-in `.NET 8` C# resources with `AmericasM.Runtime` |
 | [Lua API reference](docs/AMERICASM_LUA_API.md) | Native functions and events generated from source |
