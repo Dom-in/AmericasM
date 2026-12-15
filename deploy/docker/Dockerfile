@@ -67,9 +67,10 @@ VOLUME ["/data"]
 USER 10001:10001
 
 # 30120/udp: Game protocol & voice
+# 30120/tcp: connect page for browsers
 # 30122/tcp: BLAKE3 HTTP resource asset delivery
 # 40120/tcp: Built-in Web Admin Panel
-EXPOSE 30120/udp 30122/tcp 40120/tcp
+EXPOSE 30120/udp 30120/tcp 30122/tcp 40120/tcp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD sh -c 'curl -fsS --max-time 3 "http://127.0.0.1:${WEBPANEL_PORT:-40120}/health" >/dev/null 2>&1' || exit 1

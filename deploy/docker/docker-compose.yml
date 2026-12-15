@@ -47,6 +47,7 @@ services:
       AMERICASM_ADMIN_TRUSTED_PROXIES: "${AMERICASM_ADMIN_TRUSTED_PROXIES:-}"
     ports:
       - "${GAME_PORT:-30120}:30120/udp"
+      - "${GAME_PORT:-30120}:30120/tcp"
       - "${ASSET_PORT:-30122}:${ASSET_PORT:-30122}/tcp"
       - "127.0.0.1:${WEBPANEL_PORT:-40120}:${WEBPANEL_PORT:-40120}/tcp"
     volumes:

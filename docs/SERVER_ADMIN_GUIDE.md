@@ -113,6 +113,15 @@ setr police_chatter false
   - `downtown_clothing_1` (`[-5333, 3481, 66.8]`, r = 12 m), `midtown_clothing_1` (`[125, -220, 54]`, r = 15 m), and `westside_clothing_1` (`[-1190, -770, 17]`, r = 15 m): **Clothing only**
   - `harbor_barber_1` (`[-5361, 3451, 66.5]`, r = 12 m), `midtown_barber_1` (`[-815, -184, 37.5]`, r = 12 m), and `westside_barber_1` (`[136, -1708, 29.3]`, r = 12 m): **Hair & beard only**
 
+### The connect page
+
+Open `http://<your server>:30120` (your game port) in a browser and the server answers with a card: name, description, player count and a **Connect** button. The page also opens `americasm://connect/<address>` by itself, so the browser asks right away whether to open AmericasM. Browsers allow that once per tab; after a reload, use the button. Share the address anywhere you would post a join link.
+
+- The card uses `name`, `icon_url`, `banner_url` and `description` from `server.toml`.
+- Allow **TCP** on the game port in your firewall as well as UDP. If another program already uses that TCP port, the server logs a warning and starts anyway. The page is also on the asset port (`30122`).
+- Anyone who can open the address sees the name and player count, also on a private server. Turn the page off with `connect_page = false` (`sv_connect_page false` in `server.cfg`). It is off too when `asset_http_bind` is off.
+- The page is plain HTTP. Behind a reverse proxy, keep the `Host` header: the link uses that host with the game port, so the name must also reach the server over UDP.
+
 ### Your server's look
 
 Every in-game UI follows four replicated ConVars. Set them in `server.cfg` or type them in the server console; players see the change within a second, without reconnecting. A missing or invalid value keeps the AmericasM default.

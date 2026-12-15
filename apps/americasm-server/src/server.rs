@@ -3646,6 +3646,25 @@ impl Server {
             }
             _ => None,
         };
+        if let Some(http) = asset_http.as_mut().filter(|_| config.connect_page) {
+            http.set_server_card(crate::connect_page::ServerCard {
+                name: config.name.clone(),
+                players: 0,
+                max_players: config.max_players,
+                game_port: local_addr.port(),
+                meta: config.server_metadata(),
+            });
+            // An ephemeral game port is a test or a local tool: nobody types it into a browser.
+            if !config.bind.trim().ends_with(":0")
+                && let Err(err) = http.bind_page_listener(local_addr)
+            {
+                tracing::warn!(
+                    %err,
+                    "connect page: TCP {local_addr} is not available, so http://<server>:{} shows nothing; the page is still on the asset port",
+                    local_addr.port()
+                );
+            }
+        }
         // Tell clients (over the encrypted join State Bag sync) which TCP port serves assets,
         // instead of leaving them to guess UDP port + 2; 0 means no asset server.
         state_bags.apply_authoritative(
@@ -9897,6 +9916,7 @@ impl Server {
 
         // 5b. Poll pure-Rust HTTP/1.1 BLAKE3 asset server (when enabled).
         if let Some(mut http) = self.asset_http.take() {
+            http.update_server_card(&self.config.name, self.clients.len());
             http.poll(self.resource_mgr.catalog(), now);
             self.asset_http = Some(http);
         }

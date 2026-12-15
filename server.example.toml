@@ -15,6 +15,10 @@ bind = "0.0.0.0:30120"
 # TCP Resource Asset HTTP bind address (serves client Lua/NUI manifests; set "" or "off" to disable).
 asset_http_bind = "0.0.0.0:30122"
 
+# Web page with a Connect button for people who open http://<your server>:30120 in a browser
+# (TCP on the game port; also on the asset port above).
+connect_page = true
+
 # Hardware tier profile: "high" (64 default slots) or "standard" (32 default slots).
 profile = "high"
 
