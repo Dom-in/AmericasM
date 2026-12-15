@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use americasm_installer::game_dir::{GAME_DIR_FILENAME, GameDirHeal, heal_game_dir_file};
-use americasm_installer::wizard::build_game_launch_spec;
+use americasm_installer::wizard::{build_game_launch_spec, build_game_launch_spec_with_appdata};
 use americasm_installer::{
-    ASI_FILENAME, ASI_SIDECAR_FILENAME, InstallRequest, SIGNATURES_TOML_FILENAME,
+    ASI_FILENAME, ASI_SIDECAR_FILENAME, AppDataLayout, InstallRequest, SIGNATURES_TOML_FILENAME,
     StagedUpdatePayload, apply_verified_staged_update, install_verified,
 };
 use americasm_proto::{PlayerIdentity, encode_ed25519_pubkey_hex, sign_asi_bytes};
@@ -106,16 +106,24 @@ fn install_and_repair_keep_the_runtime_shader_cache_in_one_place() {
     let g = game(&root, "GTA");
     let target = vodka_root(&root, Some(&g));
     let rel = release(&root, "1.0.0");
+    // A layout of this test: the default one is the player's real folder, shared by every
+    // test process, and the launch moves the old cache into it.
+    let layout = AppDataLayout::from_root(root.join("AppData").join("AmericasM"));
     let cache = target.join("cache");
     let legacy = target.join("data-mp/cache");
     fs::create_dir_all(cache.join("pipelines")).unwrap();
-    let warm = cache.join("pipelines/warm");
-    fs::write(&warm, b"compiled").unwrap();
+    fs::write(cache.join("pipelines/warm"), b"compiled").unwrap();
 
     install(&rel, &target);
-    let spec = build_game_launch_spec(&target).unwrap();
-    // VODKA refuses a cache inside its own folder, so the launch cache lives outside it.
-    assert!(!Path::new(&spec.env["LARP_CACHE_DIR"]).starts_with(&target));
+    assert_eq!(fs::read(cache.join("pipelines/warm")).unwrap(), b"compiled");
+    let spec = build_game_launch_spec_with_appdata(&target, None, false, Some(&layout)).unwrap();
+    // VODKA refuses a cache inside its own folder, so the launch cache lives outside it, and
+    // the cache built in the old place moves there instead of being built again.
+    let host_cache = layout.data_mp_dir.join("host-cache").join("vodka");
+    assert_eq!(Path::new(&spec.env["LARP_CACHE_DIR"]), host_cache);
+    let warm = host_cache.join("pipelines/warm");
+    assert_eq!(fs::read(&warm).unwrap(), b"compiled");
+    assert!(!cache.exists());
     assert!(!legacy.exists(), "setup created an unused shader cache");
 
     fs::create_dir_all(&legacy).unwrap();

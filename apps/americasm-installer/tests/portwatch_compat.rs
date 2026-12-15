@@ -8,6 +8,22 @@ use americasm_installer::host::{
     HostSource, check_host_runtimes, detect_host, scan_host_program,
 };
 use americasm_installer::wizard::build_game_launch_spec_with_appdata;
+use americasm_installer::{AMERICASM_APPDATA_DIR_ENV, AppDataLayout};
+
+/// The AppData folder a portable launch falls back to for a host cache that must sit outside
+/// the runtime (VODKA, Hyperport). Points `AMERICASM_APPDATA_DIR` at a folder of this test
+/// process, so no test reads or fills the player's real `%LOCALAPPDATA%\AmericasM`.
+fn default_appdata() -> &'static AppDataLayout {
+    static LAYOUT: std::sync::OnceLock<AppDataLayout> = std::sync::OnceLock::new();
+    LAYOUT.get_or_init(|| {
+        let root =
+            std::env::temp_dir().join(format!("americasm_default_appdata_{}", std::process::id()));
+        // SAFETY: the standard library serializes its environment access, and nothing in this
+        // test process reads the environment outside it.
+        unsafe { std::env::set_var(AMERICASM_APPDATA_DIR_ENV, &root) };
+        AppDataLayout::from_root(root)
+    })
+}
 
 // Executable, data/cache prefix, Run accepts --stream-budget, folder mod-loader marker.
 const HOSTS: &[(&str, &str, bool, bool)] = &[
@@ -110,6 +126,7 @@ fn fallback_script_checks_split_console_markers_and_optional_budget() {
 
 #[test]
 fn source_layouts_route_saves_and_only_send_supported_run_options() {
+    let default_cache = default_appdata().data_mp_dir.join("host-cache");
     let mut failures = Vec::new();
     for &(name, prefix, budget, folder) in HOSTS {
         for in_bin in [false, true] {
@@ -138,6 +155,11 @@ fn source_layouts_route_saves_and_only_send_supported_run_options() {
                 let cache = Path::new(&spec.env[&format!("{prefix}_CACHE_DIR")]).to_path_buf();
                 if matches!(name, "vodka.exe" | "hyperport.exe") {
                     assert!(!cache.starts_with(&root), "{name}: {}", cache.display());
+                    assert!(
+                        cache.starts_with(&default_cache),
+                        "{name}: {}",
+                        cache.display()
+                    );
                 } else {
                     assert_eq!(cache, root.join("cache"), "{name}");
                 }
@@ -261,10 +283,14 @@ fn hyperport_builtin_sets_dual_prefix_vodka_mouse_fix_and_checks_d3d12() {
             spec.env["LARP_DATA_DIR"],
             install.join("data-mp").to_string_lossy()
         );
-        assert_eq!(
-            spec.env["HYPERPORT_CACHE_DIR"],
-            install.join("cache").to_string_lossy()
-        );
+        // Hyperport refuses a cache inside its folder: a portable launch uses the default
+        // AppData folder, under both prefixes.
+        let cache = default_appdata()
+            .data_mp_dir
+            .join("host-cache")
+            .join("hyperport");
+        assert_eq!(spec.env["HYPERPORT_CACHE_DIR"], cache.to_string_lossy());
+        assert_eq!(spec.env["LARP_CACHE_DIR"], cache.to_string_lossy());
         assert_eq!(
             spec.env["HYPERPORT_MODS_DIR"],
             install.join("mods").to_string_lossy()

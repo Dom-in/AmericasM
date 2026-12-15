@@ -3,9 +3,24 @@ use std::path::Path;
 
 use americasm_installer::host::HOST_APPDATA_SUBDIR;
 use americasm_installer::{
-    AppDataLayout, GameLaunchSpec, build_game_launch_spec_with_appdata, parse_americasm_deep_link,
-    prepare_isolated_launch_dirs_with_appdata,
+    AMERICASM_APPDATA_DIR_ENV, AppDataLayout, GameLaunchSpec, build_game_launch_spec_with_appdata,
+    parse_americasm_deep_link, prepare_isolated_launch_dirs_with_appdata,
 };
+
+/// The AppData folder a portable launch falls back to for a host cache that must sit outside
+/// the runtime (VODKA, Hyperport). Points `AMERICASM_APPDATA_DIR` at a folder of this test
+/// process, so no test reads or fills the player's real `%LOCALAPPDATA%\AmericasM`.
+fn default_appdata() -> &'static AppDataLayout {
+    static LAYOUT: std::sync::OnceLock<AppDataLayout> = std::sync::OnceLock::new();
+    LAYOUT.get_or_init(|| {
+        let root =
+            std::env::temp_dir().join(format!("americasm_default_appdata_{}", std::process::id()));
+        // SAFETY: the standard library serializes its environment access, and nothing in this
+        // test process reads the environment outside it.
+        unsafe { std::env::set_var(AMERICASM_APPDATA_DIR_ENV, &root) };
+        AppDataLayout::from_root(root)
+    })
+}
 
 fn assert_path(spec: &GameLaunchSpec, key: &str, path: &Path) {
     assert_eq!(
@@ -203,13 +218,21 @@ fn hyperport_dual_prefix_follows_the_selected_layout_and_shares_cache() {
     fs::write(runtime.join("data/save"), b"singleplayer").unwrap();
 
     let portable = runtime.join("data-mp");
-    for (mode, data) in [(None, &portable), (Some(&layout), &layout.data_mp_dir)] {
+    // Hyperport refuses a cache inside its own folder: it goes to the selected AppData layout,
+    // and a portable launch uses the default one.
+    let cache_in = |l: &AppDataLayout| l.data_mp_dir.join("host-cache").join("hyperport");
+    let default_cache = cache_in(default_appdata());
+    let layout_cache = cache_in(&layout);
+    for (mode, data, cache) in [
+        (None, &portable, &default_cache),
+        (Some(&layout), &layout.data_mp_dir, &layout_cache),
+    ] {
         let spec = build_game_launch_spec_with_appdata(&runtime, None, true, mode).unwrap();
         assert_path(&spec, "AMERICASM_DATA_DIR", data);
         assert_path(&spec, "HYPERPORT_DATA_DIR", data);
         assert_path(&spec, "LARP_DATA_DIR", data);
-        assert_path(&spec, "HYPERPORT_CACHE_DIR", &runtime.join("cache"));
-        assert_path(&spec, "LARP_CACHE_DIR", &runtime.join("cache"));
+        assert_path(&spec, "HYPERPORT_CACHE_DIR", cache);
+        assert_path(&spec, "LARP_CACHE_DIR", cache);
         assert_eq!(spec.env["LARP_MOUSE_RAW_THREAD"], "0");
         assert!(!spec.env.contains_key("LOCALAPPDATA"));
         assert!(!spec.env.contains_key("APPDATA"));
@@ -217,7 +240,9 @@ fn hyperport_dual_prefix_follows_the_selected_layout_and_shares_cache() {
 
     prepare_isolated_launch_dirs_with_appdata(&runtime, Some(&layout)).unwrap();
     assert!(layout.data_mp_dir.is_dir());
-    assert!(runtime.join("cache").is_dir());
+    assert!(layout_cache.is_dir());
+    assert!(!runtime.join("cache").exists());
+    assert!(!default_cache.exists());
     assert!(!portable.exists());
     assert_eq!(
         fs::read(runtime.join("data/save")).unwrap(),
