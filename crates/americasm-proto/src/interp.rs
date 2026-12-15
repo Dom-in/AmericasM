@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
 
+use crate::net_timeline::PeerDelay;
 use crate::types::{NetEntityId, PeerInfo, PlayerId, PlayerState, player_flags};
 
 /// Default render delay behind latest received snapshot (milliseconds).
@@ -105,6 +106,9 @@ pub struct RemotePlayer {
     pub(crate) last_snapshot_tick: Option<u32>,
     interp_delay_ms: u64,
     snapshot_interval_ms: u64,
+    peer_delay: PeerDelay,
+    /// Delay beyond the shared render clock's, so slow-path peers are drawn further back.
+    extra_delay_ms: u64,
     snapshots: VecDeque<TimedSnapshot>,
 }
 
@@ -120,6 +124,8 @@ impl RemotePlayer {
             last_snapshot_tick: None,
             interp_delay_ms: DEFAULT_INTERP_DELAY_MS,
             snapshot_interval_ms: DEFAULT_SNAPSHOT_INTERVAL_MS,
+            peer_delay: PeerDelay::default(),
+            extra_delay_ms: 0,
             snapshots: VecDeque::with_capacity(MAX_SNAPSHOT_HISTORY),
         }
     }
@@ -141,6 +147,33 @@ impl RemotePlayer {
     /// after an idle heartbeat gap.
     pub fn set_snapshot_interval_ms(&mut self, interval_ms: u64) {
         self.snapshot_interval_ms = interval_ms.clamp(5, 200);
+    }
+
+    /// Feeds this peer's lateness estimator; `clock_delay_ms` is the shared render clock's delay.
+    pub fn observe_arrival(
+        &mut self,
+        recv_ms: u64,
+        server_ms: u64,
+        poll_gap_ms: u64,
+        clock_delay_ms: f32,
+    ) {
+        self.peer_delay.observe(
+            recv_ms,
+            server_ms,
+            poll_gap_ms,
+            self.snapshot_interval_ms as f32,
+        );
+        self.extra_delay_ms = (self.peer_delay.delay_ms() - clock_delay_ms).max(0.0) as u64;
+    }
+
+    /// This peer's own render delay (ms).
+    pub fn peer_delay_ms(&self) -> f32 {
+        self.peer_delay.delay_ms()
+    }
+
+    /// Like [`Self::sample_at_server_time`] but pushed back by this peer's extra delay.
+    pub fn sample_rendered(&self, render_server_time_ms: u64) -> Option<InterpolatedState> {
+        self.sample_at_server_time(render_server_time_ms.saturating_sub(self.extra_delay_ms))
     }
 
     /// Server timeline stamp (ms) of the newest buffered snapshot, if any.
