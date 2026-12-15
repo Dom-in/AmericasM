@@ -439,6 +439,16 @@ impl NativeIndex {
         self.handlers.get(&hash).copied()
     }
 
+    /// The native whose handler starts closest at or below `addr`, and how far below: for
+    /// naming the native a return address on the stack belongs to.
+    pub fn handler_below(&self, addr: usize) -> Option<(u64, usize)> {
+        self.handlers
+            .iter()
+            .filter(|(_, h)| **h <= addr)
+            .min_by_key(|(_, h)| addr - **h)
+            .map(|(hash, h)| (*hash, addr - *h))
+    }
+
     /// Number of indexed RAGE9 native handlers.
     #[inline]
     pub fn len(&self) -> usize {
@@ -1095,6 +1105,15 @@ pub fn native_index_len() -> usize {
         .ok()
         .and_then(|g| g.as_ref().map(|idx| idx.len()))
         .unwrap_or(0)
+}
+
+/// The native whose handler starts closest at or below `addr` in the global index, and how far
+/// below (see [`NativeIndex::handler_below`]).
+pub fn native_below(addr: usize) -> Option<(u64, usize)> {
+    global_index_cell()
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|idx| idx.handler_below(addr)))
 }
 
 /// Resolves a 64-bit RAGE9 native hash from the global `.pdata` boot index.

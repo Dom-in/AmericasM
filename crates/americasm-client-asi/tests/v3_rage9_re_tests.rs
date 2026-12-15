@@ -614,6 +614,21 @@ fn every_call_the_client_makes_is_marked_as_its_own() {
     assert!(!in_own_call());
 }
 
+/// A return address is named by the native whose handler starts closest below it.
+#[test]
+fn a_code_address_is_named_by_the_native_handler_below_it() {
+    use americasm::native_invoker::NativeIndex;
+
+    let index = NativeIndex::from_map(
+        0x0001_4000_0000,
+        HashMap::from([(0xAAAA, 0x0001_4300_0000usize), (0xBBBB, 0x0001_4300_0100)]),
+    );
+    assert_eq!(index.handler_below(0x0001_4300_0000), Some((0xAAAA, 0)));
+    assert_eq!(index.handler_below(0x0001_4300_00ff), Some((0xAAAA, 0xff)));
+    assert_eq!(index.handler_below(0x0001_4300_0123), Some((0xBBBB, 0x23)));
+    assert_eq!(index.handler_below(0x0001_42ff_ffff), None);
+}
+
 #[test]
 fn the_main_story_script_runs_behind_its_guard_unless_the_test_setting_turns_it_off() {
     use americasm::boot_spawn::{

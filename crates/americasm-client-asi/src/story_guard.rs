@@ -82,6 +82,16 @@ pub const GUARDED: &[Guarded] = &[
         false,
     ),
     skip("start_player_teleport", 0xA122_59A4_2077_DD3A, true),
+    // Not named in any table, but shaped like the calls above (a character, a place, flags):
+    // the story's start still took a seated player out of their car by a call that ended in
+    // the engine's set-position.
+    skip(
+        "set_entity_coords_and_heading_b",
+        0x15BC_F836_1608_42C5,
+        false,
+    ),
+    skip("set_ped_coords_b", 0x2DD6_45A5_98C5_7886, false),
+    skip("set_player_coords_b", 0x255C_369E_3095_3857, false),
     skip(
         "network_resurrect_local_player",
         0x557C_5304_15DC_3B61,
@@ -183,6 +193,9 @@ pub const GUARDED: &[Guarded] = &[
     watch("instantly_fill_ped_population", 0xF06B_837E_B8A6_338C),
     watch("set_all_vehicle_generators_active", 0x775F_D3DB_C2A6_9191),
     watch("delete_vehicle", 0x73B5_8F07_1DF5_6F62),
+    watch("ped_place_c", 0x82DF_A1E1_71C3_1EAE),
+    watch("ped_place_d", 0x15D5_3BB6_A638_5290),
+    watch("entity_place_e", 0x7B39_70EC_BECF_5106),
 ];
 
 /// What a call of the client's own to a guarded native does to where the player is.
@@ -199,7 +212,7 @@ pub enum OwnMove {
 /// What a call to the guarded native `name` with the arguments `cells` does to where the
 /// player is, when the client or a server script makes it (`story_moves` then lets the jump be).
 pub fn own_move(name: &str, cells: &[u64]) -> OwnMove {
-    if name.starts_with("set_entity_coords") {
+    if name.starts_with("set_entity_coords") || name == "set_ped_coords_b" {
         // (entity, entity, x|y, z, ...): the entity takes two cells, the place two.
         return match (cells.get(2), cells.get(3)) {
             (Some(xy), Some(z)) => {
@@ -222,6 +235,7 @@ pub fn own_move(name: &str, cells: &[u64]) -> OwnMove {
         | "update_player_teleport"
         | "network_resurrect_local_player"
         | "resurrect_ped"
+        | "set_player_coords_b"
         | "change_player_to_ped" => OwnMove::Somewhere,
         _ => OwnMove::None,
     }
@@ -333,9 +347,11 @@ static LET_THROUGH: AtomicU64 = AtomicU64::new(0);
 pub fn let_through_bits(list: &str) -> u64 {
     let mut bits = 0u64;
     for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        // Only the first 64 entries can be named: the dropped calls that matter are there.
         if let Some(index) = GUARDED
             .iter()
             .position(|g| g.name.eq_ignore_ascii_case(name))
+            && index < 64
         {
             bits |= 1 << index;
         }
@@ -356,10 +372,10 @@ const MAX_CELLS: usize = 10;
 /// Most log lines one guarded native gets.
 const MAX_LINES: u32 = 40;
 
-static LINES: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+static LINES: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
 static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
 
-const _: () = assert!(GUARDED.len() <= 64);
+const _: () = assert!(GUARDED.len() <= 128);
 
 /// Entry of a guarded native.
 fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
@@ -403,7 +419,7 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
     }
     let hidden = HIDDEN_SLOTS.load(Ordering::Relaxed);
     let mut v = verdict(g.rule, running, false, hidden, &cells[..n]);
-    if v == Verdict::Skip && LET_THROUGH.load(Ordering::Relaxed) & (1 << index) != 0 {
+    if v == Verdict::Skip && index < 64 && LET_THROUGH.load(Ordering::Relaxed) & (1 << index) != 0 {
         v = Verdict::Watch;
     }
     match v {
@@ -480,6 +496,8 @@ fn on_engine_move(regs: &mut americasm_hook::HookRegs, which: usize) {
     if ENGINE_LINES.fetch_add(1, Ordering::Relaxed) >= MAX_LINES {
         return;
     }
+    // The stub's frame: the function's return address sits this far above the registers.
+    let via = natives_on_stack((regs as *mut americasm_hook::HookRegs as usize) + 0xA8);
     let at = regs.rdx as usize;
     let to = if crate::discovery::is_readable_range(at, 12) {
         // SAFETY: 12 readable bytes checked above: three floats.
@@ -491,10 +509,42 @@ fn on_engine_move(regs: &mut americasm_hook::HookRegs, which: usize) {
     crate::diag_log::log(
         "story_guard",
         &format!(
-            "skip {} to={to}",
-            ENGINE_MOVES.get(which).copied().unwrap_or("engine_move")
+            "skip {} to={to} via=[{}]",
+            ENGINE_MOVES.get(which).copied().unwrap_or("engine_move"),
+            via.join(",")
         ),
     );
+}
+
+/// How far up the stack [`natives_on_stack`] looks, in 8-byte cells.
+const STACK_CELLS: usize = 192;
+/// A return address this close above a native handler's entry is taken to be inside it.
+const HANDLER_SPAN: usize = 0x300;
+
+/// The natives whose handlers the return addresses above `rsp` lie in, nearest first, as
+/// `hash+offset`: which native the story script called to get here. For the log only.
+fn natives_on_stack(rsp: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for k in 0..STACK_CELLS {
+        let at = rsp + k * 8;
+        if !crate::discovery::is_readable_range(at, 8) {
+            break;
+        }
+        // SAFETY: 8 readable bytes checked above.
+        let addr = unsafe { (at as *const usize).read_unaligned() };
+        if let Some((hash, off)) = crate::native_invoker::native_below(addr)
+            && off < HANDLER_SPAN
+        {
+            let name = format!("{hash:#018x}+{off:#x}");
+            if !out.iter().any(|o| o.starts_with(&name[..18])) {
+                out.push(name);
+            }
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 static INSTALL_ENGINE: std::sync::Once = std::sync::Once::new();
