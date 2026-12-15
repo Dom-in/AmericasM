@@ -11,7 +11,7 @@
 - **Headlights.** Headlights and high beams now sync to other players, whether you switch them with the light key or a script does.
 - **Shared pedestrians.** The people walking the streets near you are the same for everyone, and a hit on one counts on every screen. Servers can also spawn pedestrians that every player can fight.
 - **Dropped weapons.** A player who goes down drops their gun. Everyone sees it on the ground, and the first player to pick it up gets it.
-- **Built-in voice.** Proximity voice with whisper, normal and shout ranges, radio channels (`/radio`) and phone calls (`/call`), routed by the server. Pick your microphone, output device, push-to-talk key and volumes in the new Voice tab in Settings.
+- **Voice upgrade.** Whisper, normal and shout ranges, radio channels (`/radio`) and phone calls (`/call`) are now routed by the server. Pick your microphone, output device, push-to-talk key and volumes in the Voice tab in Settings.
 - **Radio wheel, highlight and focus mode.** The game's radio wheel, highlight mode and focus mode now work in multiplayer. Each has a server switch, so the server decides whether players get them.
 - **Safer servers.** A server's scripts can no longer pass memory addresses to game functions, so they can't read or change your game's memory.
 - **Faster joining.** Missing server files download over several connections at once, about four times faster in our tests (200 files: 8.2 s down to 2.1 s). Slow downloads are only dropped when they stop making progress, so joins on a slow line no longer fail.
