@@ -19,6 +19,7 @@ pub mod dui_place;
 pub mod emote_clip;
 pub mod engine_stream;
 pub mod host_abi;
+pub mod host_pipelines;
 pub mod hud_layout;
 pub mod hud_parts;
 pub mod hud_script_probe;
