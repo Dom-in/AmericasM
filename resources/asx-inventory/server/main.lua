@@ -1198,6 +1198,14 @@ local FOOD = {
 for item, text in pairs(FOOD) do
     ASX.RegisterUsableItem(item, function(src)
         lib.notify(text, src)
+        -- hunger/thirst on the item definition refill the character, capped at 100.
+        local def = ASXItems[item]
+        for _, need in ipairs({ "hunger", "thirst" }) do
+            local cur = ASX.core("GetMetadata", src, need)
+            if def[need] and type(cur) == "number" then
+                ASX.core("SetMetadata", src, need, math.min(100, cur + def[need]))
+            end
+        end
     end)
 end
 

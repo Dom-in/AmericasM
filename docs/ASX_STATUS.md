@@ -57,7 +57,7 @@ Before building a gap, check whether the game or a bundled `americasm-*` resourc
 |---|---|---|
 | Player lookup (by id, identifier, filter) | Done | |
 | Player object: ids, accounts, job, group, metadata | Done | cash, bank, black_money; job with grade, salary and duty |
-| Hunger, thirst, stress | Partial | Stored in metadata. Nothing lowers them over time and food does not refill them. |
+| Hunger, thirst, stress | Partial | Hunger and thirst drop over time (rates in asx-core config) and food and drinks refill them. Stress is only stored. Nothing happens at 0 yet: no health API to hook. |
 | Server authority, number guards, atomic writes, audit | Done | core.test.lua |
 | Callbacks, commands, usable items | Done | |
 | Save on interval, drop and shutdown; no carry-over | Done | Reconnect passed 4/4 in game |
