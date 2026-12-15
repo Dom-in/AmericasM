@@ -11,6 +11,7 @@
 - **Invisible players fixed.** A player whose nametag you could see without a body, or whose car drove with an empty driver's seat, now shows up.
 - **Crowds.** In a crowd, the players around you no longer pop in and out.
 - **Spawning.** You no longer fall through the ground or walk off and die right after loading in: the spawn holds until the ground under you has loaded.
+- **Car damage.** A lightly dented car no longer catches fire and blows up on other players' screens, killing its passengers.
 - **Cars at rest.** A car standing still with someone inside no longer jitters on other screens, and parked cars stay put.
 - **Shared street cars.** A street car that becomes a server car opens normally unless a script locked it.
 - **Server loading screens.** Servers can show their own loading screen while the world and your spawn load.
