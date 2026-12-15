@@ -365,6 +365,10 @@ pub struct ClientResourceManager {
     /// Last `ui:theme` sent to the web UIs and how many frames were mounted then: a new frame
     /// or a changed server theme sends it again.
     theme_sent: Option<(String, usize)>,
+    /// The server's loading page (a resource's `[nui].loadscreen`) while it is up.
+    loadscreen: Option<crate::loadscreen::LoadScreen>,
+    /// A loading page already closed this session: resources started later do not open one.
+    loadscreen_done: bool,
     /// Client scripts' DUIs (`CreateDui`) and where they are placed.
     duis: crate::dui_place::DuiPlacer,
     nui_attached_hwnd: usize,
@@ -437,6 +441,8 @@ impl ClientResourceManager {
             vfs_cache: None,
             nui: NuiManager::new_headless(),
             theme_sent: None,
+            loadscreen: None,
+            loadscreen_done: false,
             duis: Default::default(),
             nui_attached_hwnd: 0,
             nui_attached_dir: None,
@@ -889,6 +895,9 @@ impl ClientResourceManager {
         crate::script_audio::resource_stopped(name);
         crate::overlay_d3d12::on_palette_resource_stopped(name);
         crate::overlay_d3d12::unregister_resource_hud_widgets(name);
+        if self.loadscreen.as_ref().is_some_and(|ls| ls.resource == name) {
+            self.loadscreen = None;
+        }
         let focus_released = self.nui.unregister_resource(name);
         if let Some(cache) = &mut self.vfs_cache {
             self.vfs.unmount_resource_with_cache(name, cache);
@@ -1219,6 +1228,50 @@ impl ClientResourceManager {
         }
     }
 
+    /// Feeds the server's loading page the join's progress and closes it once the player is in
+    /// the world (see [`crate::loadscreen`]). Returns whether a server page is up.
+    pub(crate) fn tick_loading_screen(
+        &mut self,
+        stage: crate::loadscreen::Stage,
+        in_world: bool,
+        now: Instant,
+    ) -> bool {
+        let Some(ls) = self.loadscreen.as_mut() else {
+            return false;
+        };
+        let stage = if in_world {
+            crate::loadscreen::Stage::Done
+        } else {
+            stage
+        };
+        if let Some(messages) = ls.messages(stage, now) {
+            for json in messages {
+                let _ = self.nui.send_nui_message_to(&ls.resource, &json);
+            }
+        }
+        if !ls.should_close(in_world, now) {
+            return true;
+        }
+        let Some(ls) = self.loadscreen.take() else {
+            return false;
+        };
+        self.loadscreen_done = true;
+        self.nui.unmount_frame(&ls.resource);
+        if let Some((url, layer)) = ls.page_after
+            && let Err(e) = self.nui.mount_frame(&ls.resource, &url, layer)
+        {
+            crate::diag_log::log(
+                "nui_mount_err",
+                &format!("resource={} url={url} err={e}", ls.resource),
+            );
+        }
+        crate::diag_log::log(
+            "loadscreen_closed",
+            &format!("resource={} in_world={in_world}", ls.resource),
+        );
+        false
+    }
+
     pub fn unload_all(&mut self) {
         for cmd in self.duis.drop_all() {
             self.nui.send_dui_cmd(cmd);
@@ -1234,6 +1287,8 @@ impl ClientResourceManager {
             self.unload_resource(&name);
         }
         self.nui.emergency_release_focus();
+        self.loadscreen = None;
+        self.loadscreen_done = false;
         crate::settings_tabs::server_tabs::all_stopped();
         self.active_bundles.clear();
         if let Ok(mut guard) = self.shared_bundles.write() {
@@ -1763,7 +1818,7 @@ impl ClientResourceManager {
         }
         let nui_allowed =
             bundle.manifest.resource.api_version < 2 || bundle.manifest.capabilities.nui;
-        let nui_mount_spec = if nui_allowed {
+        let mut nui_mount_spec = if nui_allowed {
             bundle.manifest.nui.page.as_ref().map(|page| {
                 (
                     format!("{VIRTUAL_HOST_PREFIX}{name}/{page}"),
@@ -1773,6 +1828,32 @@ impl ClientResourceManager {
         } else {
             None
         };
+        // The first running resource with a loading page shows it over the world and spawn;
+        // its own page (one frame per resource) waits until the loading page closes.
+        if nui_allowed
+            && self.loadscreen.is_none()
+            && !self.loadscreen_done
+            && let Some(ls) = &bundle.manifest.nui.loadscreen
+        {
+            let page_after = nui_mount_spec.take();
+            nui_mount_spec = Some((
+                format!("{VIRTUAL_HOST_PREFIX}{name}/{ls}"),
+                crate::loadscreen::LAYER,
+            ));
+            self.loadscreen = Some(crate::loadscreen::LoadScreen::new(
+                &name,
+                bundle.manifest.nui.loadscreen_manual_shutdown,
+                page_after,
+                Instant::now(),
+            ));
+            crate::diag_log::log(
+                "loadscreen_open",
+                &format!(
+                    "resource={name} manual={}",
+                    bundle.manifest.nui.loadscreen_manual_shutdown
+                ),
+            );
+        }
 
         let nui_privacy = bundle.manifest.nui.privacy;
         let hud_widgets = bundle.manifest.hud.widgets.clone();
@@ -2186,6 +2267,17 @@ impl ClientResourceManager {
             self.sync_streamer_nui_visibility();
         }
         // Forward Lua NUI outbound messages, focus lease updates, and keep-input flags to NuiManager.
+        for (_from, op) in self.host.drain_loading_screen_ops() {
+            let Some(ls) = self.loadscreen.as_mut() else {
+                continue;
+            };
+            match op {
+                americasm_scripting::LoadingScreenOp::Message(json) => {
+                    let _ = self.nui.send_nui_message_to(&ls.resource, &json);
+                }
+                americasm_scripting::LoadingScreenOp::Shutdown => ls.shutdown(),
+            }
+        }
         for msg in self.host.drain_nui_messages() {
             if crate::overlay_d3d12::should_hide_nui_resource(&msg.resource) {
                 continue;
@@ -4876,5 +4968,99 @@ mod prefetch_tests {
             attempts <= PREFETCH_WORKERS as u64,
             "{attempts} attempts after the server failed"
         );
+    }
+}
+
+#[cfg(test)]
+mod loadscreen_tests {
+    use super::*;
+    use crate::loadscreen::{LINGER, Stage};
+
+    fn write_resource(root: &Path, name: &str, manual: bool) -> ResourceBundle {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            format!(
+                "[resource]\napi_version = 2\nname = \"{name}\"\nversion = \"1.0.0\"\n[capabilities]\nnui = true\n[scripts]\nclient = [\"client.lua\"]\n[nui]\npage = \"ui/menu.html\"\nloadscreen = \"ui/load.html\"\nloadscreen_manual_shutdown = {manual}\nfiles = [\"ui/menu.html\", \"ui/load.html\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("ui/menu.html"), "<html>menu</html>").unwrap();
+        std::fs::write(dir.join("ui/load.html"), "<html>loading</html>").unwrap();
+        std::fs::write(
+            dir.join("client.lua"),
+            "SendLoadingScreenMessage({ tip = 'Press F8 for the console' })\nShutdownLoadingScreenNui()\n",
+        )
+        .unwrap();
+        ResourceBundle::load_from_dir(&dir).unwrap()
+    }
+
+    fn frame(mgr: &ClientResourceManager, name: &str) -> Option<americasm_nui::MountedNuiFrame> {
+        mgr.nui().mounted_frames().into_iter().find(|f| f.resource == name)
+    }
+
+    #[test]
+    fn server_loading_page_covers_the_world_then_gives_way_to_the_resources_page() {
+        let root = std::env::temp_dir().join(format!(
+            "am_loadscreen_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut mgr = ClientResourceManager::new();
+        mgr.load_verified_bundle(write_resource(&root, "my-load", true))
+            .unwrap();
+        let f = frame(&mgr, "my-load").expect("loading page mounted");
+        assert_eq!(f.layer, NuiLayer::Loading);
+        assert!(f.url.ends_with("/my-load/ui/load.html"), "{}", f.url);
+
+        // A second resource with a loading page keeps its normal page: the first one shows.
+        mgr.load_verified_bundle(write_resource(&root, "other-load", false))
+            .unwrap();
+        assert!(frame(&mgr, "other-load").unwrap().url.ends_with("ui/menu.html"));
+
+        // The script's message reaches the loading page; its shutdown waits for the world.
+        let t0 = Instant::now();
+        let _ = mgr.poll_and_tick(t0, BTreeMap::new(), &StateBagStore::new(), &[], None);
+        assert!(mgr.tick_loading_screen(Stage::World, false, t0));
+        let sent = mgr.nui_mut().drain_outbound_resource_messages();
+        let to_page: Vec<&str> = sent
+            .iter()
+            .filter(|(res, _)| res == "my-load")
+            .map(|(_, json)| json.as_str())
+            .collect();
+        assert!(to_page.iter().any(|j| j.contains("Press F8")), "{sent:?}");
+        assert!(
+            to_page.iter().any(|j| j.contains("\"stage\":\"world\"")),
+            "{sent:?}"
+        );
+        assert!(to_page.iter().any(|j| j.contains("loadProgress")), "{sent:?}");
+
+        // In the world: a short fade, then the resource's own page replaces the loading page.
+        assert!(mgr.tick_loading_screen(Stage::Spawn, true, t0 + Duration::from_secs(5)));
+        assert!(!mgr.tick_loading_screen(
+            Stage::Spawn,
+            true,
+            t0 + Duration::from_secs(5) + LINGER
+        ));
+        let f = frame(&mgr, "my-load").expect("own page mounted");
+        assert_eq!(f.layer, NuiLayer::Modal);
+        assert!(f.url.ends_with("/my-load/ui/menu.html"), "{}", f.url);
+
+        // The session's loading page is over: restarting the resource does not bring it back.
+        mgr.unload_resource("my-load");
+        mgr.load_verified_bundle(write_resource(&root, "my-load", true))
+            .unwrap();
+        assert_eq!(frame(&mgr, "my-load").unwrap().layer, NuiLayer::Modal);
+        assert!(!mgr.tick_loading_screen(Stage::World, false, t0));
+
+        // A new session (after a disconnect) shows it again.
+        mgr.unload_all();
+        mgr.load_verified_bundle(write_resource(&root, "my-load", true))
+            .unwrap();
+        assert_eq!(frame(&mgr, "my-load").unwrap().layer, NuiLayer::Loading);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

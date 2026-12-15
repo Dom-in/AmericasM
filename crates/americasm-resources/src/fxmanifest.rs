@@ -1252,11 +1252,8 @@ pub fn convert_fxmanifest(
     manifest.nui.files = files;
     if manifest.nui.page.is_some() || manifest.nui.loadscreen.is_some() {
         manifest.capabilities.nui = true;
-        manifest.nui.layer = if manifest.nui.page.is_none() {
-            NuiLayer::Loading
-        } else {
-            NuiLayer::Modal
-        };
+        // A loading screen always shows on the loading layer; `layer` is the page's.
+        manifest.nui.layer = NuiLayer::Modal;
         manifest.nui.cursor_allowed = true;
     }
 

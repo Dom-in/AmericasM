@@ -27,6 +27,7 @@ pub mod instance_env_client;
 pub mod isolation;
 pub mod join_gate;
 pub mod keybinds;
+pub(crate) mod loadscreen;
 pub mod killer_cam;
 pub mod local_action;
 pub mod loco_archetype;

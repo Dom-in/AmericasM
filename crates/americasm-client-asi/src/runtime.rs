@@ -6886,6 +6886,11 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             ready
         };
     }
+    if rt.transport.status() == ConnectionStatus::Connected {
+        let stage = loading_screen_stage(rt);
+        rt.resources
+            .tick_loading_screen(stage, rt.entered_world_notified, Instant::now());
+    }
     // Entering the world needs the game thread: remote peds, vehicles and the local player are
     // all driven from the script tick. Distinguish Vodka/AMD cold shader compilation before title
     // attach (`AwaitingTitleAttach`) and before `scrThread::CreateThread` fires (PR #45) from a
@@ -7025,6 +7030,21 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             crate::boot_guard::mark(crate::boot_guard::Stage::InWorld);
         }
         flush_pending_console_commands(rt);
+    }
+}
+
+/// Where the join is, for the server's loading page.
+fn loading_screen_stage(rt: &AsiRuntime) -> crate::loadscreen::Stage {
+    use crate::join_gate::JoinStep;
+    use crate::loadscreen::Stage;
+    match rt.join_last_step {
+        Some(JoinStep::LoadingWorld) => Stage::World,
+        Some(JoinStep::Enter) => Stage::Spawn,
+        _ => Stage::Resources(
+            crate::client_resources::live_sync_progress()
+                .filter(|p| p.bytes_total > 0)
+                .map(|p| p.bytes_done as f32 / p.bytes_total as f32),
+        ),
     }
 }
 
