@@ -138,8 +138,11 @@ lib = {}
 
 ---@class AmericasmExports_americasm_death_respawn
 ---@field GetLastHospital fun(): table? Returns the most recent hospital respawn location.
+---@field GetRecoveryGeneration fun(src: integer): integer Returns the monotonic death/recovery generation for the player.
 ---@field IsDowned fun(src: integer): boolean Returns true if player is currently incapacitated.
 ---@field IsLocalDowned fun(): boolean Returns true while the local player is incapacitated.
+---@field IsRecoveryPending fun(src: integer): boolean Returns true while an authoritative hospital respawn or downed recovery is pending.
+---@field IsRespawnPending fun(): boolean Returns true while authoritative recovery/respawn is pending in any mode.
 ---@field MarkDowned fun(src: integer, x?: number, y?: number, z?: number): table Places a player into server-authoritative downed state and notifies EMS.
 ---@field RespawnPlayer fun(src: integer, forceInstant?: boolean): table Respawns a player at the nearest configured hospital.
 ---@field RevivePlayer fun(medicSrc: integer, targetSrc: integer): table Revives a downed player in place via native RevivePlayer.
@@ -197,7 +200,8 @@ lib = {}
 ---@class AmericasmExports_americasm_lib
 ---@field FindNearestZone fun(px: number, py: number, pz: number): table? Finds the nearest legacy V1 interact zone.
 ---@field GetCallbackCount fun(): integer Returns count of registered V1 callbacks.
----@field GetCallbackResult fun(reqId: integer): table? Reads a completed V1 callback response.
+---@field GetCallbackResult fun(reqId: integer): table? Reads and consumes a completed V1 callback response.
+---@field GetCallbackStats fun(): table Returns current pending and completed V1 callback counts.
 ---@field HasCallback fun(name: string): boolean Returns true if a V1 callback name is registered.
 ---@field HelpText fun(text: string): boolean Shows a client contextual help prompt.
 ---@field InvokeCallback fun(name: string, src: integer, args: any[]): table Invokes a registered V1 callback synchronously.
@@ -205,7 +209,21 @@ lib = {}
 ---@field RegisterCallback fun(name: string, handler: fun(source: integer, ...: any): any): boolean Legacy V1 callback registration (use lib.callback.register in V2).
 ---@field RegisterInteractZone fun(id: string, x: number, y: number, z: number, radius?: number, prompt?: string, eventName?: string): boolean Registers a legacy V1 [E] interact zone.
 ---@field RemoveInteractZone fun(id: string): boolean Removes a legacy V1 interact zone.
+---@field SelfTest fun(): table Runs the lib.points, lib.timer, lib.addKeybind, radial and alert dialog checks and returns { ok, checks, failures }.
 ---@field TriggerCallback fun(name: string, ...: any): integer Legacy V1 client callback trigger (use lib.callback.await in V2).
+
+---@class AmericasmExports_americasm_map_markers
+---@field addMarker fun(def: table): string?, string? Validates, persists, and broadcasts a new runtime map marker; returns its id (or nil, err).
+---@field getActiveBlipHandles fun(): integer[] Returns all currently active blip handles owned by this resource.
+---@field getActiveMarkerCount fun(): integer Returns the number of markers currently rendered for the local player.
+---@field getActiveMarkerIds fun(): string[] Returns a sorted list of marker ids currently rendered for the local player.
+---@field getMarkers fun(): table[] Returns a copy of all active authoritative markers (config + runtime).
+---@field getRenderedMarker fun(id: string): table? Returns live blip, radius blip, and 3D proximity state for a rendered marker id.
+---@field reloadFromStorage fun(): integer Reloads authoritative markers from config and database and resyncs connected clients.
+---@field removeMarker fun(id: string): boolean, string? Removes a marker by id (and deletes its database row if runtime-created) and broadcasts the removal.
+---@field runMarkerCommand fun(src: integer, args: string[]): table Runs /marker subcommand logic for a connected player after enforcing ACE command.marker permission; returns { ok, value?, reason? }.
+---@field updateMarker fun(id: string, partial: table): boolean, string? Updates fields on an existing marker, persists runtime changes, and broadcasts the delta.
+---@field validateConfigList fun(entries: table): table Validates a config marker array and returns { valid = table[], errors = string[] }.
 
 ---@class AmericasmExports_americasm_mysql
 ---@field SelfTest fun(): boolean Starts a round trip through a scratch table with every call shape; false while one is running. The console command mysqltest does the same.
@@ -253,7 +271,7 @@ lib = {}
 ---@field requestRespawn fun(playerId: integer, requestedSpawnId?: string): table? Authoritatively respawns a player at the chosen spawn point.
 
 ---@class AmericasmExports_americasm_vehicles
----@field enterSeat fun(playerId: integer, netId: integer, seatIdx: integer): table Authoritatively assigns a nearby player into a vehicle seat enforcing lock & capacity.
+---@field enterSeat fun(playerId: integer, netId: integer, seatIdx: integer): table Requests a nearby seat for up to five seconds. ok means accepted. status is pending, occupied (server confirmed), or denied. Enter normally in game.
 ---@field getActiveVehicleCount fun(): integer Returns total active personal vehicles tracked by this resource.
 ---@field getKnownVehicleCount fun(): integer Returns number of tracked vehicles known to the client.
 ---@field getPlayerVehicle fun(playerId: integer): table? Returns the player's currently spawned personal vehicle record.
@@ -261,15 +279,153 @@ lib = {}
 
 ---@class AmericasmExports_americasm_voice_ui
 ---@field GetPlayerVoiceState fun(src: integer): table? Returns a player's server-authoritative voice range & radio frequency.
----@field GetVoiceHudState fun(): table Returns local proximity range, radio frequency, and PTT talking state.
+---@field GetVoiceHudState fun(): table Returns local proximity range, confirmation/lock state, radio frequency, and actual TX state.
+---@field RequestVoiceRange fun(rangeId: string): boolean Routes a voice range change through the single server-acknowledged request path.
 ---@field SetPlayerRadio fun(src: integer, freq: integer): table Tunes a player to a radio channel (0 = off).
 ---@field SetPlayerRange fun(src: integer, rangeId: string): table Sets a player's proximity voice range (whisper, normal, shout).
+---@field SetPlayerRangeLocked fun(src: integer, locked: boolean, rangeId: string?, reason: string?): table Locks or unlocks a player's proximity voice range by server policy.
+---@field SetVoiceTxState fun(active: boolean): boolean Updates the HUD TX indicator from actual transmitted audio rather than raw key state.
+
+---@class AmericasmExports_americasm_weaponwheel
+---@field CloseWheel fun(): boolean Closes the weapon wheel.
+---@field GetEntries fun(): table[] What the wheel shows now: { id, hash, label, group, held }.
+---@field OpenWheel fun(): boolean Opens the weapon wheel.
+---@field SelectById fun(id: string): boolean Draws a wheel entry by id ('holster' puts the hands away).
 
 ---@class AmericasmExports_americasm_welcome
 ---@field GetContent fun(): table The card content: title, message, rules, link, keys.
 ---@field IsOpen fun(): boolean True while the welcome card is on screen.
 ---@field ResetSeen fun(src: integer): boolean Forgets that the player saw the card, so it shows on their next join.
 ---@field ShowWelcome fun(src: integer): boolean Shows the welcome card to a player now.
+
+---@class AmericasmExports_asx_billing
+---@field GetBills fun(citizenid: string): table A character's unpaid and recent bills, newest first: { toPay = {...}, sent = {...} }.
+---@field SendBill fun(src: integer, target: integer, amount: integer, label: string, company?: boolean): table Bill a nearby player. With company set, the bill is from the sender's job and pays into its company account. Result { ok, value = bill id, error }. asx-* only.
+
+---@class AmericasmExports_asx_compat_esx
+---@field Call fun(name: string, ...: any): any Forwards one ESX-surface call to asx-core on behalf of the importing resource.
+---@field Inv fun(name: string, ...: any): any Forwards one ESX-surface item call to asx-inventory on behalf of the importing resource.
+---@field ParityTest fun(src: integer, mode: string): table Exercises extended ESX parity and edge cases for a player: { ok, checks, failures }.
+---@field SelfTest fun(src: integer): table Exercises the ESX object for a loaded player: { ok, checks, failures }.
+
+---@class AmericasmExports_asx_core
+---@field AddMoney fun(src: integer, account: string, amount: integer, reason?: string): boolean, integer|string Credits an account in one transaction with ledger and audit.
+---@field AddSocietyMoney fun(society: string, amount: integer, reason?: string): table Adds company money (asx-* only).
+---@field AsxTestLeakLock fun(key: string): boolean Headless tests only: holds a lock as a stopped call would.
+---@field ChangeMoneyWith fun(src: integer, account: string, delta: integer, reason: string, steps: table): table Changes an account and writes asx_inventory/asx_stashes statements in the same transaction (asx-* only).
+---@field CreateCharacter fun(src: integer, data: table): boolean, string Creates a character in a free slot; returns its citizenid.
+---@field DeleteCharacter fun(src: integer, citizenid: string): boolean, string? Deletes one of the player's characters that is not loaded.
+---@field GetGroup fun(src: integer): string? user, mod, admin or superadmin.
+---@field GetJobs fun(): table Every job with its grades.
+---@field GetLedger fun(accountId: string, limit?: integer, beforeId?: integer): table[] Bank history of a character or company, newest first.
+---@field GetMetadata fun(src: integer, key?: string): any One metadata value, or all of them.
+---@field GetMoney fun(src: integer, account: string): integer? Balance of cash, bank or black_money.
+---@field GetPlayerByCitizenId fun(citizenid: string): table? Player data of an online character.
+---@field GetPlayerByIdentifier fun(identifier: string): table? Player data of the online character of an identity.
+---@field GetPlayerData fun(src: integer): table? The loaded character of a player as plain data.
+---@field GetPlayers fun(key?: string, value?: any): table[] Loaded players, optionally filtered ("job", "police").
+---@field GetSocietyMoney fun(society: string): integer? A company account's balance.
+---@field HasGroup fun(src: integer, group: string): boolean True when the player's group ranks at or above group.
+---@field IsAllowed fun(src: integer, perm: string): boolean Platform permission check.
+---@field IsItemUsable fun(item: string): boolean True when a resource registered the item.
+---@field IsPlayerLoaded fun(src: integer): boolean True while the player has a character loaded.
+---@field IsReady fun(): boolean True once the schema is migrated and jobs are seeded.
+---@field ListCharacters fun(src: integer): table? Character cards of the player's identity: { maxSlots, characters }.
+---@field LoadCharacter fun(src: integer, citizenid: string, spawn?: table): boolean, table|string Selects a character and places the player.
+---@field MoveMoney fun(src: integer, from: string, to: string, amount: integer, reason?: string): table Moves money between two of a player's accounts in one transaction (asx-* only).
+---@field RegisterUsableItem fun(item: string): boolean Routes uses of the item to the calling resource.
+---@field RemoveMoney fun(src: integer, account: string, amount: integer, reason?: string): boolean, integer|string Debits an account; refuses overdrafts.
+---@field RemoveSocietyMoney fun(society: string, amount: integer, reason?: string): table Takes company money (asx-* only).
+---@field SavePlayer fun(src: integer): boolean, string? Writes the player's character to the database now.
+---@field SavePlayers fun(): boolean, integer Writes every loaded character now; the count saved.
+---@field SchemaSelfTest fun(): boolean Starts the schema constraint self-test once the schema is ready; false while one runs.
+---@field SchemaSelfTestResult fun(): table? Result of the last schema self-test: { ok, checks, failures }.
+---@field SchemaState fun(): table Migration status: { status, version, latest, error }.
+---@field SetDuty fun(src: integer, onDuty: boolean): boolean, string? Clocks in or out.
+---@field SetJob fun(src: integer, job: string, grade: integer): boolean, string? Sets job and grade (off duty).
+---@field SetJobByCitizenId fun(citizenid: string, name: string, grade: integer): table Sets the job of a loaded or offline character (asx-* only).
+---@field SetMetadata fun(src: integer, key: string, value: any): boolean, string? Stores a metadata value (saved on the next flush).
+---@field SetMoney fun(src: integer, account: string, amount: integer, reason?: string): boolean, integer|string Sets an account balance.
+---@field SetSkin fun(src: integer, skin: table): boolean, string? Saves and applies the character's appearance.
+---@field SocietyDeposit fun(src: integer, society: string, account: string, amount: integer, reason?: string, steps?: table): table Player pays a company in one transaction (asx-* only).
+---@field SocietyWithdraw fun(src: integer, society: string, account: string, amount: integer, reason?: string, steps?: table): table Company pays a player in one transaction (asx-* only).
+---@field TransferMoney fun(fromSrc: integer, toCitizenId: string, account: string, amount: integer, reason?: string): boolean, integer|string Moves money to any character, online or offline, atomically.
+---@field UnloadCharacter fun(src: integer, reason?: string): boolean, string? Saves and unloads the player's character.
+---@field UseItem fun(src: integer, item: string, slotData?: table): boolean Sends a use of the item to the resource that registered it.
+
+---@class AmericasmExports_asx_ems
+---@field MedicsOnDuty fun(): integer How many medics are on duty right now.
+
+---@class AmericasmExports_asx_housing
+---@field GetHomes fun(citizenid: string): table Homes a character owns or holds a key for.
+---@field HasAccess fun(citizenid: string, home: string): boolean True for the owner and key holders.
+---@field InsideHome fun(src: integer): string? The home id the player is inside, or nil.
+
+---@class AmericasmExports_asx_integration
+---@field Burst fun(calls: table): boolean Sends every { name, args } server request at once, without waiting between them.
+---@field BurstResults fun(): table Replies of the last burst, in order; nil where none arrived yet.
+---@field DbItemCount fun(invId: string, item: string): integer How many of an item the database holds in a container, read past the inventory's memory.
+---@field Drop fun(src: integer): boolean Raises the server's player-left event for that player, as a disconnect does.
+---@field EsxItems fun(src: integer): table Runs the ESX item methods for a loaded player and returns what each gave.
+---@field EsxMore fun(src: integer): table Runs the ESX weapon, place, name and save helpers and returns what each gave.
+---@field PushBig fun(src: integer, rows: integer): boolean Sends an asx: event with that many rows to the player.
+---@field Received fun(): table What the big reply and the big event delivered.
+---@field WireSize fun(value: any): integer Bytes the value takes in one engine event.
+
+---@class AmericasmExports_asx_inventory
+---@field AddItem fun(invId: string, item: string, count: integer, metadata?: table): table Result { ok, error }. asx-* and trusted resources only.
+---@field ArmedWeapons fun(playerId: integer): integer[] Game weapon hashes this player holds because the item is in their pockets.
+---@field BuyItem fun(src: integer, item: string, count: integer, price: integer, account: string, reason: string): table Charges the player and adds the items to their pockets in one transaction.
+---@field CanCarry fun(invId: string, item: string, count: integer): boolean True if the items fit by slots and weight.
+---@field GetInventory fun(invId: string): table? A container's slots, weight and limits.
+---@field GetItemCount fun(invId: string, item: string): integer How many of an item a container holds.
+---@field GetItems fun(): table Item definitions.
+---@field IsOpen fun(): boolean True while the inventory screen is open.
+---@field OpenContainer fun(src: integer, invId: string, at?: table): table Lets the player see and move items in the container until they close it. With at = { x, y, z, reach } it also closes once they walk away from that spot.
+---@field OpenPockets fun(src: integer, target: integer, reach?: number): table Opens a nearby player's pockets to src (a search); closes when they move apart. The caller decides whether the search is allowed.
+---@field PlayerInventoryId fun(src: integer): string? The loaded character's pockets id.
+---@field RegisterContainer fun(invId: string, kind: string, label: string, slots: integer, weight: integer, owner?: string): table Creates a stash, trunk, glovebox, society or property container if it does not exist.
+---@field RemoveItem fun(invId: string, item: string, count: integer): table Result { ok, error }. asx-* and trusted resources only.
+---@field SellItem fun(src: integer, item: string, count: integer, price: integer, account: string, reason: string): table Takes the items from the player's pockets and pays them in one transaction.
+
+---@class AmericasmExports_asx_jobs
+---@field CalculateTaxiFare fun(distance: number, elapsed: number): integer Server taxi fare from distance (metres) and running time (seconds) using the taxi job's rates.
+---@field Can fun(src: integer, permission: string): boolean True when the player holds a permission, duty permissions included.
+---@field GetDelivery fun(src: integer): table? The player's current delivery shift: next stop, drops done, earned.
+---@field GetRoute fun(src: integer): table? The player's current route shift of any kind: kind, next stop, what it pays, stops done, earned.
+---@field GetTaxiMeter fun(src: integer): table? Active taxi meter snapshot for a driver or attached passenger, or nil.
+
+---@class AmericasmExports_asx_mechanic
+---@field Available fun(): table Which vehicle natives this server has: { inspect, repair, clean }.
+
+---@class AmericasmExports_asx_multichar
+---@field CharacterCount fun(src: integer): integer? Characters listed on the player's selection screen, nil when not selecting.
+---@field EndSelection fun(src: integer): boolean Ends selection state (asx-identity calls it once a new character spawned).
+---@field IsSelecting fun(src: integer): boolean True while the player is on the character selection screen.
+---@field RoutingBucketOf fun(src: integer): integer The routing bucket the player is in now.
+
+---@class AmericasmExports_asx_police
+---@field Alert fun(kind: string, x: number, y: number, z: number, text: string): integer Sends a dispatch call to every on-duty officer (for example a shop robbery). Returns how many officers got it.
+---@field IsCuffed fun(src: integer): boolean True while the player is in cuffs.
+---@field JailedUntil fun(src: integer): integer Unix time the player's jail time ends, or 0.
+---@field RecentCalls fun(): table The last ten dispatch calls, newest last: id, kind, text, x, y, z, at.
+
+---@class AmericasmExports_asx_shops
+---@field GetShops fun(): table Shop locations and their catalogs.
+
+---@class AmericasmExports_asx_society
+---@field GetWage fun(job: string, grade: integer): integer Current wage of a rank, after any change by the boss.
+---@field RunPayday fun(): boolean Starts a payday now (it also runs on its own timer). Workers are paid over the next ticks. asx-* only.
+
+---@class AmericasmExports_asx_vehicles
+---@field CreateOwned fun(citizenid: string, model: string, garage: string, job?: string): table Adds a vehicle to a character without payment. Result { ok, value = plate, error }. asx-* only.
+---@field Despawn fun(plate: string, state: string, garage?: string, fee?: integer): table Removes a spawned vehicle and sets it stored or impounded. Result { ok, error }. asx-* only.
+---@field GetCatalog fun(): table Vehicle models with label, class, seats and price.
+---@field GetOwned fun(citizenid: string): table Vehicles a character owns: plate, model, label, state, garage, impound fee.
+---@field GetSpawned fun(plate: string): table? Net id and position of a spawned owned vehicle.
+---@field HasKey fun(citizenid: string, plate: string): boolean True for the owner and anyone given a key.
+---@field NearestSpawned fun(src: integer, radius: number): table? The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance.
+---@field Spawn fun(src: integer, plate: string, x: number, y: number, z: number, heading: number): table Spawns a stored owned vehicle and marks it out. Result { ok, value = net id, error }. asx-* only.
 
 ---@class AmericasmExportsTable
 ---@field ["americasm-admin"] AmericasmExports_americasm_admin
@@ -286,6 +442,7 @@ lib = {}
 ---@field ["americasm-inventory"] AmericasmExports_americasm_inventory
 ---@field ["americasm-jobs-starter"] AmericasmExports_americasm_jobs_starter
 ---@field ["americasm-lib"] AmericasmExports_americasm_lib
+---@field ["americasm-map-markers"] AmericasmExports_americasm_map_markers
 ---@field ["americasm-mysql"] AmericasmExports_americasm_mysql
 ---@field ["americasm-permissions"] AmericasmExports_americasm_permissions
 ---@field ["americasm-queue"] AmericasmExports_americasm_queue
@@ -294,7 +451,22 @@ lib = {}
 ---@field ["americasm-spawnmanager"] AmericasmExports_americasm_spawnmanager
 ---@field ["americasm-vehicles"] AmericasmExports_americasm_vehicles
 ---@field ["americasm-voice-ui"] AmericasmExports_americasm_voice_ui
+---@field ["americasm-weaponwheel"] AmericasmExports_americasm_weaponwheel
 ---@field ["americasm-welcome"] AmericasmExports_americasm_welcome
+---@field ["asx-billing"] AmericasmExports_asx_billing
+---@field ["asx-compat-esx"] AmericasmExports_asx_compat_esx
+---@field ["asx-core"] AmericasmExports_asx_core
+---@field ["asx-ems"] AmericasmExports_asx_ems
+---@field ["asx-housing"] AmericasmExports_asx_housing
+---@field ["asx-integration"] AmericasmExports_asx_integration
+---@field ["asx-inventory"] AmericasmExports_asx_inventory
+---@field ["asx-jobs"] AmericasmExports_asx_jobs
+---@field ["asx-mechanic"] AmericasmExports_asx_mechanic
+---@field ["asx-multichar"] AmericasmExports_asx_multichar
+---@field ["asx-police"] AmericasmExports_asx_police
+---@field ["asx-shops"] AmericasmExports_asx_shops
+---@field ["asx-society"] AmericasmExports_asx_society
+---@field ["asx-vehicles"] AmericasmExports_asx_vehicles
 ---@field [string] table<string, fun(...: any): any>
 ---@type AmericasmExportsTable | fun(name: string, fn: fun(...: any): any)
 exports = {}
@@ -304,8 +476,8 @@ exports = {}
 ---@param handler? fun(...: any) Optional Lua callback invoked when the event fires.
 function RegisterNetEvent(eventName, handler) end
 
---- [shared] Registers a handler function for a local or registered network event.
----@param eventName string Name of the event to listen for.
+--- [shared] Registers a handler function for a local, engine-originated, or registered network event. Built-in server events include `playerConnecting`, `playerJoining`, `playerDropped`, `playerDied`, `OnWeaponDamage`, and `americasm:shotFired(source, data)` where `data` is `{ source, weaponHash, x, y, z, hit, victimId, count }` (coalesced to <= ~10 events/s per player via `count`).
+---@param eventName string Name of the event to listen for (e.g. `onResourceStart`, `americasm:shotFired`).
 ---@param handler fun(...: any) Callback receiving event arguments.
 function AddEventHandler(eventName, handler) end
 
@@ -388,15 +560,27 @@ function SetGameDeathScreenEnabled(enabled) end
 ---@return string
 function GetResourceState(resourceName) end
 
---- [server] Returns the verified persistent Ed25519 `cta:<hex>` identity string for a connected player ID, or nil if unknown.
----@param playerId integer Connected player ID (`1..=65535`).
+--- [server] Returns one identifier of a connected player, or nil. Without `index` it is the verified persistent Ed25519 `cta:<hex>` identity; with it, entry `index` (from 0, as in FiveM) of `GetPlayerIdentifiers`.
+---@param playerId integer Connected player ID (`1..=65535`); a numeric string is accepted.
+---@param index? integer Optional 0-based index into the player's identifiers.
 ---@return string?
-function GetPlayerIdentifier(playerId) end
+function GetPlayerIdentifier(playerId, index) end
 
---- [server] Returns an array of all verified identifiers for a connected player: the primary `cta:<hex>` Ed25519 identity followed by any verified federated identity tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`).
----@param playerId integer Connected player ID (`1..=65535`).
+--- [server] Returns an array of every identifier of a connected player, each `type:value`: the primary `cta:<hex>` Ed25519 identity, then any verified federated tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`), then `ip:<address>` when the server sets `script_player_ips = true`. Players have identifiers from `playerJoining` on; in `playerConnecting` the `cta:` identity is the handler's second argument.
+---@param playerId integer Connected player ID (`1..=65535`); a numeric string is accepted.
 ---@return string[]
 function GetPlayerIdentifiers(playerId) end
+
+--- [server] Returns how many identifiers `GetPlayerIdentifiers` lists for a connected player (0 when unknown).
+---@param playerId integer Connected player ID (`1..=65535`); a numeric string is accepted.
+---@return integer
+function GetNumPlayerIdentifiers(playerId) end
+
+--- [server] Returns a connected player's first identifier of one type, whole (`discord:123...`), or nil. Types: `cta`, `discord`, `steam`, `github`, `sso`, `ip`; `license`/`license2` give the `cta:` identity under that name.
+---@param playerId integer Connected player ID (`1..=65535`); a numeric string is accepted.
+---@param type string Identifier type, without the colon (case ignored).
+---@return string?
+function GetPlayerIdentifierByType(playerId, type) end
 
 --- [shared] Returns a character's display name, or nil until the appearance is available.
 ---@param playerId integer Connected player ID (`1..=65535`).
@@ -431,24 +615,153 @@ function GetShopZones() end
 ---@return table?
 function GetCurrentShopZone() end
 
---- [client] Creates a resource-owned coordinate map blip (allowlisted in story blip sweep, max 64 per resource) and returns its numeric handle.
+--- [client] Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. Optional 5th and 6th arguments set the sprite and colour as SetBlipSprite and SetBlipColour do.
 ---@param x number World X coordinate.
 ---@param y number World Y coordinate.
 ---@param z number World Z coordinate.
----@param label string Short display label for the blip (<= 64 bytes).
+---@param label? string Name on the map (<= 64 bytes); FiveM scripts use BeginTextCommandSetBlipName.
 ---@return integer
 function AddBlipForCoord(x, y, z, label) end
 
---- [client] Removes a coordinate blip previously created by this resource via AddBlipForCoord.
----@param blipId integer Numeric blip handle returned by AddBlipForCoord.
+--- [client] Removes a blip this resource made. FiveM passes the blip by reference; Lua passes the id.
+---@param blipId integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
 ---@return boolean
 function RemoveBlip(blipId) end
 
---- [client] Displays a transparent toast notification above the minimap (bounded to 256 UTF-8 bytes with auto-fade TTL).
+--- [client] Creates a blip that follows a player's ped. Ped handles are player server ids in AmericasM's FiveM model (`PlayerPedId()`, `GetPlayerPed(id)`). Returns the blip id, or 0.
+---@param entity integer The player's ped (their server id).
+---@return integer
+function AddBlipForEntity(entity) end
+
+--- [client] Creates an area blip: a place with a radius in metres (above 0, at most 10000). Returns the blip id, or 0.
+---@param x number World X coordinate.
+---@param y number World Y coordinate.
+---@param z number World Z coordinate.
+---@param radius number Radius in metres.
+---@return integer
+function AddBlipForRadius(x, y, z, radius) end
+
+--- [client] Whether a blip id names a live script blip (of any resource).
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@return boolean
+function DoesBlipExist(blip) end
+
+--- [client] Sets the icon from a FiveM sprite id. Common ids map to the closest style of this game (1 plain, 8 waypoint, 40 safehouse, 50/357 garage, 52 shop, 72 car mod, 73 clothes, 75 tattoo, 93 bar, 108 bank, 109 golf, 110 gun shop, 225 car, 280 friend, 315 race, 361 gas, 446 spray shop); other ids pass through raw and leave the icon as it is. A style hash or `BLIP_STYLE_*` name works too.
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@param sprite integer|string FiveM sprite id, style hash or style name.
+---@return boolean
+function SetBlipSprite(blip, sprite) end
+
+--- [client] Sets this game's blip style directly: a hash or a `BLIP_STYLE_*` name (hashed). Unknown styles leave the icon as it is.
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@param style integer|string Style hash or name, for example 'BLIP_STYLE_STORE_GUN'.
+---@return boolean
+function SetBlipSpriteRaw(blip, style) end
+
+--- [client] The FiveM sprite id of a blip's style where one is mapped, else the style hash.
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@return integer
+function GetBlipSprite(blip) end
+
+--- [client] Sets the icon colour from a FiveM colour id (0..85). Values above 255 are 0xRRGGBB. `SetBlipColor` is the same.
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@param colour integer FiveM colour id, or 0xRRGGBB.
+---@return boolean
+function SetBlipColour(blip, colour) end
+
+--- [client] The colour value last set with `SetBlipColour` (0 if none). `GetBlipColor` is the same.
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@return integer
+function GetBlipColour(blip) end
+
+--- [client] Sets the icon size (1.0 as the game draws it; kept between 0.05 and 10).
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@param scale number Size factor.
+---@return boolean
+function SetBlipScale(blip, scale) end
+
+--- [client] Shows the blip only when the player is near (within 400 m).
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@param toggle boolean true for short range.
+---@return boolean
+function SetBlipAsShortRange(blip, toggle) end
+
+--- [client] FiveM display mode. 0 and 1 hide the blip; every other mode shows it (pause map and minimap are not told apart yet).
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@param mode integer Display mode (0..255).
+---@return boolean
+function SetBlipDisplay(blip, mode) end
+
+--- [client] FiveM blip category. Kept only: the game has no list it changes yet.
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@param category integer Category (0..255).
+---@return boolean
+function SetBlipCategory(blip, category) end
+
+--- [client] Sets the icon's opacity, 0 (unseen) to 255.
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@param alpha integer Opacity, clamped to 0..255.
+---@return boolean
+function SetBlipAlpha(blip, alpha) end
+
+--- [client] The opacity last set with `SetBlipAlpha` (255 if none).
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@return integer
+function GetBlipAlpha(blip) end
+
+--- [client] FiveM GPS route to the blip. Kept only: no GPS route call is known in this build yet, so no route line is drawn.
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@param enabled boolean true for a route.
+---@return boolean
+function SetBlipRoute(blip, enabled) end
+
+--- [client] FiveM route colour. Kept only, like `SetBlipRoute`. `SetBlipRouteColor` is the same.
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@param colour integer FiveM colour id.
+---@return boolean
+function SetBlipRouteColour(blip, colour) end
+
+--- [client] Moves a blip. An entity blip stops following its player.
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@param x number World X coordinate.
+---@param y number World Y coordinate.
+---@param z number World Z coordinate.
+---@return boolean
+function SetBlipCoords(blip, x, y, z) end
+
+--- [client] A blip's place as a vector3 (a `{x, y, z}` table without `vector3`); an entity blip's is its player's position.
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@return vector3
+function GetBlipCoords(blip) end
+
+--- [client] Starts a blip name. Pass 'STRING' and add the text with `AddTextComponentString`; other entries (GTA V labels) are kept as text.
+---@param entry string Usually 'STRING'.
+function BeginTextCommandSetBlipName(entry) end
+
+--- [client] Adds text to the text command being built. `AddTextComponentSubstringPlayerName` and `AddTextComponentSubstringPlainText` are the same.
+---@param text string Text to add (a name is at most 64 bytes in all).
+function AddTextComponentString(text) end
+
+--- [client] Gives the built text to a blip as its name on the map.
+---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+---@return boolean
+function EndTextCommandSetBlipName(blip) end
+
+--- [client] Shows a line in the game's own notification feed (the ticker), as an info `Notify` does. Falls back to an overlay toast above the minimap when the feed is not available or AMERICASM_NATIVE_NOTIFY=0. Control characters are dropped and the text is cut to 180 characters (and 200 UTF-8 bytes on the game's feed).
 ---@param text string Notification text to display.
 function ShowNotification(text) end
 
---- [client] Displays a compact contextual help prompt on the HUD (bounded to 256 UTF-8 bytes).
+--- [client] Shows a notification: a text, or a table as ox_lib's `lib.notify` takes it. An `info` notice goes to the game's own notification feed (the ticker) as `title: description`; a coloured one, or any when the feed is not available or AMERICASM_NATIVE_NOTIFY=0, is an overlay toast above the minimap. `type` colours the toast (`info`/`inform`, `success`, `warning`, `error`); `duration` is 1000-30000 ms (default 6000). The body is cut to 256 bytes and the title to 64. ESX's and QBCore's notifications and the FiveM feed natives (`BeginTextCommandThefeedPost`...) show through it in the compat resources.
+---@param notice string|table Text, or `{ title?, description (or text / message), type?, duration? }`.
+function Notify(notice) end
+
+--- [server] Shows a notification on one player's screen, or every player's with -1, as `Notify` does on the client; no client script is needed. Returns false when the target or the notice is not valid.
+---@param playerId integer Connected player ID, or -1 for every player.
+---@param notice string|table As `Notify` takes it.
+---@return boolean
+function NotifyPlayer(playerId, notice) end
+
+--- [client] Shows the text in the game's own hint box for about 3 seconds. Calling it again with the same text while it shows does not post it again, so it can be called every tick. Falls back to the overlay's help prompt when the hint box is not available or AMERICASM_NATIVE_NOTIFY=0. Cut to 160 characters.
 ---@param text string Help prompt text (e.g. '[E] Open Shop').
 function ShowHelpText(text) end
 
@@ -474,6 +787,11 @@ function SetTimeout(delayMs, fn) end
 ---@param defaultValue string Fallback string returned when the ConVar is not set.
 ---@return string
 function GetConvar(name, defaultValue) end
+
+--- [shared] Reads one of the server's [story] switches by name, or nil for an unknown name.
+---@param name string Switch name, for example 'disable_native_weapon_wheel'.
+---@return boolean|nil
+function GetStorySwitch(name) end
 
 --- [shared] Reads an integer ConVar value by name, returning defaultValue if unset or non-numeric.
 ---@param name string ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]).
@@ -554,6 +872,34 @@ function FindKvp(handle) end
 ---@return boolean
 function EndFindKvp(handle) end
 
+--- [server] Sets the world clock for every player. Returns false for a time out of range.
+---@param hour integer Hour, 0-23.
+---@param minute integer? Minute, 0-59 (default 0).
+---@return boolean
+function SetWorldTime(hour, minute) end
+
+--- [server] Sets the weather for every player: CLEAR, EXTRASUNNY, CLOUDS, OVERCAST, RAIN, THUNDER, FOGGY, ... (the server's preset list; another name is ignored).
+---@param weather string Weather preset name (any case).
+---@return boolean
+function SetWorldWeather(weather) end
+
+--- [server] Stops (true) or restarts (false) the world clock for every player.
+---@param frozen boolean true to stop the clock.
+---@return boolean
+function FreezeWorldTime(frozen) end
+
+--- [shared] The server's world clock: hour, minute, second, and whether it is frozen. On a client, nothing while the server does not control the clock.
+---@return integer, integer, integer, boolean
+function GetWorldTime() end
+
+--- [shared] The server's weather preset name (on a client, nil while the server does not control the weather).
+---@return string?
+function GetWorldWeather() end
+
+--- [client] Whether the game's pause menu, map or settings screen is up (for example to hide a HUD).
+---@return boolean
+function IsPauseMenuActive() end
+
 --- [server] Assigns a player to an instanced routing bucket (dimension ID; default 0). Players only sync snapshots, vehicles, proximity voice, and entity ownership with peers in the same bucket.
 ---@param playerId integer Target PlayerId.
 ---@param bucket integer Routing bucket / dimension ID (0 = default shared world).
@@ -591,6 +937,11 @@ function DbExecute(sql, params) end
 ---@param params? any[] | table<string, any> A list for `?`, or named values for `@name` / `:name` (keys with or without the sigil).
 ---@return table, string[]?
 function MySqlExecute(sql, params) end
+
+--- [server] Runs a list of MySQL-dialect statements as one transaction on the server database: every statement commits or, at the first failure, none does. Used by `MySQL.transaction` in `@americasm-mysql/lib/MySQL.lua`. Needs the `db` capability; counts as one DB call.
+---@param list any[][] Up to 64 entries, each `{ sql, params }` with params as for `MySqlExecute`.
+---@return boolean
+function MySqlTransaction(list) end
 
 --- [server] True when an ACE principal (such as `group.admin` or `identifier.cta:abc`) is allowed an ace, following inherited principals.
 ---@param principal string Principal name.
@@ -850,6 +1201,19 @@ function RemoveWorldText(handle) end
 ---@return boolean
 function PlayEmote(dictHashOrName, clipHashOrName, flags, propSpec) end
 
+--- [client] Weapons and handheld items the local player can draw: `{ hash, group, label, held }` per entry. `group` is `pistol`, `rifle`, ... or `gadget`; `label` names gadgets.
+---@return table[]
+function GetOwnedWeapons() end
+
+--- [client] The item hash in the local player's hands (0 = empty hands).
+---@return integer
+function GetSelectedWeapon() end
+
+--- [client] Draws one of the local player's own weapons or handheld items (one `GetOwnedWeapons` lists); 0 or nil puts the hands away. Everyone nearby sees it.
+---@param hash integer|string|nil Item hash from GetOwnedWeapons, or 0 for empty hands.
+---@return boolean
+function SelectWeapon(hash) end
+
 --- [client] Stops the active synced emote on the local player and broadcasts AnimSync stop.
 ---@return boolean
 function StopEmote() end
@@ -861,10 +1225,11 @@ function StopEmote() end
 ---@return boolean
 function SubmitShopAppearance(shopId, kind, patchTable) end
 
---- [client] Returns true on the tick an edge-triggered gameplay control (`E`, `G`, `L`, `Tab`, `I`, `M`, `Alt`) is pressed; suppressed whenever chat, F8 console, or focused NUI is active.
----@param controlName string Control key name (`'E'`, `'G'`, `'L'`, `'Tab'`, `'I'`, `'M'`, `'Alt'`).
+--- [client] FiveM form `IsControlJustPressed(group, control)`: true on the script tick after the control (an `INPUT_*` index, see docs/FIVEM_CONTROLS.md) went down, once per press, even for a tap shorter than a tick; false while disabled. The older form `IsControlJustPressed(keyName)` (`'E'`, `'G'`, `'Tab'`, `'Alt'`, letters, digits, `'F1'`..`'F12'`) still works. Both are suppressed whenever chat, the F8 console or a focused NUI is active.
+---@param groupOrKeyName integer|string Input group (0, 1 or 2; ignored), or a key name for the older one-argument form.
+---@param control integer? Control index 0..360 (`38` = E, `51` = E context, `22` = Space).
 ---@return boolean
-function IsControlJustPressed(controlName) end
+function IsControlJustPressed(groupOrKeyName, control) end
 
 --- [server] Spawns a server-authoritative replicated WorldProp (`entity_spawn` capability required on `api_version >= 2`; auto-disposed on resource stop unless `opts.persist == true`).
 ---@param modelHash integer|string Prop model hash or name.
@@ -887,7 +1252,7 @@ function DeleteWorldProp(netId) end
 ---@param y number World Y coordinate.
 ---@param z number World Z coordinate.
 ---@param heading number Yaw heading in radians.
----@param opts? table Optional `{ routing_bucket, frozen, invincible, scenario, meta_json }`.
+---@param opts? table Optional `{ routing_bucket, frozen, invincible, scenario, meta_json, max_health, health, death_seconds }`. The health options need the `ped_damage` capability to matter (see SetPedHealth).
 ---@return integer
 function SpawnServerPed(modelHash, x, y, z, heading, opts) end
 
@@ -895,4 +1260,414 @@ function SpawnServerPed(modelHash, x, y, z, heading, opts) end
 ---@param netId integer Authoritative ServerPed NetEntityId (> 0).
 ---@return boolean
 function DeleteServerPed(netId) end
+
+--- [server] Sets the health of a ped this resource spawned with SpawnServerPed (`ped_damage` capability required on `api_version >= 2`). 0 kills the ped and fires `pedDied(netId, 0, 0)`; above 0 heals it, or revives a dead ped. Health is capped at the ped's max health and every player sees the change. Peds spawned by a resource with `ped_damage` can be shot by players: the server checks each hit (attacker alive, same routing bucket, in range of the held weapon, at most the weapon's damage, at most 16 hits a second) and tells only the owning resource through `pedDamaged(netId, attacker, weaponHash, damage, healthLeft, lethal)` and, on a kill, `pedDied(netId, killer, weaponHash)`. A dead ped's body is removed after the spawn option `death_seconds` (default 30, 0 keeps it).
+---@param netId integer ServerPed NetEntityId returned by SpawnServerPed.
+---@param health number New health, 0 up to the ped's max health.
+---@return boolean
+function SetPedHealth(netId, health) end
+
+--- [server] Returns the health of a ped this resource spawned with SpawnServerPed, or nil for any other ped (`ped_damage` capability required on `api_version >= 2`).
+---@param netId integer ServerPed NetEntityId returned by SpawnServerPed.
+---@return number?
+function GetPedHealth(netId) end
+
+--- [server] Sets the max health (1 to 10000, default 100) of a ped this resource spawned with SpawnServerPed. Health above the new max drops to it (`ped_damage` capability required on `api_version >= 2`).
+---@param netId integer ServerPed NetEntityId returned by SpawnServerPed.
+---@param maxHealth number New max health, 1 to 10000.
+---@return boolean
+function SetPedMaxHealth(netId, maxHealth) end
+
+--- [server] Returns the max health of a ped this resource spawned with SpawnServerPed, or nil for any other ped (`ped_damage` capability required on `api_version >= 2`).
+---@param netId integer ServerPed NetEntityId returned by SpawnServerPed.
+---@return number?
+function GetPedMaxHealth(netId) end
+
+--- [server] Makes a ped this resource spawned with SpawnServerPed take no damage from players, or lets it take damage again (`ped_damage` capability required on `api_version >= 2`). SetPedHealth still works on an invincible ped.
+---@param netId integer ServerPed NetEntityId returned by SpawnServerPed.
+---@param invincible boolean `true` to ignore player hits.
+---@return boolean
+function SetPedInvincible(netId, invincible) end
+
+--- [server] Returns `true` when a ped this resource spawned with SpawnServerPed is dead (`ped_damage` capability required on `api_version >= 2`).
+---@param netId integer ServerPed NetEntityId returned by SpawnServerPed.
+---@return boolean
+function IsPedDead(netId) end
+
+--- [server] Sets the volume of one player's game sound (world, radio, weapons), from 0.0 (silent) to 1.0 (normal) (`audio` capability required on `api_version >= 2`). Voice chat and PlayPlayerSound sounds are not affected. The player's own volume comes back when the resource stops or the player leaves the server.
+---@param source integer Player server id.
+---@param volume number 0.0 to 1.0.
+---@return boolean
+function SetPlayerGameVolume(source, volume) end
+
+--- [server] Mutes or unmutes one player's game sound (`audio` capability required on `api_version >= 2`). Voice chat and PlayPlayerSound sounds keep playing. The mute is lifted when the resource stops or the player leaves the server.
+---@param source integer Player server id.
+---@param muted boolean `true` to mute the game.
+---@return boolean
+function SetPlayerAudioMuted(source, muted) end
+
+--- [server] Returns the game volume last set for a player with SetPlayerGameVolume (1.0 when never set), or nil when the player is not connected (`audio` capability required on `api_version >= 2`).
+---@param source integer Player server id.
+---@return number?
+function GetPlayerGameVolume(source) end
+
+--- [server] Returns `true` when the player's game sound was muted with SetPlayerAudioMuted (`audio` capability required on `api_version >= 2`).
+---@param source integer Player server id.
+---@return boolean
+function IsPlayerAudioMuted(source) end
+
+--- [server] Plays a sound file to one player only and returns its sound id, or nil when refused (`audio` capability required on `api_version >= 2`). The file must be an `.ogg` or `.wav` that this resource ships to clients in its `[nui] files` or `[stream] assets`, given as a relative path inside the resource. Sounds are capped at 3 minutes and 10 a second per player. They play over the game mute and stop when the resource stops.
+---@param source integer Player server id.
+---@param file string Relative path of an `.ogg` or `.wav` file this resource ships, such as `sounds/door.ogg`.
+---@param opts? table Optional `{ volume = 0.0-1.0 (default 1.0), loop = boolean, fadeIn = seconds (up to 30) }`.
+---@return integer?
+function PlayPlayerSound(source, file, opts) end
+
+--- [server] Stops a sound started with PlayPlayerSound for that player, with a short fade (`audio` capability required on `api_version >= 2`).
+---@param source integer Player server id.
+---@param soundId integer Sound id returned by PlayPlayerSound.
+---@return boolean
+function StopPlayerSound(source, soundId) end
+
+--- [server] Stops every sound this resource is playing to a player (`audio` capability required on `api_version >= 2`).
+---@param source integer Player server id.
+function StopAllPlayerSounds(source) end
+
+--- [client] Adds a tab of this resource to the game's own Settings screen (pause menu > Settings), or replaces the tab with the same id. Each section has a `title` and `rows`; a row has an `id` (1-32 of `A-Z a-z 0-9 _ -`), a `label`, an optional `description`, a `type` (`switch` with optional `off`/`on` words, `list` with 1-16 `options`, `slider` with `min` (default 0) and `max` up to 1000, or `button`) and a starting `value`. At most 4 tabs a resource, 8 sections a tab, 32 rows a section. When the player changes a row, only this resource hears the client event `americasm:settingChanged(tab, row, value)` (a switch's boolean, a list's option number from 1, a slider's number, `true` for a picked button). The player's picks are saved per server and come back as the same event the next time the tab is added. A tab added while the Settings screen is open shows the next time it opens.
+---@param id string The tab's id, unique among this resource's tabs.
+---@param label string The tab's name on the Settings screen (up to 40 characters).
+---@param sections table[] `{ { title = string, rows = { { id, label, description?, type, value?, options?, min?, max?, off?, on? }, ... } }, ... }`.
+function AddSettingsTab(id, label, sections) end
+
+--- [client] Takes this resource's settings tab away (a stopped resource's tabs go by themselves).
+---@param id string The tab's id.
+function RemoveSettingsTab(id) end
+
+--- [client] A row's value on one of this resource's settings tabs: a switch's boolean, a list's option number (from 1), a slider's number; nil for a button or an unknown row.
+---@param tab string The tab's id.
+---@param row string The row's id.
+---@return boolean|integer|nil
+function GetSettingsValue(tab, row) end
+
+--- [client] Sets a row's value on one of this resource's settings tabs (shown at once, even with the screen open; not sent back as `americasm:settingChanged`). A list takes an option's number (from 1) or its text.
+---@param tab string The tab's id.
+---@param row string The row's id.
+---@param value boolean|integer|string A switch's boolean, a list's option, a slider's number.
+function SetSettingsValue(tab, row, value) end
+
+--- [client] FiveM-style: true while the control (an `INPUT_*` index, see docs/FIVEM_CONTROLS.md) is held on keyboard, mouse or pad, or was pressed since the last script tick. False while the control is disabled this tick, and while chat, the F8 console or a focused NUI owns the input. The group is accepted and ignored.
+---@param group integer Input group (0, 1 or 2; ignored).
+---@param control integer Control index 0..360 (`38` = E, `22` = Space, `24` = left mouse). Unknown ids read false and are logged once.
+---@return boolean
+function IsControlPressed(group, control) end
+
+--- [client] True on the script tick after the control was let go (once per release). False while disabled.
+---@param group integer Input group (ignored).
+---@param control integer Control index 0..360.
+---@return boolean
+function IsControlJustReleased(group, control) end
+
+--- [client] The opposite of `IsControlPressed` (also true while the control is disabled).
+---@param group integer Input group (ignored).
+---@param control integer Control index 0..360.
+---@return boolean
+function IsControlReleased(group, control) end
+
+--- [client] Same as `IsControlPressed`, but also reads controls disabled with `DisableControlAction`. `IsDisabledControlJustPressed`, `IsDisabledControlJustReleased` and `IsDisabledControlReleased` work the same way.
+---@param group integer Input group (ignored).
+---@param control integer Control index 0..360.
+---@return boolean
+function IsDisabledControlPressed(group, control) end
+
+--- [client] Same as `IsControlJustPressed(group, control)`, also for disabled controls.
+---@param group integer Input group (ignored).
+---@param control integer Control index 0..360.
+---@return boolean
+function IsDisabledControlJustPressed(group, control) end
+
+--- [client] Same as `IsControlJustReleased`, also for disabled controls.
+---@param group integer Input group (ignored).
+---@param control integer Control index 0..360.
+---@return boolean
+function IsDisabledControlJustReleased(group, control) end
+
+--- [client] Control value: 0 or 1 for buttons; -1..1 on keys for the movement axes (30/31 MOVE_LR/UD, 59, 146, 149, 195, 196, 218, 219, 8, 9). Mouse look and stick axes read 0. 0 while disabled; `GetDisabledControlNormal` reads disabled controls too.
+---@param group integer Input group (ignored).
+---@param control integer Control index 0..360.
+---@return number
+function GetControlNormal(group, control) end
+
+--- [client] Same as `GetControlNormal`, also for disabled controls.
+---@param group integer Input group (ignored).
+---@param control integer Control index 0..360.
+---@return number
+function GetDisabledControlNormal(group, control) end
+
+--- [client] Disables a control for the current script tick when `disable` is true or omitted (call it every tick, as in FiveM); passing `false` re-enables it instead. Scripts then read it as up (except the `IsDisabledControl*` reads), and its keys, mouse buttons and pad buttons are hidden from the game too. A key shared with an enabled control is hidden as well; mouse look is never hidden.
+---@param group integer Input group (ignored).
+---@param control integer Control index 0..360.
+---@param disable boolean Default true; `false` re-enables the control for this tick.
+function DisableControlAction(group, control, disable) end
+
+--- [client] Enables a control for the current script tick, also after `DisableAllControlActions` (its keys stay visible to the game). `enable == false` disables it instead.
+---@param group integer Input group (ignored).
+---@param control integer Control index 0..360.
+---@param enable boolean Default true.
+function EnableControlAction(group, control, enable) end
+
+--- [client] Disables every control for the current script tick (keys hidden from the game, except Esc: disable 200 explicitly to hide it).
+---@param group integer Input group (ignored).
+function DisableAllControlActions(group) end
+
+--- [client] True when the last input came from keyboard or mouse, false after pad input. `IsInputDisabled(2)` returns the same (FiveM's idiom for keyboard and mouse).
+---@param padIndex integer Pad index (ignored).
+---@return boolean
+function IsUsingKeyboard(padIndex) end
+
+--- [client] Same as `IsUsingKeyboard`: true while keyboard and mouse are in use.
+---@param padIndex integer Pad index (ignored).
+---@return boolean
+function IsInputDisabled(padIndex) end
+
+--- [client] Seconds between the last two script ticks (scripts run at 20 Hz, so about 0.05): scale per-iteration movement by it.
+---@return number
+function GetFrameTime() end
+
+--- [client] Game frames since the client started reading input.
+---@return integer
+function GetFrameCount() end
+
+--- [shared] Distance between two points; with `useZ == false` (or nil) height is ignored.
+---@param x1, y1, z1 number First point.
+---@param x2, y2, z2 number Second point.
+---@param useZ boolean Count height.
+---@return number
+function GetDistanceBetweenCoords(x1, y1, z1, x2, y2, z2, useZ) end
+
+--- [shared] 3D distance between two points.
+---@param x1, y1, z1 number First point.
+---@param x2, y2, z2 number Second point.
+---@return number
+function Vdist(x1, y1, z1, x2, y2, z2) end
+
+--- [shared] Squared 3D distance (no square root: compare with a squared range).
+---@param x1, y1, z1 number First point.
+---@param x2, y2, z2 number Second point.
+---@return number
+function Vdist2(x1, y1, z1, x2, y2, z2) end
+
+--- [shared] Heading in degrees (0..360, 0 = north/+Y, counter-clockwise like entity headings) of the direction `(dx, dy)`.
+---@param dx number X delta.
+---@param dy number Y delta.
+---@return number
+function GetHeadingFromVector_2d(dx, dy) end
+
+--- [shared] Monotonic milliseconds (integer) since the scripting layer started; use differences for timeouts.
+---@return integer
+function GetGameTimer() end
+
+--- [client] Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs.
+---@param url string nui://<resource>/<path> or an https://americasm-nui.local/ URL.
+---@param width integer Page width in CSS pixels (1..2048).
+---@param height integer Page height in CSS pixels (1..2048).
+---@return integer|nil (DUI id)
+function CreateDui(url, width, height) end
+
+--- [client] Removes a DUI of this resource. A stopped resource's DUIs are removed too.
+---@param dui integer DUI id from CreateDui.
+function DestroyDui(dui) end
+
+--- [client] Loads another page into a DUI (same URL rules as CreateDui).
+---@param dui integer DUI id from CreateDui.
+---@param url string The new page.
+---@return boolean
+function SetDuiUrl(dui, url) end
+
+--- [client] Posts a JSON message to the DUI page (window 'message' event); held until the page has loaded.
+---@param dui integer DUI id from CreateDui.
+---@param json string A JSON text.
+function SendDuiMessage(dui, json) end
+
+--- [client] True while the DUI exists and belongs to this resource.
+---@param dui integer DUI id from CreateDui.
+---@return boolean
+function IsDuiAvailable(dui) end
+
+--- [client] The DUI's handle string, for CreateRuntimeTextureFromDuiHandle.
+---@param dui integer DUI id from CreateDui.
+---@return string
+function GetDuiHandle(dui) end
+
+--- [client] Names a runtime texture dictionary (returns the name) for CreateRuntimeTextureFromDuiHandle.
+---@param name string Dictionary name.
+---@return string
+function CreateRuntimeTxd(name) end
+
+--- [client] Binds texture <txd>/<name> to a DUI, so DrawSprite(txd, name, ...) shows that page.
+---@param txd string From CreateRuntimeTxd.
+---@param name string Texture name.
+---@param handle string From GetDuiHandle.
+---@return string
+function CreateRuntimeTextureFromDuiHandle(txd, name, handle) end
+
+--- [client] Shows a DUI texture for this tick as a 2D sprite: centre and size in 0..1 of the screen, turned by heading degrees. Call it every tick (Wait(0) loop). Only DUI textures for now.
+---@param txd string Texture dictionary.
+---@param name string Texture name.
+---@param x number Centre x (0..1).
+---@param y number Centre y (0..1).
+---@param width number Width (0..1 of the screen).
+---@param height number Height (0..1 of the screen).
+---@param heading number? Rotation in degrees.
+function DrawSprite(txd, name, x, y, width, height, heading) end
+
+--- [client] Shows a DUI on a surface in the world until cleared: four corners (top-left, top-right, bottom-right, bottom-left), projected with the live camera every tick. Drawn over the world (no depth test yet).
+---@param dui integer DUI id from CreateDui.
+---@param x1, y1, z1 ... x4, y4, z4 number The 12 corner coordinates.
+---@return boolean
+function SetDuiWorldQuad(dui, x1, y1, z1 ... x4, y4, z4) end
+
+--- [client] Stops showing a DUI on its world quad.
+---@param dui integer DUI id from CreateDui.
+function ClearDuiWorldQuad(dui) end
+
+--- [client] Font of the next drawn text. Font ids map to the overlay's fonts: 0 Chalet London -> Segoe UI, 1 House Script -> Outfit, 2 monospace -> Consolas, 4 Chalet Comprime -> Segoe UI semibold, 7 Pricedown -> Outfit extra bold, others -> Segoe UI. Text state applies to the next `EndTextCommandDisplayText` and then goes back to the defaults (font 0, scale 0.35, white, left, no outline or shadow).
+---@param font integer Font id.
+function SetTextFont(font) end
+
+--- [client] Size of the next drawn text. `size` is used (as in GTA); `scale` stands in when `size` is 0. A scale of 0.35 is about 23 px tall at 1080p (approximate: the overlay's fonts are not the game's). Clamped to 0.05..5.
+---@param scale number Used only when `size` is 0.
+---@param size number Text scale.
+function SetTextScale(scale, size) end
+
+--- [client] Colour of the next drawn text (also `SetTextColor`). `~s~` in the text goes back to this colour.
+---@param r integer Red 0-255.
+---@param g integer Green 0-255.
+---@param b integer Blue 0-255.
+---@param a integer Alpha 0-255.
+function SetTextColour(r, g, b, a) end
+
+--- [client] Centres the next drawn text on its `x`.
+---@param centre boolean `true` (or 1) to centre.
+function SetTextCentre(centre) end
+
+--- [client] Ends the next drawn text at the wrap end (`SetTextWrap`, default the screen's right edge) instead of starting it at `x`. `SetTextJustification(0 centre | 1 left | 2 right)` sets the same.
+---@param right boolean `true` (or 1) to right-justify.
+function SetTextRightJustify(right) end
+
+--- [client] Horizontal room of the next drawn text (normalized): longer lines break between words; right-justified text ends at `endX`.
+---@param startX number Left edge, 0..1.
+---@param endX number Right edge, 0..1.
+function SetTextWrap(startX, endX) end
+
+--- [client] Draws the next text with a 1 px black outline. `SetTextEdge(p0, r, g, b, a)` does the same (its colour is not used).
+function SetTextOutline() end
+
+--- [client] Draws the next text with a black drop shadow. `SetTextDropshadow(distance, r, g, b, a)` does the same (distance 0 turns it off; colour not used). `SetTextProportional` and `SetTextLeading` are accepted and do nothing.
+function SetTextDropShadow() end
+
+--- [client] Starts a text command (legacy `SetTextEntry`). `STRING` and `CELL_EMAIL_BCON` show their components one after another; a name registered with `AddTextEntry` uses that text, with each `~a~` / `~1~` / `~f~` taking the next component.
+---@param entry string Text entry name, usually `"STRING"`.
+function BeginTextCommandDisplayText(entry) end
+
+--- [client] Adds text to the current text command (also `AddTextComponentSubstringPlayerName`; `AddTextComponentSubstringTextLabel(label)` adds a label's text). At most 32 components, 1024 bytes of text.
+---@param text string Text; may hold colour codes.
+function AddTextComponentString(text) end
+
+--- [client] Adds a whole number to the current text command.
+---@param value integer The number.
+function AddTextComponentInteger(value) end
+
+--- [client] Adds a number with `decimals` decimal places (0-9) to the current text command.
+---@param value number The number.
+---@param decimals integer Decimal places.
+function AddTextComponentFloat(value, decimals) end
+
+--- [client] Draws the text command's text for this frame (legacy `DrawText(x, y)`), top edge at `y`, with the current text state, then resets the text state. Call it every frame (every tick of a `Wait(0)` loop) while it should show; a frame keeps showing until the next script tick replaces it. Colour codes `~r~ ~g~ ~b~ ~y~ ~p~ ~o~ ~c~ ~m~ ~u~ ~w~ ~s~` and `~n~` (new line) work; other `~codes~` are left out. At most 2000 drawn items per resource per frame.
+---@param x number 0..1 from the left edge.
+---@param y number 0..1 from the top edge.
+function EndTextCommandDisplayText(x, y) end
+
+--- [client] Starts a text command to measure (legacy `SetTextEntryForWidth`); add components, then `EndTextCommandGetWidth`.
+---@param entry string Text entry name, usually `"STRING"`.
+function BeginTextCommandGetWidth(entry) end
+
+--- [client] Approximate width of the text command's text in screen widths, for the current font scale (an average character width; the overlay's fonts are not the game's, so leave some margin). `GetTextScaleHeight(size, font)` gives the approximate line height in screen heights.
+---@param font boolean Ignored.
+---@return number
+function EndTextCommandGetWidth(font) end
+
+--- [client] Draws a filled box for this frame, centred on `(x, y)` (normalized), blended over what is below it. Call it every frame while it should show.
+---@param x number Centre, 0..1 from the left.
+---@param y number Centre, 0..1 from the top.
+---@param width number Width in screen widths.
+---@param height number Height in screen heights.
+---@param r integer Red 0-255.
+---@param g integer Green 0-255.
+---@param b integer Blue 0-255.
+---@param a integer Alpha 0-255.
+function DrawRect(x, y, width, height, r, g, b, a) end
+
+--- [client] Where a world point is on the screen with the live game camera (also `GetScreenCoordFromWorldCoord`): `onScreen, x, y` normalized. Behind the camera: `false, -1, -1`; in front but off screen: `false` with the coordinates. Text and boxes drawn at exactly the returned `x` (and `y`, or a little below it) follow the point smoothly between script ticks.
+---@param x number World X (or a vector3).
+---@param y number World Y.
+---@param z number World Z.
+---@return boolean, number, number
+function World3dToScreen2d(x, y, z) end
+
+--- [client] Makes this frame's later text and boxes offsets from a world point (drawn where the point is on screen, not drawn when it is behind the camera) until `ClearDrawOrigin()`.
+---@param x number World X (or a vector3).
+---@param y number World Y.
+---@param z number World Z.
+function SetDrawOrigin(x, y, z) end
+
+--- [client] Ends `SetDrawOrigin`: later items use screen coordinates again.
+function ClearDrawOrigin() end
+
+--- [client] The game's screen size in pixels (1920 x 1080 until the overlay has drawn a frame). `GetScreenResolution` returns the same.
+---@return integer, integer
+function GetActiveScreenResolution() end
+
+--- [client] The screen's width divided by its height.
+---@param physical boolean Ignored.
+---@return number
+function GetAspectRatio(physical) end
+
+--- [client] Calls any game native by its 64-bit hash on the game's script thread and returns its first result as an integer (also for handles and booleans as 0/1). Arguments: integers, floats, booleans, strings, vectors ({x, y, z}, two slots) and PointerValue*() out-arguments, whose values come back after the result. Errors for an unknown hash.
+---@param hash integer|string Native hash, as an integer or "0x..." text.
+---@param ... any The native's arguments (at most 24).
+---@return integer, ...
+function InvokeNative(hash, ...) end
+
+--- [client] InvokeNative, with the result read as a float.
+---@param hash integer|string Native hash.
+---@return number, ...
+function InvokeNativeFloat(hash) end
+
+--- [client] InvokeNative, with the result read as a boolean.
+---@param hash integer|string Native hash.
+---@return boolean, ...
+function InvokeNativeBool(hash) end
+
+--- [client] InvokeNative, with the result read as a vector (two slots: x, y then z).
+---@param hash integer|string Native hash.
+---@return table, ...
+function InvokeNativeVector(hash) end
+
+--- [client] InvokeNative, with the result read as a pointer to text (nil when unreadable).
+---@param hash integer|string Native hash.
+---@return string?, ...
+function InvokeNativeString(hash) end
+
+--- [client] An out-argument for InvokeNative*: the native writes an integer there, returned after the result. PointerValueFloat and PointerValueVector work the same way.
+---@return table
+function PointerValueInt() end
+
+--- [client] True when the game has a native with this hash.
+---@param hash integer|string Native hash.
+---@return boolean
+function DoesNativeExist(hash) end
+
+--- [client] How many game natives InvokeNative can call (0 until the table is built, a moment after start).
+---@return integer
+function GetNativeCount() end
 

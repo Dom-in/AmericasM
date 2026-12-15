@@ -131,6 +131,8 @@ These settings belong in `[capabilities]` in the version 2 manifest.
 | `nui = true` | `SendNUIMessage`, `SetNuiFocus`, `RegisterNUICallback`, `[nui]` mounting |
 | `db = true` | `DbQuery`, `DbExecute` (auto-scoped to `res_<name>__*`), and the MySQL-style API of `americasm-mysql` (shared `res_mysql__*` tables) |
 | `entity_spawn = true` | `SpawnWorldProp`, `DeleteWorldProp`, `SpawnServerPed`, `DeleteServerPed` |
+| `ped_damage = true` | Players can shoot this resource's server peds; `SetPedHealth`, `GetPedHealth`, `SetPedMaxHealth`, `GetPedMaxHealth`, `SetPedInvincible`, `IsPedDead`, and the `pedDamaged` / `pedDied` events |
+| `audio = true` | `SetPlayerGameVolume`, `SetPlayerAudioMuted`, `GetPlayerGameVolume`, `IsPlayerAudioMuted`, `PlayPlayerSound`, `StopPlayerSound`, `StopAllPlayerSounds` |
 | `http = true` | `PerformHttpRequest` (also requires server `allow_http_resources` + `webhook_allowed_hosts`) |
 | `ace_mutate = true` | `AddAce`, `RemoveAce`, `AddPrincipal`, `RemovePrincipal` (also requires `allow_ace_mutate_resources`) |
 

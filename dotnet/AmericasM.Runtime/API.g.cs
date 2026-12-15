@@ -86,9 +86,21 @@ public static class ServerNatives
     /// <param name="playerId">Connected player ID (`1..=65535`); a numeric string is accepted.</param>
     public static long GetNumPlayerIdentifiers(long playerId) => Natives.Call<long>("GetNumPlayerIdentifiers", playerId)!;
 
+    /// <summary>Returns the health of a ped this resource spawned with SpawnServerPed, or nil for any other ped (`ped_damage` capability required on `api_version &gt;= 2`).</summary>
+    /// <param name="netId">ServerPed NetEntityId returned by SpawnServerPed.</param>
+    public static double? GetPedHealth(long netId) => Natives.Call<double?>("GetPedHealth", netId);
+
+    /// <summary>Returns the max health of a ped this resource spawned with SpawnServerPed, or nil for any other ped (`ped_damage` capability required on `api_version &gt;= 2`).</summary>
+    /// <param name="netId">ServerPed NetEntityId returned by SpawnServerPed.</param>
+    public static double? GetPedMaxHealth(long netId) => Natives.Call<double?>("GetPedMaxHealth", netId);
+
     /// <summary>Returns a character's display name, or nil until the appearance is available.</summary>
     /// <param name="playerId">Connected player ID (`1..=65535`).</param>
     public static string? GetPlayerCharacterName(long playerId) => Natives.Call<string>("GetPlayerCharacterName", playerId);
+
+    /// <summary>Returns the game volume last set for a player with SetPlayerGameVolume (1.0 when never set), or nil when the player is not connected (`audio` capability required on `api_version &gt;= 2`).</summary>
+    /// <param name="source">Player server id.</param>
+    public static double? GetPlayerGameVolume(long source) => Natives.Call<double?>("GetPlayerGameVolume", source);
 
     /// <summary>Returns a connected player's first identifier of one type, whole (`discord:123...`), or nil. Types: `cta`, `discord`, `steam`, `github`, `sso`, `ip`; `license`/`license2` give the `cta:` identity under that name.</summary>
     /// <param name="playerId">Connected player ID (`1..=65535`); a numeric string is accepted.</param>
@@ -154,10 +166,18 @@ public static class ServerNatives
     /// <param name="ammo">Initial ammunition count (clamped 0..=9999).</param>
     public static bool GivePlayerWeapon(long targetId, object? weaponHash, long ammo) => Natives.Call<bool>("GivePlayerWeapon", targetId, weaponHash, ammo)!;
 
+    /// <summary>Returns `true` when a ped this resource spawned with SpawnServerPed is dead (`ped_damage` capability required on `api_version &gt;= 2`).</summary>
+    /// <param name="netId">ServerPed NetEntityId returned by SpawnServerPed.</param>
+    public static bool IsPedDead(long netId) => Natives.Call<bool>("IsPedDead", netId)!;
+
     /// <summary>Evaluates whether a connected player's verified Ed25519 identity is permitted for an ACE object (supports principal DAG inheritance, wildcards, and explicit-deny precedence).</summary>
     /// <param name="playerId">Connected player ID (`0` for server console, or `1..=65535`).</param>
     /// <param name="object">ACE permission object (e.g. `'command.kick'`, `'admin.menu'`).</param>
     public static bool IsPlayerAceAllowed(long playerId, string @object) => Natives.Call<bool>("IsPlayerAceAllowed", playerId, @object)!;
+
+    /// <summary>Returns `true` when the player's game sound was muted with SetPlayerAudioMuted (`audio` capability required on `api_version &gt;= 2`).</summary>
+    /// <param name="source">Player server id.</param>
+    public static bool IsPlayerAudioMuted(long source) => Natives.Call<bool>("IsPlayerAudioMuted", source)!;
 
     /// <summary>True when an ACE principal (such as `group.admin` or `identifier.cta:abc`) is allowed an ace, following inherited principals.</summary>
     /// <param name="principal">Principal name.</param>
@@ -241,10 +261,35 @@ public static class ServerNatives
     /// <param name="name">Map name label (&lt;= 4096 bytes, no NUL/CRLF).</param>
     public static void SetMapName(string name) => Natives.Call("SetMapName", name);
 
+    /// <summary>Sets the health of a ped this resource spawned with SpawnServerPed (`ped_damage` capability required on `api_version &gt;= 2`). 0 kills the ped and fires `pedDied(netId, 0, 0)`; above 0 heals it, or revives a dead ped. Health is capped at the ped's max health and every player sees the change. Peds spawned by a resource with `ped_damage` can be shot by players: the server checks each hit (attacker alive, same routing bucket, in range of the held weapon, at most the weapon's damage, at most 16 hits a second) and tells only the owning resource through `pedDamaged(netId, attacker, weaponHash, damage, healthLeft, lethal)` and, on a kill, `pedDied(netId, killer, weaponHash)`. A dead ped's body is removed after the spawn option `death_seconds` (default 30, 0 keeps it).</summary>
+    /// <param name="netId">ServerPed NetEntityId returned by SpawnServerPed.</param>
+    /// <param name="health">New health, 0 up to the ped's max health.</param>
+    public static bool SetPedHealth(long netId, double health) => Natives.Call<bool>("SetPedHealth", netId, health)!;
+
+    /// <summary>Makes a ped this resource spawned with SpawnServerPed take no damage from players, or lets it take damage again (`ped_damage` capability required on `api_version &gt;= 2`). SetPedHealth still works on an invincible ped.</summary>
+    /// <param name="netId">ServerPed NetEntityId returned by SpawnServerPed.</param>
+    /// <param name="invincible">`true` to ignore player hits.</param>
+    public static bool SetPedInvincible(long netId, bool invincible) => Natives.Call<bool>("SetPedInvincible", netId, invincible)!;
+
+    /// <summary>Sets the max health (1 to 10000, default 100) of a ped this resource spawned with SpawnServerPed. Health above the new max drops to it (`ped_damage` capability required on `api_version &gt;= 2`).</summary>
+    /// <param name="netId">ServerPed NetEntityId returned by SpawnServerPed.</param>
+    /// <param name="maxHealth">New max health, 1 to 10000.</param>
+    public static bool SetPedMaxHealth(long netId, double maxHealth) => Natives.Call<bool>("SetPedMaxHealth", netId, maxHealth)!;
+
     /// <summary>Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).</summary>
     /// <param name="src">Player id.</param>
     /// <param name="patch">Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.</param>
     public static bool SetPlayerAppearance(long src, object? patch) => Natives.Call<bool>("SetPlayerAppearance", src, patch)!;
+
+    /// <summary>Mutes or unmutes one player's game sound (`audio` capability required on `api_version &gt;= 2`). Voice chat and PlayPlayerSound sounds keep playing. The mute is lifted when the resource stops or the player leaves the server.</summary>
+    /// <param name="source">Player server id.</param>
+    /// <param name="muted">`true` to mute the game.</param>
+    public static bool SetPlayerAudioMuted(long source, bool muted) => Natives.Call<bool>("SetPlayerAudioMuted", source, muted)!;
+
+    /// <summary>Sets the volume of one player's game sound (world, radio, weapons), from 0.0 (silent) to 1.0 (normal) (`audio` capability required on `api_version &gt;= 2`). Voice chat and PlayPlayerSound sounds are not affected. The player's own volume comes back when the resource stops or the player leaves the server.</summary>
+    /// <param name="source">Player server id.</param>
+    /// <param name="volume">0.0 to 1.0.</param>
+    public static bool SetPlayerGameVolume(long source, double volume) => Natives.Call<bool>("SetPlayerGameVolume", source, volume)!;
 
     /// <summary>Sets a player's server-authoritative health (clamped 0..=200) and notifies interested clients.</summary>
     /// <param name="targetId">Connected target PlayerId (&gt; 0).</param>
@@ -289,6 +334,15 @@ public static class ServerNatives
     /// <summary>Starts a per-resource KVP prefix scan and returns a handle (&gt;= 1). Capped at 32 active handles per resource.</summary>
     /// <param name="prefix">Key prefix filter (empty string matches all keys in the calling resource).</param>
     public static long StartFindKvp(string prefix) => Natives.Call<long>("StartFindKvp", prefix)!;
+
+    /// <summary>Stops every sound this resource is playing to a player (`audio` capability required on `api_version &gt;= 2`).</summary>
+    /// <param name="source">Player server id.</param>
+    public static void StopAllPlayerSounds(long source) => Natives.Call("StopAllPlayerSounds", source);
+
+    /// <summary>Stops a sound started with PlayPlayerSound for that player, with a short fade (`audio` capability required on `api_version &gt;= 2`).</summary>
+    /// <param name="source">Player server id.</param>
+    /// <param name="soundId">Sound id returned by PlayPlayerSound.</param>
+    public static bool StopPlayerSound(long source, long soundId) => Natives.Call<bool>("StopPlayerSound", source, soundId)!;
 
     /// <summary>Atomically transfers a positive integer amount between two connected players on the same account and persists both accounts off-tick in SQLite WAL.</summary>
     /// <param name="from">Sender player ID (`1..=65535`).</param>
