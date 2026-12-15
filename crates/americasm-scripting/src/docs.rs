@@ -1332,6 +1332,121 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "if IsPauseMenuActive() then return end",
     },
     ApiDocEntry {
+        name: "SetDiscordAppId",
+        category: "Discord",
+        side: "client",
+        summary: "Sets the Discord application whose name and art assets the player's Rich Presence shows, and turns the presence on. Pass large ids as a string or an integer, not a float. Players can turn presence off with AMERICASM_DISCORD_PRESENCE=0; Streamer Mode hides everything scripts set.",
+        params: &[
+            ApiParamDoc {
+                name: "appId",
+                lua_type: "string|integer",
+                description: "Discord application id (digits).",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDiscordAppId(\"1181000000000000001\")",
+    },
+    ApiDocEntry {
+        name: "SetRichPresence",
+        category: "Discord",
+        side: "client",
+        summary: "Sets the first line of the player's Discord Rich Presence. The server name stays on the second line.",
+        params: &[
+            ApiParamDoc {
+                name: "text",
+                lua_type: "string",
+                description: "Text to show; empty clears it.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetRichPresence(GetPlayerName(PlayerId()))",
+    },
+    ApiDocEntry {
+        name: "SetDiscordRichPresenceAsset",
+        category: "Discord",
+        side: "client",
+        summary: "Sets the large image, by its key in the application's Rich Presence art assets (or an https image URL).",
+        params: &[
+            ApiParamDoc {
+                name: "key",
+                lua_type: "string",
+                description: "Art asset key; empty clears it.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDiscordRichPresenceAsset(\"logo\")",
+    },
+    ApiDocEntry {
+        name: "SetDiscordRichPresenceAssetText",
+        category: "Discord",
+        side: "client",
+        summary: "Sets the large image's hover text.",
+        params: &[
+            ApiParamDoc {
+                name: "text",
+                lua_type: "string",
+                description: "Text to show; empty clears it.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDiscordRichPresenceAssetText(\"Coastal Roleplay\")",
+    },
+    ApiDocEntry {
+        name: "SetDiscordRichPresenceAssetSmall",
+        category: "Discord",
+        side: "client",
+        summary: "Sets the small image, by its art asset key (or an https image URL).",
+        params: &[
+            ApiParamDoc {
+                name: "key",
+                lua_type: "string",
+                description: "Art asset key; empty clears it.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDiscordRichPresenceAssetSmall(\"badge\")",
+    },
+    ApiDocEntry {
+        name: "SetDiscordRichPresenceAssetSmallText",
+        category: "Discord",
+        side: "client",
+        summary: "Sets the small image's hover text.",
+        params: &[
+            ApiParamDoc {
+                name: "text",
+                lua_type: "string",
+                description: "Text to show; empty clears it.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDiscordRichPresenceAssetSmallText(\"On duty\")",
+    },
+    ApiDocEntry {
+        name: "SetDiscordRichPresenceAction",
+        category: "Discord",
+        side: "client",
+        summary: "Sets button 0 or 1 of the presence. The URL must start with https:// or americasm://; a <scheme>://connect/<address> join link becomes americasm://connect/<address>. An empty label removes the button. Script buttons replace the built-in Join Server button.",
+        params: &[
+            ApiParamDoc {
+                name: "index",
+                lua_type: "integer",
+                description: "0 or 1.",
+            },
+            ApiParamDoc {
+                name: "label",
+                lua_type: "string",
+                description: "Button text, up to 32 characters.",
+            },
+            ApiParamDoc {
+                name: "url",
+                lua_type: "string",
+                description: "Where the button leads.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDiscordRichPresenceAction(0, \"Join\", \"americasm://connect/play.example.com:30120\")",
+    },
+    ApiDocEntry {
         name: "SetPlayerRoutingBucket",
         category: "RoutingBuckets",
         side: "server",
