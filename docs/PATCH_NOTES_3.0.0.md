@@ -27,7 +27,7 @@
 - **Wardrobe.** Adding an accessory to a game character no longer strips its clothes.
 - **New server browser and loading screen.** Cleaner in-game browser and loading screen that show long server names and rules in full, a refreshed launcher and Setup on the AmericasM palette, and a pistol icon on the ammo counter.
 - **Setup** detects every supported host build on its own.
-- **Scripts page.** Find and share scripts on the [Scripts page](https://americasm.tech/scripts.html), with GitHub sign-in.
+- **Scripts page.** Find and share scripts on the [Scripts page](https://americasm.tech/scripts), with GitHub sign-in.
 
 ## Players
 

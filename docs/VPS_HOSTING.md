@@ -17,7 +17,7 @@ public_endpoint = "203.0.113.10:30120"
 
 Leave `masterlist_url` unset to use `https://americasm.tech`. The server posts signed
 heartbeats over HTTPS. The IP in `public_endpoint` must match the outbound public IP
-of the server. Check [the server list](https://americasm.tech/servers.html) after
+of the server. Check [the server list](https://americasm.tech/servers) after
 the first heartbeat. The loopback URL below only applies when you run your own
 directory on the same host.
 

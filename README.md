@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://americasm.tech/">Website</a> &nbsp;·&nbsp;
-  <a href="https://americasm.tech/servers.html">Servers</a> &nbsp;·&nbsp;
+  <a href="https://americasm.tech/servers">Servers</a> &nbsp;·&nbsp;
   <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases (v3.0.0)</a> &nbsp;·&nbsp;
   <a href="#screenshots">Screenshots</a> &nbsp;·&nbsp;
   <a href="#documentation">Docs</a>
@@ -83,7 +83,7 @@ The screenshot is the standalone staff panel, [`americasm-webpanel`](apps/americ
 | **Joining** | Missing server files download in parallel (about 4x faster in tests), stalled downloads no longer fail the join, and the first start says when the game is building its graphics cache. |
 | **Players & HUD** | Bigger Character Creator in its own private world, customizable UI with a new dark look from 1080p to 4K and ultrawide, emote wheel (`F7`, `/e`), photo mode (`F6`), a new in-game server browser and loading screen, the radio wheel, highlight and focus mode in multiplayer, respawn countdown and camera fixes. Server scripts can no longer touch your game memory. |
 | **Hosts** | The ASX roleplay framework (characters, inventory, jobs, bank, shops, cars, apartments, deliveries) via `americasm-cli init --template roleplay`, 24 story switches in `[story]` or the admin panel, per-server colour themes, a [Pterodactyl egg](docs/PTERODACTYL.md), and 46 bundled resources. 3.0 servers accept 2.0.x and 1.1.x clients ([CROSSPLAY.md](docs/CROSSPLAY.md)). |
-| **Scripting** | About 2,100 named game natives for client scripts, `explosionEvent` and `weaponDamageEvent`, pma-voice support, `PerformHttpRequest` callbacks with status, body and headers, opt-in `private_backend_hosts`, a WebSocket client, and working script sounds. Share scripts on the [Scripts page](https://americasm.tech/scripts.html). Full notes: [PATCH_NOTES_3.0.0.md](docs/PATCH_NOTES_3.0.0.md). |
+| **Scripting** | About 2,100 named game natives for client scripts, `explosionEvent` and `weaponDamageEvent`, pma-voice support, `PerformHttpRequest` callbacks with status, body and headers, opt-in `private_backend_hosts`, a WebSocket client, and working script sounds. Share scripts on the [Scripts page](https://americasm.tech/scripts). Full notes: [PATCH_NOTES_3.0.0.md](docs/PATCH_NOTES_3.0.0.md). |
 
 <details>
 <summary>Can I bring over a FiveM server?</summary>
