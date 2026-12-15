@@ -30,14 +30,6 @@
     return (Math.round((Number(grams) || 0) / 100) / 10).toFixed(1) + " kg";
   }
 
-  // The item's icon from icons.js, or its initials when that file is missing.
-  function glyph(item) {
-    const box = el("div", "glyph");
-    if (window.ItemIcons && typeof window.ItemIcons.svgFor === "function") box.appendChild(window.ItemIcons.svgFor(item.item));
-    else box.textContent = initials(item.label);
-    return box;
-  }
-
   function initials(label) {
     const words = String(label || "?").split(/\s+/).filter(Boolean);
     return (words.length > 1 ? words[0][0] + words[1][0] : String(label || "?").slice(0, 2)).toUpperCase();
@@ -85,7 +77,7 @@
         cell.classList.add("filled");
         cell.tabIndex = 0;
         cell.setAttribute("aria-label", s.label + ", " + s.count);
-        cell.appendChild(glyph(s));
+        cell.appendChild(el("div", "glyph", initials(s.label)));
         if (s.count > 1) cell.appendChild(el("span", "count", "x" + s.count));
         cell.appendChild(el("span", "label", s.label));
         if (state.selected && state.selected.inv === inv.id && state.selected.slot === n) cell.classList.add("selected");
