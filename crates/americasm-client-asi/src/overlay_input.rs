@@ -47,6 +47,10 @@ pub const WM_APP_NUI_F8_TOGGLE: u32 = 0x8041;
 pub const WM_APP_NUI_SHIFT_ESC: u32 = 0x8042;
 pub const WM_APP_SYNC_CURSOR: u32 = 0x8043;
 pub const WM_APP_SYNC_TITLE: u32 = 0x8044;
+/// Attach the NUI browser on the window's thread (a server loading page waits for it).
+pub const WM_APP_ATTACH_NUI: u32 = 0x8045;
+/// A `WM_APP_ATTACH_NUI` is posted and not handled yet.
+static NUI_ATTACH_POSTED: AtomicBool = AtomicBool::new(false);
 
 pub const VK_BACK: u32 = 0x08;
 pub const VK_RETURN: u32 = 0x0D;
@@ -1112,6 +1116,56 @@ pub fn sync_cursor_visibility(want_visible: bool) {
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 pub fn sync_cursor_visibility(_want_visible: bool) {}
 
+/// Asks the game window's thread to attach the NUI browser, from any thread. The browser needs
+/// a thread with a message loop, and while the world loads the script tick (which attaches it
+/// otherwise) does not run. One request is in flight at a time.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn request_nui_attach_on_ui_thread() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+    let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire);
+    if hwnd == 0 || NUI_ATTACH_POSTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // SAFETY: posting a custom `WM_APP` message to the live subclassed window handle.
+    let posted = unsafe {
+        PostMessageW(hwnd as *mut core::ffi::c_void, WM_APP_ATTACH_NUI, 0, 0)
+    };
+    if posted == 0 {
+        NUI_ATTACH_POSTED.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub fn request_nui_attach_on_ui_thread() {}
+
+/// The client area size of `hwnd` in pixels, if it has one.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn client_size(hwnd: usize) -> Option<(u32, u32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    if hwnd == 0 {
+        return None;
+    }
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `GetClientRect` on a window handle the overlay captured, into a local `RECT`.
+    if unsafe { GetClientRect(hwnd as *mut core::ffi::c_void, &mut rc) } == 0 {
+        return None;
+    }
+    let w = u32::try_from(rc.right - rc.left).ok()?;
+    let h = u32::try_from(rc.bottom - rc.top).ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub fn client_size(_hwnd: usize) -> Option<(u32, u32)> {
+    None
+}
+
 /// Installs a panic-safe `SetWindowLongPtrW(GWLP_WNDPROC)` subclass on `hwnd` if not yet hooked.
 ///
 /// # Safety
@@ -1369,6 +1423,11 @@ unsafe extern "system" fn overlay_wndproc(
 
     if msg == WM_APP_SYNC_CURSOR {
         apply_cursor_visibility_on_ui_thread(DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire));
+        return 0;
+    }
+    if msg == WM_APP_ATTACH_NUI {
+        NUI_ATTACH_POSTED.store(false, Ordering::Release);
+        crate::runtime::attach_nui_on_ui_thread();
         return 0;
     }
     if is_game_closing(msg, wparam) {
