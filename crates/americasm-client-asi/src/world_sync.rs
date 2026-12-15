@@ -3807,15 +3807,36 @@ impl StandaloneWorldSync {
             if !is_valid_vehicle_entity(ptr, handle, rv.vtable) {
                 continue;
             }
-            match self.look_next_check.get(&id) {
+            let first_check = match self.look_next_check.get(&id) {
                 Some(&(at, h)) if h == handle && now_ms < at => continue,
-                Some(&(_, h)) if h != handle => self.look_tracker.forget(ptr),
-                None => self.look_tracker.forget(ptr),
-                _ => {}
-            }
+                Some(&(_, h)) if h != handle => {
+                    self.look_tracker.forget(ptr);
+                    true
+                }
+                None => {
+                    self.look_tracker.forget(ptr);
+                    true
+                }
+                _ => false,
+            };
             self.look_next_check
                 .insert(id, (now_ms + look::LOOK_CHECK_INTERVAL_MS, handle));
-            let Some(have) = (unsafe { read_vehicle_appearance_state(base, cv, ptr) }) else {
+            let have = unsafe { read_vehicle_appearance_state(base, cv, ptr) };
+            if first_check {
+                // Once per copy: whether the shared look was readable here and already matched.
+                crate::diag_log::log(
+                    "veh_look_seen",
+                    &format!(
+                        "vid={} want_preset=0x{:08x} want_items={} read={} same={}",
+                        id.raw(),
+                        want.preset_hash,
+                        want.fitted_items.len(),
+                        have.is_some(),
+                        have.as_ref().is_some_and(|h| h.diff_to(&want).is_empty())
+                    ),
+                );
+            }
+            let Some(have) = have else {
                 continue;
             };
             let Some(diff) = self.look_tracker.plan_sync(ptr, &have, &want, now) else {
@@ -8051,8 +8072,15 @@ impl StandaloneWorldSync {
                     && let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF)
                     && let Some(seats) =
                         unsafe { read_vehicle_seat_occupants(base, cv, rv.veh_ptr) }
+                    && let Some(idx) = seat_of_handle(&seats, handle)
+                    // Entering a driver's seat from the passenger side passes through the
+                    // passenger slot first: take the slot only once the car names it its
+                    // driver's, or that passenger slot is kept as the driver's and the shuffle
+                    // reads as seat 2.
+                    && unsafe { read_vehicle_driver_seat_index(base, cv, rv.veh_ptr) }
+                        .is_none_or(|driver| driver == idx)
                 {
-                    rv.driver_entry = seat_of_handle(&seats, handle);
+                    rv.driver_entry = Some(idx);
                 }
                 if rv.damage_proof == CarProtection::Applied {
                     // Our car now: the engine's own damage applies again.
