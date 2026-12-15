@@ -123,7 +123,7 @@ pub const MAX_WORLD_TEXTS_PER_RESOURCE: usize = 128;
 /// Maximum UTF-8 byte length accepted for `ShowNotification` / `ShowHelpText`.
 pub const MAX_HUD_TEXT_BYTES: usize = 256;
 
-/// Maximum inbound NUI callbacks drained per client Lua tick (inside the 480 us watchdog budget).
+/// Maximum inbound NUI callbacks drained per client Lua tick (inside the client tick watchdog budget).
 pub const MAX_NUI_CALLBACKS_PER_TICK: usize = 8;
 
 /// Maximum outbound NUI JSON payload size (64 KiB).

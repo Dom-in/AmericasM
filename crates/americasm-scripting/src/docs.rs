@@ -2196,7 +2196,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "RegisterNUICallback",
         category: "NUI",
         side: "client",
-        summary: "Registers a client Lua handler invoked when this resource's sandboxed NUI page posts a callback (drained <= 8/tick inside the 480 us watchdog budget; auto-disposed on stop/restart).",
+        summary: "Registers a client Lua handler invoked when this resource's sandboxed NUI page posts a callback (drained <= 8/tick inside the client tick watchdog budget; auto-disposed on stop/restart).",
         params: &[
             ApiParamDoc {
                 name: "name",

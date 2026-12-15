@@ -1863,7 +1863,7 @@ SetNuiFocusKeepInput(true)
 
 ### `RegisterNUICallback(name: string, handler: fun(data: table, cb: fun(reply: any))) -> boolean` (`client`)
 
-Registers a client Lua handler invoked when this resource's sandboxed NUI page posts a callback (drained <= 8/tick inside the 480 us watchdog budget; auto-disposed on stop/restart).
+Registers a client Lua handler invoked when this resource's sandboxed NUI page posts a callback (drained <= 8/tick inside the client tick watchdog budget; auto-disposed on stop/restart).
 
 | Parameter | Type | Description |
 |---|---|---|

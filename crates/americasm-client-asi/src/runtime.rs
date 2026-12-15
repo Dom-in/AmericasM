@@ -3837,6 +3837,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             .or_else(|| std::env::var("CTA_SERVER").ok());
         let env_nick = std::env::var("AMERICASM_NICKNAME")
             .ok()
+            .or_else(|| std::env::var("AMERICASM_NICK").ok())
             .or_else(|| std::env::var("CTA_NICKNAME").ok());
         apply_env_connect_overrides(&mut rt.config, env_server.as_deref(), env_nick.as_deref());
         let diag_log = ini_path
@@ -9625,7 +9626,16 @@ fn run_script_tick_inner(paused: bool) {
                 loss_pct: rt.transport.packet_loss_pct(),
             };
             crate::diag_log::log("net_feel", &report.line());
-            crate::diag_log::log("perf_30s", &crate::perf_stats::take_report_line());
+            // One log line holds at most 512 characters: the main thread's part (tick, lua,
+            // wsync) goes on its own line so it is never cut off.
+            let perf = crate::perf_stats::take_report_line();
+            match perf.split_once(" | tick_ms") {
+                Some((render, main)) => {
+                    crate::diag_log::log("perf_30s", render);
+                    crate::diag_log::log("perf_30s_main", &format!("tick_ms{main}"));
+                }
+                None => crate::diag_log::log("perf_30s", &perf),
+            }
             crate::diag_log::log(
                 "health_30s",
                 &format!(
@@ -10672,6 +10682,17 @@ fn run_script_tick_inner(paused: bool) {
             for &(pid, ref st) in &rt_ref.scratch_remote_peds {
                 lua_players.insert(pid, st.pos);
             }
+            // A tick that sends no state (paced send, landing guard, seat change) leaves the
+            // car's network id unset in `lp`, so scripts saw the player in a car with no car
+            // (`GetVehiclePedIsIn` 0 while `IsPedInAnyVehicle` true). Take it from the car
+            // the local ped sits in.
+            let mut script_lp = lp.clone();
+            if script_lp.flags & player_flags::IN_VEHICLE != 0
+                && !script_lp.veh_net_id.is_valid()
+                && let Some(nid) = synced_ptr_nid
+            {
+                script_lp.veh_net_id = nid;
+            }
             let native_snap = LocalPlayerNativeState {
                 pos: lp.pos,
                 heading_deg: lp.heading.to_degrees(),
@@ -10685,7 +10706,7 @@ fn run_script_tick_inner(paused: bool) {
                     rt_ref
                         .transport
                         .local_player_id()
-                        .map(|lid| (lid, lp))
+                        .map(|lid| (lid, &script_lp))
                         .into_iter()
                         .chain(rt_ref.scratch_remote_peds.iter().map(|(pid, st)| (*pid, st))),
                 ),

@@ -166,14 +166,17 @@ fn resource_cache_budget(profile: ServerProfile) -> u64 {
     vfs_budget_bytes(profile).max(RESOURCE_CACHE_DISK_BYTES)
 }
 const CLIENT_LUA_TICK_INTERVAL: Duration = Duration::from_millis(50);
+/// Wall-clock budget per Lua tick. 480 us stopped ordinary resources for good the first time
+/// the OS preempted the game thread (3.4 ms for a few GetEntityCoords calls on a loaded PC).
+/// 4 ms still stops a runaway loop within a quarter frame, and repeated overruns below it
+/// are caught by the strike score in americasm-script-lua.
 #[cfg(not(debug_assertions))]
-const CLIENT_LUA_HARD_BUDGET_US: u64 = 480;
+const CLIENT_LUA_HARD_BUDGET_US: u64 = 4_000;
 /// Debug builds (and shared 2-vCPU CI runners) run unoptimized Rust and can face
-/// 15-25 ms OS scheduling quanta; keep release builds strictly at 480 us while
-/// preventing false debug-test quarantines.
+/// 15-25 ms OS scheduling quanta, so they get a wider budget to avoid false quarantines.
 #[cfg(debug_assertions)]
 const CLIENT_LUA_HARD_BUDGET_US: u64 = 50_000;
-const CLIENT_LUA_WARN_BUDGET_US: u64 = 250;
+const CLIENT_LUA_WARN_BUDGET_US: u64 = 1_000;
 
 // ---------------------------------------------------------------------------
 // Live download progress (for the loading screen)
@@ -1503,7 +1506,7 @@ impl ClientResourceManager {
         }
 
         // Drain up to MAX_NUI_CALLBACKS_PER_TICK (8) inbound JS->Lua NUI callbacks per 20 Hz tick,
-        // each executed inside the 480 us client Lua watchdog budget so excess traffic backpressures cleanly.
+        // each executed inside the client Lua watchdog budget so excess traffic backpressures cleanly.
         let inbound_nui = self.nui.drain_inbound_callbacks(MAX_NUI_CALLBACKS_PER_TICK);
         let nui_callbacks_processed = inbound_nui.len();
         let mut player_block_nui_callbacks = Vec::new();
