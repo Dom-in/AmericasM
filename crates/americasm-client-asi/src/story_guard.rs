@@ -97,6 +97,13 @@ pub const GUARDED: &[Guarded] = &[
         0x557C_5304_15DC_3B61,
         false,
     ),
+    // The call the story script's timed start makes: it takes the player out of the car, puts
+    // them at the story's first place and has the game clear the cars around them a frame later.
+    skip(
+        "network_resurrect_local_player_b",
+        0x38A1_A230_BEAB_4827,
+        false,
+    ),
     // What is streamed in follows the player, not a story scene somewhere else.
     skip("set_focus_pos_and_vel", 0x99BA_BF1D_DA09_1077, false),
     // Time of day and weather come from the server.
@@ -234,6 +241,7 @@ pub fn own_move(name: &str, cells: &[u64]) -> OwnMove {
         "start_player_teleport"
         | "update_player_teleport"
         | "network_resurrect_local_player"
+        | "network_resurrect_local_player_b"
         | "resurrect_ped"
         | "set_player_coords_b"
         | "change_player_to_ped" => OwnMove::Somewhere,
@@ -427,6 +435,9 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
         Verdict::Skip => {
             regs.skip_call = 1;
             SKIPPED.fetch_add(1, Ordering::Relaxed);
+            if is_respawn_native(g.name) {
+                LAST_RESPAWN_TRY_MS.store(guard_ms(), Ordering::Relaxed);
+            }
         }
         Verdict::Watch => {
             WATCHED.fetch_add(1, Ordering::Relaxed);
@@ -485,6 +496,27 @@ pub fn ms_since_place_act() -> Option<u64> {
     }
 }
 
+/// True for the natives that bring the player back to life at a place: the story script's
+/// timed start is one of them, and the game clears the cars around the player a frame later.
+fn is_respawn_native(name: &str) -> bool {
+    matches!(
+        name,
+        "network_resurrect_local_player" | "network_resurrect_local_player_b"
+    )
+}
+
+/// When the story script last tried to bring the player back to life ([`guard_ms`]; 0: never).
+static LAST_RESPAWN_TRY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How long ago the story script last tried to place the player, by a respawn call dropped by
+/// name or by a move dropped inside the engine; `None`: never.
+fn ms_since_story_placing() -> Option<u64> {
+    let last = LAST_RESPAWN_TRY_MS
+        .load(Ordering::Relaxed)
+        .max(LAST_PLACE_ACT_MS.load(Ordering::Relaxed));
+    (last != 0).then(|| guard_ms().saturating_sub(last))
+}
+
 /// The engine functions [`install_engine`] hooks, in the order of its `targets`: the two a move
 /// of a character ends in, the one that takes a character out of a vehicle, and the one that
 /// deletes a vehicle, whichever native asked for it.
@@ -528,10 +560,13 @@ fn drops_engine_move(ped: usize, local_ped: usize, story_calling: bool) -> bool 
     local_ped != 0 && ped == local_ped && story_calling
 }
 
-/// True when the engine is about to delete a vehicle for the story script that is not the
-/// script's to delete.
-fn drops_veh_destroy(kept: bool, story_calling: bool) -> bool {
-    kept && story_calling
+/// True when the engine is about to delete a vehicle that is not the story script's to delete:
+/// one the client keeps, deleted while the script is calling, or by the game itself within
+/// [`DESTROY_WATCH_MS`] of the script's try to place the player (`since_act_ms`; the game
+/// clears the cars around a placed player a frame later). The game deletes no kept vehicle of
+/// its own accord at any other time.
+fn drops_veh_destroy(kept: bool, story_calling: bool, since_act_ms: Option<u64>) -> bool {
+    kept && (story_calling || since_act_ms.is_some_and(|ms| ms < DESTROY_WATCH_MS))
 }
 
 /// The character a vehicle-seat part (`rcx` of the take-out function) belongs to: the function
@@ -556,7 +591,7 @@ fn guard_ms() -> u64 {
 
 /// When the story script last tried to place the player ([`guard_ms`]; 0: never).
 static LAST_PLACE_ACT_MS: AtomicU64 = AtomicU64::new(0);
-/// A kept vehicle deleted by someone else this soon after is logged with its callers.
+/// A kept vehicle the game deletes this soon after is kept (see [`drops_veh_destroy`]).
 const DESTROY_WATCH_MS: u64 = 3_000;
 
 fn note_place_act() {
@@ -568,21 +603,15 @@ fn note_place_act() {
 fn on_engine_call(regs: &mut americasm_hook::HookRegs, which: usize) {
     let local = LOCAL_PED.load(Ordering::Relaxed);
     let subject = regs.rcx as usize;
+    // A delete by the game itself, right after the story script tried to place the player.
+    let mut late = false;
     let mut skip = match which {
         ENGINE_VEH_DESTROY => {
             if crate::native_invoker::in_own_call() || !is_kept_vehicle(subject) {
                 return;
             }
-            if !drops_veh_destroy(true, story_is_calling()) {
-                // Not the story script's call: only worth a line right after it placed the
-                // player, when the cars around the player have been seen to go.
-                let last = LAST_PLACE_ACT_MS.load(Ordering::Relaxed);
-                if last != 0 && guard_ms().saturating_sub(last) < DESTROY_WATCH_MS {
-                    log_engine_call(regs, which, false, format!("veh={subject:#x} late=1"));
-                }
-                return;
-            }
-            true
+            late = !story_is_calling();
+            drops_veh_destroy(true, !late, ms_since_story_placing())
         }
         ENGINE_OUT_OF_VEHICLE => {
             // Rare, and almost never the story script's: checked first, it costs one compare.
@@ -606,7 +635,7 @@ fn on_engine_call(regs: &mut americasm_hook::HookRegs, which: usize) {
         skip = false;
     }
     let what = match which {
-        ENGINE_VEH_DESTROY => format!("veh={subject:#x}"),
+        ENGINE_VEH_DESTROY => format!("veh={subject:#x} late={}", u8::from(late)),
         ENGINE_OUT_OF_VEHICLE => format!("flags={:#x}", regs.rdx),
         _ => {
             let at = regs.rdx as usize;
@@ -636,11 +665,17 @@ fn log_engine_call(regs: &mut americasm_hook::HookRegs, which: usize, skip: bool
     let Some(lines) = ENGINE_LINES.get(which) else {
         return;
     };
-    if lines.fetch_add(1, Ordering::Relaxed) >= MAX_LINES {
+    let n = lines.fetch_add(1, Ordering::Relaxed);
+    if n >= MAX_LINES {
         return;
     }
-    // The stub's frame: the function's return address sits this far above the registers.
-    let callers = callers_on_stack((regs as *mut americasm_hook::HookRegs as usize) + 0xA8);
+    // Reading the stack takes about a millisecond: only the first lines of a hook carry it.
+    let callers = if n < CALLER_LINES {
+        // The stub's frame: the function's return address sits this far above the registers.
+        callers_on_stack((regs as *mut americasm_hook::HookRegs as usize) + 0xA8)
+    } else {
+        String::new()
+    };
     crate::diag_log::log(
         "story_guard",
         &format!(
@@ -651,6 +686,8 @@ fn log_engine_call(regs: &mut americasm_hook::HookRegs, which: usize, skip: bool
     );
 }
 
+/// How many lines of one engine hook name their callers.
+const CALLER_LINES: u32 = 4;
 /// How far up the stack [`callers_on_stack`] looks, in 8-byte cells.
 const STACK_CELLS: usize = 1024;
 /// A return address this close above a native handler's entry is taken to be inside it.
@@ -1019,10 +1056,15 @@ mod tests {
     #[test]
     fn only_the_vehicles_the_client_keeps_are_kept_from_the_story_script() {
         // Not the script's to delete: a kept vehicle, and the story script calling.
-        assert!(drops_veh_destroy(true, true));
-        // The script's own vehicle, or a delete by the game or the client.
-        assert!(!drops_veh_destroy(false, true));
-        assert!(!drops_veh_destroy(true, false));
+        assert!(drops_veh_destroy(true, true, None));
+        // The script's own vehicle.
+        assert!(!drops_veh_destroy(false, true, Some(0)));
+        // A kept vehicle the game deletes a frame after the script tried to place the player.
+        assert!(drops_veh_destroy(true, false, Some(45)));
+        // A delete by the game at any other time is the game's business.
+        assert!(!drops_veh_destroy(true, false, None));
+        assert!(!drops_veh_destroy(true, false, Some(DESTROY_WATCH_MS)));
+        assert!(!drops_veh_destroy(false, false, Some(45)));
 
         set_kept_vehicles([0x1_4000_3000usize, 0, 0x1_4000_4000].into_iter());
         assert!(is_kept_vehicle(0x1_4000_3000));

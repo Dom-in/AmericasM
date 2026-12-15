@@ -38,6 +38,7 @@ struct RenderThreadStats {
     upload_defers: u32,
     lock_misses: u32,
     last_present: Option<Instant>,
+    long_frames: u32,
     renders: u32,
     uploads: u32,
     upload_bytes: u64,
@@ -52,6 +53,11 @@ struct MainThreadStats {
     lua: FrameTimeStats,
     wsync: FrameTimeStats,
 }
+
+/// A frame at least this long gets a `long_frame` line.
+const LONG_FRAME: Duration = Duration::from_millis(400);
+/// How many `long_frame` lines one session writes.
+const LONG_FRAME_LINES: u32 = 40;
 
 fn render_stats() -> &'static Mutex<RenderThreadStats> {
     static S: OnceLock<Mutex<RenderThreadStats>> = OnceLock::new();
@@ -87,6 +93,15 @@ pub fn record_present_hook(entered: Instant, spent: Duration) {
             // Gaps over 2 s are loading, alt-tab or a breakpoint, not frames.
             if dt <= Duration::from_secs(2) {
                 s.frame.record_ms(ms(dt));
+                // A frame this long is a stall the player sees: its own line, so the log
+                // shows what ran around it. Not many: a session has a handful.
+                if dt >= LONG_FRAME && s.long_frames < LONG_FRAME_LINES {
+                    s.long_frames += 1;
+                    crate::diag_log::log(
+                        "long_frame",
+                        &format!("ms={:.0} n={}", ms(dt), s.long_frames),
+                    );
+                }
             }
         }
         s.present_hook.record_ms(ms(spent));
