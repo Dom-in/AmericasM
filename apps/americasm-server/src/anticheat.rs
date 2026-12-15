@@ -30,6 +30,9 @@ pub const SEAT_ENVELOPE_GRACE: Duration = Duration::from_secs(2);
 
 /// Maximum radius (m) from a queued [`TeleportToken`] target accepted as a valid server teleport.
 pub const TELEPORT_TOKEN_ACCEPT_RADIUS_M: f32 = 30.0;
+/// How close to its pre-teleport position a packet must be to count as sent before the client
+/// applied a server teleport.
+pub const STALE_PRE_TELEPORT_RADIUS_M: f32 = 3.0;
 
 /// Maximum queued server teleport tokens retained per player for chained script teleports.
 pub const MAX_TELEPORT_TOKENS_PER_PLAYER: usize = 16;
@@ -40,6 +43,9 @@ pub const MAX_TELEPORT_TOKENS_PER_PLAYER: usize = 16;
 pub struct TeleportToken {
     pub target_pos: [f32; 3],
     pub expires_at: Instant,
+    /// Where the player was when the teleport was issued. Packets the client sent before it
+    /// applied the teleport still carry this position.
+    pub from_pos: Option<[f32; 3]>,
 }
 
 /// Action enforced when an Anti-Cheat v2 rule triggers.
@@ -701,9 +707,11 @@ impl AntiCheatEngine {
             track.teleport_tokens.pop_front();
         }
         let expires_at = now + duration;
+        let from_pos = track.last_pos;
         track.teleport_tokens.push_back(TeleportToken {
             target_pos,
             expires_at,
+            from_pos,
         });
         track.last_pos = Some(target_pos);
         track.last_vel_mps = 0.0;
@@ -978,6 +986,23 @@ impl AntiCheatEngine {
         // (A -> B -> C) succeed seamlessly whether the client reports every waypoint or jumps to C.
         if !track.teleport_tokens.is_empty() {
             track.teleport_tokens.retain(|tok| now < tok.expires_at);
+            // A packet sent before the client applied the teleport is still at the old spot.
+            // Accept it without consuming the token or moving the anchor, so it is neither a
+            // violation nor a way to walk away from the teleport target.
+            let near = |a: [f32; 3]| {
+                let dx = f64::from(pos[0]) - f64::from(a[0]);
+                let dy = f64::from(pos[1]) - f64::from(a[1]);
+                let dz = f64::from(pos[2]) - f64::from(a[2]);
+                dx * dx + dy * dy + dz * dz
+                    <= f64::from(STALE_PRE_TELEPORT_RADIUS_M) * f64::from(STALE_PRE_TELEPORT_RADIUS_M)
+            };
+            let stale = track
+                .teleport_tokens
+                .iter()
+                .any(|tok| !near(tok.target_pos) && tok.from_pos.is_some_and(near));
+            if stale {
+                return Ok(());
+            }
             let matched_idx = track.teleport_tokens.iter().position(|tok| {
                 let tdx = f64::from(pos[0]) - f64::from(tok.target_pos[0]);
                 let tdy = f64::from(pos[1]) - f64::from(tok.target_pos[1]);
@@ -2027,6 +2052,36 @@ mod tests {
             t1 + Duration::from_millis(20),
         )
         .expect_err("a second jump past the spent credit is flagged");
+    }
+
+    #[test]
+    fn stale_samples_from_before_a_server_teleport_are_not_a_speed_violation() {
+        let mut ac = AntiCheatEngine::default();
+        let pid = PlayerId(2);
+        let t0 = Instant::now();
+        let old = [-5_349.0, 3_492.5, 66.8];
+        let target = [-5_352.0, 3_477.2, 66.7];
+        for i in 0..10u64 {
+            let t = t0 + Duration::from_millis(i * 100);
+            ac.validate_movement(pid, old, MovementMode::OnFoot, 60, false, t)
+                .expect("standing still");
+        }
+        // The server moves the player 15.6 m. Packets sent before the client applied it
+        // still carry the old position.
+        let t_tp = t0 + Duration::from_millis(1_000);
+        ac.grant_teleport_grace(pid, target, t_tp, DEFAULT_TELEPORT_GRACE);
+        for (ms, pos) in [(16u64, old), (60, [-5_349.1, 3_492.4, 66.8])] {
+            let t = t_tp + Duration::from_millis(ms);
+            ac.validate_movement(pid, pos, MovementMode::OnFoot, 80, false, t)
+                .expect("a stale pre-teleport sample must not snap the player back");
+        }
+        let t_arrive = t_tp + Duration::from_millis(120);
+        ac.validate_movement(pid, target, MovementMode::OnFoot, 80, false, t_arrive)
+            .expect("arrival at the teleport target");
+        // Stale samples never moved the anchor: a real jump later is still caught.
+        let t_cheat = t_tp + DEFAULT_TELEPORT_GRACE + Duration::from_millis(200);
+        ac.validate_movement(pid, [-4_352.0, 3_477.2, 66.7], MovementMode::OnFoot, 80, false, t_cheat)
+            .expect_err("a 1,000 m jump after the teleport is flagged");
     }
 
     #[test]
