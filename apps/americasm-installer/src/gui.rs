@@ -1304,7 +1304,7 @@ fn shortcut_summary(target_dir: &Path) -> String {
         (true, true) => "Desktop and Start menu",
         (true, false) => "Desktop",
         (false, true) => "Start menu",
-        (false, false) => "In the game folder only",
+        (false, false) => "In the launcher folder only",
     }
     .to_owned()
 }
@@ -1623,7 +1623,7 @@ impl WizardWindowState {
             self.wizard.apply_folder_inspection(FolderInspection {
                 target_dir: PathBuf::new(),
                 validation: FolderValidation::Invalid {
-                    summary: "Choose the folder where your game is installed.".to_owned(),
+                    summary: "Choose the folder of your launcher (VODKA, larp, ...).".to_owned(),
                 },
                 mode: WizardMode::FreshInstall,
                 auto_update_on_launch: None,
@@ -2364,7 +2364,7 @@ impl WizardWindowState {
                 hdc,
                 self.fonts.micro,
                 COL_TEXT_MUTED,
-                "Game folder",
+                "Launcher folder",
                 mk_rect(inner_l, r.top + self.s(12), text_w, self.s(14)),
                 DT_LEFT | DT_SINGLELINE,
             );
@@ -2375,7 +2375,7 @@ impl WizardWindowState {
                     hdc,
                     self.fonts.body,
                     COL_TEXT_SECONDARY,
-                    "No game folder found yet",
+                    "No launcher folder found yet",
                     path_r,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
@@ -2445,7 +2445,7 @@ impl WizardWindowState {
         let subtitle = if existing {
             "Update to the newest version, repair a broken install, or remove it."
         } else {
-            "Choose the game folder and options, then press Install."
+            "Choose the launcher folder and options, then press Install."
         };
 
         unsafe {
@@ -2483,7 +2483,7 @@ impl WizardWindowState {
                         ControlId::ActionUninstall,
                         WizardAction::Uninstall,
                         "Uninstall",
-                        "Remove AmericasM from this game folder.",
+                        "Remove AmericasM from this launcher folder.",
                     ),
                 ];
                 for (i, (id, act, name, desc)) in tiles.iter().enumerate() {
@@ -2624,7 +2624,7 @@ impl WizardWindowState {
                 pad,
                 top,
                 cw,
-                "Choose your game folder",
+                "Choose your launcher folder",
                 "Pick your host runtime folder (VODKA, larp, Hyperport, OceanDrive, or Ravana).",
             );
 
@@ -2706,9 +2706,9 @@ impl WizardWindowState {
             let rows_top = label_y + self.s(22);
             if self.wizard.detected_candidates.is_empty() {
                 let empty_msg = if self.detect_running {
-                    "Scanning this PC for your game folder…"
+                    "Scanning this PC for your launcher folder…"
                 } else {
-                    "Setup didn't find a game on this PC. Use Browse… to pick the folder."
+                    "Setup didn't find a launcher on this PC. Use Browse… to pick its folder."
                 };
                 draw_text(
                     hdc,
@@ -2988,7 +2988,7 @@ impl WizardWindowState {
                     let rows = [
                         ("Version", version, COL_TEXT_PRIMARY),
                         (
-                            "Game folder",
+                            "Launcher folder",
                             self.wizard.target_dir.to_string_lossy().into_owned(),
                             COL_TEXT_PRIMARY,
                         ),
@@ -4545,7 +4545,7 @@ fn resolve_launch_target(target_override: Option<PathBuf>) -> Result<PathBuf> {
     {
         return Ok(parent.to_path_buf());
     }
-    anyhow::bail!("could not find the game folder: open AmericasM Setup to install or pick it")
+    anyhow::bail!("could not find the launcher folder: open AmericasM Setup to install or pick it")
 }
 
 unsafe extern "system" fn splash_wndproc(
