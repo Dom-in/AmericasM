@@ -8,11 +8,18 @@
 - **Parked cars.** Damage to a parked car now shows for everyone, not only when someone drives it. Each car keeps the same paint, body and fitted parts on every screen, so a car no longer looks different to each player.
 - **Seats.** The driver keeps the driver's seat when someone gets in from the passenger side.
 - **Explosions.** Grenades, exploding cars and gas tanks show, sound and shake for everyone within range, once, without the copy doing damage.
+- **Shared pedestrians.** The people walking the streets near you are the same for everyone, and a hit on one counts on every screen. Servers can also spawn pedestrians that every player can fight.
+- **Built-in voice.** Proximity voice with whisper, normal and shout ranges, radio channels (`/radio`) and phone calls (`/call`), routed by the server. Pick your microphone, output device, push-to-talk key and volumes in the new Voice tab in Settings.
+- **Radio wheel, highlight and focus mode.** The game's radio wheel, highlight mode and focus mode now work in multiplayer. Each has a server switch, so the server decides whether players get them.
+- **Safer servers.** A server's scripts can no longer pass memory addresses to game functions, so they can't read or change your game's memory.
 - **Faster joining.** Missing server files download over several connections at once, about four times faster in our tests (200 files: 8.2 s down to 2.1 s). Slow downloads are only dropped when they stop making progress, so joins on a slow line no longer fail.
 - **First start.** When the first launch is still building the graphics cache, the loading screen says so and keeps waiting instead of timing out.
 - **Story switches.** Server owners set 24 story and singleplayer switches (cutscenes, character switching, highlight mode, focus mode and more) once for every player, from `[story]` in `server.toml` or the admin panel, and changes reach players without a rejoin.
 - **Named natives.** Client scripts can call about 2,100 game natives by their FiveM-style names, including natives on synced cars and players, window size and camera setters.
 - **Camera fixes.** Relative camera angles are read and set in the right units.
+- **Switching servers.** You no longer spawn at the spot where you stood on the previous server.
+- **Script sounds.** Sounds that server resources play work again.
+- **Scripts page.** Find and share scripts on the [Scripts page](https://americasm.tech/scripts.html), with GitHub sign-in.
 
 ## Players
 
@@ -63,6 +70,9 @@
 
 ## Script authors
 
+- **`PerformHttpRequest` callback.** The FiveM callback form now returns the status code, the response body and the response headers.
+- **Private backends.** List exact `host:port` entries in `private_backend_hosts` to let resources reach your own bot or website on a private address. Everything else private stays blocked.
+- **WebSocket client.** `WebSocketConnect` keeps a live connection to your backend, with open, message, error and close events. See [AMERICASM_LUA_API.md](AMERICASM_LUA_API.md).
 - **`explosionEvent` and `weaponDamageEvent`.** Server scripts see every validated explosion and hit and can cancel them with `CancelEvent`, as on FiveM.
 - **pma-voice runs unchanged.** Radio channels, phone calls, volume overrides and the talking indicator work through the built-in voice. Its `/muteply` command (a JavaScript file) does not run.
 - **Named natives.** About 2,100 game natives are callable by name from client scripts. The list is generated for this game build; see THIRD_PARTY_NOTICES.md.

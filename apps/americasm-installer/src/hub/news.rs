@@ -115,7 +115,7 @@ pub fn builtin_americasm_3_0_notes() -> Vec<NewsItem> {
             date: "2026-12-15".to_owned(),
             tag: "Major Update".to_owned(),
             title: "AmericasM 3.0: One city, the same for everyone".to_owned(),
-            summary: "Cars, damage, seats and gunfire now look the same on every screen. Joining is faster, the Character Creator is bigger, the interface is yours to arrange, and roleplay servers get a full framework with jobs, banking, shops, cars and apartments.".to_owned(),
+            summary: "Cars, damage, seats, gunfire and pedestrians now look the same on every screen. Built-in voice with radio and phone calls, faster joining, a bigger Character Creator, a customizable interface, and a full roleplay framework with jobs, banking, shops, cars and apartments.".to_owned(),
             sections: vec![
                 NewsSection {
                     heading: "What's New".to_owned(),
@@ -123,6 +123,9 @@ pub fn builtin_americasm_3_0_notes() -> Vec<NewsItem> {
                         "Synced cars: dents, torn-off doors, burst tyres, smashed windows, repairs, dirt and wrecks look the same for everyone, and players who join later see them too.".to_owned(),
                         "Parked cars are shared, and every car keeps the same paint, body and parts on every screen.".to_owned(),
                         "Seats and shots: the driver keeps the wheel when someone climbs in from the passenger side, and gunfire, grenades and exploding cars show for everyone nearby.".to_owned(),
+                        "Shared pedestrians: the people walking the streets near you are the same for everyone, and shooting one counts on every screen.".to_owned(),
+                        "Built-in voice chat: whisper, talk or shout, use the radio with /radio and make phone calls with /call. Pick your microphone, headphones and push-to-talk key in the new Voice tab in Settings.".to_owned(),
+                        "Story features in multiplayer: the radio wheel, highlight mode and focus mode now work, and each server decides whether they are on.".to_owned(),
                         "A bigger Character Creator with its own private world, so you can build your look without anyone walking through it.".to_owned(),
                         "Customizable interface: a new dark look for the HUD, chat, scoreboard, shops and menus that stays sharp from 1080p to 4K and ultrawide, laid out the way you like.".to_owned(),
                         "New roleplay framework: several characters per player, inventory and hotbar, jobs and duty, bank and ATMs, shops, owned cars and garages, apartments with storage, and paid delivery routes.".to_owned(),
@@ -133,16 +136,21 @@ pub fn builtin_americasm_3_0_notes() -> Vec<NewsItem> {
                     bullets: vec![
                         "Faster joining: missing server files download side by side, about four times quicker in our tests, and stalled downloads no longer fail the join.".to_owned(),
                         "First start explained: when the game is building its graphics cache, the loading screen says so instead of looking stuck.".to_owned(),
+                        "Safer to join any server: a server's scripts can no longer read or change your game's memory.".to_owned(),
                         "Smoother movement for other players and cars at low frame rates and on bad connections.".to_owned(),
                         "Emote wheel on F7 (or /e in chat) and a photo mode on F6 that hides the HUD.".to_owned(),
-                        "Server owners get 24 story switches, so cutscenes, character switching, highlight mode and more can be turned on or off for everyone from the admin panel.".to_owned(),
+                        "Server owners get 24 story switches, so cutscenes, character switching, the radio wheel, highlight mode and more can be turned on or off for everyone from the admin panel.".to_owned(),
+                        "Server scripts can talk to your own website or bot: web requests now return the status, reply and headers, private backends can be allowed one by one, and scripts can keep a live WebSocket connection open.".to_owned(),
                         "Script makers can call about 2,100 of the game's own functions by name, and FiveM-style resources run with little or no change.".to_owned(),
+                        "Find and share scripts on the new Scripts page at americasm.tech, with GitHub sign-in.".to_owned(),
                     ],
                 },
                 NewsSection {
                     heading: "Fixes".to_owned(),
                     bullets: vec![
                         "Respawning works again: a clear countdown, hospitals in sensible spots, and no more getting stuck where you died.".to_owned(),
+                        "Switching servers no longer puts you at the spot where you stood on the last server.".to_owned(),
+                        "Sounds played by server scripts work again.".to_owned(),
                         "Camera fixes for scripted and relative camera angles.".to_owned(),
                         "Your character walks from the first key press after joining, and typing in chat no longer moves you.".to_owned(),
                         "Buying in shops works again.".to_owned(),
