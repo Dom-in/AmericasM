@@ -16686,10 +16686,10 @@ fn keep_own_light_flags(flags: u16, applied: u16) -> u16 {
 pub enum LightsApplyError {
     /// The car has no script handle (yet).
     NoHandle,
-    /// `SET_VEHICLE_LIGHTS` did not run, and why.
-    Lights(crate::native_invoker::SyncInvokeError),
-    /// `SET_VEHICLE_FULLBEAM` did not run, and why.
-    Fullbeam(crate::native_invoker::SyncInvokeError),
+    /// `SET_VEHICLE_LIGHTS` did not run.
+    Lights,
+    /// `SET_VEHICLE_FULLBEAM` did not run.
+    Fullbeam,
 }
 
 /// Logs each light apply on another player's car, failures at most twice a second.
@@ -16736,15 +16736,27 @@ pub unsafe fn apply_vehicle_lights_native(
     let mut beam = crate::native_invoker::NativeCallArgs::with_returns(0);
     beam.push_guid(guid).push_bool(full);
     // SAFETY: main script thread, with the script handle of a live vehicle.
-    unsafe {
-        crate::native_invoker::invoke_sync(crate::native_hashes::SET_VEHICLE_LIGHTS, &mut lights)
+    if unsafe {
+        crate::native_invoker::invoke_sync_optional(
+            crate::native_hashes::SET_VEHICLE_LIGHTS,
+            &mut lights,
+        )
     }
-    .map_err(LightsApplyError::Lights)?;
+    .is_none()
+    {
+        return Err(LightsApplyError::Lights);
+    }
     // SAFETY: as above.
-    unsafe {
-        crate::native_invoker::invoke_sync(crate::native_hashes::SET_VEHICLE_FULLBEAM, &mut beam)
+    if unsafe {
+        crate::native_invoker::invoke_sync_optional(
+            crate::native_hashes::SET_VEHICLE_FULLBEAM,
+            &mut beam,
+        )
     }
-    .map_err(LightsApplyError::Fullbeam)?;
+    .is_none()
+    {
+        return Err(LightsApplyError::Fullbeam);
+    }
     Ok(())
 }
 
