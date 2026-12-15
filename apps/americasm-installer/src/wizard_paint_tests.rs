@@ -100,6 +100,12 @@ fn check_setup(dpi: u32) {
         candidate_tags: vec!["Local"],
         details_copied: false,
         shortcut_summary: "Desktop".into(),
+        validation_gen: 0,
+        validation_pending: false,
+        pending_validate_dir: None,
+        validation_tx: None,
+        detect_running: false,
+        user_edited_path: false,
     };
     for page in [
         WizardPage::Welcome,

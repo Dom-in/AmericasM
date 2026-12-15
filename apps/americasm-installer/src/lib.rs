@@ -106,12 +106,13 @@ pub use winhttp::{
     validate_allowed_https_url,
 };
 pub use wizard::{
-    FolderValidation, FriendlyError, GameLaunchSpec, HUB_SHORTCUT_FILENAME, InstallOptions,
-    LAUNCHER_CONFIG_REL, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec,
-    WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState, build_game_launch_spec,
-    build_game_launch_spec_with_appdata, build_game_launch_spec_with_options,
-    build_game_launch_spec_with_server, build_shortcut_specs, format_hub_shortcut_args,
-    format_launch_shortcut_args, friendly_error, host_display_name, prepare_isolated_launch_dirs,
+    FolderInspection, FolderValidation, FriendlyError, GameLaunchSpec, HUB_SHORTCUT_FILENAME,
+    InstallOptions, LAUNCHER_CONFIG_REL, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR,
+    ShortcutSpec, WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState,
+    build_game_launch_spec, build_game_launch_spec_with_appdata,
+    build_game_launch_spec_with_options, build_game_launch_spec_with_server, build_shortcut_specs,
+    format_hub_shortcut_args, format_launch_shortcut_args, friendly_error, host_display_name,
+    inspect_folder_for_wizard, prepare_isolated_launch_dirs,
     prepare_isolated_launch_dirs_with_appdata, read_launcher_config, refresh_keeps_shortcut,
     shortcut_belongs_to, validate_install_folder, write_launcher_config,
 };

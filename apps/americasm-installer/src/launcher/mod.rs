@@ -20,7 +20,7 @@ use americasm_browser::{
     SignedNotificationAck, WhitelistBrowserClient,
 };
 use americasm_installer::game_dir::{
-    GameDirFile, discover_game_dir_in_system, inspect_game_dir_file, is_game_dir, set_game_dir_file,
+    GameDirFile, inspect_game_dir_file, is_game_dir, set_game_dir_file,
 };
 use americasm_installer::hub::alerts::{
     AvailabilityAlertTracker, PendingJoinConfirmation, WindowsDesktopNotifier,
@@ -2234,10 +2234,15 @@ impl State {
     }
 
     fn detect_display_game_dir(install_dir: &Path) -> Option<PathBuf> {
+        // Strictly O(1) metadata/text check on the UI thread (never runs `detect_host` binary
+        // scans here); `start_preflight()` resolves VODKA/env game-dir paths off-thread and
+        // populates `self.game_dir` in `apply_preflight()`.
         match inspect_game_dir_file(install_dir) {
             GameDirFile::Valid(p) => Some(p),
-            GameDirFile::Missing => discover_game_dir_in_system(install_dir),
-            GameDirFile::Invalid => None,
+            GameDirFile::Missing if install_dir.is_absolute() && is_game_dir(install_dir) => {
+                Some(install_dir.to_path_buf())
+            }
+            GameDirFile::Missing | GameDirFile::Invalid => None,
         }
     }
 
