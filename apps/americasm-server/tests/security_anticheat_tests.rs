@@ -664,7 +664,8 @@ fn exploit_death_respawn_blocks_remote_mapwide_cpr_revive_and_downed_self_revive
     // Grant medic EMS group via server console script command.
     assert!(
         sim.server
-            .dispatch_console_script_command(&format!("setgroup {} ems", medic_id.raw())),
+            .dispatch_console_script_command(&format!("setgroup {} ems", medic_id.raw()))
+            .unwrap(),
         "console setgroup must succeed"
     );
     sim.pump(Duration::from_millis(100));
@@ -739,6 +740,7 @@ fn exploit_death_respawn_blocks_remote_mapwide_cpr_revive_and_downed_self_revive
     assert!(
         sim.server
             .dispatch_console_script_command(&format!("setgroup {} ems", medic2_id.raw()))
+            .unwrap()
     );
     sim.send_pos(medic2, [5002.0, 0.0, 20.0]);
     sim.pump(Duration::from_millis(150));
@@ -981,6 +983,7 @@ fn exploit_owned_lua_resources_reject_out_of_world_tp_spawn_and_unauth_admin() {
     assert!(
         sim.server
             .dispatch_console_script_command(&format!("setgroup {} owner", admin_id.raw()))
+            .unwrap()
     );
     sim.pump(Duration::from_millis(100));
 
@@ -1688,6 +1691,7 @@ fn sec_med_05_06_07_native_ace_deny_ems_revive_cmd_and_creator_escape_blocked() 
     assert!(
         sim.server
             .dispatch_console_script_command(&format!("setgroup {} ems", ems_id.raw()))
+            .unwrap()
     );
     sim.pump(Duration::from_millis(100));
 
@@ -1740,6 +1744,7 @@ fn sec_med_05_06_07_native_ace_deny_ems_revive_cmd_and_creator_escape_blocked() 
     assert!(
         sim.server
             .dispatch_console_script_command(&format!("setgroup {} admin", patient_id.raw()))
+            .unwrap()
     );
     let patient_cta = sim.clients[patient]
         .identity_id()

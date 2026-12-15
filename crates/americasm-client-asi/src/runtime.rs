@@ -10072,6 +10072,12 @@ fn run_script_tick_inner(paused: bool) {
                         unsafe { read_vehicle_steer_angle(title.base, &title.combat_veh_sync, p) }
                     })
                     .unwrap_or(0.0);
+                // SAFETY: script tick thread; `p` is the live car the local player drives.
+                if local_veh_ptr.is_some_and(|p| unsafe {
+                    crate::vehicle_horn::read_horn(title.base, &title.combat_veh_sync, p)
+                }) {
+                    vflags |= vehicle_flags::HORN;
+                }
                 let inputs = local_veh_ptr.and_then(|p| {
                     // SAFETY: as above.
                     unsafe {

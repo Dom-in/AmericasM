@@ -525,6 +525,12 @@ pub struct ResolvedCombatVehicleSync {
     /// `veh_comp_siren_get` returns (`vehicle_inputs`; optional, not in [`Self::resolved_count`]).
     pub veh_control_read: Option<usize>,
     pub veh_control_write: Option<usize>,
+    /// `fn(veh) -> u8` (bit 0: the horn sounds), `fn(veh, seconds: f32, mode: u32)` and
+    /// `fn(veh, value: u32)` (0 stops): a vehicle's horn (`vehicle_horn`; optional, not in
+    /// [`Self::resolved_count`]).
+    pub veh_horn_active: Option<usize>,
+    pub veh_horn_start: Option<usize>,
+    pub veh_horn_stop: Option<usize>,
     pub veh_set_light_flags_by_handle: Option<usize>,
     pub veh_set_siren_active: Option<usize>,
     pub veh_comp_damage_get: Option<usize>,
@@ -654,6 +660,9 @@ impl ResolvedCombatVehicleSync {
             veh_comp_siren_get: get(&["veh_comp_siren_get"]),
             veh_control_read: get(&["veh_control_read"]),
             veh_control_write: get(&["veh_control_write"]),
+            veh_horn_active: get(&["veh_horn_active"]),
+            veh_horn_start: get(&["veh_horn_start"]),
+            veh_horn_stop: get(&["veh_horn_stop"]),
             veh_set_light_flags_by_handle: get(&["veh_set_light_flags_by_handle"]),
             veh_set_siren_active: get(&["veh_set_siren_active"]),
             veh_comp_damage_get: get(&["veh_comp_damage_get"]),
