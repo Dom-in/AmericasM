@@ -44,6 +44,8 @@ pub mod vehicle_flags {
     pub const BRAKE_LIGHTS: u16 = 1 << 4;
     pub const ENGINE_ON: u16 = 1 << 5;
     pub const LOCKED: u16 = 1 << 6;
+    pub const INDICATOR_LEFT: u16 = 1 << 7;
+    pub const INDICATOR_RIGHT: u16 = 1 << 8;
 }
 
 /// Full 6-DOF networked vehicle state (quaternion rotation, angular velocity, steering,

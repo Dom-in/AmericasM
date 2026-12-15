@@ -34,7 +34,9 @@ Clock and weather, seat requests and jacking, cars handed to a new driver, parke
 ## Blocked
 
 
-Siren sound, horn and indicators: no native for them is known in this game build. That needs reverse engineering first.
+Horn: no native for it is known in this game build. That needs reverse engineering first.
+
+Sirens and indicators: sent and shown on other players' cars, but only from what the driver's client can see: `IsVehicleSirenOn` for the siren (script calls to `SetEmergencyVehicleSirenState` as the fallback) and script calls to `SetVehicleIndicatorLights`. The siren and indicator controls are not in our control table, so a player pressing the key with no script involved is not caught for indicators. Argument order of the two setters is taken from the standard natives and not yet checked in game.
 
 ## In-game check for 1–5 (two clients)
 

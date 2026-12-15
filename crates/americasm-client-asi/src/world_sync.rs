@@ -14754,6 +14754,14 @@ unsafe fn engine_apply_vehicle_visuals(
                 };
             }
         }
+        let ind_mask = vehicle_flags::INDICATOR_LEFT | vehicle_flags::INDICATOR_RIGHT;
+        let mut ind_pending = false;
+        if (flags_diff & ind_mask) != 0 {
+            // SAFETY: live tracked car on the main script thread. A car with no script handle yet
+            // is retried on the next tick.
+            ind_pending =
+                !unsafe { apply_vehicle_indicators_native(base, cv, rv.veh_ptr, eff_flags) };
+        }
         let mut lock_pending = false;
         if (flags_diff & vehicle_flags::LOCKED) != 0 {
             let locked = (eff_flags & vehicle_flags::LOCKED) != 0;
@@ -14788,6 +14796,9 @@ unsafe fn engine_apply_vehicle_visuals(
         if lock_pending {
             applied_flags =
                 (applied_flags & !vehicle_flags::LOCKED) | (rv.last_flags & vehicle_flags::LOCKED);
+        }
+        if ind_pending {
+            applied_flags = (applied_flags & !ind_mask) | (rv.last_flags & ind_mask);
         }
         rv.last_flags = applied_flags;
     }
@@ -17028,9 +17039,16 @@ pub unsafe fn apply_vehicle_lights_comp(
     true
 }
 
-/// Light bits of `flags` replaced by those already applied, for the car the local player drives.
+/// Light, siren and indicator bits of `flags` replaced by those already applied, for the car the
+/// local player drives.
 fn keep_own_light_flags(flags: u16, applied: u16) -> u16 {
-    let mask = vehicle_flags::HEADLIGHTS | vehicle_flags::HIGHBEAMS | vehicle_flags::BRAKE_LIGHTS;
+    let mask = vehicle_flags::HEADLIGHTS
+        | vehicle_flags::HIGHBEAMS
+        | vehicle_flags::BRAKE_LIGHTS
+        | vehicle_flags::SIREN_LIGHTS
+        | vehicle_flags::SIREN_AUDIO
+        | vehicle_flags::INDICATOR_LEFT
+        | vehicle_flags::INDICATOR_RIGHT;
     (flags & !mask) | (applied & mask)
 }
 
@@ -17099,6 +17117,37 @@ pub unsafe fn apply_vehicle_lights_native(
     }
     .map_err(LightsApplyError::Fullbeam)?;
     Ok(())
+}
+
+/// Turns another player's car's turn indicators on or off with `SET_VEHICLE_INDICATOR_LIGHTS`
+/// (see [`crate::vehicle_lights::indicator_calls`]). `false` when the car has no script handle yet
+/// or a call did not run.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn apply_vehicle_indicators_native(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    flags: u16,
+) -> bool {
+    let Some(guid) = (unsafe { entity_ptr_to_native_guid(base, cv, veh_ptr) }) else {
+        return false;
+    };
+    let mut ok = true;
+    for (signal, on) in crate::vehicle_lights::indicator_calls(flags) {
+        let mut args = crate::native_invoker::NativeCallArgs::with_returns(0);
+        args.push_guid(guid).push_i32(signal).push_bool(on);
+        // SAFETY: main script thread, with the script handle of a live vehicle.
+        ok &= unsafe {
+            crate::native_invoker::invoke_sync_optional(
+                crate::native_hashes::SET_VEHICLE_INDICATOR_LIGHTS,
+                &mut args,
+            )
+        }
+        .is_some();
+    }
+    ok
 }
 
 /// Front-wheel angle (radians, positive turns left) in the vehicle component that the signatures
