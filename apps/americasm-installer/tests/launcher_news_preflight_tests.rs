@@ -9,7 +9,7 @@ use americasm_installer::hub::media::{
 };
 use americasm_installer::hub::news::{
     MAX_NEWS_JSON_BYTES, NEWS_SCHEMA_VERSION, NewsSource, build_reader_lines,
-    builtin_americasm_2_0_notes, load_cached_news, load_initial_news, parse_news_json,
+    builtin_americasm_3_0_notes, load_cached_news, load_initial_news, parse_news_json,
     sanitize_news_text, save_cached_news_bytes,
 };
 use americasm_installer::hub::preflight::{
@@ -226,12 +226,12 @@ fn local_news_cache_roundtrip_fallback_and_sp_path_guard() {
 
 #[test]
 fn builtin_fallback_patch_notes_are_player_friendly_with_zero_technical_jargon() {
-    let notes = builtin_americasm_2_0_notes();
+    let notes = builtin_americasm_3_0_notes();
     assert!(notes.len() >= 2, "expected rich built-in patch notes feed");
-    assert_eq!(notes[0].version, "AmericasM 2.0");
+    assert_eq!(notes[0].version, "AmericasM 3.0");
     assert!(
         notes[0].sections.len() >= 3,
-        "AmericasM 2.0 notes should include What's New, Improvements, and Fixes"
+        "AmericasM 3.0 notes should include What's New, Improvements, and Fixes"
     );
 
     let forbidden_jargon = [

@@ -11,12 +11,12 @@
 <p align="center">
   <a href="https://americasm.tech/">Website</a> &nbsp;·&nbsp;
   <a href="https://americasm.tech/servers.html">Servers</a> &nbsp;·&nbsp;
-  <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases (v2.0.0)</a> &nbsp;·&nbsp;
+  <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases (v3.0.0)</a> &nbsp;·&nbsp;
   <a href="#screenshots">Screenshots</a> &nbsp;·&nbsp;
   <a href="#documentation">Docs</a>
 </p>
 
-**AmericasM 2.0** is an open-source multiplayer mod and dedicated server written in Rust. You can [host a server](#host-a-server) on **Windows, Linux or macOS** with sandboxed **Lua 5.4**, **C# (.NET 8)**, **JavaScript**, and **WASM** scripts. Each server runs its own game mode and keeps player data isolated.
+**AmericasM 3.0** is an open-source multiplayer mod and dedicated server written in Rust. You can [host a server](#host-a-server) on **Windows, Linux or macOS** with sandboxed **Lua 5.4**, **C# (.NET 8)**, **JavaScript**, and **WASM** scripts. Each server runs its own game mode and keeps player data isolated.
 
 ## Play
 
@@ -45,19 +45,19 @@ On Linux and Steam Deck, the Windows client includes a fallback for on-screen me
 
 <table>
   <tr>
-    <td width="50%" valign="top"><a href="docs/media/launcher-home.png"><img src="docs/media/launcher-home.png" alt="AmericasM 2.0 Direct2D launcher Home with live stats and patch notes"></a><br><sub>AmericasM 2.0 Launcher · Home, live stats & patch notes</sub></td>
-    <td width="50%" valign="top"><a href="docs/media/launcher-servers.png"><img src="docs/media/launcher-servers.png" alt="AmericasM 2.0 launcher Servers browser with whitelist badges and filters"></a><br><sub>Servers · Internet, Favorites, Recent & LAN</sub></td>
+    <td width="50%" valign="top"><a href="docs/media/launcher-home.png"><img src="docs/media/launcher-home.png" alt="AmericasM launcher Home with live stats and patch notes"></a><br><sub>Launcher · Home, live stats & patch notes</sub></td>
+    <td width="50%" valign="top"><a href="docs/media/launcher-servers.png"><img src="docs/media/launcher-servers.png" alt="AmericasM launcher Servers browser with whitelist badges and filters"></a><br><sub>Servers · Internet, Favorites, Recent & LAN</sub></td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><a href="docs/media/launcher-server-detail.png"><img src="docs/media/launcher-server-detail.png" alt="AmericasM 2.0 Server Detail page with banner, description and whitelist info"></a><br><sub>Server profile · Banner, details, favorites & whitelist apply</sub></td>
-    <td width="50%" valign="top"><a href="docs/media/launcher-settings.png"><img src="docs/media/launcher-settings.png" alt="AmericasM 2.0 Settings with Host build folder and Game files folder"></a><br><sub>Settings · Two-folder setup, repair & player ID backup</sub></td>
+    <td width="50%" valign="top"><a href="docs/media/launcher-server-detail.png"><img src="docs/media/launcher-server-detail.png" alt="AmericasM Server Detail page with banner, description and whitelist info"></a><br><sub>Server profile · Banner, details, favorites & whitelist apply</sub></td>
+    <td width="50%" valign="top"><a href="docs/media/launcher-settings.png"><img src="docs/media/launcher-settings.png" alt="AmericasM Settings with Host build folder and Game files folder"></a><br><sub>Settings · Two-folder setup, repair & player ID backup</sub></td>
   </tr>
 </table>
 
 <details>
 <summary>First-run 3-step setup checklist</summary>
 
-![AmericasM 2.0 launcher Home showing the 3-step Get ready to play onboarding card](docs/media/launcher-onboarding.png)
+![AmericasM launcher Home showing the 3-step Get ready to play onboarding card](docs/media/launcher-onboarding.png)
 
 </details>
 
@@ -74,7 +74,26 @@ The screenshot is the standalone staff panel, [`americasm-webpanel`](apps/americ
 
 </details>
 
-## What's new in AmericasM 2.0
+## What's new in AmericasM 3.0
+
+One city, the same for everyone. Full notes: [PATCH_NOTES_3.0.0.md](docs/PATCH_NOTES_3.0.0.md).
+
+| Area | What changed |
+| --- | --- |
+| **Synced cars** | Dents, torn-off doors, burst tyres, smashed windows, repairs, dirt and wrecks show on every screen, late joiners included. Parked cars are shared, and every car keeps the same paint, body and parts for everyone. |
+| **Seats and shots** | The driver keeps the wheel when someone climbs in from the passenger side. Gunfire, grenades and exploding cars show for everyone nearby, and server scripts can see and cancel explosions and hits. |
+| **Faster joining** | Missing server files download side by side (about 4x faster in tests), stalled downloads no longer fail the join, and the first start says when the game is building its graphics cache. |
+| **Character Creator** | Bigger, with a private world of its own. |
+| **Customizable UI** | A new dark look for the HUD, chat, scoreboard, server browser, shops and menus, sharp from 1080p to 4K and ultrawide. |
+| **Roleplay framework** | The new ASX framework: several characters per player, inventory and hotbar, jobs and duty, bank and ATMs, shops, owned cars and garages, apartments with storage, and delivery routes. Start with `americasm-cli init --template roleplay`. See [ASX_QUICKSTART.md](docs/ASX_QUICKSTART.md). |
+| **Story switches** | 24 switches for cutscenes, character switching, highlight mode and more, set once for every player from `server.toml` or the admin panel. |
+| **Named natives** | Client scripts can call about 2,100 of the game's functions by their FiveM-style names. |
+| **Fixes** | Respawn countdown and no more getting stuck after a respawn, camera fixes, walking from the first key press, and shops that sell again. |
+
+3.0 servers accept 2.0.x and 1.1.x clients, who join without the new features. See [CROSSPLAY.md](docs/CROSSPLAY.md).
+
+<details>
+<summary>What came in AmericasM 2.0</summary>
 
 | Area | How it works |
 | --- | --- |
@@ -82,6 +101,8 @@ The screenshot is the standalone staff panel, [`americasm-webpanel`](apps/americ
 | **Players & HUD** | Proximity voice + **12-language in-game Voice settings page** (devices, volumes, live mic meter, headset recovery), **Tab** Weapon Wheel + top-right Ammo HUD, **Q** Car Radio + **P** Comms Radio + **F5** Emotes, movable HUD Editor (`F12` / `/hudedit`), Command Palette (`F3` / `Ctrl+K`), Notification Inbox (`F1`), Persistent Player Blocking (`F06`), Streamer Privacy Mode (`Page Down`), and trimmed Map/Settings pause menu with full mouse support. |
 | **Hosts & Security** | Browser admin panel + LAN/Docker `/setup`, 29 bundled resources, interactive server rules gate (`F08`), visual resource settings (`F16`), two-person admin approvals (`F18`), durable SQLite webhooks (`F19`), temporary staff shifts (`F20`), Anti-Cheat v2, and encrypted ChaCha20-Poly1305 / Ed25519 connections with key-change warnings. |
 | **Scripting** | Sandboxed **Lua 5.4**, **C# (.NET 8)** (opt-in via `allow_csharp_resources`), **JavaScript**, and **WASM** runtimes. Includes per-bucket instance worlds (`F09`/`F10`), presentation cues (`F11`), typed events (`F12`), restartable scheduled tasks (`F13`), 361 control natives, blip natives, server `/time` & `/weather` natives, and privacy-first player identifiers (`script_player_ips = false`). |
+
+</details>
 
 <details>
 <summary>Can I bring over a FiveM server?</summary>

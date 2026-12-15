@@ -2,6 +2,18 @@
 
 3.0.0 servers accept 2.0.x and 1.1.x clients. Players on older clients can join, but they don't get the new features below. See [CROSSPLAY.md](CROSSPLAY.md).
 
+## Highlights
+
+- **Cars look the same on every screen.** Dents, torn-off doors, burst tyres, smashed windows, body, engine and fuel-tank damage are synced, and players who join later see them too. Repairs fix the car for everyone. Dirt set by a car wash or mechanic script shows on every copy. Wrecked cars blow up for everyone, and late joiners see the burnt wreck without a blast. Burnouts show on other screens.
+- **Parked cars.** Damage to a parked car now shows for everyone, not only when someone drives it. Each car keeps the same paint, body and fitted parts on every screen, so a car no longer looks different to each player.
+- **Seats.** The driver keeps the driver's seat when someone gets in from the passenger side.
+- **Explosions.** Grenades, exploding cars and gas tanks show, sound and shake for everyone within range, once, without the copy doing damage.
+- **Faster joining.** Missing server files download over several connections at once, about four times faster in our tests (200 files: 8.2 s down to 2.1 s). Slow downloads are only dropped when they stop making progress, so joins on a slow line no longer fail.
+- **First start.** When the first launch is still building the graphics cache, the loading screen says so and keeps waiting instead of timing out.
+- **Story switches.** Server owners set 24 story and singleplayer switches (cutscenes, character switching, highlight mode, focus mode and more) once for every player, from `[story]` in `server.toml` or the admin panel, and changes reach players without a rejoin.
+- **Named natives.** Client scripts can call about 2,100 game natives by their FiveM-style names, including natives on synced cars and players, window size and camera setters.
+- **Camera fixes.** Relative camera angles are read and set in the right units.
+
 ## Players
 
 - **Smoother movement.** Other players and cars move more evenly at low frame rates and on bad connections. Walking legs animate on remote players.
@@ -51,6 +63,9 @@
 
 ## Script authors
 
+- **`explosionEvent` and `weaponDamageEvent`.** Server scripts see every validated explosion and hit and can cancel them with `CancelEvent`, as on FiveM.
+- **pma-voice runs unchanged.** Radio channels, phone calls, volume overrides and the talking indicator work through the built-in voice. Its `/muteply` command (a JavaScript file) does not run.
+- **Named natives.** About 2,100 game natives are callable by name from client scripts. The list is generated for this game build; see THIRD_PARTY_NOTICES.md.
 - **ASX roleplay API.** Build roleplay add-ons on `asx-core` with character lifecycle hooks, server callbacks, typed commands, usable items, and atomic money-and-item transactions, and test them headlessly with `americasm-cli test`. See [ASX_API.md](ASX_API.md) and [ASX_ARCHITECTURE.md](ASX_ARCHITECTURE.md).
 - **Framework compatibility layer.** Enable `asx-compat-esx` to run existing `xPlayer`-style scripts (money, accounts, jobs, metadata, items, callbacks, and commands) on top of `asx-core` and `asx-inventory`.
 - **Idle performance budget gate.** Profile a resource or an entire `resources/` folder with `americasm-cli test <path> --profile --budget-ms <ms>` (with optional `--json` output and per-resource `[profile] idle_budget_ms` overrides in `resource.toml`) to fail builds when idle tick cost exceeds your budget.

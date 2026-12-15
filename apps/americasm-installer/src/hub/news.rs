@@ -6,7 +6,7 @@
 //!      "sections": [{ "heading", "bullets": [...] }] }] }`.
 //! - Hard size cap (`<= 64 KiB`), strict nesting cap, control-char / BiDi / HTML-tag sanitization.
 //! - Local cache at `%LOCALAPPDATA%\AmericasM\news-cache.json` (atomic write, SP-safe).
-//! - Built-in AmericasM 2.0 player-friendly patch notes fallback so the Home screen looks rich
+//! - Built-in AmericasM 3.0 player-friendly patch notes fallback so the Home screen looks rich
 //!   and helpful even completely offline.
 
 #![forbid(unsafe_code)]
@@ -95,20 +95,62 @@ pub struct NewsFeed {
 }
 
 impl NewsFeed {
-    /// Returns the built-in AmericasM 2.0 offline fallback feed.
+    /// Returns the built-in AmericasM 3.0 offline fallback feed.
     pub fn builtin_fallback() -> Self {
         Self {
             schema: NEWS_SCHEMA_VERSION,
             source: NewsSource::BuiltIn,
-            items: builtin_americasm_2_0_notes(),
+            items: builtin_americasm_3_0_notes(),
         }
     }
 }
 
-/// Built-in player-friendly AmericasM 2.0 patch notes shipped inside the launcher so first-time
+/// Built-in player-friendly AmericasM 3.0 patch notes shipped inside the launcher so first-time
 /// and offline players always see clear, exciting release notes.
-pub fn builtin_americasm_2_0_notes() -> Vec<NewsItem> {
+pub fn builtin_americasm_3_0_notes() -> Vec<NewsItem> {
     vec![
+        NewsItem {
+            id: "americasm-3-0".to_owned(),
+            version: "AmericasM 3.0".to_owned(),
+            date: "2026-12-15".to_owned(),
+            tag: "Major Update".to_owned(),
+            title: "AmericasM 3.0: One city, the same for everyone".to_owned(),
+            summary: "Cars, damage, seats and gunfire now look the same on every screen. Joining is faster, the Character Creator is bigger, the interface is yours to arrange, and roleplay servers get a full framework with jobs, banking, shops, cars and apartments.".to_owned(),
+            sections: vec![
+                NewsSection {
+                    heading: "What's New".to_owned(),
+                    bullets: vec![
+                        "Synced cars: dents, torn-off doors, burst tyres, smashed windows, repairs, dirt and wrecks look the same for everyone, and players who join later see them too.".to_owned(),
+                        "Parked cars are shared, and every car keeps the same paint, body and parts on every screen.".to_owned(),
+                        "Seats and shots: the driver keeps the wheel when someone climbs in from the passenger side, and gunfire, grenades and exploding cars show for everyone nearby.".to_owned(),
+                        "A bigger Character Creator with its own private world, so you can build your look without anyone walking through it.".to_owned(),
+                        "Customizable interface: a new dark look for the HUD, chat, scoreboard, shops and menus that stays sharp from 1080p to 4K and ultrawide, laid out the way you like.".to_owned(),
+                        "New roleplay framework: several characters per player, inventory and hotbar, jobs and duty, bank and ATMs, shops, owned cars and garages, apartments with storage, and paid delivery routes.".to_owned(),
+                    ],
+                },
+                NewsSection {
+                    heading: "Improvements".to_owned(),
+                    bullets: vec![
+                        "Faster joining: missing server files download side by side, about four times quicker in our tests, and stalled downloads no longer fail the join.".to_owned(),
+                        "First start explained: when the game is building its graphics cache, the loading screen says so instead of looking stuck.".to_owned(),
+                        "Smoother movement for other players and cars at low frame rates and on bad connections.".to_owned(),
+                        "Emote wheel on F7 (or /e in chat) and a photo mode on F6 that hides the HUD.".to_owned(),
+                        "Server owners get 24 story switches, so cutscenes, character switching, highlight mode and more can be turned on or off for everyone from the admin panel.".to_owned(),
+                        "Script makers can call about 2,100 of the game's own functions by name, and FiveM-style resources run with little or no change.".to_owned(),
+                    ],
+                },
+                NewsSection {
+                    heading: "Fixes".to_owned(),
+                    bullets: vec![
+                        "Respawning works again: a clear countdown, hospitals in sensible spots, and no more getting stuck where you died.".to_owned(),
+                        "Camera fixes for scripted and relative camera angles.".to_owned(),
+                        "Your character walks from the first key press after joining, and typing in chat no longer moves you.".to_owned(),
+                        "Buying in shops works again.".to_owned(),
+                        "Menus and the welcome card load fully styled on your very first join.".to_owned(),
+                    ],
+                },
+            ],
+        },
         NewsItem {
             id: "americasm-2-0-launch".to_owned(),
             version: "AmericasM 2.0".to_owned(),

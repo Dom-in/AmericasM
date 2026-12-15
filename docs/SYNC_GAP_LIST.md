@@ -77,6 +77,11 @@ Siren sound, horn and indicators: no native for them is known in this game build
 18. Server with `[story] disable_cutscenes = false` and `disable_character_switch = false`, client `multiplayer.ini` left as it is. The client log shows `story_switches` with a `0` in those places, and the switch wheel works. Change `disable_character_switch` back to `true` from the admin panel while A is in the game: the wheel goes away without a rejoin.
 19. Find what runs highlight and focus mode. Start one client with `AMERICASM_JUST_NO_SCRIPT=log` (every game script runs). Press both sticks: do loot and doors glow, and do alarmed doors show red? Try focus mode too. If they work, save the `just_no_script observe prog_hash=` lines from the log. Then, with the normal setting, start candidate hashes one at a time with `AMERICASM_HUD_SCRIPT=<hash>` until highlight works. Report the hash, or report that nothing works with every script running.
 
+## Launcher check for the 3.0 patch notes
+
+20. Start the 3.0 launcher with no `news-cache.json` and no network. Home shows the offline notes with AmericasM 3.0 first, its three sections (What's New, Improvements, Fixes) read in full in the reader, and no text is cut off or overlaps at 100% and 150% Windows scaling.
+21. With the network on, once the website serves the new `news.json`, the badge changes to Live and the 3.0 card is first. 2.0 is still one tab over.
+
 ## Beyond sync
 
 | # | Gap | Technique | Status |
