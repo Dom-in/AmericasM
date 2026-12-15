@@ -48,6 +48,9 @@ local function syncPlayerVoice(pid, opts)
     end
     local bag = "player:" .. tostring(pid)
     SetStateBag(bag, "player:voice_mode", st.rangeId, true)
+    -- Server-only key: the server relays this player's proximity voice at this range whatever
+    -- range the client claims.
+    SetStateBag(bag, "voice:range", st.rangeId, true)
     SetStateBag(bag, "voice:radio_freq", st.radioFreq, true)
     SetStateBag(bag, "player:voice_range_locked", st.rangeLocked == true, true)
     SetStateBag(bag, "voice:car_station", st.carStation or "off", true)
@@ -250,11 +253,184 @@ RegisterNetEvent("cta:voice:setCarStation", function(stationId)
     syncPlayerVoice(pid)
 end)
 
+-- Phone calls: one-to-one, server-routed. The server relays a caller's voice to the other
+-- party at any distance only while both players' `voice:call` bags name each other, so a call
+-- that still rings carries no audio and either side hanging up stops it for both.
+local calls = {} -- [playerId] = { peer = id, state = "ringing" | "active", outgoing = bool }
+
+local function setCallBag(pid, peer)
+    SetStateBag("player:" .. tostring(pid), "voice:call", peer or 0, true)
+end
+
+local function callPayload(pid)
+    local c = calls[pid]
+    if c == nil then
+        return { state = "idle" }
+    end
+    return { state = c.state, peer = c.peer, outgoing = c.outgoing == true }
+end
+
+local function notifyCall(pid, reason)
+    local payload = callPayload(pid)
+    payload.reason = reason
+    TriggerClientEvent("cta:voice:callState", pid, payload)
+    TriggerEvent("americasm:voice:callChanged", pid, payload)
+end
+
+local function playerOnline(pid)
+    if type(GetPlayerName) ~= "function" then
+        return true
+    end
+    local ok, name = pcall(GetPlayerName, pid)
+    return ok and name ~= nil and name ~= ""
+end
+
+local function endCall(playerId, reason)
+    local pid = parsePlayerId(playerId)
+    if pid == nil or calls[pid] == nil then
+        return false, "not in a call"
+    end
+    local peer = calls[pid].peer
+    calls[pid] = nil
+    setCallBag(pid, 0)
+    notifyCall(pid, reason or "ended")
+    if calls[peer] ~= nil and calls[peer].peer == pid then
+        calls[peer] = nil
+        setCallBag(peer, 0)
+        notifyCall(peer, reason or "ended")
+    end
+    return true, "call ended"
+end
+
+local function startCall(callerId, calleeId)
+    local caller, callee = parsePlayerId(callerId), parsePlayerId(calleeId)
+    if caller == nil or callee == nil or caller == callee then
+        return false, "invalid player id"
+    end
+    if not playerOnline(callee) then
+        return false, "player " .. tostring(callee) .. " is not online"
+    end
+    if calls[caller] ~= nil then
+        return false, "you are already in a call"
+    end
+    if calls[callee] ~= nil then
+        return false, "line busy"
+    end
+    calls[caller] = { peer = callee, state = "ringing", outgoing = true }
+    calls[callee] = { peer = caller, state = "ringing", outgoing = false }
+    -- Only the caller names the callee: no audio until the callee answers.
+    setCallBag(caller, callee)
+    notifyCall(caller, "ringing")
+    notifyCall(callee, "incoming")
+    return true, "calling " .. tostring(callee)
+end
+
+local function acceptCall(playerId)
+    local pid = parsePlayerId(playerId)
+    local c = pid and calls[pid]
+    if c == nil or c.state ~= "ringing" or c.outgoing then
+        return false, "no incoming call"
+    end
+    local peer = calls[c.peer]
+    if peer == nil or peer.peer ~= pid then
+        calls[pid] = nil
+        return false, "the caller hung up"
+    end
+    c.state = "active"
+    peer.state = "active"
+    setCallBag(pid, c.peer)
+    setCallBag(c.peer, pid)
+    notifyCall(pid, "connected")
+    notifyCall(c.peer, "connected")
+    return true, "call connected"
+end
+
+local function callThrottled(pid)
+    return type(lib) == "table" and type(lib.throttle) == "function" and not lib.throttle("voice:call", pid, 6, 3)
+end
+
+local function callReply(pid, ok, msg)
+    TriggerClientEvent("cta:ui:chatMessage", pid, "Phone", (ok and "[OK] " or "[ERROR] ") .. tostring(msg))
+end
+
+-- /call <id>, /answer, /hangup
+RegisterCommand("call", function(src, args)
+    local pid = parsePlayerId(src)
+    if pid == nil or callThrottled(pid) then
+        return
+    end
+    callReply(pid, startCall(pid, args and args[1]))
+end, false)
+
+RegisterCommand("answer", function(src)
+    local pid = parsePlayerId(src)
+    if pid == nil or callThrottled(pid) then
+        return
+    end
+    callReply(pid, acceptCall(pid))
+end, false)
+
+RegisterCommand("hangup", function(src)
+    local pid = parsePlayerId(src)
+    if pid == nil or callThrottled(pid) then
+        return
+    end
+    callReply(pid, endCall(pid, "hung up"))
+end, false)
+
+RegisterNetEvent("cta:voice:callStart", function(target)
+    local pid = parsePlayerId(source)
+    if pid ~= nil and not callThrottled(pid) then
+        local ok, msg = startCall(pid, target)
+        if not ok then
+            TriggerClientEvent("cta:voice:callState", pid, { state = "idle", reason = msg })
+        end
+    end
+end)
+
+RegisterNetEvent("cta:voice:callAnswer", function()
+    local pid = parsePlayerId(source)
+    if pid ~= nil and not callThrottled(pid) then
+        acceptCall(pid)
+    end
+end)
+
+RegisterNetEvent("cta:voice:callHangup", function()
+    local pid = parsePlayerId(source)
+    if pid ~= nil and not callThrottled(pid) then
+        endCall(pid, "hung up")
+    end
+end)
+
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId or source)
     if pid ~= nil then
+        endCall(pid, "disconnected")
         playerVoiceState[pid] = nil
     end
+end)
+
+exports("StartCall", function(caller, callee)
+    local ok, msg = startCall(caller, callee)
+    return { ok = ok, message = msg }
+end)
+
+exports("AcceptCall", function(src)
+    local ok, msg = acceptCall(src)
+    return { ok = ok, message = msg }
+end)
+
+exports("EndCall", function(src)
+    local ok, msg = endCall(src, "ended by server")
+    return { ok = ok, message = msg }
+end)
+
+exports("GetCall", function(src)
+    local pid = parsePlayerId(src)
+    if pid == nil then
+        return { state = "idle" }
+    end
+    return callPayload(pid)
 end)
 
 exports("GetPlayerVoiceState", function(src)
@@ -305,6 +481,12 @@ end)
 
 AddEventHandler("onResourceStop", function(resName)
     if resName == "americasm-voice-ui" then
+        for pid, c in pairs(calls) do
+            if c.state == "active" or c.outgoing then
+                setCallBag(pid, 0)
+            end
+        end
+        calls = {}
         playerVoiceState = {}
     end
 end)

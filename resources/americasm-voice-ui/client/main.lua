@@ -518,6 +518,31 @@ RegisterNetEvent("cta:voice:radioResult", function(ok, msg)
     notify(reason, "error")
 end)
 
+-- Phone calls: the server routes call audio; here the other party is heard directly (not
+-- placed in the world) while the call is connected.
+local callPeer = nil
+
+local function setCallListen(peer)
+    if callPeer ~= nil and callPeer ~= peer then
+        TriggerEvent("__americasm:voice:listen", callPeer, -1.0, false)
+    end
+    callPeer = peer
+    if peer ~= nil then
+        TriggerEvent("__americasm:voice:listen", peer, 1.0, false)
+    end
+end
+
+RegisterNetEvent("cta:voice:callState", function(st)
+    if type(st) ~= "table" then
+        return
+    end
+    setCallListen(st.state == "active" and tonumber(st.peer) or nil)
+    TriggerEvent("americasm:voice:callState", st)
+    if st.state == "ringing" and st.outgoing ~= true then
+        pcall(TriggerEvent, "cta:ui:chatMessage", "Phone", "Incoming call from " .. tostring(st.peer) .. " - /answer or /hangup")
+    end
+end)
+
 RegisterNetEvent("cta:voice:stateUpdated", function(st)
     if type(st) ~= "table" then
         return
