@@ -21,6 +21,29 @@ local function vehicles(name, ...)
     return exports["asx-vehicles"][name](...)
 end
 
+local service = {} -- src -> plate of the job service vehicle that player has out
+
+local function onDuty(src, jobName)
+    local xPlayer = ASX.GetPlayerFromId(src)
+    local job = xPlayer and xPlayer.getJob()
+    return type(job) == "table" and job.name == jobName and job.onduty == true
+end
+
+local function dropService(src)
+    if service[src] then
+        vehicles("Despawn", service[src], "stored", "", 0)
+        service[src] = nil
+    end
+end
+
+AddEventHandler("asx:setJob", function(src, job)
+    if service[src] and not (type(job) == "table" and job.onduty) then
+        dropService(src)
+    end
+end)
+AddEventHandler("playerDropped", function() dropService(source) end)
+AddEventHandler("asx:playerLogout", function(src) dropService(src) end)
+
 local function near(src, point, reach)
     local x, y, z = GetPlayerCoords(src)
     if not tonumber(x) then
@@ -44,6 +67,14 @@ end
 
 local function state(src, id)
     local xPlayer = ASX.GetPlayerFromId(src)
+    local g = C.garages[id]
+    if g and g.job then
+        local list = {}
+        for _, m in ipairs(g.vehicles) do
+            list[#list + 1] = { model = m, label = vehicles("GetCatalog")[m].label }
+        end
+        return { ok = true, id = id, label = g.label, service = list, out = service[src], vehicles = {}, parkable = service[src] }
+    end
     local list = {}
     for _, v in ipairs(vehicles("GetOwned", xPlayer.citizenid) or {}) do
         list[#list + 1] = {
@@ -75,6 +106,10 @@ local function guarded(src, id)
     if placeOf(src, id) == nil then
         return nil, "you are too far away"
     end
+    local g = C.garages[id]
+    if g and g.job and not onDuty(src, g.job) then
+        return nil, "only " .. g.job .. " on duty can use this garage"
+    end
     return true
 end
 
@@ -99,6 +134,22 @@ lib.callback.register("asx:garages:takeout", function(src, id, plate)
     if not ok or id == "impound" then
         return { ok = false, error = err or "invalid request" }
     end
+    local g = C.garages[id]
+    if g.job then
+        if service[src] then
+            return reply(src, id, false, "return your service vehicle first")
+        end
+        local allowed = false
+        for _, m in ipairs(g.vehicles) do allowed = allowed or m == plate end
+        if not allowed then
+            return reply(src, id, false, "vehicle not found")
+        end
+        local res = vehicles("SpawnTemp", src, plate, g.x, g.y, g.z, g.heading)
+        if res.ok then
+            service[src] = res.value
+        end
+        return reply(src, id, res.ok, res.error)
+    end
     local xPlayer = ASX.GetPlayerFromId(src)
     local row = db(MySQL.single.await, "SELECT citizenid, garage, state FROM asx_vehicles WHERE plate = ?", { tostring(plate) })
     if row == nil or row.citizenid ~= xPlayer.citizenid then
@@ -107,7 +158,6 @@ lib.callback.register("asx:garages:takeout", function(src, id, plate)
     if row.state ~= "stored" or row.garage ~= id then
         return reply(src, id, false, "that vehicle is not parked here")
     end
-    local g = C.garages[id]
     local res = vehicles("Spawn", src, plate, g.x, g.y, g.z, g.heading)
     return reply(src, id, res.ok, res.error)
 end)
@@ -116,6 +166,17 @@ lib.callback.register("asx:garages:park", function(src, id)
     local ok, err = guarded(src, id)
     if not ok or id == "impound" then
         return { ok = false, error = err or "invalid request" }
+    end
+    if C.garages[id].job then
+        if not service[src] then
+            return reply(src, id, false, "you have no service vehicle out")
+        end
+        local car = vehicles("NearestSpawned", src, C.parkReach)
+        if car == nil or car.plate ~= service[src] then
+            return reply(src, id, false, "bring your vehicle closer")
+        end
+        dropService(src)
+        return reply(src, id, true)
     end
     local xPlayer = ASX.GetPlayerFromId(src)
     local car = vehicles("NearestSpawned", src, C.parkReach)

@@ -116,7 +116,7 @@ Before building a gap, check whether the game or a bundled `americasm-*` resourc
 | Duty toggle and duty permissions | Done | jobs.test.lua |
 | Delivery route | Done | |
 | Police: armory | Done | asx-shops `police_armory` |
-| Police: patrol garage | Partial | Job garages exist, no police garage is configured |
+| Police: patrol garage | Partial | Done server-side and covered by tests: on-duty police take a temporary service vehicle (police, cruiser) from the Downtown Patrol Garage; untested in game, and the garage screen does not list service vehicles yet |
 | Police: cuff, escort, search | Done | asx-police, police.test.lua |
 | Police: seat in vehicle | Waiting on T-017 | Built: `/seat` puts the cuffed person in a rear seat of the nearest car through `SetPedIntoVehicle`, `/unseat` takes them out through `TaskLeaveVehicle`. Without the natives both say it is not available. Tested with stand-ins |
 | Police: fines | Done | `/fine`: a company bill into the police account |
@@ -126,7 +126,7 @@ Before building a gap, check whether the game or a bundled `americasm-*` resourc
 | EMS: downed state and distress when downed | Done by the platform | americasm-death-respawn downs the player, sends the distress ping to everyone holding `medical.revive`, and handles respawn at the hospital. asx-jobs gives on-duty ambulance staff that permission. |
 | EMS: revive, heal, stabilize | Done | `/treat` in asx-ems: revives through the platform or heals, and bills. Heal success is not covered headless: the test harness cannot hurt a player |
 | EMS: hospital check-in, medical bills | Done | asx-ems, ems.test.lua |
-| EMS: ambulance garage | Missing | Comes with job service vehicles, with the police patrol garage |
+| EMS: ambulance garage | Partial | Same job garage system at the EMS check-in point (ambulance); untested in game, and the garage screen does not list service vehicles yet |
 | Mechanic: repair, clean, inspect | Waiting on T-018 | Built in asx-mechanic: `/repair` (uses a repair kit), `/clean`, `/inspect`, and a repair kit anyone can use to get a broken engine running. Without the natives each says it is not available and a used kit goes back. Tested with stand-ins. Saving health to asx_vehicles comes once the natives exist |
 | Mechanic: tow, invoices | Partial | Invoices work through billing; towing is the police impound in asx-garages |
 | Trucking, taxi fares | Done | Route jobs in asx-jobs, jobs.test.lua. Paying on arrival in a vehicle is not covered headless: the test harness cannot seat a player |
