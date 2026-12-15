@@ -1017,6 +1017,94 @@ Runs a list of MySQL-dialect statements as one transaction on the server databas
 MySqlTransaction({ { 'UPDATE users SET money = money - ? WHERE id = ?', { 50, a } }, { 'UPDATE users SET money = money + ? WHERE id = ?', { 50, b } } })
 ```
 
+## Discord
+
+### `SetDiscordAppId(appId: string|integer) -> boolean` (`client`)
+
+Sets the Discord application whose name and art assets the player's Rich Presence shows, and turns the presence on. Pass large ids as a string or an integer, not a float. Players can turn presence off with AMERICASM_DISCORD_PRESENCE=0; Streamer Mode hides everything scripts set.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `appId` | `string|integer` | Discord application id (digits). |
+
+```lua
+SetDiscordAppId("1181000000000000001")
+```
+
+### `SetRichPresence(text: string) -> boolean` (`client`)
+
+Sets the first line of the player's Discord Rich Presence. The server name stays on the second line.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `text` | `string` | Text to show; empty clears it. |
+
+```lua
+SetRichPresence(GetPlayerName(PlayerId()))
+```
+
+### `SetDiscordRichPresenceAsset(key: string) -> boolean` (`client`)
+
+Sets the large image, by its key in the application's Rich Presence art assets (or an https image URL).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | Art asset key; empty clears it. |
+
+```lua
+SetDiscordRichPresenceAsset("logo")
+```
+
+### `SetDiscordRichPresenceAssetText(text: string) -> boolean` (`client`)
+
+Sets the large image's hover text.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `text` | `string` | Text to show; empty clears it. |
+
+```lua
+SetDiscordRichPresenceAssetText("Coastal Roleplay")
+```
+
+### `SetDiscordRichPresenceAssetSmall(key: string) -> boolean` (`client`)
+
+Sets the small image, by its art asset key (or an https image URL).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | Art asset key; empty clears it. |
+
+```lua
+SetDiscordRichPresenceAssetSmall("badge")
+```
+
+### `SetDiscordRichPresenceAssetSmallText(text: string) -> boolean` (`client`)
+
+Sets the small image's hover text.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `text` | `string` | Text to show; empty clears it. |
+
+```lua
+SetDiscordRichPresenceAssetSmallText("On duty")
+```
+
+### `SetDiscordRichPresenceAction(index: integer, label: string, url: string) -> boolean` (`client`)
+
+Sets button 0 or 1 of the presence. The URL must start with https:// or americasm://; a <scheme>://connect/<address> join link becomes americasm://connect/<address>. An empty label removes the button. Script buttons replace the built-in Join Server button.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `index` | `integer` | 0 or 1. |
+| `label` | `string` | Button text, up to 32 characters. |
+| `url` | `string` | Where the button leads. |
+
+```lua
+SetDiscordRichPresenceAction(0, "Join", "americasm://connect/play.example.com:30120")
+```
+
 ## Drawing
 
 ### `SetTextFont(font: integer) -> nil` (`client`)
@@ -1726,6 +1814,26 @@ Sends a bounded JSON message (table or JSON object string, <= 64 KiB) to this re
 
 ```lua
 SendNUIMessage({ type = 'hud:update', speed = 64 })
+```
+
+### `SendLoadingScreenMessage(message: table|string) -> boolean` (`client`)
+
+Sends a JSON message (table or JSON object/array string, <= 64 KiB) to the server's loading screen page (a resource's `[nui].loadscreen`) while it is up. Any client resource may call it.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `message` | `table|string` | Lua table serialized to JSON or pre-encoded JSON object/array string. |
+
+```lua
+SendLoadingScreenMessage({ tip = 'Press F8 for the console.' })
+```
+
+### `ShutdownLoadingScreenNui() -> nil` (`client`)
+
+Lets a loading screen page with `loadscreen_manual_shutdown = true` close. It closes once the player is in the world; without this call it closes two minutes after that.
+
+```lua
+AddEventHandler('cta:client:onPlayerSpawned', function() ShutdownLoadingScreenNui() end)
 ```
 
 ### `SetNuiFocus(hasFocus: boolean, hasCursor: boolean) -> nil` (`client`)

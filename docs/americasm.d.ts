@@ -1404,6 +1404,50 @@ declare function GetWorldWeather(): string | null;
 declare function IsPauseMenuActive(): boolean;
 
 /**
+ * [client] Sets the Discord application whose name and art assets the player's Rich Presence shows, and turns the presence on. Pass large ids as a string or an integer, not a float. Players can turn presence off with AMERICASM_DISCORD_PRESENCE=0; Streamer Mode hides everything scripts set.
+ * @param appId Discord application id (digits).
+ */
+declare function SetDiscordAppId(appId: string | number): boolean;
+
+/**
+ * [client] Sets the first line of the player's Discord Rich Presence. The server name stays on the second line.
+ * @param text Text to show; empty clears it.
+ */
+declare function SetRichPresence(text: string): boolean;
+
+/**
+ * [client] Sets the large image, by its key in the application's Rich Presence art assets (or an https image URL).
+ * @param key Art asset key; empty clears it.
+ */
+declare function SetDiscordRichPresenceAsset(key: string): boolean;
+
+/**
+ * [client] Sets the large image's hover text.
+ * @param text Text to show; empty clears it.
+ */
+declare function SetDiscordRichPresenceAssetText(text: string): boolean;
+
+/**
+ * [client] Sets the small image, by its art asset key (or an https image URL).
+ * @param key Art asset key; empty clears it.
+ */
+declare function SetDiscordRichPresenceAssetSmall(key: string): boolean;
+
+/**
+ * [client] Sets the small image's hover text.
+ * @param text Text to show; empty clears it.
+ */
+declare function SetDiscordRichPresenceAssetSmallText(text: string): boolean;
+
+/**
+ * [client] Sets button 0 or 1 of the presence. The URL must start with https:// or americasm://; a <scheme>://connect/<address> join link becomes americasm://connect/<address>. An empty label removes the button. Script buttons replace the built-in Join Server button.
+ * @param index 0 or 1.
+ * @param label Button text, up to 32 characters.
+ * @param url Where the button leads.
+ */
+declare function SetDiscordRichPresenceAction(index: number, label: string, url: string): boolean;
+
+/**
  * [server] Assigns a player to an instanced routing bucket (dimension ID; default 0). Players only sync snapshots, vehicles, proximity voice, and entity ownership with peers in the same bucket.
  * @param playerId Target PlayerId.
  * @param bucket Routing bucket / dimension ID (0 = default shared world).
@@ -1648,6 +1692,17 @@ declare function RemoveStateBagChangeHandler(cookie: number): boolean;
  * @param message Lua table serialized to JSON or pre-encoded JSON object/array string.
  */
 declare function SendNUIMessage(message: Record<string, any> | string): boolean;
+
+/**
+ * [client] Sends a JSON message (table or JSON object/array string, <= 64 KiB) to the server's loading screen page (a resource's `[nui].loadscreen`) while it is up. Any client resource may call it.
+ * @param message Lua table serialized to JSON or pre-encoded JSON object/array string.
+ */
+declare function SendLoadingScreenMessage(message: Record<string, any> | string): boolean;
+
+/**
+ * [client] Lets a loading screen page with `loadscreen_manual_shutdown = true` close. It closes once the player is in the world; without this call it closes two minutes after that.
+ */
+declare function ShutdownLoadingScreenNui(): void;
 
 /**
  * [client] Acquires or releases the exclusive WebView2 NUI focus lease and OS cursor visibility (auto-released if the resource stops, restarts, or quarantines; unblockable Shift+Esc always releases).
