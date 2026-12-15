@@ -114,25 +114,25 @@ pub const SCR_THREAD_STATE_KILLED: u8 = 5;
 ///   drawcalls; blocking it leaves the renderer stuck at ~36 draws/frame).
 ///
 /// Every other game script is suppressed, apart from [`STORY_MAIN_SCRIPT`] (allowed at start-up
-/// when switched on) and the scripts added at run time.
+/// unless switched off) and the scripts added at run time.
 pub const MP_SCRIPT_ALLOWLIST: &[u32] = &[0xb407_af85];
 
 /// The game's main story script (`Story000`).
 ///
-/// The game's own controls hang off it: it gives the player's character the highlight and
-/// focus abilities and reads their buttons, along with the radio wheel of the car the player
-/// drives. The scripts it starts (intro, credits, missions and the rest of the story) are not
-/// on the list, so they stay suppressed.
+/// It runs in multiplayer because the game's own controls hang off it: it gives the player's
+/// character the highlight and focus abilities and reads their buttons, along with the radio
+/// wheel of the car the player drives. The scripts it starts (intro, credits, missions and the
+/// rest of the story) are not on the list, so they stay suppressed.
 ///
-/// It is off for now: in the first game runs with it on, the game ran at about half speed.
-/// Until that is fixed it runs only when asked for.
+/// Measured in game: with it running and nothing pressed the game's clock keeps real time
+/// (101%, the same as without it) at the same frame rate and processor load.
 pub const STORY_MAIN_SCRIPT: u32 = 0x5b5e_effe;
 
-/// Whether [`STORY_MAIN_SCRIPT`] runs, from the value of `AMERICASM_STORY_SCRIPT`: only when it
-/// is `1` or `on`.
+/// Whether [`STORY_MAIN_SCRIPT`] runs, from the value of `AMERICASM_STORY_SCRIPT`: on unless it
+/// is `0` or `off` (a test setting, to compare against a game without the script).
 pub fn story_main_script_on(env_value: &str) -> bool {
     let v = env_value.trim();
-    v == "1" || v.eq_ignore_ascii_case("on")
+    !(v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
 /// 16-byte aligned `Vec4` required by RAGE9 `vmovaps` calls (`SetPosAndVel`, `RequestCollisionAtCoord`,
