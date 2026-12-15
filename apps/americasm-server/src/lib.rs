@@ -29,10 +29,12 @@ pub mod resource_mgr;
 pub mod security;
 pub mod server;
 pub mod server_rules;
+pub mod shared_npc;
 pub mod storage_pg;
 pub mod task_scheduler_store;
 pub mod temp_permissions;
 pub mod voice_router;
+pub mod weapon_drops;
 pub mod webhook;
 pub mod webhook_queue;
 pub mod whitelist_apps;
@@ -155,6 +157,11 @@ pub use task_scheduler_store::{
 };
 pub use voice_router::{
     DEFAULT_MAX_VOICE_BYTES_PER_SEC, DEFAULT_VOICE_BURST_BYTES, VoiceDropReason, VoiceRouter,
+};
+pub use weapon_drops::{
+    MAX_ACTIVE_WEAPON_DROPS, MAX_ACTIVE_WEAPON_DROPS_PER_PLAYER, PickupRejectReason,
+    ServerWeaponDrop, WeaponDropError, WeaponDropStore, weapon_class_default_ammo,
+    weapon_class_max_ammo,
 };
 pub use webhook::{
     MAX_WEBHOOK_BODY_BYTES, MAX_WEBHOOK_HEADER_LEN, MAX_WEBHOOK_HEADERS, MAX_WEBHOOK_URL_LEN,

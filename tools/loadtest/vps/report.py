@@ -138,7 +138,8 @@ def summarise(run):
                 e["peak_us"] = max(e["peak_us"], r.get("peak_us", 0))
                 e["warnings"] = max(e["warnings"], r.get("warnings", 0))
                 e["throttled_ticks"] = max(e["throttled_ticks"], r.get("throttled_ticks", 0))
-                e["quarantined"] = e["quarantined"] or r.get("quarantined", False) or r.get("status") != "running"
+                # "warning" only means the resource went over its warning budget; it keeps running.
+                e["quarantined"] = e["quarantined"] or r.get("quarantined", False) or r.get("status") not in ("running", "warning")
         s["resources"] = dict(res)
         s["issues"], s["issue_samples"] = server_log_issues(run, a, b)
         s["timeline"] = read_csv(os.path.join(d, "timeline.csv"))

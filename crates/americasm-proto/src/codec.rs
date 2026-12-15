@@ -2,6 +2,11 @@
 
 use thiserror::Error;
 
+use crate::shared_npc::{
+    LocalNpcBatch, LocalNpcEntry, MAX_NPCS_PER_LOCAL_BATCH, MAX_NPCS_PER_SNAPSHOT_PACKET,
+    SharedNpcState, npc_flags, npc_vel_is_nonzero, pack_npc_heading_i16, pack_npc_pos_9b,
+    pack_npc_vel_6b, unpack_npc_heading_i16, unpack_npc_pos_9b, unpack_npc_vel_6b,
+};
 use crate::state_bag::{
     BagTarget, BagValue, MAX_BAG_BYTES_LEN, MAX_BAG_KEY_LEN, MAX_BAG_STR_LEN, StateBagDelta,
 };
@@ -102,6 +107,23 @@ const TAG_LOCAL_STATE_ACKED: u8 = 10;
 /// V3.0 compact quantized player snapshot stripping 21 redundant seated bytes
 /// (`veh_model` 8 B + `veh_pos` 11 B + `veh_heading` 2 B) when `veh_net_id.is_valid()`.
 const TAG_COMPACT_STATE_SNAPSHOT_V3: u8 = 11;
+/// V3.0 owner -> server unreliable shared NPC batch (`V3_SHARED_NPCS`).
+const TAG_LOCAL_NPC_BATCH: u8 = 12;
+/// V3.0 server -> viewer compact quantized shared NPC snapshot (`V3_SHARED_NPCS`).
+const TAG_COMPACT_NPC_SNAPSHOT: u8 = 13;
+
+// Presence bitmask for LocalNpcEntry records inside `TAG_LOCAL_NPC_BATCH`.
+const LN_HAS_NET_ID: u8 = 1 << 0;
+const LN_HAS_EPOCH: u8 = 1 << 1;
+const LN_HAS_MODEL: u8 = 1 << 2;
+const LN_HAS_VEL: u8 = 1 << 3;
+
+// Packed presence+flags byte for SharedNpcState records inside `TAG_COMPACT_NPC_SNAPSHOT`.
+// Low 3 bits are presence bits; high 5 bits store `npc_flags` (`0..=0x1F`).
+const CN_HAS_OWNER_EPOCH: u8 = 1 << 0;
+const CN_HAS_MODEL: u8 = 1 << 1;
+const CN_HAS_VEL: u8 = 1 << 2;
+const CN_FLAGS_SHIFT: u8 = 3;
 
 /// Maximum compact quantized player records packed into one MTU-safe `StateSnapshot` datagram.
 pub const MAX_COMPACT_STATES_PER_PACKET: usize = 128;
@@ -899,7 +921,7 @@ pub const fn reliable_tag_known(tag: u8) -> bool {
 /// True when `tag` is an unreliable message tag this build can decode.
 #[inline]
 pub const fn unreliable_tag_known(tag: u8) -> bool {
-    tag >= TAG_LOCAL_STATE && tag <= TAG_COMPACT_STATE_SNAPSHOT_V3
+    tag >= TAG_LOCAL_STATE && tag <= TAG_COMPACT_NPC_SNAPSHOT
 }
 
 /// Decodes a framed [`Packet`] from raw UDP bytes with strict bounds checking.
@@ -1724,6 +1746,105 @@ fn encode_unreliable(w: &mut Writer<'_>, msg: &UnreliableMsg) -> Result<(), Code
             w.u32(vf.radio_freq);
             w.blob(&vf.data, MAX_VOICE_PAYLOAD_BYTES)?;
         }
+        UnreliableMsg::LocalNpcBatch(batch) => {
+            if batch.npcs.len() > MAX_NPCS_PER_LOCAL_BATCH {
+                return Err(CodecError::LengthLimitExceeded {
+                    len: batch.npcs.len(),
+                    limit: MAX_NPCS_PER_LOCAL_BATCH,
+                });
+            }
+            w.u8(TAG_LOCAL_NPC_BATCH);
+            w.u32(batch.tick_ms);
+            w.u8(batch.npcs.len() as u8);
+            for npc in &batch.npcs {
+                let mut mask = 0u8;
+                if npc.net_id.is_valid() {
+                    mask |= LN_HAS_NET_ID;
+                }
+                if npc.owner_epoch != 0 {
+                    mask |= LN_HAS_EPOCH;
+                }
+                if npc.model != 0 {
+                    mask |= LN_HAS_MODEL;
+                }
+                let has_vel = npc_vel_is_nonzero(npc.vel);
+                if has_vel {
+                    mask |= LN_HAS_VEL;
+                }
+                w.u8(mask);
+                w.u32(npc.local_id);
+                if (mask & LN_HAS_NET_ID) != 0 {
+                    w.u32(npc.net_id.raw());
+                }
+                if (mask & LN_HAS_EPOCH) != 0 {
+                    w.u32(npc.owner_epoch);
+                }
+                if (mask & LN_HAS_MODEL) != 0 {
+                    w.u64(npc.model);
+                }
+                let pos_b = pack_npc_pos_9b(npc.pos)?;
+                w.bytes(&pos_b);
+                w.u16(pack_npc_heading_i16(npc.heading)? as u16);
+                if has_vel {
+                    let vq = pack_npc_vel_6b(npc.vel)?;
+                    w.u16(vq[0] as u16);
+                    w.u16(vq[1] as u16);
+                    w.u16(vq[2] as u16);
+                }
+                w.u8(npc.health);
+                w.u8(npc.flags & npc_flags::ALL_KNOWN);
+            }
+        }
+        UnreliableMsg::CompactNpcSnapshot {
+            server_tick,
+            server_time_ms,
+            npcs,
+        } => {
+            if npcs.len() > MAX_NPCS_PER_SNAPSHOT_PACKET {
+                return Err(CodecError::LengthLimitExceeded {
+                    len: npcs.len(),
+                    limit: MAX_NPCS_PER_SNAPSHOT_PACKET,
+                });
+            }
+            w.u8(TAG_COMPACT_NPC_SNAPSHOT);
+            w.u32(*server_tick);
+            w.u32(*server_time_ms);
+            w.u8(npcs.len() as u8);
+            for npc in npcs {
+                let has_owner_epoch = npc.owner.is_valid() || npc.owner_epoch != 0;
+                let has_model = npc.model != 0;
+                let has_vel = npc_vel_is_nonzero(npc.vel);
+                let mut mask = (npc.flags & npc_flags::ALL_KNOWN) << CN_FLAGS_SHIFT;
+                if has_owner_epoch {
+                    mask |= CN_HAS_OWNER_EPOCH;
+                }
+                if has_model {
+                    mask |= CN_HAS_MODEL;
+                }
+                if has_vel {
+                    mask |= CN_HAS_VEL;
+                }
+                w.u32(npc.net_id.raw());
+                w.u8(mask);
+                let pos_b = pack_npc_pos_9b(npc.pos)?;
+                w.bytes(&pos_b);
+                w.u16(pack_npc_heading_i16(npc.heading)? as u16);
+                w.u8(npc.health);
+                if has_vel {
+                    let vq = pack_npc_vel_6b(npc.vel)?;
+                    w.u16(vq[0] as u16);
+                    w.u16(vq[1] as u16);
+                    w.u16(vq[2] as u16);
+                }
+                if has_owner_epoch {
+                    w.u16(npc.owner.raw());
+                    w.u32(npc.owner_epoch);
+                }
+                if has_model {
+                    w.u64(npc.model);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1895,6 +2016,119 @@ fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
             Ok(UnreliableMsg::VehicleSnapshot {
                 server_tick,
                 vehicles,
+            })
+        }
+        TAG_LOCAL_NPC_BATCH => {
+            let tick_ms = r.u32()?;
+            let count = r.u8()? as usize;
+            if count > MAX_NPCS_PER_LOCAL_BATCH {
+                return Err(CodecError::LengthLimitExceeded {
+                    len: count,
+                    limit: MAX_NPCS_PER_LOCAL_BATCH,
+                });
+            }
+            let mut npcs = Vec::with_capacity(count.min(r.remaining() / 16));
+            for _ in 0..count {
+                let mask = r.u8()?;
+                let local_id = r.u32()?;
+                let net_id = if (mask & LN_HAS_NET_ID) != 0 {
+                    NetEntityId(r.u32()?)
+                } else {
+                    NetEntityId::NONE
+                };
+                let owner_epoch = if (mask & LN_HAS_EPOCH) != 0 {
+                    r.u32()?
+                } else {
+                    0
+                };
+                let model = if (mask & LN_HAS_MODEL) != 0 {
+                    r.u64()?
+                } else {
+                    0
+                };
+                let mut pos_b = [0u8; 9];
+                for slot in &mut pos_b {
+                    *slot = r.u8()?;
+                }
+                let pos = unpack_npc_pos_9b(pos_b);
+                let heading = unpack_npc_heading_i16(r.u16()? as i16);
+                let vel = if (mask & LN_HAS_VEL) != 0 {
+                    unpack_npc_vel_6b([r.u16()? as i16, r.u16()? as i16, r.u16()? as i16])
+                } else {
+                    [0.0; 3]
+                };
+                let health = r.u8()?;
+                let flags = r.u8()? & npc_flags::ALL_KNOWN;
+                npcs.push(LocalNpcEntry {
+                    local_id,
+                    net_id,
+                    owner_epoch,
+                    model,
+                    pos,
+                    heading,
+                    vel,
+                    health,
+                    flags,
+                });
+            }
+            Ok(UnreliableMsg::LocalNpcBatch(LocalNpcBatch {
+                tick_ms,
+                npcs,
+            }))
+        }
+        TAG_COMPACT_NPC_SNAPSHOT => {
+            let server_tick = r.u32()?;
+            let server_time_ms = r.u32()?;
+            let count = r.u8()? as usize;
+            if count > MAX_NPCS_PER_SNAPSHOT_PACKET {
+                return Err(CodecError::LengthLimitExceeded {
+                    len: count,
+                    limit: MAX_NPCS_PER_SNAPSHOT_PACKET,
+                });
+            }
+            let mut npcs = Vec::with_capacity(count.min(r.remaining() / 17));
+            for _ in 0..count {
+                let net_id = NetEntityId(r.u32()?);
+                let mask = r.u8()?;
+                let flags = (mask >> CN_FLAGS_SHIFT) & npc_flags::ALL_KNOWN;
+                let mut pos_b = [0u8; 9];
+                for slot in &mut pos_b {
+                    *slot = r.u8()?;
+                }
+                let pos = unpack_npc_pos_9b(pos_b);
+                let heading = unpack_npc_heading_i16(r.u16()? as i16);
+                let health = r.u8()?;
+                let vel = if (mask & CN_HAS_VEL) != 0 {
+                    unpack_npc_vel_6b([r.u16()? as i16, r.u16()? as i16, r.u16()? as i16])
+                } else {
+                    [0.0; 3]
+                };
+                let (owner, owner_epoch) = if (mask & CN_HAS_OWNER_EPOCH) != 0 {
+                    (PlayerId(r.u16()?), r.u32()?)
+                } else {
+                    (PlayerId::NONE, 0)
+                };
+                let model = if (mask & CN_HAS_MODEL) != 0 {
+                    r.u64()?
+                } else {
+                    0
+                };
+                npcs.push(SharedNpcState {
+                    net_id,
+                    owner,
+                    owner_epoch,
+                    model,
+                    pos,
+                    heading,
+                    vel,
+                    health,
+                    flags,
+                });
+            }
+            Ok(UnreliableMsg::CompactNpcSnapshot {
+                server_tick,
+                server_time_ms,
+                npcs,
             })
         }
         other => Err(CodecError::InvalidTag(other)),

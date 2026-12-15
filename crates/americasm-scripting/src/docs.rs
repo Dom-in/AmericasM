@@ -1534,7 +1534,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "CancelEvent",
         category: "Events",
         side: "shared",
-        summary: "Cancels the currently dispatching cancellable hook (such as OnEntityCreating or OnWeaponDamage).",
+        summary: "Cancels the currently dispatching cancellable hook (such as OnEntityCreating, OnWeaponDamage, OnWeaponDrop, or OnWeaponPickup).",
         params: &[],
         returns: "nil",
         example: "AddEventHandler('OnEntityCreating', function(src, kind, model) CancelEvent() end)",

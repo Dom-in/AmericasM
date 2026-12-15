@@ -643,6 +643,8 @@ impl Default for PlayerTrack {
 pub struct AntiCheatEngine {
     policy: AntiCheatPolicy,
     players: HashMap<PlayerId, PlayerTrack>,
+    /// How long the packets being judged may have waited unread on the server.
+    receive_lag: Duration,
 }
 
 impl Default for AntiCheatEngine {
@@ -656,7 +658,16 @@ impl AntiCheatEngine {
         Self {
             policy,
             players: HashMap::new(),
+            receive_lag: Duration::ZERO,
         }
+    }
+
+    /// Sets how long the next packets may have waited in the socket before the server read
+    /// them. After a server stall a burst of samples that left the client seconds apart is read
+    /// at once; judged at the read time they look like teleports. Samples are stamped at the
+    /// earliest time they can have arrived instead, and snap-back windows run on that time too.
+    pub fn set_receive_lag(&mut self, lag: Duration) {
+        self.receive_lag = lag;
     }
 
     pub fn policy(&self) -> &AntiCheatPolicy {
@@ -770,8 +781,9 @@ impl AntiCheatEngine {
     /// Marks the active snapback window non-compliant when an upstream `ClientGuard` drops an
     /// off-target packet during `PendingSnapBack`, preserving `snapbacks_ignored` kick progression.
     pub fn mark_snapback_noncompliant(&mut self, player_id: PlayerId, now: Instant) {
+        let sample_at = now.checked_sub(self.receive_lag).unwrap_or(now);
         if let Some(track) = self.players.get_mut(&player_id)
-            && track.snapback_anchor.is_some_and(|(_, until)| now < until)
+            && track.snapback_anchor.is_some_and(|(_, until)| sample_at < until)
         {
             track.snapback_noncompliant = true;
         }
@@ -866,7 +878,14 @@ impl AntiCheatEngine {
             });
         }
 
+        let lag = self.receive_lag;
         let track = self.players.entry(player_id).or_default();
+        // Earliest time this sample can have arrived (see `set_receive_lag`), never before the
+        // sample judged ahead of it.
+        let mut sample_at = now.checked_sub(lag).unwrap_or(now);
+        if let Some(prev_at) = track.last_sample_at {
+            sample_at = sample_at.max(prev_at.min(now));
+        }
         if is_ragdoll {
             track.ragdoll_grace_until = Some(now + DEFAULT_RAGDOLL_GRACE);
         }
@@ -878,7 +897,7 @@ impl AntiCheatEngine {
         let (Some(prev_pos), Some(prev_at)) = (track.last_pos, track.last_sample_at) else {
             track.last_pos = Some(pos);
             track.last_vel_mps = 0.0;
-            track.last_sample_at = Some(now);
+            track.last_sample_at = Some(sample_at);
             return Ok(());
         };
 
@@ -902,13 +921,13 @@ impl AntiCheatEngine {
                 track.snapbacks_ignored = 0;
                 track.last_pos = Some(pos);
                 track.last_vel_mps = 0.0;
-                track.last_sample_at = Some(now);
+                track.last_sample_at = Some(sample_at);
                 // No fresh burst budget after a snapback: it refills only while moving honestly.
                 track.burst_budget_m = Some(0.0);
                 track.catchup = None;
                 return Ok(());
             }
-            if now < until {
+            if sample_at < until {
                 track.snapback_noncompliant = true;
                 return Err(AntiCheatFinding {
                     player_id,
@@ -940,7 +959,7 @@ impl AntiCheatEngine {
             track.last_pos = Some(snap_pos);
             track.last_rejected_pos = Some(pos);
             track.last_vel_mps = 0.0;
-            track.last_sample_at = Some(now);
+            track.last_sample_at = Some(sample_at);
             track.burst_budget_m = Some(0.0);
             track.catchup = None;
             return Err(AntiCheatFinding {
@@ -973,7 +992,7 @@ impl AntiCheatEngine {
                 track.snapback_anchor = None;
                 track.last_pos = Some(pos);
                 track.last_vel_mps = 0.0;
-                track.last_sample_at = Some(now);
+                track.last_sample_at = Some(sample_at);
                 track.burst_budget_m = None;
                 track.catchup = None;
                 track.sustained_descent_s = 0.0;
@@ -993,7 +1012,7 @@ impl AntiCheatEngine {
         if in_tp_grace || in_ragdoll_grace || boot_lift {
             track.last_pos = Some(pos);
             track.last_vel_mps = 0.0;
-            track.last_sample_at = Some(now);
+            track.last_sample_at = Some(sample_at);
             track.catchup = None;
             track.sustained_descent_s = 0.0;
             track.sustained_descent_m = 0.0;
@@ -1250,7 +1269,7 @@ impl AntiCheatEngine {
             if matches!(finding.action, AntiCheatAction::Log | AntiCheatAction::Warn) {
                 track.last_pos = Some(pos);
                 track.last_vel_mps = 0.0;
-                track.last_sample_at = Some(now);
+                track.last_sample_at = Some(sample_at);
                 track.burst_budget_m = None;
             }
             return Err(finding);
@@ -1285,7 +1304,7 @@ impl AntiCheatEngine {
         track.untracked_reversal_count = next_reversals;
         track.last_pos = Some(pos);
         track.last_vel_mps = (dist_m / dt_s).min(env.max_speed_mps);
-        track.last_sample_at = Some(now);
+        track.last_sample_at = Some(sample_at);
         Ok(())
     }
 
@@ -1871,6 +1890,14 @@ impl QueueGraceTable {
         let before = self.holds.len();
         self.holds.retain(|_, &mut expires_at| now < expires_at);
         before - self.holds.len()
+    }
+
+    /// Identities whose slot hold has not expired yet.
+    pub fn active_holders(&self, now: Instant) -> impl Iterator<Item = &str> + '_ {
+        self.holds
+            .iter()
+            .filter(move |&(_, &exp)| now < exp)
+            .map(|(id, _)| id.as_str())
     }
 
     /// Counts currently active (unexpired) slot holds.

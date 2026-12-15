@@ -8162,9 +8162,11 @@ fn oversized_udp_datagrams_do_not_stall_receive_loop() {
     assert_eq!(server.client_count(), 0);
 }
 
-/// grace-01: a crash-grace reconnect is admitted when the server is full.
+/// grace-01: a crash-grace hold keeps the slot for its owner, and the slot count is never
+/// exceeded. A stranger who tries while the hold is active gets "server full"; the owner then
+/// gets back in.
 #[test]
-fn audit_crash_grace_reconnect_admitted_when_server_full() {
+fn audit_crash_grace_hold_keeps_slot_and_never_exceeds_max_players() {
     let cfg = ServerConfig {
         bind: "127.0.0.1:0".to_owned(),
         max_players: 1,
@@ -8175,7 +8177,7 @@ fn audit_crash_grace_reconnect_admitted_when_server_full() {
     let mut server = Server::bind(cfg).expect("bind server");
     let addr = server.local_addr().to_string();
     let alice_identity = PlayerIdentity::generate().unwrap();
-    let mut logs = vec![Vec::new(), Vec::new()];
+    let mut logs = [Vec::new()];
 
     let mut alice = ClientTransport::new();
     alice.set_identity(alice_identity.clone());
@@ -8201,29 +8203,32 @@ fn audit_crash_grace_reconnect_admitted_when_server_full() {
 
     let mut bob = ClientTransport::new();
     bob.connect(&addr, "Bob", 0).unwrap();
-    assert!(pump_until(
+    let bob_in = pump_until(
         &mut server,
         &mut [&mut bob],
         &mut logs[..1],
-        Duration::from_secs(3),
+        Duration::from_secs(2),
         |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
-    ));
+    );
+    assert!(!bob_in, "a stranger must not take a slot held for a crashed player");
+    assert_eq!(server.client_count(), 0);
 
     let mut alice2 = ClientTransport::new();
     alice2.set_identity(alice_identity);
     alice2.connect(&addr, "Alice", 0).unwrap();
     let admitted = pump_until(
         &mut server,
-        &mut [&mut bob, &mut alice2],
-        &mut logs,
+        &mut [&mut alice2],
+        &mut logs[..1],
         Duration::from_secs(3),
-        |_, cls, _| cls[1].status() == ConnectionStatus::Connected,
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
     );
     assert!(
         admitted,
-        "crash-grace reconnect must be admitted at max_players (reason: {:?})",
+        "crash-grace reconnect must get its held slot back (reason: {:?})",
         alice2.last_disconnect_reason()
     );
+    assert_eq!(server.client_count(), 1, "never more players than max_players");
 }
 
 /// A client that sends at its own frame cadence (54 ms here, a 37 FPS game behind the 33 ms

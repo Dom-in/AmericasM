@@ -543,8 +543,10 @@ impl Lmp3Capabilities {
     pub const V3_VOICE_DSP_META: Self = Self(1 << 16);
     /// Sender capture timestamp extension on `LocalVehicleState` (`EXT_VEHICLE_STAMP = 0xC3`).
     pub const V3_VEHICLE_TIMESTAMP: Self = Self(1 << 17);
+    /// Shared on-foot NPC replication, epoch-fenced ownership, damage routing & crowd thinning.
+    pub const V3_SHARED_NPCS: Self = Self(1 << 18);
 
-    /// Bitwise union of all capabilities known to this build (`0x3_FFFF`).
+    /// Bitwise union of all capabilities known to this build (`0x7_FFFF`).
     pub const ALL_KNOWN: Self = Self(
         Self::DELTA_BITPACK.0
             | Self::QUANTIZED_QUAT.0
@@ -563,10 +565,11 @@ impl Lmp3Capabilities {
             | Self::V3_COMBAT_EXTENDED.0
             | Self::V3_ZSTD_RELIABLE.0
             | Self::V3_VOICE_DSP_META.0
-            | Self::V3_VEHICLE_TIMESTAMP.0,
+            | Self::V3_VEHICLE_TIMESTAMP.0
+            | Self::V3_SHARED_NPCS.0,
     );
 
-    /// Capabilities this build actually acts on server-side (`0x2_1FD1`).
+    /// Capabilities this build actually acts on server-side (`0x6_1FD1`).
     ///
     /// 2.0.0 peers advertise `0x1FF` in `__americasm:lmp3:hello` / `ack` although only bits
     /// `0, 4, 6, 7, 8` (`0x1D1`) changed behaviour in 2.0.0. Bits `1, 2, 3, 5` are permanently
@@ -582,7 +585,8 @@ impl Lmp3Capabilities {
             | Self::V3_OWNERSHIP_EPOCH.0
             | Self::V3_ENTITY_SPAWN_ACK.0
             | Self::V3_VEHICLE_EXTENDED.0
-            | Self::V3_VEHICLE_TIMESTAMP.0,
+            | Self::V3_VEHICLE_TIMESTAMP.0
+            | Self::V3_SHARED_NPCS.0,
     );
 
     /// Capabilities actively wired and acted upon by the shipping `americasm-client-asi` V3.0
@@ -591,6 +595,10 @@ impl Lmp3Capabilities {
     ///
     /// `V3_VEHICLE_EXTENDED`: the client reads the car it drives (doors, tyres, windows, health)
     /// and applies the server's state to every copy (`vehicle_condition`).
+    ///
+    /// `V3_SHARED_NPCS` stays OFF by default in `CLIENT_IMPLEMENTED` until a live two-client test
+    /// verifies the shared-NPC engine calls (`SET_*PED_DENSITY_MULTIPLIER_THIS_FRAME`,
+    /// `HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY`, `FORCE_PED_DEATH`, and ped model/population reads).
     pub const CLIENT_IMPLEMENTED: Self = Self(
         Self::DELTA_BITPACK.0
             | Self::SCOPE_EVENTS.0
@@ -741,6 +749,7 @@ impl fmt::Display for Lmp3Capabilities {
             (Self::V3_ZSTD_RELIABLE, "V3_ZSTD_RELIABLE"),
             (Self::V3_VOICE_DSP_META, "V3_VOICE_DSP_META"),
             (Self::V3_VEHICLE_TIMESTAMP, "V3_VEHICLE_TIMESTAMP"),
+            (Self::V3_SHARED_NPCS, "V3_SHARED_NPCS"),
         ];
         let mut first = true;
         for (flag, name) in known {
@@ -993,6 +1002,7 @@ mod tests {
         assert_eq!(Lmp3Capabilities::V3_ZSTD_RELIABLE.bits(), 1 << 15);
         assert_eq!(Lmp3Capabilities::V3_VOICE_DSP_META.bits(), 1 << 16);
         assert_eq!(Lmp3Capabilities::V3_VEHICLE_TIMESTAMP.bits(), 1 << 17);
+        assert_eq!(Lmp3Capabilities::V3_SHARED_NPCS.bits(), 1 << 18);
 
         // Burned 2.0.0 bits 1, 2, 3, 5 must stay out of IMPLEMENTED.
         let burned_v2_bits = Lmp3Capabilities::QUANTIZED_QUAT
@@ -1019,6 +1029,7 @@ mod tests {
         assert!(neg_v3.supports(Lmp3Capabilities::V3_ENTITY_SPAWN_ACK));
         assert!(neg_v3.supports(Lmp3Capabilities::V3_VEHICLE_EXTENDED));
         assert!(neg_v3.supports(Lmp3Capabilities::V3_VEHICLE_TIMESTAMP));
+        assert!(neg_v3.supports(Lmp3Capabilities::V3_SHARED_NPCS));
         assert!(!neg_v3.supports(Lmp3Capabilities::V3_BINARY_ENTITIES));
         assert!(!neg_v3.supports(Lmp3Capabilities::V3_ZSTD_RELIABLE));
 
@@ -1035,8 +1046,27 @@ mod tests {
         assert!(neg_client_server.supports(Lmp3Capabilities::V3_ENTITY_SPAWN_ACK));
         assert!(neg_client_server.supports(Lmp3Capabilities::V3_VEHICLE_TIMESTAMP));
         assert!(neg_client_server.supports(Lmp3Capabilities::V3_VEHICLE_EXTENDED));
+        assert!(!neg_client_server.supports(Lmp3Capabilities::V3_SHARED_NPCS));
         assert!(!neg_client_server.supports(Lmp3Capabilities::V3_BINARY_ENTITIES));
         assert!(!neg_client_server.supports(Lmp3Capabilities::V3_ZSTD_RELIABLE));
+    }
+
+    #[test]
+    fn t021_fix2_shared_npcs_is_off_by_default_in_client_capabilities() {
+        assert!(
+            !Lmp3Capabilities::CLIENT_IMPLEMENTED.contains(Lmp3Capabilities::V3_SHARED_NPCS),
+            "V3_SHARED_NPCS must remain OFF by default in CLIENT_IMPLEMENTED until live 2-client verification passes"
+        );
+        let default_neg = negotiate_capabilities(
+            Lmp3Capabilities::CLIENT_IMPLEMENTED,
+            Lmp3Capabilities::IMPLEMENTED,
+        );
+        assert!(!default_neg.supports(Lmp3Capabilities::V3_SHARED_NPCS));
+
+        // Explicit opt-in still negotiates cleanly with a supporting server.
+        let opt_in = Lmp3Capabilities::CLIENT_IMPLEMENTED | Lmp3Capabilities::V3_SHARED_NPCS;
+        let opt_in_neg = negotiate_capabilities(opt_in, Lmp3Capabilities::IMPLEMENTED);
+        assert!(opt_in_neg.supports(Lmp3Capabilities::V3_SHARED_NPCS));
     }
 
     #[test]

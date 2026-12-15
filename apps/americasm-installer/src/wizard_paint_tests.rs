@@ -97,9 +97,16 @@ fn check_setup(dpi: u32) {
         launch_after_close: false,
         launch_just_updated: false,
         open_hub_after_close: false,
-        candidate_tags: vec!["Local"],
+        candidate_tags: vec!["VODKA · Installed".to_owned()],
         details_copied: false,
         shortcut_summary: "Desktop".into(),
+        validation_gen: 0,
+        validation_pending: false,
+        pending_validate_dir: None,
+        validation_tx: None,
+        detect_running: false,
+        auto_prefill_eligible: false,
+        user_edited_path: false,
     };
     for page in [
         WizardPage::Welcome,

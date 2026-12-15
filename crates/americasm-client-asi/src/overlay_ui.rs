@@ -14,6 +14,10 @@
 //! - `#38B261` online / active voice status indicator
 
 mod browser_home;
+mod browser_shell;
+#[cfg(test)]
+mod browser_shots_tests;
+mod hero_art;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -55,36 +59,58 @@ impl OverlayFont {
     }
 }
 
-// ---- Color tokens (RGBA8, flat fills): obsidian surfaces and the AmericasM logo palette ----
+// ---- Unified AmericasM Logo Palette (RGBA8, parity with assets/americasm-logo.svg & launcher) ----
 
-const COL_ACTION: [u8; 4] = [0x6F, 0xA6, 0x2A, 0xFF];
-const COL_ACTION_HOVER: [u8; 4] = [0x7F, 0xB8, 0x36, 0xFF];
-const COL_INK: [u8; 4] = [16, 24, 33, 255];
-pub const COL_BG_APP: [u8; 4] = [0x12, 0x16, 0x1C, 0xFF];
+/// Inset wells, search fields, ping/tag wells, progress tracks (`#11161E`).
+pub const COL_BG_INSET: [u8; 4] = [0x11, 0x16, 0x1E, 0xFF];
+/// Deepest rail/topbar ground (`#151A22`).
+pub const COL_BG_RAIL: [u8; 4] = [0x15, 0x1A, 0x22, 0xFF];
+/// Primary Play/Join CTA green (`#4C7A17`, sheen `#5B8E1C -> #436C12`).
+const COL_ACTION: [u8; 4] = [0x4C, 0x7A, 0x17, 0xFF];
+pub const COL_ACTION_TOP: [u8; 4] = [0x5B, 0x8E, 0x1C, 0xFF];
+pub const COL_ACTION_BOT: [u8; 4] = [0x43, 0x6C, 0x12, 0xFF];
+pub const COL_ACTION_HOV_TOP: [u8; 4] = [0x65, 0x9D, 0x20, 0xFF];
+pub const COL_ACTION_HOV_BOT: [u8; 4] = [0x4C, 0x7A, 0x17, 0xFF];
+pub const COL_BRAND_BRIGHT: [u8; 4] = [0x73, 0xB3, 0x24, 0xFF];
+const COL_INK: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
+/// Main workspace & browser canvas (`#1B222C`).
+pub const COL_BG_APP: [u8; 4] = [0x1B, 0x22, 0x2C, 0xFF];
+/// Left navigation rail & topbar ground (`#171A21`).
 pub const COL_BG_SIDEBAR: [u8; 4] = [0x17, 0x1A, 0x21, 0xFF];
-pub const COL_BG_SURFACE: [u8; 4] = [0x14, 0x18, 0x1F, 0xFF];
-pub const COL_BG_ROW_ALT: [u8; 4] = [0x1F, 0x24, 0x2D, 0xFF];
-pub const COL_BG_HOVER: [u8; 4] = [0x28, 0x2E, 0x39, 0xFF];
-pub const COL_BORDER: [u8; 4] = [0x2A, 0x30, 0x3B, 0xFF];
-/// Button fill: the logo's deep green. `COL_TEXT_CRISP` on it is 5.9:1; hover goes darker still.
-pub const COL_ACCENT_GREEN: [u8; 4] = [0x43, 0x6C, 0x12, 0xFF];
-pub const COL_ACCENT_GREEN_HOVER: [u8; 4] = [0x38, 0x5A, 0x0F, 0xFF];
-/// Brand green for the logo, accent strips and the default loading-screen accent. Never behind text.
+/// Drawer & secondary sidebar ground (`#161C24`).
+pub const COL_BG_DRAWER: [u8; 4] = [0x16, 0x1C, 0x24, 0xFF];
+/// Elevated solid cards & panels (`#232C39`).
+pub const COL_BG_SURFACE: [u8; 4] = [0x23, 0x2C, 0x39, 0xFF];
+/// Card surface variant (`#222B38`).
+pub const COL_BG_CARD: [u8; 4] = [0x22, 0x2B, 0x38, 0xFF];
+/// Alternating table row / subtle inset (`#1E2632`).
+pub const COL_BG_ROW_ALT: [u8; 4] = [0x1E, 0x26, 0x32, 0xFF];
+/// Hover & active row fill (`#2A3545`).
+pub const COL_BG_HOVER: [u8; 4] = [0x2A, 0x35, 0x45, 0xFF];
+/// Primary 1px structural border (`#2E3A4B`).
+pub const COL_BORDER: [u8; 4] = [0x2E, 0x3A, 0x4B, 0xFF];
+/// Subtle top inner edge highlight (`rgba(255,255,255,0.07)`).
+pub const COL_TOP_HIGHLIGHT: [u8; 4] = [0xFF, 0xFF, 0xFF, 0x12];
+/// Primary Play/Connect button base (`#4C7A17`, hover `#3F6513`).
+pub const COL_ACCENT_GREEN: [u8; 4] = [0x4C, 0x7A, 0x17, 0xFF];
+pub const COL_ACCENT_GREEN_HOVER: [u8; 4] = [0x3F, 0x65, 0x13, 0xFF];
+/// Logo peak green (`#5B8E1C`).
 pub const COL_ACCENT_BRAND: [u8; 4] = [0x5B, 0x8E, 0x1C, 0xFF];
-/// Interface accent (focus, selection, sender names, markers): the logo green, lifted for dark
-/// surfaces. The name predates the AmericasM palette; the armor bar keeps a real blue.
-pub const COL_ACCENT_BLUE: [u8; 4] = [0x6F, 0xA6, 0x2A, 0xFF];
-/// Own-HUD armor bar fill.
+/// Tech/focus highlight blue (`#4CA3E8`).
+pub const COL_ACCENT_BLUE: [u8; 4] = [0x4C, 0xA3, 0xE8, 0xFF];
+/// Own-HUD armor bar fill (`#4CA3E8`).
 pub const COL_ARMOR: [u8; 4] = [0x4C, 0xA3, 0xE8, 0xFF];
-pub const COL_STATUS_ONLINE: [u8; 4] = [0x6F, 0xA6, 0x2A, 0xFF];
+/// Healthy/online green (`#38B261`).
+pub const COL_STATUS_ONLINE: [u8; 4] = [0x38, 0xB2, 0x61, 0xFF];
 pub const COL_HEALTH_MID: [u8; 4] = [0xE0, 0xA3, 0x26, 0xFF];
-pub const COL_STATUS_WARN: [u8; 4] = [0xD9, 0x77, 0x06, 0xFF];
+pub const COL_STATUS_WARN: [u8; 4] = [0xE0, 0xA3, 0x26, 0xFF];
 pub const COL_DANGER: [u8; 4] = [0xD9, 0x44, 0x44, 0xFF];
 /// Maximum distance in meters at which overhead player nametags are rendered.
 pub const NAMETAG_MAX_DIST: f32 = 25.0;
-pub const COL_TEXT_PRIMARY: [u8; 4] = [0xEE, 0xF1, 0xF4, 0xFF];
-pub const COL_TEXT_CRISP: [u8; 4] = [0xF2, 0xF5, 0xF8, 0xFF];
-pub const COL_TEXT_MUTED: [u8; 4] = [0xA7, 0xB1, 0xBC, 0xFF];
+pub const COL_TEXT_PRIMARY: [u8; 4] = [0xF0, 0xF4, 0xF8, 0xFF];
+pub const COL_TEXT_CRISP: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
+pub const COL_TEXT_SECONDARY: [u8; 4] = [0x9A, 0xB0, 0xC4, 0xFF];
+pub const COL_TEXT_MUTED: [u8; 4] = [0x6B, 0x7E, 0x91, 0xFF];
 pub const COL_LOGO_SILVER: [u8; 4] = [0xDC, 0xE2, 0xE8, 0xFF];
 /// Pause-menu AmericasM brand accent green (`#68A829`, matching Direct2D launcher brand mark).
 pub const COL_PAUSE_BRAND_GREEN: [u8; 4] = [0x68, 0xA8, 0x29, 0xFF];
@@ -94,10 +120,10 @@ pub const COL_PAUSE_BRAND_GREEN_DARK: [u8; 4] = [0x43, 0x6C, 0x12, 0xFF];
 pub const COL_PAUSE_BRAND_WHITE: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
 /// Deep silver inner crease for the Pause Menu brand mark (`#B5C0CC`).
 pub const COL_PAUSE_BRAND_SILVER_DARK: [u8; 4] = [0xB5, 0xC0, 0xCC, 0xFF];
-pub const COL_TAG_BG: [u8; 4] = [0x1E, 0x2A, 0x16, 0xFF];
-pub const COL_TAG_TEXT: [u8; 4] = [0xA9, 0xD1, 0x6B, 0xFF];
-pub const COL_PILL_ACTIVE_BG: [u8; 4] = [0x25, 0x34, 0x19, 0xFF];
-pub const COL_CONSOLE_BG: [u8; 4] = [0x0E, 0x11, 0x16, 0xFF];
+pub const COL_TAG_BG: [u8; 4] = [0x17, 0x1E, 0x27, 0xFF];
+pub const COL_TAG_TEXT: [u8; 4] = [0xDC, 0xE2, 0xE8, 0xFF];
+pub const COL_PILL_ACTIVE_BG: [u8; 4] = [0x22, 0x33, 0x18, 0xFF];
+pub const COL_CONSOLE_BG: [u8; 4] = [0x0E, 0x13, 0x19, 0xFF];
 pub const COL_CONSOLE_PROMPT_BG: [u8; 4] = [0x17, 0x1A, 0x21, 0xFF];
 pub const COL_CONSOLE_BORDER: [u8; 4] = [0x2E, 0x3A, 0x4B, 0xFF];
 pub const COL_TRANSPARENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
@@ -130,13 +156,86 @@ pub enum OverlayScreen {
     InWorld,
 }
 
-/// Active view inside the 2-View Startup Server Browser Platform Shell.
+/// Active view inside the Startup Server Browser Platform Shell.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BrowserView {
-    /// Clean Home dashboard with Play CTA, Last Connected, Quick Access, Featured Server, and Updates.
+    /// Clean Home dashboard with Hero banner, Continue Playing CTA, Popular Now, Categories, and Host card.
     Home,
-    /// Full-width scannable Server List table with top search bar and filter chips.
+    /// Full-width scannable Server List table with toolbar filters, sorting, and slide-over Inspector Drawer.
     ServerList,
+    /// Dedicated Direct Connect page with live UDP ping preview and recent connections.
+    DirectConnect,
+    /// Client display, accessibility, privacy, and diagnostics settings.
+    Settings,
+}
+
+/// Active sort column for the in-game Server Browser list.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum BrowserSort {
+    #[default]
+    Players,
+    Ping,
+    Name,
+}
+
+impl BrowserSort {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Players => "Players",
+            Self::Ping => "Ping",
+            Self::Name => "Name",
+        }
+    }
+}
+
+/// Quick tag/category pill filter applied on top of `BrowserTab`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum BrowserTagFilter {
+    #[default]
+    All,
+    Roleplay,
+    Freeroam,
+    Drift,
+    Lan,
+}
+
+impl BrowserTagFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Roleplay,
+        Self::Freeroam,
+        Self::Drift,
+        Self::Lan,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Roleplay => "Roleplay",
+            Self::Freeroam => "Freeroam",
+            Self::Drift => "Drift",
+            Self::Lan => "LAN",
+        }
+    }
+
+    pub fn matches(self, srv: &ServerListing) -> bool {
+        match self {
+            Self::All => true,
+            Self::Roleplay => srv.tags.iter().any(|t| {
+                let l = t.to_ascii_lowercase();
+                l.contains("roleplay") || l == "rp" || l.ends_with("-rp")
+            }),
+            Self::Freeroam => srv.tags.iter().any(|t| {
+                let l = t.to_ascii_lowercase();
+                l.contains("freeroam") || l.contains("sandbox") || l.contains("cruising")
+            }),
+            Self::Drift => srv.tags.iter().any(|t| {
+                let l = t.to_ascii_lowercase();
+                l.contains("drift") || l.contains("rac") || l.contains("car")
+            }),
+            Self::Lan => srv.tags.iter().any(|t| t.eq_ignore_ascii_case("lan")),
+        }
+    }
 }
 
 /// Top navigation tabs in the Startup Server Browser.
@@ -905,6 +1004,18 @@ pub enum CreatorField {
 pub enum HitAction {
     SelectHome,
     SelectTab(BrowserTab),
+    SelectDirectConnectView,
+    SelectBrowserSettings,
+    SetBrowserTag(BrowserTagFilter),
+    SetBrowserSort(BrowserSort),
+    CloseServerDrawer,
+    CopySelectedEndpoint,
+    PingDirectConnect,
+    SelectRecentConnect(usize),
+    ToggleA11yReducedMotion,
+    ToggleA11yHighContrast,
+    CycleA11yTextScale,
+    ToggleStreamerQuick,
     ToggleDirectConnect,
     ToggleHideFull,
     ToggleHideEmpty,
@@ -1194,6 +1305,13 @@ pub struct OverlayCanvas {
     needs_full_clear: bool,
     /// Fallback (`AMERICASM_OVERLAY_FULL_UPLOAD=1`): every transparent clear wipes everything.
     always_full_clear: bool,
+    /// True while rendering an opaque screen whose changed upload boxes will be diffed on finish.
+    opaque_diff_active: bool,
+    /// Previous uploaded opaque frame pixels (allocated only on opaque Startup/Loading screens,
+    /// freed immediately when entering the world so gameplay uses 0 extra bytes).
+    prev_opaque: Vec<u8>,
+    /// Physical `(width, height)` of `prev_opaque`.
+    prev_opaque_dims: (u32, u32),
 }
 
 /// A physical-pixel rectangle `[x0, x1) × [y0, y1)` of the overlay canvas.
@@ -1390,6 +1508,9 @@ impl OverlayCanvas {
             pending_upload: RectSet::default(),
             needs_full_clear: true,
             always_full_clear: false,
+            opaque_diff_active: false,
+            prev_opaque: Vec::new(),
+            prev_opaque_dims: (0, 0),
         }
     }
 
@@ -1444,7 +1565,9 @@ impl OverlayCanvas {
     fn mark_drawn(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) {
         if let Some(r) = PixelRect::new(x0, y0, x1, y1) {
             self.drawn.insert(r);
-            self.pending_upload.insert(r);
+            if !self.opaque_diff_active {
+                self.pending_upload.insert(r);
+            }
         }
     }
 
@@ -1452,6 +1575,9 @@ impl OverlayCanvas {
     fn reset_tracking(&mut self) {
         self.drawn.clear();
         self.needs_full_clear = true;
+        self.opaque_diff_active = false;
+        self.prev_opaque.clear();
+        self.prev_opaque_dims = (0, 0);
         self.mark_all_pending();
     }
 
@@ -1507,7 +1633,13 @@ impl OverlayCanvas {
     }
 
     pub fn clear(&mut self, color: [u8; 4]) {
+        self.opaque_diff_active = false;
         if color == [0; 4] {
+            if !self.prev_opaque.is_empty() {
+                self.prev_opaque.clear();
+                self.prev_opaque.shrink_to_fit();
+                self.prev_opaque_dims = (0, 0);
+            }
             if self.needs_full_clear || self.always_full_clear {
                 // Fresh or re-laid-out buffer: wipe all of it once.
                 self.pixels.fill(0);
@@ -1532,6 +1664,7 @@ impl OverlayCanvas {
             self.needs_full_clear = false;
             return;
         }
+        self.prev_opaque_dims = (0, 0);
         for px in self.pixels.chunks_exact_mut(4) {
             px.copy_from_slice(&color);
         }
@@ -1539,6 +1672,114 @@ impl OverlayCanvas {
         let full = self.full_rect();
         self.drawn = RectSet::single(full);
         self.pending_upload = RectSet::single(full);
+    }
+
+    /// Starts an opaque frame (`StartupBrowser` / `Loading`) that computes exact changed upload
+    /// boxes on [`Self::finish_opaque_diff`] instead of marking all 33 MB of a 4K canvas dirty
+    /// during hover, caret blink, nav slide, drawer slide, or loading progress ticks.
+    pub(crate) fn begin_opaque_diff(&mut self, bg_color: [u8; 4]) {
+        let can_diff = !self.always_full_clear
+            && !self.needs_full_clear
+            && self.prev_opaque_dims == (self.phys_width, self.phys_height)
+            && self.prev_opaque.len() == self.pixels.len();
+        for px in self.pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&bg_color);
+        }
+        self.needs_full_clear = false;
+        let full = self.full_rect();
+        self.drawn = RectSet::single(full);
+        if can_diff {
+            self.opaque_diff_active = true;
+        } else {
+            self.opaque_diff_active = false;
+            self.pending_upload = RectSet::single(full);
+        }
+    }
+
+    /// Completes an opaque frame started by [`Self::begin_opaque_diff`]: scans 32-row bands via
+    /// SIMD slice equality against `prev_opaque`, inserting ONLY changed spans into
+    /// `pending_upload` while keeping `prev_opaque` and the GPU texture bit-identical.
+    pub(crate) fn finish_opaque_diff(&mut self) {
+        let dims = (self.phys_width, self.phys_height);
+        if !self.opaque_diff_active {
+            if self.prev_opaque.len() != self.pixels.len() {
+                self.prev_opaque.resize(self.pixels.len(), 0);
+            }
+            self.prev_opaque.copy_from_slice(&self.pixels);
+            self.prev_opaque_dims = dims;
+            return;
+        }
+        self.opaque_diff_active = false;
+        let w = self.phys_width as usize;
+        let h = self.phys_height as usize;
+        let stride = w * 4;
+        if self.pixels.len() < h * stride || self.prev_opaque.len() != self.pixels.len() {
+            self.mark_all_pending();
+            self.prev_opaque.resize(self.pixels.len(), 0);
+            self.prev_opaque.copy_from_slice(&self.pixels);
+            self.prev_opaque_dims = dims;
+            return;
+        }
+
+        const BAND_H: usize = 32;
+        for band_y0 in (0..h).step_by(BAND_H) {
+            let band_y1 = (band_y0 + BAND_H).min(h);
+            let mut min_x = w;
+            let mut max_x = 0usize;
+            let mut first_y = band_y1;
+            let mut last_y = 0usize;
+
+            for y in band_y0..band_y1 {
+                let row_start = y * stride;
+                let cur = &self.pixels[row_start..row_start + stride];
+                let prev = &mut self.prev_opaque[row_start..row_start + stride];
+                if cur == prev {
+                    continue;
+                }
+                // Find first differing pixel using 32-byte (8-pixel) coarse skips.
+                let mut x0 = 0usize;
+                while x0 + 8 <= w {
+                    let off = x0 * 4;
+                    if cur[off..off + 32] != prev[off..off + 32] {
+                        break;
+                    }
+                    x0 += 8;
+                }
+                while x0 < w && cur[x0 * 4..x0 * 4 + 4] == prev[x0 * 4..x0 * 4 + 4] {
+                    x0 += 1;
+                }
+                // Find last differing pixel from right edge.
+                let mut x1 = w;
+                while x1 >= x0 + 8 {
+                    let off = (x1 - 8) * 4;
+                    if cur[off..off + 32] != prev[off..off + 32] {
+                        break;
+                    }
+                    x1 -= 8;
+                }
+                while x1 > x0 && cur[(x1 - 1) * 4..x1 * 4] == prev[(x1 - 1) * 4..x1 * 4] {
+                    x1 -= 1;
+                }
+                if x0 < x1 {
+                    prev[x0 * 4..x1 * 4].copy_from_slice(&cur[x0 * 4..x1 * 4]);
+                    min_x = min_x.min(x0);
+                    max_x = max_x.max(x1);
+                    first_y = first_y.min(y);
+                    last_y = last_y.max(y);
+                }
+            }
+            if min_x < max_x
+                && first_y <= last_y
+                && let Some(r) = PixelRect::new(
+                    min_x as u32,
+                    first_y as u32,
+                    max_x as u32,
+                    (last_y + 1) as u32,
+                )
+            {
+                self.pending_upload.insert(r);
+            }
+        }
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: [u8; 4]) {
@@ -1621,7 +1862,8 @@ impl OverlayCanvas {
     }
 
     /// Rounded rectangle with anti-aliased corners: an optional `fill` and an optional 1 px
-    /// `border` (scaled with DPI). Colors may be see-through; both blend over the canvas.
+    /// `border` (scaled with DPI). Uses a fast span fill across the straight interior rows so
+    /// per-pixel SDF `hypot()` only executes inside the 4 corner boxes.
     #[allow(clippy::too_many_arguments)]
     pub fn round_rect(
         &mut self,
@@ -1633,12 +1875,58 @@ impl OverlayCanvas {
         fill: Option<[u8; 4]>,
         border: Option<[u8; 4]>,
     ) {
-        if w <= 0 || h <= 0 || (fill.is_none() && border.is_none()) {
+        self.round_rect_vertical(x, y, w, h, radius, fill, fill, border, None);
+    }
+
+    /// Rounded rectangle with optional vertical linear sheen (`fill_top` -> `fill_bot`), crisp
+    /// `1px` border, and optional subtle `1px` top inner specular highlight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_rect_sheen(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        fill_top: [u8; 4],
+        fill_bot: [u8; 4],
+        border: Option<[u8; 4]>,
+        top_highlight: Option<[u8; 4]>,
+    ) {
+        self.round_rect_vertical(
+            x,
+            y,
+            w,
+            h,
+            radius,
+            Some(fill_top),
+            Some(fill_bot),
+            border,
+            top_highlight,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn round_rect_vertical(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        fill_top: Option<[u8; 4]>,
+        fill_bot: Option<[u8; 4]>,
+        border: Option<[u8; 4]>,
+        top_highlight: Option<[u8; 4]>,
+    ) {
+        if w <= 0 || h <= 0 || (fill_top.is_none() && border.is_none()) {
             return;
         }
         // The server theme recolours the accent and rescales corners; pills and dots stay round.
-        let fill = fill.map(crate::ui_theme::recolor);
+        let fill_top = fill_top.map(crate::ui_theme::recolor);
+        let fill_bot = fill_bot.map(crate::ui_theme::recolor);
         let border = border.map(crate::ui_theme::recolor);
+        let top_highlight = top_highlight.map(crate::ui_theme::recolor);
         let radius = if radius * 2 < w.min(h) {
             crate::ui_theme::radius(radius)
         } else {
@@ -1653,6 +1941,7 @@ impl OverlayCanvas {
             .min((fy1 - fy0) / 2.0)
             .max(0.0);
         let bw = self.dpi_scale.round().max(1.0);
+        let bw_u = bw as u32;
         let x0 = (fx0 as i32).clamp(0, self.phys_width as i32) as u32;
         let y0 = (fy0 as i32).clamp(0, self.phys_height as i32) as u32;
         let x1 = (fx1 as i32).clamp(0, self.phys_width as i32) as u32;
@@ -1664,12 +1953,76 @@ impl OverlayCanvas {
         let stride = self.phys_width as usize * 4;
         let (hx, hy) = ((fx1 - fx0) / 2.0, (fy1 - fy0) / 2.0);
         let (mx, my) = (fx0 + hx, fy0 + hy);
+        let inv_h = 1.0 / (fy1 - fy0).max(1.0);
+        let same_fill = fill_top == fill_bot;
+
+        let corner_pad = (r.ceil() as u32) + bw_u + 1;
+        let mid_y0 = (y0 + corner_pad).min(y1);
+        let mid_y1 = y1.saturating_sub(corner_pad).max(mid_y0);
+        let left_edge_end = ((fx0 as i32).max(0) as u32 + bw_u).clamp(x0, x1);
+        let right_edge_start = ((fx1 as i32).max(0) as u32)
+            .saturating_sub(bw_u)
+            .clamp(left_edge_end, x1);
+
+        let highlight_row_start = ((fy0 as i32).max(0) as u32) + bw_u;
+        let highlight_row_end = highlight_row_start + bw_u;
+
         for row in y0..y1 {
-            let qy = (row as f32 + 0.5 - my).abs() - hy + r;
+            let row_fill = match (fill_top, fill_bot) {
+                (Some(t), Some(b)) if !same_fill => {
+                    let frac = ((row as f32 + 0.5 - fy0) * inv_h).clamp(0.0, 1.0);
+                    Some(mix_rgba(t, b, frac))
+                }
+                (Some(t), _) => Some(t),
+                _ => None,
+            };
             let row_start = row as usize * stride;
+
+            // Fast interior scanline path (zero hypot / zero per-pixel f32 math).
+            if row >= mid_y0 && row < mid_y1 {
+                if let Some(c) = row_fill {
+                    let fill_span = &mut self.pixels
+                        [row_start + x0 as usize * 4..row_start + x1 as usize * 4];
+                    if c[3] == 255 {
+                        for px in fill_span.chunks_exact_mut(4) {
+                            px.copy_from_slice(&c);
+                        }
+                    } else if c[3] > 0 {
+                        let rgb = [c[0], c[1], c[2]];
+                        let a = u32::from(c[3]);
+                        for px in fill_span.chunks_exact_mut(4) {
+                            blend_over(px, rgb, a);
+                        }
+                    }
+                }
+                if let Some(bc) = border {
+                    let rgb = [bc[0], bc[1], bc[2]];
+                    let a = u32::from(bc[3]);
+                    for &(sx0, sx1) in &[(x0, left_edge_end), (right_edge_start, x1)] {
+                        if sx0 < sx1 {
+                            let span = &mut self.pixels
+                                [row_start + sx0 as usize * 4..row_start + sx1 as usize * 4];
+                            if bc[3] == 255 {
+                                for px in span.chunks_exact_mut(4) {
+                                    px.copy_from_slice(&bc);
+                                }
+                            } else if bc[3] > 0 {
+                                for px in span.chunks_exact_mut(4) {
+                                    blend_over(px, rgb, a);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let qy = (row as f32 + 0.5 - my).abs() - hy + r;
+            let apply_hl = top_highlight.is_some()
+                && row >= highlight_row_start
+                && row < highlight_row_end;
             for col in x0..x1 {
                 let qx = (col as f32 + 0.5 - mx).abs() - hx + r;
-                // Signed distance to the rounded outline: negative inside.
                 let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
                 let outer = (0.5 - d).clamp(0.0, 1.0);
                 if outer <= 0.0 {
@@ -1677,12 +2030,22 @@ impl OverlayCanvas {
                 }
                 let i = row_start + col as usize * 4;
                 let px = &mut self.pixels[i..i + 4];
-                if let Some(c) = fill {
+                if let Some(c) = row_fill {
                     let a = (f32::from(c[3]) * outer).round() as u32;
                     if a >= 255 {
                         px.copy_from_slice(&c);
-                    } else {
+                    } else if a > 0 {
                         blend_over(px, [c[0], c[1], c[2]], a);
+                    }
+                }
+                if apply_hl
+                    && let Some(hl) = top_highlight
+                    && d < -bw
+                {
+                    let inner = (0.5 - (d + bw)).clamp(0.0, 1.0);
+                    let a = (f32::from(hl[3]) * inner).round() as u32;
+                    if a > 0 {
+                        blend_over(px, [hl[0], hl[1], hl[2]], a);
                     }
                 }
                 if let Some(c) = border {
@@ -1691,9 +2054,165 @@ impl OverlayCanvas {
                     let a = (f32::from(c[3]) * ring).round() as u32;
                     if a >= 255 {
                         px.copy_from_slice(&c);
-                    } else {
+                    } else if a > 0 {
                         blend_over(px, [c[0], c[1], c[2]], a);
                     }
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased filled circle in logical coordinates (ping dots, status nodes, icon elements).
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: [u8; 4]) {
+        if radius <= 0.0 || color[3] == 0 {
+            return;
+        }
+        let s = self.dpi_scale;
+        let pcx = cx * s;
+        let pcy = cy * s;
+        let pr = radius * s;
+        let x0 = ((pcx - pr - 1.0).floor() as i32).clamp(0, self.phys_width as i32) as u32;
+        let y0 = ((pcy - pr - 1.0).floor() as i32).clamp(0, self.phys_height as i32) as u32;
+        let x1 = ((pcx + pr + 1.0).ceil() as i32).clamp(0, self.phys_width as i32) as u32;
+        let y1 = ((pcy + pr + 1.0).ceil() as i32).clamp(0, self.phys_height as i32) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        self.mark_drawn(x0, y0, x1, y1);
+        let stride = self.phys_width as usize * 4;
+        for row in y0..y1 {
+            let dy = (row as f32 + 0.5) - pcy;
+            let row_off = row as usize * stride;
+            for col in x0..x1 {
+                let dx = (col as f32 + 0.5) - pcx;
+                let cov = (pr + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let a = (f32::from(color[3]) * cov).round() as u32;
+                if a == 0 {
+                    continue;
+                }
+                let px = &mut self.pixels[row_off + col as usize * 4..row_off + col as usize * 4 + 4];
+                if a >= 255 {
+                    px.copy_from_slice(&color);
+                } else {
+                    blend_over(px, [color[0], color[1], color[2]], a);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased stroked circle ring in logical coordinates (icons, spinners, radio dots).
+    pub fn stroke_circle(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        thickness: f32,
+        color: [u8; 4],
+    ) {
+        if radius <= 0.0 || thickness <= 0.0 || color[3] == 0 {
+            return;
+        }
+        let s = self.dpi_scale;
+        let pcx = cx * s;
+        let pcy = cy * s;
+        let pr = radius * s;
+        let half_t = (thickness * s * 0.5).max(0.5);
+        let pad = pr + half_t + 1.5;
+        let x0 = ((pcx - pad).floor() as i32).clamp(0, self.phys_width as i32) as u32;
+        let y0 = ((pcy - pad).floor() as i32).clamp(0, self.phys_height as i32) as u32;
+        let x1 = ((pcx + pad).ceil() as i32).clamp(0, self.phys_width as i32) as u32;
+        let y1 = ((pcy + pad).ceil() as i32).clamp(0, self.phys_height as i32) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        self.mark_drawn(x0, y0, x1, y1);
+        let stride = self.phys_width as usize * 4;
+        for row in y0..y1 {
+            let dy = (row as f32 + 0.5) - pcy;
+            let row_off = row as usize * stride;
+            for col in x0..x1 {
+                let dx = (col as f32 + 0.5) - pcx;
+                let dist = (dx.hypot(dy) - pr).abs();
+                let cov = (half_t + 0.5 - dist).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let a = (f32::from(color[3]) * cov).round() as u32;
+                if a == 0 {
+                    continue;
+                }
+                let px = &mut self.pixels[row_off + col as usize * 4..row_off + col as usize * 4 + 4];
+                if a >= 255 {
+                    px.copy_from_slice(&color);
+                } else {
+                    blend_over(px, [color[0], color[1], color[2]], a);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased capsule line segment in logical coordinates (crisp vector UI icons & checkmarks).
+    pub fn draw_aa_line(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: [u8; 4],
+    ) {
+        if thickness <= 0.0 || color[3] == 0 {
+            return;
+        }
+        let s = self.dpi_scale;
+        let (ax, ay) = (x0 * s, y0 * s);
+        let (bx, by) = (x1 * s, y1 * s);
+        let half_t = (thickness * s * 0.5).max(0.5);
+        let pad = half_t + 1.5;
+        let min_x = (ax.min(bx) - pad).floor() as i32;
+        let max_x = (ax.max(bx) + pad).ceil() as i32;
+        let min_y = (ay.min(by) - pad).floor() as i32;
+        let max_y = (ay.max(by) + pad).ceil() as i32;
+        let rx0 = min_x.clamp(0, self.phys_width as i32) as u32;
+        let ry0 = min_y.clamp(0, self.phys_height as i32) as u32;
+        let rx1 = max_x.clamp(0, self.phys_width as i32) as u32;
+        let ry1 = max_y.clamp(0, self.phys_height as i32) as u32;
+        if rx0 >= rx1 || ry0 >= ry1 {
+            return;
+        }
+        self.mark_drawn(rx0, ry0, rx1, ry1);
+        let vx = bx - ax;
+        let vy = by - ay;
+        let len_sq = vx * vx + vy * vy;
+        let stride = self.phys_width as usize * 4;
+        for row in ry0..ry1 {
+            let py = row as f32 + 0.5;
+            let row_off = row as usize * stride;
+            for col in rx0..rx1 {
+                let px_f = col as f32 + 0.5;
+                let t = if len_sq > 1e-6 {
+                    (((px_f - ax) * vx + (py - ay) * vy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dx = px_f - (ax + vx * t);
+                let dy = py - (ay + vy * t);
+                let cov = (half_t + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let a = (f32::from(color[3]) * cov).round() as u32;
+                if a == 0 {
+                    continue;
+                }
+                let px = &mut self.pixels[row_off + col as usize * 4..row_off + col as usize * 4 + 4];
+                if a >= 255 {
+                    px.copy_from_slice(&color);
+                } else {
+                    blend_over(px, [color[0], color[1], color[2]], a);
                 }
             }
         }
@@ -1857,57 +2376,66 @@ impl OverlayCanvas {
         }
     }
 
-    /// Draws the crisp geometric AmericasM A1 folded-ribbon "A" logo mark at `(x, y)` with
-    /// logical square dimensions `size × size` (automatically razor-sharp at 1080p/1440p/4K).
+    /// Draws the crisp 6-polygon AmericasM folded-ribbon "A" logo mark matching
+    /// `assets/americasm-logo.svg` (`#436C12`, `#5B8E1C`, `#DCE2E8`, `#B5C0CC`, `#FFFFFF`)
+    /// at `(x, y)` inside a `size × size` square (razor-sharp at 1080p/1440p/4K).
     pub fn draw_a1_logo_mark(&mut self, x: i32, y: i32, size: i32) {
         if size <= 4 {
             return;
         }
-        let ox = x as f32;
-        let oy = y as f32;
-        let s = size as f32;
-        let pt = |u: f32, v: f32| -> (f32, f32) { (ox + u * s, oy + v * s) };
+        const SHAPES: [(&[(f32, f32)], [u8; 4]); 6] = [
+            (
+                &[(148.0, 44.0), (126.0, 96.0), (138.0, 122.0)],
+                COL_PAUSE_BRAND_GREEN_DARK,
+            ),
+            (
+                &[
+                    (148.0, 44.0),
+                    (182.0, 122.0),
+                    (138.0, 122.0),
+                    (126.0, 96.0),
+                ],
+                COL_ACCENT_BRAND,
+            ),
+            (
+                &[
+                    (82.0, 212.0),
+                    (104.0, 158.0),
+                    (144.0, 136.0),
+                    (156.0, 168.0),
+                ],
+                COL_LOGO_SILVER,
+            ),
+            (
+                &[(82.0, 212.0), (104.0, 158.0), (112.0, 174.0)],
+                COL_PAUSE_BRAND_SILVER_DARK,
+            ),
+            (
+                &[
+                    (144.0, 136.0),
+                    (196.0, 154.0),
+                    (218.0, 212.0),
+                    (174.0, 212.0),
+                    (156.0, 168.0),
+                ],
+                COL_TEXT_CRISP,
+            ),
+            (
+                &[(38.0, 212.0), (108.0, 44.0), (148.0, 44.0), (82.0, 212.0)],
+                COL_TEXT_CRISP,
+            ),
+        ];
 
-        // 1. Cool silver lower crossbar fold (#DCE2E8) — drawn first so outer legs sit cleanly over it.
-        self.fill_polygon(
-            &[
-                pt(0.32, 0.62),
-                pt(0.68, 0.62),
-                pt(0.74, 0.76),
-                pt(0.26, 0.76),
-            ],
-            COL_LOGO_SILVER,
-        );
-        // 2. Crisp white left ascending ribbon leg (#F2F5F8).
-        self.fill_polygon(
-            &[
-                pt(0.08, 0.92),
-                pt(0.28, 0.92),
-                pt(0.54, 0.14),
-                pt(0.42, 0.08),
-            ],
-            COL_TEXT_CRISP,
-        );
-        // 3. Primary green peak fold (#5B8E1C).
-        self.fill_polygon(
-            &[
-                pt(0.42, 0.08),
-                pt(0.58, 0.08),
-                pt(0.75, 0.50),
-                pt(0.56, 0.50),
-            ],
-            COL_ACCENT_BRAND,
-        );
-        // 4. Crisp white right descending ribbon leg (#F2F5F8).
-        self.fill_polygon(
-            &[
-                pt(0.56, 0.50),
-                pt(0.75, 0.50),
-                pt(0.92, 0.92),
-                pt(0.72, 0.92),
-            ],
-            COL_TEXT_CRISP,
-        );
+        let s = (size as f32) / 180.0;
+        let ox = x as f32;
+        let oy = y as f32 + ((size as f32) - 168.0 * s) * 0.5;
+        let mut poly_buf: [(f32, f32); 5] = [(0.0, 0.0); 5];
+        for (pts, col) in SHAPES {
+            for (dst, &(px, py)) in poly_buf.iter_mut().zip(pts.iter()) {
+                *dst = (ox + (px - 38.0) * s, oy + (py - 44.0) * s);
+            }
+            self.fill_polygon(&poly_buf[..pts.len()], col);
+        }
     }
 
     /// Draws ONLY the crisp, 100%-transparent AmericasM folded-ribbon `"A"` brand mark (exact
@@ -2035,8 +2563,11 @@ impl OverlayCanvas {
         // Text that doesn't fit is drawn smaller (down to 65%, at least 8 px) instead of being cut;
         // only text still too wide at that size is clipped.
         let avail = phys_clip_right.saturating_sub(phys_x);
-        let full_w = Self::measure_text(text, font, phys_px, weight).0;
-        let fit = fit_font_px(phys_px, full_w, avail);
+        let fit = Self::fitted_font_px(text, font, phys_px, weight, avail);
+        #[cfg(test)]
+        if Self::measure_text(text, font, fit, weight).0 > avail {
+            note_text_cut(text);
+        }
         phys_y += i32::from(phys_px - fit) / 2;
         phys_px = fit;
         let mut cache = glyph_cache_for_run();
@@ -2052,6 +2583,22 @@ impl OverlayCanvas {
             }
             cx = cx.saturating_add(glyph.advance.max(1));
         }
+    }
+
+    /// Physical font size at which `text` fits in `avail` physical pixels, shrinking from
+    /// `phys_px` down to 65% at most; text too wide even then gets the smallest size.
+    fn fitted_font_px(text: &str, font: OverlayFont, phys_px: u16, weight: u16, avail: i32) -> u16 {
+        let full_w = Self::measure_text(text, font, phys_px, weight).0;
+        let mut fit = fit_font_px(phys_px, full_w, avail);
+        // Glyph widths don't scale exactly with the size (hinting, rounding), so step down
+        // further while the text still doesn't fit, to the same 65% floor.
+        if fit < phys_px {
+            let floor = fit_font_px(phys_px, i32::MAX, 1);
+            while fit > floor && Self::measure_text(text, font, fit, weight).0 > avail {
+                fit -= 1;
+            }
+        }
+        fit
     }
 
     fn physical_font_size(&self, px_size: u16) -> u16 {
@@ -2416,6 +2963,12 @@ pub struct StandaloneOverlayUi {
     pub browser_view: BrowserView,
     pub direct_connect_open: bool,
     pub tab: BrowserTab,
+    pub browser_sort: BrowserSort,
+    pub browser_tag_filter: BrowserTagFilter,
+    pub server_drawer_open: bool,
+    pub direct_ping_ms: Option<u32>,
+    pub direct_ping_status: Option<String>,
+    pub copied_notice_until: Option<Instant>,
     pub hide_full: bool,
     pub hide_empty: bool,
     pub direct_connect: String,
@@ -2537,6 +3090,12 @@ impl StandaloneOverlayUi {
             browser_view: BrowserView::Home,
             direct_connect_open: false,
             tab: BrowserTab::All,
+            browser_sort: BrowserSort::Players,
+            browser_tag_filter: BrowserTagFilter::All,
+            server_drawer_open: false,
+            direct_ping_ms: None,
+            direct_ping_status: None,
+            copied_notice_until: None,
             hide_full: false,
             hide_empty: false,
             direct_connect: String::new(),
@@ -3549,6 +4108,37 @@ impl StandaloneOverlayUi {
             BrowserTab::Whitelisted => list.retain(ServerListing::is_whitelisted),
             BrowserTab::All | BrowserTab::Favorites | BrowserTab::Recent => {}
         }
+        if self.browser_tag_filter != BrowserTagFilter::All {
+            list.retain(|s| self.browser_tag_filter.matches(s));
+        }
+        match self.browser_sort {
+            BrowserSort::Players => {}
+            BrowserSort::Ping => {
+                list.sort_by(|a, b| {
+                    let pa = self
+                        .server_pings
+                        .get(&canonical_endpoint_key(&a.endpoint))
+                        .copied()
+                        .unwrap_or(u32::MAX);
+                    let pb = self
+                        .server_pings
+                        .get(&canonical_endpoint_key(&b.endpoint))
+                        .copied()
+                        .unwrap_or(u32::MAX);
+                    pa.cmp(&pb)
+                        .then_with(|| b.players.cmp(&a.players))
+                        .then_with(|| a.name.cmp(&b.name))
+                });
+            }
+            BrowserSort::Name => {
+                list.sort_by(|a, b| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                        .then_with(|| b.players.cmp(&a.players))
+                });
+            }
+        }
         list
     }
 
@@ -3581,10 +4171,14 @@ impl StandaloneOverlayUi {
             self.loading_download = None;
             self.loading_failures.clear();
             self.loading_theme = None;
+            self.anim.loading_pct_from = 0;
+            self.anim.loading_pct_to = LoadingStage::Resolving.progress_pct();
+            self.anim.loading_pct_since = None;
         }
         self.disconnect_card = None;
         self.direct_connect_open = false;
         self.direct_connect_focused = false;
+        self.server_drawer_open = false;
         self.search_focused = false;
         self.chat_open = false;
     }
@@ -3796,16 +4390,140 @@ impl StandaloneOverlayUi {
 
         match hit? {
             HitAction::SelectHome => {
+                let prev = self.active_nav_index();
                 self.browser_view = BrowserView::Home;
                 self.selected_row = None;
+                self.server_drawer_open = false;
                 self.scroll_offset = 0;
+                self.start_nav_transition(prev, now);
                 None
             }
             HitAction::SelectTab(tab) => {
+                let prev = self.active_nav_index();
                 self.tab = tab;
                 self.browser_view = BrowserView::ServerList;
                 self.scroll_offset = 0;
                 self.selected_row = None;
+                self.server_drawer_open = false;
+                self.start_nav_transition(prev, now);
+                None
+            }
+            HitAction::SelectDirectConnectView => {
+                let prev = self.active_nav_index();
+                self.browser_view = BrowserView::DirectConnect;
+                self.direct_connect_open = false;
+                self.direct_connect_focused = true;
+                self.direct_connect_select_all = false;
+                self.server_drawer_open = false;
+                self.start_nav_transition(prev, now);
+                None
+            }
+            HitAction::SelectBrowserSettings => {
+                let prev = self.active_nav_index();
+                self.browser_view = BrowserView::Settings;
+                self.server_drawer_open = false;
+                self.start_nav_transition(prev, now);
+                None
+            }
+            HitAction::SetBrowserTag(tag) => {
+                let prev = self.active_nav_index();
+                self.browser_view = BrowserView::ServerList;
+                if tag != BrowserTagFilter::All
+                    && matches!(self.tab, BrowserTab::Favorites | BrowserTab::Recent)
+                {
+                    self.tab = BrowserTab::All;
+                }
+                self.browser_tag_filter = tag;
+                self.scroll_offset = 0;
+                self.selected_row = None;
+                self.server_drawer_open = false;
+                self.start_nav_transition(prev, now);
+                None
+            }
+            HitAction::SetBrowserSort(sort) => {
+                self.browser_sort = sort;
+                self.scroll_offset = 0;
+                None
+            }
+            HitAction::CloseServerDrawer => {
+                if self.server_drawer_open {
+                    self.server_drawer_open = false;
+                    self.anim.drawer_open = false;
+                    self.anim.drawer_since = Some(now);
+                }
+                None
+            }
+            HitAction::CopySelectedEndpoint => {
+                if let Some(row_idx) = self.selected_row
+                    && let Some(srv) = self.visible_servers().get(row_idx)
+                {
+                    let ep = normalize_server_endpoint(&srv.endpoint);
+                    let _ = crate::overlay_input::write_clipboard_text(&ep);
+                    self.copied_notice_until = Some(now + Duration::from_secs(2));
+                }
+                None
+            }
+            HitAction::PingDirectConnect => {
+                let raw = self.direct_connect.trim().to_owned();
+                if raw.is_empty() {
+                    self.direct_ping_ms = None;
+                    self.direct_ping_status = Some("Enter a server address first.".to_owned());
+                } else {
+                    let norm = normalize_server_endpoint(&raw);
+                    let key = canonical_endpoint_key(&norm);
+                    if let Some(&cached) = self.server_pings.get(&key) {
+                        self.direct_ping_ms = Some(cached);
+                        self.direct_ping_status = Some(format!("{cached} ms · Server reachable"));
+                    } else if let Ok(res) = ping_server_udp(&norm, Duration::from_millis(220)) {
+                        self.direct_ping_ms = Some(res.rtt_ms);
+                        self.server_pings.insert(key, res.rtt_ms);
+                        self.direct_ping_status =
+                            Some(format!("{} ms · Server reachable", res.rtt_ms));
+                    } else {
+                        self.direct_ping_ms = None;
+                        self.direct_ping_status =
+                            Some("No UDP reply yet — you can still connect directly.".to_owned());
+                    }
+                }
+                None
+            }
+            HitAction::SelectRecentConnect(idx) => {
+                if let Some(saved) = self.browser_store.recent_history(8).get(idx) {
+                    let endpoint = normalize_server_endpoint(&saved.endpoint);
+                    let name = if saved.name.trim().is_empty() {
+                        endpoint.clone()
+                    } else {
+                        saved.name.clone()
+                    };
+                    self.record_recent_server(&endpoint, &name, saved.profile);
+                    self.begin_loading(&endpoint, &name);
+                    return Some(OverlayCommand::Connect {
+                        endpoint,
+                        server_name: name,
+                    });
+                }
+                None
+            }
+            HitAction::ToggleA11yReducedMotion => {
+                self.accessibility.reduced_motion = !self.accessibility.reduced_motion;
+                None
+            }
+            HitAction::ToggleA11yHighContrast => {
+                self.accessibility.high_contrast = !self.accessibility.high_contrast;
+                None
+            }
+            HitAction::CycleA11yTextScale => {
+                self.accessibility.text_scale = if self.accessibility.text_scale < 1.08 {
+                    1.15
+                } else if self.accessibility.text_scale < 1.22 {
+                    1.25
+                } else {
+                    1.0
+                };
+                None
+            }
+            HitAction::ToggleStreamerQuick => {
+                self.toggle_streamer_mode();
                 None
             }
             HitAction::ToggleDirectConnect => {
@@ -3826,7 +4544,9 @@ impl StandaloneOverlayUi {
             }
             HitAction::FocusDirectConnect => {
                 let has_recent = !self.browser_store.recent_history(1).is_empty();
-                if self.browser_view == BrowserView::ServerList || has_recent {
+                if self.browser_view == BrowserView::ServerList
+                    || (self.browser_view == BrowserView::Home && has_recent)
+                {
                     self.direct_connect_open = true;
                 }
                 self.direct_connect_focused = true;
@@ -3908,6 +4628,11 @@ impl StandaloneOverlayUi {
                         && now.saturating_duration_since(prev_t) <= Duration::from_millis(450)
                 });
                 self.selected_row = Some(row_idx);
+                if !self.server_drawer_open {
+                    self.server_drawer_open = true;
+                    self.anim.drawer_open = true;
+                    self.anim.drawer_since = Some(now);
+                }
                 self.last_row_click = Some((row_idx, now));
                 if is_double {
                     let endpoint = normalize_server_endpoint(&srv.endpoint);
@@ -4809,6 +5534,12 @@ impl StandaloneOverlayUi {
                     self.disconnect_card = None;
                     return None;
                 }
+                if self.server_drawer_open {
+                    self.server_drawer_open = false;
+                    self.anim.drawer_open = false;
+                    self.anim.drawer_since = Some(Instant::now());
+                    return None;
+                }
                 self.direct_connect_open = false;
                 self.direct_connect_focused = false;
                 self.direct_connect_select_all = false;
@@ -4853,8 +5584,30 @@ impl StandaloneOverlayUi {
         }
     }
 
-    /// A changing key while any transition runs, so the dirty check repaints each frame;
-    /// `None` once all of them have settled.
+    /// Active left-rail navigation index (`0..=5`) for smooth indicator glide.
+    pub(super) fn active_nav_index(&self) -> u8 {
+        match self.browser_view {
+            BrowserView::Home => 0,
+            BrowserView::ServerList => match self.tab {
+                BrowserTab::Favorites => 2,
+                BrowserTab::Recent => 3,
+                BrowserTab::All | BrowserTab::Public | BrowserTab::Whitelisted => 1,
+            },
+            BrowserView::DirectConnect => 4,
+            BrowserView::Settings => 5,
+        }
+    }
+
+    fn start_nav_transition(&mut self, prev: u8, now: Instant) {
+        let next = self.active_nav_index();
+        if next != prev {
+            self.anim.nav_prev = prev;
+            self.anim.nav_since = Some(now);
+        }
+    }
+
+    /// A changing key while any transition runs, throttled to 60 Hz (`16 ms`) so dirty
+    /// repaints stay smooth and lightweight; `None` once all transitions have settled.
     fn anim_key(&self) -> Option<u64> {
         if self.accessibility.reduced_motion {
             return None;
@@ -4866,8 +5619,11 @@ impl StandaloneOverlayUi {
         (running(a.hover_since, ANIM_HOVER_MS)
             || running(a.tab_since, ANIM_TAB_MS)
             || running(a.creator_opened, ANIM_OPEN_MS)
-            || running(a.voice_since, ANIM_VOICE_MS))
-        .then(|| self.caret_epoch.elapsed().as_millis() as u64 / 8)
+            || running(a.voice_since, ANIM_VOICE_MS)
+            || running(a.nav_since, ANIM_NAV_MS)
+            || running(a.drawer_since, ANIM_DRAWER_MS)
+            || running(a.loading_pct_since, ANIM_PROGRESS_MS))
+        .then(|| self.caret_epoch.elapsed().as_millis() as u64 / 16)
     }
 
     /// Starts a hover transition when the hovered control changed since the last frame.
@@ -4944,7 +5700,7 @@ impl StandaloneOverlayUi {
             OverlayScreen::Loading => self.console_open,
             OverlayScreen::InWorld => self.chat_open || self.console_open || self.creator_open,
         };
-        if text_focused {
+        if text_focused && !a11y.reduced_motion {
             let phase = ((self.caret_epoch.elapsed().as_millis() / 500) & 1) as u8;
             h.u8(phase);
         } else {
@@ -4956,6 +5712,8 @@ impl StandaloneOverlayUi {
                 h.u8(match self.browser_view {
                     BrowserView::Home => 0,
                     BrowserView::ServerList => 1,
+                    BrowserView::DirectConnect => 2,
+                    BrowserView::Settings => 3,
                 });
                 h.bool(self.direct_connect_open);
                 h.u8(match self.tab {
@@ -4965,6 +5723,15 @@ impl StandaloneOverlayUi {
                     BrowserTab::Favorites => 3,
                     BrowserTab::Recent => 4,
                 });
+                h.u8(self.browser_sort as u8);
+                h.u8(self.browser_tag_filter as u8);
+                h.bool(self.server_drawer_open);
+                h.opt_u32(self.direct_ping_ms);
+                h.opt_str(self.direct_ping_status.as_deref());
+                h.bool(
+                    self.copied_notice_until
+                        .is_some_and(|until| Instant::now() < until),
+                );
                 if let Some(last_recent) = self.browser_store.recent_history(1).first() {
                     h.bool(true);
                     h.str(&last_recent.endpoint);
@@ -4997,12 +5764,20 @@ impl StandaloneOverlayUi {
                 h.usize(self.favorites.len());
                 h.usize(self.server_pings.len());
                 for srv in &self.servers {
+                    let norm_key = canonical_endpoint_key(&srv.endpoint);
                     h.str(&srv.endpoint);
                     h.str(&srv.name);
                     h.u16(srv.players);
                     h.u16(srv.max_players);
-                    h.bool(self.favorites.contains(&srv.endpoint));
-                    if let Some(&ping) = self.server_pings.get(&srv.endpoint) {
+                    h.bool(
+                        self.favorites.contains(&norm_key)
+                            || self.favorites.contains(&srv.endpoint),
+                    );
+                    if let Some(&ping) = self
+                        .server_pings
+                        .get(&norm_key)
+                        .or_else(|| self.server_pings.get(&srv.endpoint))
+                    {
                         h.u32(ping);
                     }
                 }
@@ -5359,9 +6134,13 @@ impl StandaloneOverlayUi {
             if hud.encrypted { "ON" } else { "OFF" }
         );
         self.cached_resmon_entries = hud.resmon_entries.clone();
+        let is_opaque_screen = matches!(
+            self.screen,
+            OverlayScreen::StartupBrowser | OverlayScreen::Loading
+        );
         match self.screen {
-            OverlayScreen::StartupBrowser => self.render_startup_browser(canvas),
-            OverlayScreen::Loading => self.render_loading_screen(canvas),
+            OverlayScreen::StartupBrowser => self.render_startup_browser_shell(canvas),
+            OverlayScreen::Loading => self.render_loading_screen_shell(canvas),
             OverlayScreen::InWorld => self.render_in_world_hud(canvas, hud),
         }
         render_watermark(canvas);
@@ -5376,6 +6155,9 @@ impl StandaloneOverlayUi {
         }
         if self.console_open {
             self.render_console_overlay(canvas);
+        }
+        if is_opaque_screen {
+            canvas.finish_opaque_diff();
         }
     }
 
@@ -5483,1398 +6265,10 @@ impl StandaloneOverlayUi {
         );
     }
 
-    fn render_startup_browser(&mut self, canvas: &mut OverlayCanvas) {
-        // 100% opaque Design #2 app backdrop (`alpha = 255` on every pixel!).
-        canvas.clear(COL_BG_APP);
-
-        let w = canvas.width as i32;
-        let h = canvas.height as i32;
-        let top_h = 54;
-
-        let total_servers = self.servers.len();
-        let total_players: usize = self.servers.iter().map(|s| usize::from(s.players)).sum();
-
-        self.render_browser_topbar(canvas, w, top_h, total_servers, total_players);
-
-        let dc_bar_h = if self.direct_connect_open {
-            self.render_direct_connect_bar(canvas, w, top_h);
-            52
-        } else {
-            0
-        };
-
-        let content_y = top_h + dc_bar_h;
-        match self.browser_view {
-            BrowserView::Home => {
-                self.render_browser_home(canvas, w, h, content_y, total_servers, total_players);
-            }
-            BrowserView::ServerList => {
-                self.render_browser_server_list(canvas, w, h, content_y, total_players);
-            }
-        }
-
-        // Bottom status strip (full width, clean 1px top border).
-        let foot_h = 28;
-        let foot_y = h - foot_h;
-        canvas.fill_rect(0, foot_y, w, foot_h, COL_BG_APP);
-        canvas.fill_rect(0, foot_y, w, 1, COL_CONSOLE_BORDER);
-        let left_footer = if let Some(ref banner) = self.status_banner {
-            banner.clone()
-        } else {
-            format!("Directory: {}", self.masterlist_url)
-        };
-        let right_footer = if self.browser_view == BrowserView::ServerList {
-            "Double-click server or press Enter to connect  |  LMP3 AEAD"
-        } else {
-            concat!(
-                "AmericasM v",
-                env!("CARGO_PKG_VERSION"),
-                "  |  LMP3 AEAD Encrypted"
-            )
-        };
-        let (rf_w, rf_h) = OverlayCanvas::measure_text(right_footer, OverlayFont::Outfit, 13, 500);
-        let (_, lf_h) = OverlayCanvas::measure_text(&left_footer, OverlayFont::Outfit, 13, 500);
-        canvas.draw_text_clipped(
-            20,
-            foot_y + (foot_h - lf_h) / 2,
-            (w - rf_w - 60).max(80),
-            &left_footer,
-            OverlayFont::Outfit,
-            13,
-            500,
-            if self.status_banner.is_some() {
-                COL_STATUS_WARN
-            } else {
-                COL_TEXT_MUTED
-            },
-        );
-        canvas.draw_text_styled(
-            (w - rf_w - 20).max(20),
-            foot_y + (foot_h - rf_h) / 2,
-            right_footer,
-            OverlayFont::Outfit,
-            13,
-            500,
-            COL_TEXT_MUTED,
-        );
-
-        // Unexpected disconnect / server restart recovery card (Reconnect / Trust New Key / Back to Browser).
-        self.render_disconnect_modal(canvas, w, h);
-    }
-
-    fn render_browser_topbar(
-        &mut self,
-        canvas: &mut OverlayCanvas,
-        w: i32,
-        top_h: i32,
-        total_servers: usize,
-        total_players: usize,
-    ) {
-        canvas.fill_rect(0, 0, w, top_h, COL_BG_APP);
-        canvas.fill_rect(0, top_h - 1, w, 1, COL_CONSOLE_BORDER);
-
-        // Left: clickable A1 Logo Mark + AmericasM wordmark (returns to Home View).
-        let brand_rect = HitRect::new(14, 8, 154, 38);
-        if brand_rect.contains(self.cursor_x, self.cursor_y) {
-            canvas.fill_rect(
-                brand_rect.x,
-                brand_rect.y,
-                brand_rect.w,
-                brand_rect.h,
-                COL_BG_SURFACE,
-            );
-        }
-        canvas.draw_a1_logo_mark(20, 13, 28);
-        let (_, brand_h) = OverlayCanvas::measure_text("AmericasM", OverlayFont::Outfit, 19, 700);
-        canvas.draw_text_styled(
-            55,
-            (top_h - brand_h) / 2,
-            "AmericasM",
-            OverlayFont::Outfit,
-            19,
-            700,
-            COL_TEXT_CRISP,
-        );
-        self.hit_rects.push((brand_rect, HitAction::SelectHome));
-
-        // Compact Navigation Tabs: Home · Play · Favorites · History.
-        let mut nav_x = 182;
-        let nav_items: [(&str, bool, HitAction); 4] = [
-            (
-                "Home",
-                self.browser_view == BrowserView::Home,
-                HitAction::SelectHome,
-            ),
-            (
-                "Play",
-                self.browser_view == BrowserView::ServerList
-                    && matches!(
-                        self.tab,
-                        BrowserTab::All | BrowserTab::Public | BrowserTab::Whitelisted
-                    ),
-                HitAction::SelectTab(BrowserTab::All),
-            ),
-            (
-                "Favorites",
-                self.browser_view == BrowserView::ServerList && self.tab == BrowserTab::Favorites,
-                HitAction::SelectTab(BrowserTab::Favorites),
-            ),
-            (
-                "History",
-                self.browser_view == BrowserView::ServerList && self.tab == BrowserTab::Recent,
-                HitAction::SelectTab(BrowserTab::Recent),
-            ),
-        ];
-        for (label, active, action) in nav_items {
-            let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::Outfit, 15, 600);
-            let tab_w = (tw + 26).max(64);
-            let rect = HitRect::new(nav_x, 9, tab_w, 36);
-            let hovered = rect.contains(self.cursor_x, self.cursor_y);
-            let bg = if hovered { COL_BG_SURFACE } else { COL_BG_APP };
-            canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
-            if active {
-                canvas.fill_rect(rect.x, top_h - 3, rect.w, 3, COL_ACTION);
-            }
-            canvas.draw_text_styled(
-                rect.x + (rect.w - tw) / 2,
-                rect.y + (rect.h - th) / 2,
-                label,
-                OverlayFont::Outfit,
-                15,
-                600,
-                if active || hovered {
-                    COL_TEXT_CRISP
-                } else {
-                    COL_TEXT_MUTED
-                },
-            );
-            self.hit_rects.push((rect, action));
-            nav_x += tab_w + 6;
-        }
-
-        // Right controls laid out right-to-left so 1280px and 1920px never collide.
-        let mut rx = w - 16;
-
-        // Crisp red-hover X Exit button.
-        let quit_w = 34;
-        rx -= quit_w;
-        let quit_rect = HitRect::new(rx, 11, quit_w, 32);
-        let quit_hov = quit_rect.contains(self.cursor_x, self.cursor_y);
-        canvas.fill_rect(
-            quit_rect.x,
-            quit_rect.y,
-            quit_rect.w,
-            quit_rect.h,
-            if quit_hov { COL_DANGER } else { COL_BG_ROW_ALT },
-        );
-        canvas.stroke_rect(
-            quit_rect.x,
-            quit_rect.y,
-            quit_rect.w,
-            quit_rect.h,
-            1,
-            if quit_hov {
-                COL_DANGER
-            } else {
-                COL_CONSOLE_BORDER
-            },
-        );
-        let (xw, xh) = OverlayCanvas::measure_text("X", OverlayFont::Outfit, 14, 700);
-        canvas.draw_text_styled(
-            quit_rect.x + (quit_rect.w - xw) / 2,
-            quit_rect.y + (quit_rect.h - xh) / 2,
-            "X",
-            OverlayFont::Outfit,
-            14,
-            700,
-            COL_TEXT_CRISP,
-        );
-        self.hit_rects.push((quit_rect, HitAction::ClickQuit));
-        rx -= 8;
-
-        // Refresh pill.
-        let ref_w = 78;
-        rx -= ref_w;
-        let refresh_rect = HitRect::new(rx, 11, ref_w, 32);
-        let ref_hov = refresh_rect.contains(self.cursor_x, self.cursor_y);
-        canvas.fill_rect(
-            refresh_rect.x,
-            refresh_rect.y,
-            refresh_rect.w,
-            refresh_rect.h,
-            if ref_hov {
-                COL_BG_HOVER
-            } else {
-                COL_BG_ROW_ALT
-            },
-        );
-        canvas.stroke_rect(
-            refresh_rect.x,
-            refresh_rect.y,
-            refresh_rect.w,
-            refresh_rect.h,
-            1,
-            COL_CONSOLE_BORDER,
-        );
-        let (rtw, rth) = OverlayCanvas::measure_text("Refresh", OverlayFont::Outfit, 14, 600);
-        canvas.draw_text_styled(
-            refresh_rect.x + (refresh_rect.w - rtw) / 2,
-            refresh_rect.y + (refresh_rect.h - rth) / 2,
-            "Refresh",
-            OverlayFont::Outfit,
-            14,
-            600,
-            COL_TEXT_CRISP,
-        );
-        self.hit_rects.push((refresh_rect, HitAction::ClickRefresh));
-        rx -= 8;
-
-        // + Direct Connect pill.
-        let dc_label = "+ Direct Connect";
-        let (dctw, dcth) = OverlayCanvas::measure_text(dc_label, OverlayFont::Outfit, 14, 600);
-        let dc_btn_w = dctw + 22;
-        rx -= dc_btn_w;
-        let dc_btn_rect = HitRect::new(rx, 11, dc_btn_w, 32);
-        let dc_hov = dc_btn_rect.contains(self.cursor_x, self.cursor_y);
-        let dc_bg = if self.direct_connect_open {
-            COL_PILL_ACTIVE_BG
-        } else if dc_hov {
-            COL_BG_HOVER
-        } else {
-            COL_BG_ROW_ALT
-        };
-        canvas.fill_rect(
-            dc_btn_rect.x,
-            dc_btn_rect.y,
-            dc_btn_rect.w,
-            dc_btn_rect.h,
-            dc_bg,
-        );
-        canvas.stroke_rect(
-            dc_btn_rect.x,
-            dc_btn_rect.y,
-            dc_btn_rect.w,
-            dc_btn_rect.h,
-            1,
-            if self.direct_connect_open {
-                COL_ACCENT_BLUE
-            } else {
-                COL_CONSOLE_BORDER
-            },
-        );
-        canvas.draw_text_styled(
-            dc_btn_rect.x + (dc_btn_rect.w - dctw) / 2,
-            dc_btn_rect.y + (dc_btn_rect.h - dcth) / 2,
-            dc_label,
-            OverlayFont::Outfit,
-            14,
-            600,
-            COL_TEXT_CRISP,
-        );
-        self.hit_rects
-            .push((dc_btn_rect, HitAction::ToggleDirectConnect));
-        rx -= 12;
-
-        // On Home the totals live beside Browse servers.
-        if self.browser_view == BrowserView::ServerList && w >= 1540 {
-            let stats_text = format!("{total_players} online · {total_servers} servers");
-            let (stw, sth) = OverlayCanvas::measure_text(&stats_text, OverlayFont::Outfit, 13, 500);
-            let pill_w = stw + 26;
-            if rx - pill_w > nav_x + 16 {
-                rx -= pill_w;
-                canvas.fill_rect(rx, 13, pill_w, 28, COL_BG_SURFACE);
-                canvas.stroke_rect(rx, 13, pill_w, 28, 1, COL_CONSOLE_BORDER);
-                canvas.fill_rect(rx + 8, 24, 6, 6, COL_STATUS_ONLINE);
-                canvas.draw_text_styled(
-                    rx + 19,
-                    13 + (28 - sth) / 2,
-                    &stats_text,
-                    OverlayFont::Outfit,
-                    13,
-                    500,
-                    COL_TEXT_MUTED,
-                );
-                rx -= 12;
-            }
-        }
-
-        // Center (in Play / Server List view): sleek Search Bar.
-        if self.browser_view == BrowserView::ServerList {
-            let avail = rx - (nav_x + 16);
-            let search_rect = if avail >= 180 {
-                let search_w = avail.min(540);
-                let search_x = nav_x + 16 + (avail - search_w) / 2;
-                HitRect::new(search_x, 10, search_w, 34)
-            } else {
-                let y = top_h + if self.direct_connect_open { 52 } else { 0 };
-                HitRect::new(28, y + 12, (w - 56).max(1), 34)
-            };
-            let search_bg = if search_rect.contains(self.cursor_x, self.cursor_y) {
-                COL_BG_HOVER
-            } else {
-                COL_BG_ROW_ALT
-            };
-            canvas.fill_rect(
-                search_rect.x,
-                search_rect.y,
-                search_rect.w,
-                search_rect.h,
-                search_bg,
-            );
-            canvas.stroke_rect(
-                search_rect.x,
-                search_rect.y,
-                search_rect.w,
-                search_rect.h,
-                if self.search_focused { 2 } else { 1 },
-                if self.search_focused {
-                    COL_ACCENT_BLUE
-                } else {
-                    COL_CONSOLE_BORDER
-                },
-            );
-            let caret_on =
-                self.search_focused && ((self.caret_epoch.elapsed().as_millis() / 500) & 1) == 0;
-            let search_display = if self.search_query.is_empty() && !self.search_focused {
-                "Search servers by name, tags, or IP...".to_owned()
-            } else if caret_on {
-                format!("{}|", self.search_query)
-            } else {
-                self.search_query.clone()
-            };
-            let search_col = if self.search_query.is_empty() && !self.search_focused {
-                COL_TEXT_MUTED
-            } else {
-                COL_TEXT_CRISP
-            };
-            let (_, sth) =
-                OverlayCanvas::measure_text(&search_display, OverlayFont::Outfit, 14, 500);
-            canvas.draw_text_clipped(
-                search_rect.x + 12,
-                search_rect.y + (search_rect.h - sth) / 2,
-                (search_rect.w - 24).max(40),
-                &search_display,
-                OverlayFont::Outfit,
-                14,
-                500,
-                search_col,
-            );
-            self.hit_rects.push((search_rect, HitAction::FocusSearch));
-        }
-    }
-
-    fn render_direct_connect_bar(&mut self, canvas: &mut OverlayCanvas, w: i32, y: i32) {
-        let bar_h = 52;
-        canvas.fill_rect(0, y, w, bar_h, COL_BG_SURFACE);
-        canvas.fill_rect(0, y + bar_h - 1, w, 1, COL_CONSOLE_BORDER);
-
-        let inner_w = 1360.min(w - 56).max(600);
-        let ix = (w - inner_w) / 2;
-        let label = "Direct Connect";
-        let (lw, lh) = OverlayCanvas::measure_text(label, OverlayFont::Outfit, 14, 600);
-        canvas.draw_text_styled(
-            ix,
-            y + (bar_h - lh) / 2,
-            label,
-            OverlayFont::Outfit,
-            14,
-            600,
-            COL_TEXT_CRISP,
-        );
-
-        let close_w = 68;
-        let conn_w = 112;
-        let input_x = ix + lw + 16;
-        let input_w = (inner_w - lw - close_w - conn_w - 36).max(180);
-        let dc_rect = HitRect::new(input_x, y + 9, input_w, 34);
-        let dc_bg = if dc_rect.contains(self.cursor_x, self.cursor_y) {
-            COL_BG_HOVER
-        } else {
-            COL_BG_ROW_ALT
-        };
-        canvas.fill_rect(dc_rect.x, dc_rect.y, dc_rect.w, dc_rect.h, dc_bg);
-        canvas.stroke_rect(
-            dc_rect.x,
-            dc_rect.y,
-            dc_rect.w,
-            dc_rect.h,
-            if self.direct_connect_focused { 2 } else { 1 },
-            if self.direct_connect_focused {
-                COL_ACCENT_BLUE
-            } else {
-                COL_CONSOLE_BORDER
-            },
-        );
-        let caret_on = self.direct_connect_focused
-            && ((self.caret_epoch.elapsed().as_millis() / 500) & 1) == 0;
-        let dc_shown = self.display_direct_connect(&self.direct_connect);
-        let dc_display = if self.direct_connect.is_empty() && !self.direct_connect_focused {
-            "play.americasm.tech or 127.0.0.1:30120".to_owned()
-        } else if caret_on {
-            format!("{dc_shown}|")
-        } else {
-            dc_shown
-        };
-        let dc_col = if self.direct_connect.is_empty() && !self.direct_connect_focused {
-            COL_TEXT_MUTED
-        } else {
-            COL_TEXT_CRISP
-        };
-        let (_, dch) = OverlayCanvas::measure_text(&dc_display, OverlayFont::Outfit, 14, 500);
-        canvas.draw_text_clipped(
-            dc_rect.x + 12,
-            dc_rect.y + (dc_rect.h - dch) / 2,
-            (dc_rect.w - 24).max(40),
-            &dc_display,
-            OverlayFont::Outfit,
-            14,
-            500,
-            dc_col,
-        );
-        self.hit_rects
-            .push((dc_rect, HitAction::FocusDirectConnect));
-
-        let conn_rect = HitRect::new(dc_rect.x + dc_rect.w + 10, y + 9, conn_w, 34);
-        let conn_bg = if conn_rect.contains(self.cursor_x, self.cursor_y) {
-            COL_ACCENT_GREEN_HOVER
-        } else {
-            COL_ACCENT_GREEN
-        };
-        canvas.fill_rect(conn_rect.x, conn_rect.y, conn_rect.w, conn_rect.h, conn_bg);
-        let (cw, ch) = OverlayCanvas::measure_text("Connect", OverlayFont::Outfit, 14, 600);
-        canvas.draw_text_styled(
-            conn_rect.x + (conn_rect.w - cw) / 2,
-            conn_rect.y + (conn_rect.h - ch) / 2,
-            "Connect",
-            OverlayFont::Outfit,
-            14,
-            600,
-            COL_TEXT_CRISP,
-        );
-        self.hit_rects
-            .push((conn_rect, HitAction::ClickConnectButton));
-
-        let close_rect = HitRect::new(conn_rect.x + conn_rect.w + 8, y + 9, close_w, 34);
-        let close_bg = if close_rect.contains(self.cursor_x, self.cursor_y) {
-            COL_BG_HOVER
-        } else {
-            COL_BG_ROW_ALT
-        };
-        canvas.fill_rect(
-            close_rect.x,
-            close_rect.y,
-            close_rect.w,
-            close_rect.h,
-            close_bg,
-        );
-        canvas.stroke_rect(
-            close_rect.x,
-            close_rect.y,
-            close_rect.w,
-            close_rect.h,
-            1,
-            COL_CONSOLE_BORDER,
-        );
-        let (clw, clh) = OverlayCanvas::measure_text("Close", OverlayFont::Outfit, 13, 600);
-        canvas.draw_text_styled(
-            close_rect.x + (close_rect.w - clw) / 2,
-            close_rect.y + (close_rect.h - clh) / 2,
-            "Close",
-            OverlayFont::Outfit,
-            13,
-            600,
-            COL_TEXT_MUTED,
-        );
-        self.hit_rects
-            .push((close_rect, HitAction::ToggleDirectConnect));
-    }
-
-    fn render_browser_server_list(
-        &mut self,
-        canvas: &mut OverlayCanvas,
-        w: i32,
-        h: i32,
-        content_y: i32,
-        total_players: usize,
-    ) {
-        let margin = 28;
-        let list_x = margin;
-        let list_w = (w - margin * 2).max(400);
-
-        // Compact sub-toolbar: Scope pills on left | Filter chips + live count on right.
-        let toolbar_y = self
-            .hit_rects
-            .iter()
-            .find(|(_, action)| *action == HitAction::FocusSearch)
-            .map_or(content_y, |(search, _)| content_y.max(search.y + search.h))
-            + 14;
-        let mut pill_x = list_x;
-        for (tab, label) in [
-            (BrowserTab::All, "All"),
-            (BrowserTab::Public, "Public"),
-            (BrowserTab::Whitelisted, "Whitelisted"),
-            (BrowserTab::Favorites, "Favorites"),
-            (BrowserTab::Recent, "History"),
-        ] {
-            let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::Outfit, 13, 600);
-            let pw = tw + 22;
-            let rect = HitRect::new(pill_x, toolbar_y, pw, 30);
-            let active = self.tab == tab;
-            let hov = rect.contains(self.cursor_x, self.cursor_y);
-            canvas.fill_rect(
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                if active {
-                    COL_PILL_ACTIVE_BG
-                } else if hov {
-                    COL_BG_HOVER
-                } else {
-                    COL_BG_SURFACE
-                },
-            );
-            canvas.stroke_rect(
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                1,
-                if active {
-                    COL_ACCENT_BLUE
-                } else {
-                    COL_CONSOLE_BORDER
-                },
-            );
-            canvas.draw_text_styled(
-                rect.x + (rect.w - tw) / 2,
-                rect.y + (rect.h - th) / 2,
-                label,
-                OverlayFont::Outfit,
-                13,
-                600,
-                if active || hov {
-                    COL_TEXT_CRISP
-                } else {
-                    COL_TEXT_MUTED
-                },
-            );
-            self.hit_rects.push((rect, HitAction::SelectTab(tab)));
-            pill_x += pw + 8;
-        }
-
-        // Right-aligned filter chips: Hide Empty · Hide Full.
-        let mut fx = list_x + list_w;
-        for (active, label, action) in [
-            (self.hide_empty, "Hide Empty", HitAction::ToggleHideEmpty),
-            (self.hide_full, "Hide Full", HitAction::ToggleHideFull),
-        ] {
-            let chip_text = if active {
-                format!("[x] {label}")
-            } else {
-                label.to_owned()
-            };
-            let (tw, th) = OverlayCanvas::measure_text(&chip_text, OverlayFont::Outfit, 13, 600);
-            let cw = tw + 20;
-            fx -= cw;
-            let rect = HitRect::new(fx, toolbar_y, cw, 30);
-            let hov = rect.contains(self.cursor_x, self.cursor_y);
-            canvas.fill_rect(
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                if active {
-                    COL_PILL_ACTIVE_BG
-                } else if hov {
-                    COL_BG_HOVER
-                } else {
-                    COL_BG_SURFACE
-                },
-            );
-            canvas.stroke_rect(
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                1,
-                if active {
-                    COL_ACCENT_BLUE
-                } else {
-                    COL_CONSOLE_BORDER
-                },
-            );
-            canvas.draw_text_styled(
-                rect.x + (rect.w - tw) / 2,
-                rect.y + (rect.h - th) / 2,
-                &chip_text,
-                OverlayFont::Outfit,
-                13,
-                600,
-                if active || hov {
-                    COL_TEXT_CRISP
-                } else {
-                    COL_TEXT_MUTED
-                },
-            );
-            self.hit_rects.push((rect, action));
-            fx -= 8;
-        }
-
-        let visible = self.visible_servers();
-        let count_text = format!("{} servers · {} online", visible.len(), total_players);
-        let (ctw, cth) = OverlayCanvas::measure_text(&count_text, OverlayFont::Outfit, 13, 500);
-        if fx - ctw - 14 > pill_x {
-            canvas.draw_text_styled(
-                fx - ctw - 10,
-                toolbar_y + (30 - cth) / 2,
-                &count_text,
-                OverlayFont::Outfit,
-                13,
-                500,
-                COL_TEXT_MUTED,
-            );
-        }
-
-        // Table header: Server | Tags | Ping | Players | Fav.
-        let list_y = toolbar_y + 40;
-        let hdr_h = 34;
-        canvas.fill_rect(list_x, list_y, list_w, hdr_h, COL_BG_SURFACE);
-        canvas.stroke_rect(list_x, list_y, list_w, hdr_h, 1, COL_CONSOLE_BORDER);
-        let (_, hdr_th) = OverlayCanvas::measure_text("Server", OverlayFont::Outfit, 13, 600);
-        let hdr_ty = list_y + (hdr_h - hdr_th) / 2;
-
-        let col_fav_x = list_x + list_w - 50;
-        let col_players_x = list_x + list_w - 148;
-        let col_ping_x = list_x + list_w - 236;
-        let col_tags_right = col_ping_x - 20;
-
-        canvas.draw_text_styled(
-            list_x + 16,
-            hdr_ty,
-            "Server",
-            OverlayFont::Outfit,
-            13,
-            600,
-            COL_TEXT_MUTED,
-        );
-        let (tags_hdr_w, _) = OverlayCanvas::measure_text("Tags", OverlayFont::Outfit, 13, 600);
-        canvas.draw_text_styled(
-            (col_tags_right - tags_hdr_w).max(list_x + 260),
-            hdr_ty,
-            "Tags",
-            OverlayFont::Outfit,
-            13,
-            600,
-            COL_TEXT_MUTED,
-        );
-        canvas.draw_text_styled(
-            col_ping_x,
-            hdr_ty,
-            "Ping",
-            OverlayFont::Outfit,
-            13,
-            600,
-            COL_TEXT_MUTED,
-        );
-        canvas.draw_text_styled(
-            col_players_x,
-            hdr_ty,
-            "Players",
-            OverlayFont::Outfit,
-            13,
-            600,
-            COL_TEXT_MUTED,
-        );
-        canvas.draw_text_styled(
-            col_fav_x + 6,
-            hdr_ty,
-            "Fav",
-            OverlayFont::Outfit,
-            13,
-            600,
-            COL_TEXT_MUTED,
-        );
-
-        let row_h = if h >= 700 { 56 } else { 46 };
-        let max_rows = ((h - 32 - (list_y + hdr_h)) / row_h).max(1) as usize;
-
-        if visible.is_empty() {
-            let msg = self
-                .status_banner
-                .as_deref()
-                .unwrap_or("No matching servers found - adjust filters, use + Direct Connect, or click Refresh");
-            canvas.fill_rect(list_x, list_y + hdr_h, list_w, 64, COL_BG_SURFACE);
-            canvas.stroke_rect(list_x, list_y + hdr_h, list_w, 64, 1, COL_CONSOLE_BORDER);
-            canvas.draw_text_clipped(
-                list_x + 18,
-                list_y + hdr_h + 22,
-                (list_w - 36).max(60),
-                msg,
-                OverlayFont::Outfit,
-                15,
-                500,
-                COL_TEXT_MUTED,
-            );
-            return;
-        }
-
-        let (_, name_th) = OverlayCanvas::measure_text("Ag", OverlayFont::Outfit, 15, 600);
-        let (_, meta_th) = OverlayCanvas::measure_text("Ag", OverlayFont::Outfit, 14, 500);
-        for (slot, srv) in visible
-            .iter()
-            .enumerate()
-            .skip(self.scroll_offset)
-            .take(max_rows)
-        {
-            let ry = list_y + hdr_h + ((slot - self.scroll_offset) as i32) * row_h;
-            let row_rect = HitRect::new(list_x, ry, list_w, row_h);
-            let is_sel = self.selected_row == Some(slot);
-            let is_hov = row_rect.contains(self.cursor_x, self.cursor_y);
-            let bg = if is_sel || is_hov {
-                COL_BG_ROW_ALT
-            } else if slot % 2 == 0 {
-                COL_BG_SURFACE
-            } else {
-                COL_BG_APP
-            };
-            canvas.fill_rect(row_rect.x, row_rect.y, row_rect.w, row_rect.h, bg);
-            canvas.fill_rect(
-                row_rect.x,
-                row_rect.y + row_rect.h - 1,
-                row_rect.w,
-                1,
-                COL_CONSOLE_BORDER,
-            );
-            if is_sel {
-                canvas.fill_rect(row_rect.x, row_rect.y, 3, row_rect.h, COL_ACCENT_BLUE);
-            }
-
-            // Monogram server icon badge on the left (28x28).
-            draw_server_monogram(
-                canvas,
-                row_rect.x + 14,
-                row_rect.y + (row_h - 30) / 2,
-                30,
-                &srv.name,
-            );
-
-            // Right-aligned dark-blue/slate pill tags (computed first so server name clips cleanly).
-            let mut tags: Vec<&str> = srv
-                .tags
-                .iter()
-                .map(String::as_str)
-                .filter(|t| !t.trim().is_empty())
-                .take(3)
-                .collect();
-            let access_tag = if srv.tags.iter().any(|t| t.eq_ignore_ascii_case("lan")) {
-                "lan"
-            } else if srv.is_whitelisted() {
-                "whitelisted"
-            } else {
-                "public"
-            };
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case(access_tag)) {
-                tags.push(access_tag);
-            }
-
-            let min_name_end = row_rect.x + 280;
-            let mut tag_right = col_tags_right;
-            for tag in tags.iter().rev() {
-                let (tw, th) = OverlayCanvas::measure_text(tag, OverlayFont::Outfit, 12, 600);
-                let pw = tw + 14;
-                if tag_right - pw < min_name_end {
-                    break;
-                }
-                let px = tag_right - pw;
-                let py = row_rect.y + (row_rect.h - 22) / 2;
-                canvas.fill_rect(px, py, pw, 22, COL_TAG_BG);
-                canvas.stroke_rect(px, py, pw, 22, 1, COL_CONSOLE_BORDER);
-                canvas.draw_text_styled(
-                    px + 7,
-                    py + (22 - th) / 2,
-                    tag,
-                    OverlayFont::Outfit,
-                    12,
-                    600,
-                    COL_TAG_TEXT,
-                );
-                tag_right = px - 6;
-            }
-
-            // Bold server name + subtle endpoint subtitle.
-            let raw_name = if srv.name.trim().is_empty() {
-                "Unnamed Server"
-            } else {
-                &srv.name
-            };
-            let display_name = self.display_server_name(raw_name, &srv.endpoint);
-            let display_endpoint = self.display_server_endpoint(&srv.endpoint);
-            let name_max_w = (tag_right - (row_rect.x + 54) - 12).max(120);
-            canvas.draw_text_clipped(
-                row_rect.x + 54,
-                row_rect.y + (row_h - 34) / 2,
-                name_max_w,
-                &display_name,
-                OverlayFont::Outfit,
-                15,
-                600,
-                COL_TEXT_CRISP,
-            );
-            canvas.draw_text_clipped(
-                row_rect.x + 54,
-                row_rect.y + (row_h - 34) / 2 + name_th + 2,
-                name_max_w,
-                &display_endpoint,
-                OverlayFont::Consolas,
-                11,
-                400,
-                COL_TEXT_MUTED,
-            );
-
-            // Color-coded ping (`<=60ms` green, `<=140ms` amber, `>140ms` red).
-            let norm_key = normalize_server_endpoint(&srv.endpoint).to_ascii_lowercase();
-            let (ping_str, ping_col) = format_ping_badge(self.server_pings.get(&norm_key).copied());
-            let row_ty = row_rect.y + (row_rect.h - meta_th) / 2;
-            canvas.draw_text_styled(
-                col_ping_x,
-                row_ty,
-                &ping_str,
-                OverlayFont::Outfit,
-                14,
-                600,
-                ping_col,
-            );
-
-            // Players count.
-            let players_str = format!("{}/{}", srv.players, srv.max_players);
-            canvas.draw_text_styled(
-                col_players_x,
-                row_ty,
-                &players_str,
-                OverlayFont::Outfit,
-                14,
-                600,
-                COL_TEXT_CRISP,
-            );
-
-            // Favorite star toggle.
-            let is_fav = self.favorites.contains(&norm_key)
-                || self.favorites.contains(&srv.endpoint.to_ascii_lowercase());
-            let fav_rect = HitRect::new(col_fav_x, row_rect.y + (row_h - 34) / 2, 36, 34);
-            let fav_bg = if fav_rect.contains(self.cursor_x, self.cursor_y) {
-                COL_BG_HOVER
-            } else {
-                bg
-            };
-            canvas.fill_rect(fav_rect.x, fav_rect.y, fav_rect.w, fav_rect.h, fav_bg);
-            browser_home::favorite_mark(canvas, fav_rect, is_fav);
-
-            self.hit_rects
-                .push((row_rect, HitAction::SelectServerRow(slot)));
-            self.hit_rects
-                .push((fav_rect, HitAction::ToggleFavoriteRow(slot)));
-        }
-    }
-
-    fn render_disconnect_modal(&mut self, canvas: &mut OverlayCanvas, w: i32, h: i32) {
-        if let Some(card) = self.disconnect_card.clone() {
-            let lower = card.reason.to_ascii_lowercase();
-            let is_key_mismatch = lower.contains("key mismatch")
-                || lower.contains("key changed")
-                || lower.contains("mitm");
-            let cw = 560.min(w - 40).max(340);
-            let ch = if is_key_mismatch { 236 } else { 216 };
-            let cx = (w - cw) / 2;
-            let cy = (h - ch) / 2;
-
-            canvas.fill_rect(cx, cy, cw, ch, COL_BG_APP);
-            canvas.fill_rect(cx, cy, cw, 42, COL_BG_SURFACE);
-            canvas.stroke_rect(cx, cy, cw, ch, 2, COL_CONSOLE_BORDER);
-            canvas.fill_rect(cx, cy, cw, 3, COL_STATUS_WARN);
-
-            canvas.draw_text_styled(
-                cx + 20,
-                cy + 12,
-                if is_key_mismatch {
-                    "Server Identity Key Changed"
-                } else {
-                    "Disconnected from Server"
-                },
-                OverlayFont::Outfit,
-                17,
-                700,
-                COL_TEXT_CRISP,
-            );
-            let card_name = self.display_server_name(&card.server_name, &card.endpoint);
-            canvas.draw_text_clipped(
-                cx + 20,
-                cy + 58,
-                cw - 40,
-                &card_name,
-                OverlayFont::Outfit,
-                18,
-                600,
-                COL_TEXT_CRISP,
-            );
-            if is_key_mismatch {
-                canvas.draw_text_clipped(
-                    cx + 20,
-                    cy + 90,
-                    cw - 40,
-                    "This server's Ed25519 security key changed since your last visit.",
-                    OverlayFont::Outfit,
-                    14,
-                    500,
-                    COL_TEXT_PRIMARY,
-                );
-                canvas.draw_text_clipped(
-                    cx + 20,
-                    cy + 114,
-                    cw - 40,
-                    "Click 'Trust New Key' if this server was reinstalled or restarted cleanly.",
-                    OverlayFont::Outfit,
-                    13,
-                    500,
-                    COL_TEXT_MUTED,
-                );
-            } else {
-                let card_reason = self.display_redacted_text(&card.reason);
-                canvas.draw_text_clipped(
-                    cx + 20,
-                    cy + 90,
-                    cw - 40,
-                    &card_reason,
-                    OverlayFont::Outfit,
-                    14,
-                    500,
-                    COL_TEXT_MUTED,
-                );
-            }
-
-            let btn_y = cy + ch - 54;
-            let btn_h = 36;
-            let primary_label = if is_key_mismatch {
-                "Trust New Key"
-            } else {
-                "Reconnect"
-            };
-            let recon_rect = HitRect::new(cx + 20, btn_y, 190, btn_h);
-            let recon_bg = if recon_rect.contains(self.cursor_x, self.cursor_y) {
-                COL_ACCENT_GREEN_HOVER
-            } else {
-                COL_ACCENT_GREEN
-            };
-            canvas.fill_rect(
-                recon_rect.x,
-                recon_rect.y,
-                recon_rect.w,
-                recon_rect.h,
-                recon_bg,
-            );
-            let (rw, rh) = OverlayCanvas::measure_text(primary_label, OverlayFont::Outfit, 15, 600);
-            canvas.draw_text_styled(
-                recon_rect.x + (recon_rect.w - rw) / 2,
-                recon_rect.y + (recon_rect.h - rh) / 2,
-                primary_label,
-                OverlayFont::Outfit,
-                15,
-                600,
-                COL_TEXT_CRISP,
-            );
-
-            let back_rect = HitRect::new(cx + cw - 200, btn_y, 180, btn_h);
-            let back_bg = if back_rect.contains(self.cursor_x, self.cursor_y) {
-                COL_BG_HOVER
-            } else {
-                COL_BG_ROW_ALT
-            };
-            canvas.fill_rect(back_rect.x, back_rect.y, back_rect.w, back_rect.h, back_bg);
-            canvas.stroke_rect(
-                back_rect.x,
-                back_rect.y,
-                back_rect.w,
-                back_rect.h,
-                1,
-                COL_CONSOLE_BORDER,
-            );
-            let (bw, bh) =
-                OverlayCanvas::measure_text("Back to Browser", OverlayFont::Outfit, 15, 600);
-            canvas.draw_text_styled(
-                back_rect.x + (back_rect.w - bw) / 2,
-                back_rect.y + (back_rect.h - bh) / 2,
-                "Back to Browser",
-                OverlayFont::Outfit,
-                15,
-                600,
-                COL_TEXT_CRISP,
-            );
-
-            // Replace hit_rects so modal captures all clicks cleanly until dismissed.
-            self.hit_rects.clear();
-            self.hit_rects
-                .push((recon_rect, HitAction::ClickReconnectLast));
-            self.hit_rects
-                .push((back_rect, HitAction::ClickDismissDisconnectCard));
-        }
-    }
-
-    fn render_loading_screen(&mut self, canvas: &mut OverlayCanvas) {
-        let active_theme = self.loading_theme.clone().filter(|t| t.enabled);
-        let active_theme = active_theme.as_ref();
-        let bg_col = active_theme.map_or(COL_BG_APP, |t| t.bg_rgba);
-        let accent_col = active_theme.map_or(COL_ACTION, |t| t.accent_rgba);
-
-        // 100% opaque loading cover (`alpha = 255` on every pixel, 0 gradients!).
-        canvas.clear([bg_col[0], bg_col[1], bg_col[2], 0xFF]);
-
-        let w = canvas.width as i32;
-        let h = canvas.height as i32;
-        let failing = !self.loading_failures.is_empty();
-        let has_rules = !failing && active_theme.is_some_and(|t| !t.rules.is_empty());
-        let has_tips = active_theme.is_some_and(|t| !t.tips.is_empty());
-        let has_subtitle = active_theme.is_some_and(|t| !t.subtitle.is_empty());
-        let card_w = if has_rules {
-            (w * 2 / 3).clamp(640, 880).min((w - 32).max(420))
-        } else {
-            (w / 2).clamp(520, 700).min((w - 32).max(420))
-        };
-        // Top to bottom: header, title, (subtitle), step label, bar, two detail lines, the step
-        // list (or the failure panel), (tip), buttons.
-        let content_top = if has_subtitle { 98 } else { 80 };
-        let steps_top_rel = content_top + 100;
-        let step_height = 26;
-        let steps_h = LoadingStage::ALL.len() as i32 * step_height;
-        let tip_h = if has_tips { 40 } else { 0 };
-        let card_h = (steps_top_rel + steps_h + 12 + tip_h + 34 + 18).min((h - 32).max(320));
-        let art_w = if active_theme.is_none() && w - card_w >= 380 {
-            (w - card_w - 64).min(540)
-        } else {
-            0
-        };
-        let cx = (w - card_w - art_w) / 2;
-        let cy = (h - card_h) / 2;
-
-        if art_w > 0 {
-            browser_home::causeway(canvas, HitRect::new(cx + card_w, cy, art_w, card_h), false);
-        }
-        canvas.fill_rect(cx, cy, card_w, card_h, COL_BG_SURFACE);
-        canvas.stroke_rect(cx, cy, card_w, card_h, 1, COL_BORDER);
-        canvas.draw_text_styled(
-            cx + 24,
-            cy + 20,
-            if failing {
-                "Some resources failed"
-            } else {
-                "Joining server"
-            },
-            OverlayFont::Outfit,
-            14,
-            600,
-            COL_TEXT_MUTED,
-        );
-
-        // Live elapsed timer on top-right of the connection card.
-        let elapsed_secs = self.loading_started_at.map_or(0, |t| t.elapsed().as_secs());
-        let elapsed_str = format!("Elapsed {:02}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
-        let (ew, _) = OverlayCanvas::measure_text(&elapsed_str, OverlayFont::Consolas, 13, 600);
-        canvas.draw_text_styled(
-            cx + card_w - ew - 24,
-            cy + 21,
-            &elapsed_str,
-            OverlayFont::Consolas,
-            13,
-            600,
-            COL_TEXT_MUTED,
-        );
-
-        let raw_title = active_theme
-            .filter(|t| !t.title.is_empty())
-            .map_or(self.loading_server_name.as_str(), |t| t.title.as_str());
-        let display_title = self
-            .display_server_name(raw_title, &self.loading_endpoint)
-            .into_owned();
-        canvas.draw_text_clipped(
-            cx + 24,
-            cy + 40,
-            (card_w - 48).max(0),
-            &display_title,
-            OverlayFont::Outfit,
-            27,
-            700,
-            COL_TEXT_PRIMARY,
-        );
-        if let Some(sub) = active_theme
-            .filter(|t| !t.subtitle.is_empty())
-            .map(|t| t.subtitle.as_str())
-        {
-            canvas.draw_text_clipped(
-                cx + 24,
-                cy + 74,
-                (card_w - 48).max(0),
-                sub,
-                OverlayFont::Outfit,
-                14,
-                500,
-                COL_TEXT_MUTED,
-            );
-        }
-
-        // Current step, in words, with its count while resources load.
-        let content_y = cy + content_top;
-        let stage_label = self
-            .loading_stage
-            .label_with_progress(self.loading_resource_synced, self.loading_resource_total);
-        canvas.draw_text_clipped(
-            cx + 24,
-            content_y,
-            (card_w - 48).max(0),
-            &stage_label,
-            OverlayFont::Outfit,
-            16,
-            600,
-            if failing {
-                COL_ERROR_TEXT
-            } else {
-                COL_ACCENT_BLUE
-            },
-        );
-
-        // Flat solid progress bar (0 gradients!).
-        let bar_x = cx + 24;
-        let bar_y = content_y + 28;
-        let bar_w = card_w - 48;
-        let bar_h = 7;
-        canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, COL_BG_ROW_ALT);
-        let pct = self.loading_progress_pct();
-        let fill_w = (bar_w * i32::from(pct)) / 100;
-        canvas.fill_rect(
-            bar_x,
-            bar_y,
-            fill_w,
-            bar_h,
-            if failing { COL_DANGER } else { accent_col },
-        );
-
-        // What is happening right now, so a long step never looks stuck.
-        let (line1, line2) = self.loading_detail_lines();
-        if let Some((text, col)) = line1 {
-            let shown = self.display_redacted_text(&text);
-            canvas.draw_text_clipped(
-                cx + 24,
-                bar_y + 17,
-                (card_w - 48).max(0),
-                &shown,
-                OverlayFont::Outfit,
-                14,
-                600,
-                col,
-            );
-        }
-        if let Some((text, col)) = line2 {
-            let shown = self.display_redacted_text(&text);
-            canvas.draw_text_clipped(
-                cx + 24,
-                bar_y + 38,
-                (card_w - 48).max(0),
-                &shown,
-                OverlayFont::Outfit,
-                13,
-                500,
-                col,
-            );
-        }
-
-        let steps_top_y = cy + steps_top_rel;
-        let left_w = if has_rules {
-            (card_w - 64) / 2
-        } else {
-            card_w - 48
-        };
-        if failing {
-            self.render_loading_failures(
-                canvas,
-                cx + 24,
-                steps_top_y - 4,
-                card_w - 48,
-                steps_h + 4,
-            );
-        } else {
-            // Step list: done, current, still to come.
-            let cur_idx = self.loading_stage.step_index();
-            for (i, st) in LoadingStage::ALL.iter().enumerate() {
-                let sy = steps_top_y + (i as i32) * step_height;
-                let idx = st.step_index();
-                let mark_x = cx + 25;
-                let mark_y = sy + 8;
-                let col = if idx < cur_idx {
-                    canvas.draw_line(mark_x, mark_y, mark_x + 3, mark_y + 3, 2, COL_ACTION);
-                    canvas.draw_line(
-                        mark_x + 3,
-                        mark_y + 3,
-                        mark_x + 10,
-                        mark_y - 4,
-                        2,
-                        COL_ACTION,
-                    );
-                    COL_TEXT_PRIMARY
-                } else if idx == cur_idx {
-                    canvas.fill_rect(mark_x, mark_y - 5, 10, 10, COL_ACCENT_BLUE);
-                    COL_ACCENT_BLUE
-                } else {
-                    canvas.stroke_rect(mark_x, mark_y - 5, 10, 10, 1, COL_TEXT_MUTED);
-                    COL_TEXT_MUTED
-                };
-                canvas.draw_text_clipped(
-                    cx + 48,
-                    sy,
-                    (left_w - 24).max(0),
-                    st.short_label(),
-                    OverlayFont::Outfit,
-                    14,
-                    if idx == cur_idx { 700 } else { 500 },
-                    col,
-                );
-            }
-        }
-
-        // Right column (optional): Server Rules panel.
-        if let Some(theme) = active_theme.filter(|t| has_rules && !t.rules.is_empty()) {
-            let rx = cx + 24 + left_w + 16;
-            let rw = (card_w - 48 - left_w - 16).max(120);
-            let rh = steps_h + 4;
-            canvas.fill_rect(rx, steps_top_y - 4, rw, rh, COL_BG_ROW_ALT);
-            canvas.stroke_rect(rx, steps_top_y - 4, rw, rh, 1, COL_BORDER);
-            canvas.draw_text_styled(
-                rx + 10,
-                steps_top_y + 2,
-                "Server rules",
-                OverlayFont::Outfit,
-                12,
-                700,
-                accent_col,
-            );
-            // Each rule wraps onto as many 17 px rows as it needs; rules that no longer fit in
-            // the panel are left out whole rather than cut mid-line.
-            let mut row_y = steps_top_y + 22;
-            let panel_bottom = steps_top_y - 4 + rh - 6;
-            let mut rows = Vec::new();
-            for (idx, rule) in theme.rules.iter().take(5).enumerate() {
-                let already_numbered =
-                    rule.chars().next().is_some_and(|c| c.is_ascii_digit()) && rule.contains(". ");
-                let line = if already_numbered {
-                    rule.clone()
-                } else {
-                    format!("{}. {rule}", idx + 1)
-                };
-                notifications::wrap_text_into(
-                    canvas,
-                    OverlayFont::Outfit,
-                    &line,
-                    (rw - 24).max(1),
-                    13,
-                    400,
-                    &mut rows,
-                );
-                if row_y + rows.len() as i32 * 17 > panel_bottom {
-                    break;
-                }
-                for range in &rows {
-                    canvas.draw_text_clipped(
-                        rx + 10,
-                        row_y,
-                        (rw - 20).max(0),
-                        line[range.clone()].trim_end(),
-                        OverlayFont::Outfit,
-                        13,
-                        400,
-                        COL_TEXT_PRIMARY,
-                    );
-                    row_y += 17;
-                }
-                row_y += 3;
-            }
-        }
-
-        // Rotating Tip bar (rotates every 4 seconds).
-        if let Some(tip) = active_theme.and_then(|t| t.active_tip(elapsed_secs)) {
-            let tip_y = cy + card_h - 92;
-            canvas.fill_rect(cx + 24, tip_y, card_w - 48, 28, COL_BG_ROW_ALT);
-            canvas.fill_rect(cx + 24, tip_y, 3, 28, accent_col);
-            let tip_line = format!("TIP: {tip}");
-            canvas.draw_text_clipped(
-                cx + 34,
-                tip_y + 6,
-                (card_w - 68).max(0),
-                &tip_line,
-                OverlayFont::Outfit,
-                13,
-                500,
-                COL_TEXT_PRIMARY,
-            );
-        }
-
-        // Buttons: Cancel always; Retry and Join anyway while resources failed.
-        let btn_y = cy + card_h - 52;
-        let cancel_rect = HitRect::new(cx + card_w - 144, btn_y, 120, 34);
-        let mut left_edge = cancel_rect.x;
-        if failing {
-            let join_rect = HitRect::new(cancel_rect.x - 8 - 132, btn_y, 132, 34);
-            let retry_rect = HitRect::new(join_rect.x - 8 - 104, btn_y, 104, 34);
-            self.action_button(
-                canvas,
-                retry_rect,
-                "Retry",
-                true,
-                HitAction::ClickRetryResources,
-            );
-            self.action_button(
-                canvas,
-                join_rect,
-                "Join anyway",
-                false,
-                HitAction::ClickJoinAnyway,
-            );
-            left_edge = retry_rect.x;
-        }
-        self.action_button(
-            canvas,
-            cancel_rect,
-            "Cancel",
-            false,
-            HitAction::ClickCancelLoading,
-        );
-
-        // Discord / Website footer badge strip on the bottom-left.
-        if let Some(theme) = active_theme {
-            let mut badges = Vec::new();
-            if !theme.discord_url.is_empty() {
-                badges.push(format!("DISCORD: {}", theme.discord_url));
-            }
-            if !theme.website_url.is_empty() {
-                badges.push(format!("WEB: {}", theme.website_url));
-            }
-            let badge_max_w = (left_edge - 16 - (cx + 24)).max(0);
-            if !badges.is_empty() && badge_max_w > 80 {
-                let badge_text = badges.join("   |   ");
-                canvas.draw_text_clipped(
-                    cx + 24,
-                    cy + card_h - 42,
-                    badge_max_w,
-                    &badge_text,
-                    OverlayFont::Consolas,
-                    12,
-                    600,
-                    COL_TAG_TEXT,
-                );
-            }
-        }
-    }
-
     /// The two lines under the loading bar: what is happening now, and either a detail or a
     /// "still trying" notice once a step takes long.
     #[allow(clippy::type_complexity)]
-    fn loading_detail_lines(&self) -> (Option<(String, [u8; 4])>, Option<(String, [u8; 4])>) {
+    pub(super) fn loading_detail_lines(&self) -> (Option<(String, [u8; 4])>, Option<(String, [u8; 4])>) {
         let secs = self.loading_stage_secs();
         let slow =
             |after: u64, text: &str| (secs >= after).then(|| (text.to_owned(), COL_STATUS_WARN));
@@ -6956,66 +6350,8 @@ impl StandaloneOverlayUi {
         }
     }
 
-    /// The failure panel: which resources did not load and why, in place of the step list.
-    fn render_loading_failures(&self, canvas: &mut OverlayCanvas, x: i32, y: i32, w: i32, h: i32) {
-        canvas.fill_rect(x, y, w, h, COL_BG_ROW_ALT);
-        canvas.stroke_rect(x, y, w, h, 1, COL_BORDER);
-        canvas.fill_rect(x, y, 3, h, COL_DANGER);
-        let n = self.loading_failures.len();
-        let title = if n == 1 {
-            "1 resource did not load".to_owned()
-        } else {
-            format!("{n} resources did not load")
-        };
-        canvas.draw_text_clipped(
-            x + 14,
-            y + 10,
-            (w - 28).max(0),
-            &title,
-            OverlayFont::Outfit,
-            15,
-            700,
-            COL_TEXT_PRIMARY,
-        );
-        let shown = 3;
-        for (i, (name, why)) in self.loading_failures.iter().take(shown).enumerate() {
-            canvas.draw_text_clipped(
-                x + 14,
-                y + 36 + (i as i32) * 19,
-                (w - 28).max(0),
-                &format!("{name}: {why}"),
-                OverlayFont::Consolas,
-                12,
-                400,
-                COL_TEXT_PRIMARY,
-            );
-        }
-        if n > shown {
-            canvas.draw_text_clipped(
-                x + 14,
-                y + 36 + (shown as i32) * 19,
-                (w - 28).max(0),
-                &format!("and {} more", n - shown),
-                OverlayFont::Consolas,
-                12,
-                400,
-                COL_TEXT_MUTED,
-            );
-        }
-        canvas.draw_text_clipped(
-            x + 14,
-            y + h - 26,
-            (w - 28).max(0),
-            RETRY_EXPLANATION,
-            OverlayFont::Outfit,
-            13,
-            400,
-            COL_TEXT_MUTED,
-        );
-    }
-
-    /// Shared browser and loading screen action with a matching hit area.
-    fn action_button(
+    /// Shared browser and loading screen action with crisp logo-green vertical sheen on primary CTAs.
+    pub(super) fn action_button(
         &mut self,
         canvas: &mut OverlayCanvas,
         rect: HitRect,
@@ -7024,29 +6360,45 @@ impl StandaloneOverlayUi {
         action: HitAction,
     ) {
         let hover = self.hover_mix(action);
-        let bg = if primary {
-            mix_rgba(COL_ACTION, COL_ACTION_HOVER, hover)
+        if primary {
+            let top = mix_rgba(COL_ACTION_TOP, COL_ACTION_HOV_TOP, hover);
+            let bot = mix_rgba(COL_ACTION_BOT, COL_ACTION_HOV_BOT, hover);
+            canvas.round_rect_sheen(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                8,
+                top,
+                bot,
+                Some(COL_PAUSE_BRAND_GREEN_DARK),
+                Some([0xFF, 0xFF, 0xFF, 0x22]),
+            );
         } else {
-            mix_rgba(COL_BG_ROW_ALT, COL_BG_HOVER, hover)
-        };
-        canvas.round_rect(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            10,
-            Some(bg),
-            (!primary).then_some(COL_BORDER),
-        );
-        let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::Outfit, 15, 600);
-        canvas.draw_text_styled(
-            rect.x + (rect.w - tw) / 2,
+            let bg = mix_rgba(COL_BG_SURFACE, COL_BG_HOVER, hover);
+            let border = mix_rgba(COL_BORDER, [0x45, 0x56, 0x6E, 0xFF], hover);
+            canvas.round_rect_sheen(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                8,
+                bg,
+                bg,
+                Some(border),
+                Some(COL_TOP_HIGHLIGHT),
+            );
+        }
+        let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::Outfit, 14, 600);
+        canvas.draw_text_clipped(
+            rect.x + ((rect.w - tw) / 2).max(8),
             rect.y + (rect.h - th) / 2,
+            (rect.w - 16).max(8),
             label,
             OverlayFont::Outfit,
-            15,
+            14,
             600,
-            if primary { COL_INK } else { COL_TEXT_PRIMARY },
+            if primary { COL_TEXT_CRISP } else { COL_TEXT_PRIMARY },
         );
         self.hit_rects.push((rect, action));
     }
@@ -8712,21 +8064,33 @@ fn format_ping_badge(ping_opt: Option<u32>) -> (String, [u8; 4]) {
     }
 }
 
-/// Draws a flat deterministic colored 2-letter monogram icon badge for a server.
-fn draw_server_monogram(canvas: &mut OverlayCanvas, x: i32, y: i32, size: i32, server_name: &str) {
+/// Deterministic muted accent swatch for a server monogram / drawer banner tint.
+pub(super) fn server_monogram_accent(server_name: &str) -> [u8; 4] {
     const PALETTE: [[u8; 4]; 6] = [
-        [0x2A, 0x4E, 0x24, 0xFF], // muted industrial green
-        [0x22, 0x47, 0x6B, 0xFF], // muted steel blue
-        [0x4C, 0x3A, 0x24, 0xFF], // muted bronze/amber
-        [0x33, 0x3D, 0x52, 0xFF], // slate blue
-        [0x27, 0x4C, 0x49, 0xFF], // muted teal
-        [0x4A, 0x2D, 0x3B, 0xFF], // muted crimson-slate
+        [0x2F, 0x5A, 0x1E, 0xFF], // brand forest green
+        [0x1F, 0x4B, 0x73, 0xFF], // coastal steel blue
+        [0x5A, 0x42, 0x1E, 0xFF], // sunset amber-bronze
+        [0x32, 0x41, 0x5C, 0xFF], // deep slate blue
+        [0x1E, 0x52, 0x4E, 0xFF], // bay teal
+        [0x54, 0x2F, 0x42, 0xFF], // dusk plum
     ];
     let mut hash: usize = 5381;
     for b in server_name.bytes() {
         hash = hash.wrapping_mul(33).wrapping_add(usize::from(b));
     }
-    let bg = PALETTE[hash % PALETTE.len()];
+    PALETTE[hash % PALETTE.len()]
+}
+
+/// Draws a rounded deterministic colored 2-letter monogram icon badge for a server.
+pub(super) fn draw_server_monogram(
+    canvas: &mut OverlayCanvas,
+    x: i32,
+    y: i32,
+    size: i32,
+    server_name: &str,
+) {
+    let bg = server_monogram_accent(server_name);
+    let border = mix_rgba(bg, COL_TEXT_CRISP, 0.24);
 
     let mut initials = String::with_capacity(2);
     for word in server_name.split_whitespace() {
@@ -8741,9 +8105,25 @@ fn draw_server_monogram(canvas: &mut OverlayCanvas, x: i32, y: i32, size: i32, s
         initials.push_str("AM");
     }
 
-    canvas.fill_rect(x, y, size, size, bg);
-    canvas.stroke_rect(x, y, size, size, 1, COL_CONSOLE_BORDER);
-    let px_size = if size >= 44 { 20 } else { 12 };
+    let radius = (size / 4).clamp(6, 12);
+    canvas.round_rect_sheen(
+        x,
+        y,
+        size,
+        size,
+        radius,
+        mix_rgba(bg, COL_TEXT_CRISP, 0.08),
+        bg,
+        Some(border),
+        Some(COL_TOP_HIGHLIGHT),
+    );
+    let px_size = if size >= 44 {
+        19
+    } else if size >= 34 {
+        15
+    } else {
+        12
+    };
     let (tw, th) = OverlayCanvas::measure_text(&initials, OverlayFont::Outfit, px_size, 700);
     canvas.draw_text_styled(
         x + (size - tw) / 2,
@@ -9060,6 +8440,17 @@ impl FnvHasher64 {
     }
 
     #[inline]
+    fn opt_u32(&mut self, v: Option<u32>) {
+        match v {
+            Some(n) => {
+                self.u8(1);
+                self.u32(n);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    #[inline]
     fn opt_usize(&mut self, v: Option<usize>) {
         match v {
             Some(n) => {
@@ -9200,6 +8591,27 @@ impl FnvHasher64 {
                 self.u8(34);
                 self.u8(act as u8);
             }
+            Some(HitAction::SelectDirectConnectView) => self.u8(36),
+            Some(HitAction::SelectBrowserSettings) => self.u8(37),
+            Some(HitAction::SetBrowserTag(t)) => {
+                self.u8(38);
+                self.u8(t as u8);
+            }
+            Some(HitAction::SetBrowserSort(s)) => {
+                self.u8(39);
+                self.u8(s as u8);
+            }
+            Some(HitAction::CloseServerDrawer) => self.u8(40),
+            Some(HitAction::CopySelectedEndpoint) => self.u8(41),
+            Some(HitAction::PingDirectConnect) => self.u8(42),
+            Some(HitAction::SelectRecentConnect(i)) => {
+                self.u8(43);
+                self.usize(i);
+            }
+            Some(HitAction::ToggleA11yReducedMotion) => self.u8(44),
+            Some(HitAction::ToggleA11yHighContrast) => self.u8(45),
+            Some(HitAction::CycleA11yTextScale) => self.u8(46),
+            Some(HitAction::ToggleStreamerQuick) => self.u8(47),
         }
     }
 
@@ -9596,6 +9008,9 @@ const ANIM_HOVER_MS: u64 = 120;
 const ANIM_TAB_MS: u64 = 200;
 const ANIM_OPEN_MS: u64 = 240;
 const ANIM_VOICE_MS: u64 = 160;
+const ANIM_NAV_MS: u64 = 180;
+const ANIM_DRAWER_MS: u64 = 160;
+const ANIM_PROGRESS_MS: u64 = 220;
 
 /// When each running UI transition started (see `StandaloneOverlayUi::ease`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -9608,6 +9023,13 @@ struct UiAnim {
     hover_since: Option<Instant>,
     voice_talking: bool,
     voice_since: Option<Instant>,
+    nav_prev: u8,
+    nav_since: Option<Instant>,
+    drawer_open: bool,
+    drawer_since: Option<Instant>,
+    loading_pct_from: u8,
+    loading_pct_to: u8,
+    loading_pct_since: Option<Instant>,
 }
 
 /// `a` blended toward `b` by `t` (0..=1), alpha included.
@@ -12737,6 +12159,23 @@ mod u20_accessibility_tests {
 pub(crate) fn apply_hud_opacity(mut col: [u8; 4], opacity: f32) -> [u8; 4] {
     col[3] = ((f32::from(col[3]) * opacity.clamp(0.0, 1.0)).round() as i32).clamp(0, 255) as u8;
     col
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEXT_CUTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test builds record every label that is still cut or shortened after shrinking, so the
+/// screenshot tests can fail on cut-off text instead of relying on someone spotting it.
+#[cfg(test)]
+pub(crate) fn note_text_cut(text: &str) {
+    TEXT_CUTS.with(|c| c.borrow_mut().push(text.to_owned()));
+}
+
+#[cfg(test)]
+pub(crate) fn take_text_cuts() -> Vec<String> {
+    TEXT_CUTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
 }
 
 /// Font size that makes text `full_w` wide at `px` fit in `avail`, never below 65% of `px`

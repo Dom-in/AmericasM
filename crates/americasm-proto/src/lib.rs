@@ -27,12 +27,14 @@ pub mod player_block;
 pub mod presentation;
 pub mod quant;
 pub mod reliability;
+pub mod shared_npc;
 pub mod state_bag;
 pub mod sync;
 pub mod types;
 pub mod explosion_sync;
 pub mod vehicle_condition;
 pub mod vehicle_ext;
+pub mod weapon_drops;
 
 pub use action_sync::{
     ActionSyncError, ENTITY_ATTACHMENT_EDGE_WIRE_SIZE, EntityAttachmentEdge, HitReaction,
@@ -119,6 +121,18 @@ pub use vehicle_ext::{
     EVENT_LMP3_VEHICLE_EXT, MAX_VEHICLE_PLATE_LEN, VehicleExtendedDelta, VehicleExtendedState,
     VehicleLookRecipe, normalize_rage9_vehicle_health, sanitize_vehicle_plate, veh_ext_dirty,
 };
+pub use weapon_drops::{
+    DEFAULT_WEAPON_DROP_EXPIRY_SECS, DEFAULT_WEAPON_DROP_PROP_MODEL_NAME,
+    EVENT_WEAPON_DROP_REMOVE, EVENT_WEAPON_DROP_REQUEST, EVENT_WEAPON_DROP_SPAWN,
+    EVENT_WEAPON_DROP_SYNC, EVENT_WEAPON_PICKUP_DENIED, EVENT_WEAPON_PICKUP_REQUEST,
+    MAX_WEAPON_DROP_AMMO,
+    MAX_WEAPON_DROP_ATTACHMENTS, MAX_WEAPON_DROP_SYNC_CHUNK_BYTES, MIN_WEAPON_DROP_EXPIRY_SECS,
+    WEAPON_DROP_TAG_DIST_M, WEAPON_DROP_WIRE_VERSION, WEAPON_PICKUP_RANGE_M, WeaponDrop,
+    WeaponDropRemove, WeaponDropRemoveReason, WeaponDropRequest, WeaponDropSyncChunk,
+    WeaponPickupDenied, WeaponPickupDeniedReason, WeaponPickupRequest,
+    default_weapon_drop_prop_model, encode_weapon_drop_sync_chunks,
+    is_within_pickup_range, sanitize_attachments,
+};
 pub use net_timeline::{
     MAX_RELAY_EXTRAPOLATION_MS, RENDER_DELAY_MAX_MS, RENDER_DELAY_MIN_MS, RenderClock,
     SenderTimeline, angular_velocity_between, integrate_angular_velocity,
@@ -156,6 +170,17 @@ pub use quant::{
 pub use reliability::{
     DEFAULT_RESEND_INTERVAL, MAX_IN_FLIGHT, MAX_IN_FLIGHT_BYTES, MAX_RETRANSMITS_PER_TICK,
     ReliableChannel, ReliableError,
+};
+pub use shared_npc::{
+    EVENT_LMP3_NPC_ASSIGN, EVENT_LMP3_NPC_DAMAGE, EVENT_LMP3_NPC_DESPAWN, LocalNpcBatch,
+    LocalNpcEntry, MAX_NPC_ASSIGNS_PER_EVENT, MAX_NPC_COORD_ABS, MAX_NPC_DESPAWNS_PER_EVENT,
+    MAX_NPC_SPEED_MPS, MAX_NPCS_PER_LOCAL_BATCH, MAX_NPCS_PER_SNAPSHOT_PACKET,
+    MAX_OWNED_NPCS_PER_PLAYER, NpcAssignment, NpcDamageWire, SHARED_NPC_MIGRATION_HYSTERESIS_M,
+    SHARED_NPC_OWNER_STALE_SECS,
+    SHARED_NPC_SCOPE_RADIUS_M, SharedNpcState, decode_npc_assignments, decode_npc_despawns,
+    encode_npc_assignments, encode_npc_despawns, npc_flags, npc_vel_is_nonzero,
+    pack_npc_heading_i16, pack_npc_pos_9b, pack_npc_vel_6b, unpack_npc_heading_i16,
+    unpack_npc_pos_9b, unpack_npc_vel_6b,
 };
 pub use state_bag::{
     BagTarget, BagValue, MAX_BAG_BYTES_LEN, MAX_BAG_KEY_LEN, MAX_BAG_STR_LEN,

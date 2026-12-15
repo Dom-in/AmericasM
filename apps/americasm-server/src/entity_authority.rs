@@ -402,6 +402,48 @@ impl EntityAuthority {
         Ok(lease.owner_epoch)
     }
 
+    /// Registers a newly discovered shared NPC (`owner_epoch = 1`) in the unified monotonic
+    /// `owner_epoch` lease table (reusing T-008 fencing).
+    pub fn register_shared_npc_lease(
+        &mut self,
+        net_id: NetEntityId,
+        owner: PlayerId,
+        bucket: u32,
+    ) -> u32 {
+        if bucket != DEFAULT_ROUTING_BUCKET {
+            self.buckets.insert(net_id, bucket);
+        }
+        self.init_lease(net_id, owner)
+    }
+
+    /// Migrates ownership of a tracked shared NPC to `new_owner`, bumping `owner_epoch`
+    /// monotonically and returning an [`EpochOwnershipTransfer`] for `EVENT_LMP3_OWNERSHIP_EPOCH`.
+    pub fn migrate_shared_npc_lease(
+        &mut self,
+        net_id: NetEntityId,
+        new_owner: PlayerId,
+        reason: &str,
+    ) -> Option<EpochOwnershipTransfer> {
+        let old_owner = self.leases.get(&net_id)?.owner;
+        if old_owner == new_owner {
+            return None;
+        }
+        let owner_epoch = self.bump_lease(net_id, new_owner);
+        Some(EpochOwnershipTransfer {
+            net_id,
+            old_owner,
+            new_owner,
+            owner_epoch,
+            reason: reason.to_owned(),
+        })
+    }
+
+    /// Removes a despawned shared NPC's lease and bucket metadata from the authority table.
+    pub fn remove_shared_npc_lease(&mut self, net_id: NetEntityId) {
+        self.leases.remove(&net_id);
+        self.buckets.remove(&net_id);
+    }
+
     /// Returns the configured [`EntityOrphanMode`] for `net_id` (defaults to `DeleteWhenNotRelevant`).
     #[inline]
     pub fn orphan_mode_of(&self, net_id: NetEntityId) -> EntityOrphanMode {

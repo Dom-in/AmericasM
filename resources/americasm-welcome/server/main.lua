@@ -5,11 +5,18 @@
 local POLL_MS = 2000
 -- 30 minutes waiting for the character creator: a card shown earlier covers the creator.
 local MAX_POLLS = 900
--- Process at most 16 due players per tick so a 128+ player burst join never spikes tick budget
--- and uses 0 per-player SetTimeout coroutines (never hits MAX_THREADS_PER_VM = 64).
-local MAX_DUE_PER_TICK = 16
+-- Process at most 8 due players per tick so a burst join never spikes the tick budget; players
+-- past that wait a tick or two. Uses 0 per-player SetTimeout coroutines (never hits
+-- MAX_THREADS_PER_VM = 64).
+local MAX_DUE_PER_TICK = 8
 local online = {}
-local pendingWelcome = {} -- [pid] = { phase = "wait_char"|"delay", remainingMs = number, polls = integer }
+local pendingWelcome = {} -- [pid] = { phase = "wait_char"|"delay", dueMs = number, slot = integer, polls = integer }
+-- Due players are found through a timing wheel of SLOT_MS slots, so a tick only touches the
+-- players that are due. Walking every waiting player each tick took over 2 ms past 1,000 players.
+local SLOT_MS = 250
+local slots = {} -- [slot] = { [pid] = true }
+local clockMs = 0
+local nextSlot = 0 -- first slot not yet processed
 local throttleBuckets = {}
 local throttleEntries = 0
 local MAX_THROTTLE_ENTRIES = 4096
@@ -132,6 +139,20 @@ local function showDelayMs()
     return ms
 end
 
+local function schedule(pid, entry, inMs)
+    local due = clockMs + math.max(0, inMs)
+    local slot = math.max(nextSlot, math.floor(due / SLOT_MS))
+    entry.dueMs = due
+    entry.slot = slot
+    local bucket = slots[slot]
+    if bucket == nil then
+        bucket = {}
+        slots[slot] = bucket
+    end
+    bucket[pid] = true
+    pendingWelcome[pid] = entry
+end
+
 local function startWaitAndShow(pid)
     if online[pid] ~= true or not enabled() or alreadySeen(pid) then
         pendingWelcome[pid] = nil
@@ -140,55 +161,79 @@ local function startWaitAndShow(pid)
     -- Overwriting pendingWelcome[pid] in place deduplicates playerJoining + ready without
     -- spawning per-player SetTimeout coroutines.
     if characterReady(pid) then
-        pendingWelcome[pid] = {
-            phase = "delay",
-            remainingMs = showDelayMs(),
-            polls = 0,
-        }
+        schedule(pid, { phase = "delay", polls = 0 }, showDelayMs())
     else
-        pendingWelcome[pid] = {
-            phase = "wait_char",
-            remainingMs = POLL_MS,
-            polls = 0,
-        }
+        schedule(pid, { phase = "wait_char", polls = 0 }, POLL_MS)
     end
 end
 
 OnTick(function(dtMs)
-    if next(pendingWelcome) == nil then
-        return
-    end
     local stepMs = (type(dtMs) == "number" and dtMs == dtMs and dtMs > 0) and dtMs or 0
-    local due = {}
-    for pid, entry in pairs(pendingWelcome) do
-        entry.remainingMs = entry.remainingMs - stepMs
-        if entry.remainingMs <= 0 and #due < MAX_DUE_PER_TICK then
-            due[#due + 1] = pid
-        end
-    end
-    if #due == 0 then
+    clockMs = clockMs + stepMs
+    if next(pendingWelcome) == nil then
+        slots = {}
+        nextSlot = math.floor(clockMs / SLOT_MS)
         return
     end
-    local isEnabled = enabled()
-    for i = 1, #due do
-        local pid = due[i]
-        local entry = pendingWelcome[pid]
-        if entry ~= nil then
-            if online[pid] ~= true or not isEnabled or alreadySeen(pid) then
-                pendingWelcome[pid] = nil
-            elseif entry.phase == "delay" then
-                pendingWelcome[pid] = nil
-                showTo(pid)
-            else
-                entry.polls = entry.polls + 1
-                if characterReady(pid) or entry.polls >= MAX_POLLS then
-                    entry.phase = "delay"
-                    entry.remainingMs = showDelayMs()
+    local lastSlot = math.floor(clockMs / SLOT_MS)
+    local handled = 0
+    local isEnabled = nil
+    while nextSlot <= lastSlot do
+        local bucket = slots[nextSlot]
+        if bucket ~= nil then
+            -- Collect first: handling a player can put it back into a slot, and a table must not
+            -- gain keys while it is being walked.
+            local due = {}
+            local waiting = false
+            for pid in pairs(bucket) do
+                local entry = pendingWelcome[pid]
+                -- An entry rescheduled since it was put in this slot lives in another one now.
+                if entry == nil or entry.slot ~= nextSlot then
+                    bucket[pid] = nil
+                elseif entry.dueMs > clockMs then
+                    waiting = true
+                elseif handled + #due < MAX_DUE_PER_TICK then
+                    due[#due + 1] = pid
                 else
-                    entry.remainingMs = POLL_MS
+                    waiting = true
                 end
             end
+            for i = 1, #due do
+                local pid = due[i]
+                local entry = pendingWelcome[pid]
+                bucket[pid] = nil
+                handled = handled + 1
+                if isEnabled == nil then
+                    isEnabled = enabled()
+                end
+                -- The seen mark is a stored value: read it when the card is about to show, not on
+                -- every poll while the player is still in the character creator.
+                if online[pid] ~= true or not isEnabled then
+                    pendingWelcome[pid] = nil
+                elseif entry.phase == "delay" then
+                    pendingWelcome[pid] = nil
+                    if not alreadySeen(pid) then
+                        showTo(pid)
+                    end
+                else
+                    entry.polls = entry.polls + 1
+                    if characterReady(pid) or entry.polls >= MAX_POLLS then
+                        entry.phase = "delay"
+                        schedule(pid, entry, showDelayMs())
+                    else
+                        schedule(pid, entry, POLL_MS)
+                    end
+                end
+            end
+            if waiting then
+                -- Not due yet, or over this tick's share: pick up here next tick.
+                return
+            end
+            if next(bucket) == nil then
+                slots[nextSlot] = nil
+            end
         end
+        nextSlot = nextSlot + 1
     end
 end)
 
@@ -285,6 +330,7 @@ end)
 AddEventHandler("onResourceStop", function(resName)
     if resName == "americasm-welcome" then
         pendingWelcome = {}
+        slots = {}
         online = {}
         throttleBuckets = {}
         throttleEntries = 0

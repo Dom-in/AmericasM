@@ -21,9 +21,11 @@ use americasm_proto::client::LifeEvent;
 use americasm_proto::combat_sync::{EVENT_REMOTE_SHOT, EVENT_VITALS, RemoteShot, Vitals};
 use americasm_proto::{
     AnimSync, BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, ClientEvent,
-    ClientTransport, ConnectionStatus, ForceTeleport, KnownServersStore, Lmp3Capabilities,
-    MpConfig, NetEntityId, PlayerDied, PlayerId, PlayerState, ProtocolNegotiation, ServerRespawn,
-    VehicleState, VoiceRange, WeaponFireEvent, WorldSyncEvent, angular_velocity_between,
+    ClientTransport, ConnectionStatus, EVENT_WEAPON_DROP_REMOVE, EVENT_WEAPON_DROP_REQUEST,
+    EVENT_WEAPON_DROP_SPAWN, EVENT_WEAPON_DROP_SYNC, EVENT_WEAPON_PICKUP_REQUEST, ForceTeleport,
+    KnownServersStore, Lmp3Capabilities, MpConfig, NetEntityId, PlayerDied, PlayerId, PlayerState,
+    ProtocolNegotiation, ServerRespawn, VehicleState, VoiceRange, WeaponDrop, WeaponDropRemove,
+    WeaponDropSyncChunk, WeaponFireEvent, WorldSyncEvent, angular_velocity_between,
     decode_capability_tlv, negotiate_capabilities, normalize_server_endpoint, player_flags,
     quat_from_rotation_columns, vehicle_flags,
 };
@@ -986,6 +988,97 @@ fn stop_photo_mode(
     crate::overlay_d3d12::push_console_log(format!("PHOTO MODE OFF ({reason})"));
 }
 
+/// Ground weapon drops: reconciles world props via `EnginePropMirror`, prunes expired entries,
+/// and dispatches debounced C2S drop (`drop` keybind, default `G`) and pickup (`E` within 1.5 m).
+fn tick_weapon_drops(
+    rt: &mut AsiRuntime,
+    title: DiscoveredTitle,
+    local_ped: usize,
+    local_state: Option<&PlayerState>,
+    now: Instant,
+) {
+    rt.weapon_drops.prune_expired(now);
+
+    let Some(lp) = local_state else {
+        return;
+    };
+    let local_bucket = rt.world_sync.current_routing_bucket();
+    if !rt.weapon_drops.is_empty() || rt.world_sync.weapon_drop_prop_count() > 0 {
+        let drop_props = rt.weapon_drops.cached_world_props(local_bucket);
+        unsafe {
+            rt.world_sync
+                .tick_weapon_drop_props(title, local_ped, lp.pos, drop_props, now);
+        }
+    }
+
+    #[cfg(windows)]
+    let foreground = game_window_is_foreground();
+    #[cfg(not(windows))]
+    let foreground = false;
+    let ui_busy = crate::overlay_d3d12::is_gameplay_input_suppressed();
+    let creator_open = crate::overlay_d3d12::is_creator_open();
+
+    let drop_vk = rt
+        .keybinds
+        .vk_for_action(crate::keybinds::ACTION_DROP_WEAPON)
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(crate::weapon_drops::VK_DROP_WEAPON_DEFAULT);
+    let drop_key_shared = rt
+        .keybinds
+        .other_action_on_same_key(crate::keybinds::ACTION_DROP_WEAPON)
+        .is_some();
+
+    let drop_pressed = rt
+        .weapon_drop_key_edge
+        .pressed(foreground && photo_key_down(drop_vk));
+    let pickup_pressed = rt
+        .weapon_pickup_key_edge
+        .pressed(foreground && photo_key_down(crate::weapon_drops::VK_WEAPON_PICKUP));
+
+    let can_interact = rt.world_ready
+        && !ui_busy
+        && !creator_open
+        && rt.photo.is_none()
+        && !rt.local_downed
+        && (lp.flags & (player_flags::DEAD | player_flags::IN_VEHICLE)) == 0;
+    if !can_interact {
+        return;
+    }
+
+    if drop_pressed && !drop_key_shared {
+        let mut held = normalize_weapon_hash(lp.weapon_hash);
+        if held == 0 {
+            held = normalize_weapon_hash(rt.held_weapon);
+        }
+        if held != 0 {
+            let item = americasm_proto::game_weapons::game_item_for(held);
+            let ammo_i32 = rt
+                .weapon_ammo_ledger
+                .get(&item)
+                .copied()
+                .unwrap_or(rt.local_weapon_ammo)
+                .max(0);
+            let ammo = u32::try_from(ammo_i32).unwrap_or(0);
+            if let Some(req) = rt
+                .weapon_drops
+                .try_build_drop_request(held, ammo, Vec::new(), now)
+            {
+                let _ = rt
+                    .transport
+                    .send_net_event(EVENT_WEAPON_DROP_REQUEST, &req.encode());
+            }
+        }
+    }
+
+    if pickup_pressed
+        && let Some(req) = rt.weapon_drops.try_build_pickup_request(lp.pos, now)
+    {
+        let _ = rt
+            .transport
+            .send_net_event(EVENT_WEAPON_PICKUP_REQUEST, &req.encode());
+    }
+}
+
 /// Photo mode: `F6` / F8 `photo` / chat `/photo` toggles a free camera around the frozen local
 /// ped with our HUD hidden. Runs after the Creator block so its camera override wins this tick.
 fn tick_photo_mode(
@@ -1920,6 +2013,25 @@ pub const EVENT_LMP3_HELLO: &str = "__americasm:lmp3:hello";
 pub const EVENT_LMP3_ACK: &str = "__americasm:lmp3:ack";
 
 /// Encodes client `Lmp3Capabilities` for `"__americasm:lmp3:hello"` (`0x<hex>`).
+/// Capabilities this client advertises. Shared NPCs are left out unless the tester asked for
+/// them, because their engine calls have not passed a two-player check in the game yet.
+pub fn client_lmp3_caps_for(shared_npcs_opt_in: bool) -> Lmp3Capabilities {
+    if shared_npcs_opt_in {
+        Lmp3Capabilities::CLIENT_IMPLEMENTED | Lmp3Capabilities::V3_SHARED_NPCS
+    } else {
+        Lmp3Capabilities::CLIENT_IMPLEMENTED
+    }
+}
+
+/// Capabilities this client advertises in this run (`AMERICASM_SHARED_NPCS=1` turns shared NPCs
+/// on for testing; they are off otherwise).
+pub fn client_lmp3_caps() -> Lmp3Capabilities {
+    static OPT_IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    client_lmp3_caps_for(*OPT_IN.get_or_init(|| {
+        std::env::var("AMERICASM_SHARED_NPCS").is_ok_and(|v| v.trim() == "1")
+    }))
+}
+
 pub fn encode_lmp3_hello_payload(caps: Lmp3Capabilities) -> Vec<u8> {
     format!("0x{:x}", caps.bits()).into_bytes()
 }
@@ -2313,6 +2425,10 @@ pub struct AsiRuntime {
     /// After photo mode ends on a key, keep the game's keyboard gated until that key is up, so
     /// the release of `Esc` does not reach the game as a fresh press and open the pause menu.
     photo_release_vk: Option<i32>,
+    /// Server-replicated ground weapon drops + keybind edges (`drop` and `E` pickup).
+    weapon_drops: crate::weapon_drops::WeaponDropClientState,
+    weapon_drop_key_edge: crate::photo_mode::KeyEdge,
+    weapon_pickup_key_edge: crate::photo_mode::KeyEdge,
     netdump: ClientNetdumpRecorder,
     netdump_tick: u32,
     /// F06 persistent per-server player blocking state (voice + text + settings page).
@@ -2948,6 +3064,9 @@ impl AsiRuntime {
         self.local_weapon_ammo = LOCAL_WEAPON_DEFAULT_AMMO;
         self.granted_weapons.clear();
         self.weapon_ammo_ledger.clear();
+        self.weapon_drops.clear();
+        self.weapon_drop_key_edge = crate::photo_mode::KeyEdge::default();
+        self.weapon_pickup_key_edge = crate::photo_mode::KeyEdge::default();
         self.pending_body_loadout_sync = false;
         self.hook_fired_weapons.clear();
         self.local_shot_seq = 0;
@@ -3271,6 +3390,9 @@ impl AsiRuntime {
             capture_key_edge: crate::photo_mode::KeyEdge::default(),
             capture_requested: false,
             photo_release_vk: None,
+            weapon_drops: crate::weapon_drops::WeaponDropClientState::new(),
+            weapon_drop_key_edge: crate::photo_mode::KeyEdge::default(),
+            weapon_pickup_key_edge: crate::photo_mode::KeyEdge::default(),
             netdump: ClientNetdumpRecorder::default(),
             netdump_tick: 0,
             player_blocks: crate::player_blocks::ClientBlockManager::new(),
@@ -5933,7 +6055,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 // V3_OWNERSHIP_EPOCH | V3_ENTITY_SPAWN_ACK | V3_VEHICLE_TIMESTAMP`) over the
                 // encrypted LMP2 channel so unwired bits (`V3_VEHICLE_EXTENDED`) are never burned
                 // on shipping V3.0 clients (`R2-P1-1`). Legacy V2 servers ignore this event cleanly.
-                let hello_payload = encode_lmp3_hello_payload(Lmp3Capabilities::CLIENT_IMPLEMENTED);
+                let hello_payload = encode_lmp3_hello_payload(client_lmp3_caps());
                 let _ = rt
                     .transport
                     .send_net_event(EVENT_LMP3_HELLO, &hello_payload);
@@ -6007,9 +6129,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 payload,
             } => {
                 if sender_id == PlayerId::SERVER && name == EVENT_LMP3_ACK {
-                    if let Some(neg) =
-                        apply_lmp3_ack(Lmp3Capabilities::CLIENT_IMPLEMENTED, &payload)
-                    {
+                    if let Some(neg) = apply_lmp3_ack(client_lmp3_caps(), &payload) {
                         rt.negotiated_lmp3_caps = neg.active_caps;
                         rt.lmp3_negotiated = true;
                         flush_pending_spawn_acks_if_ready(rt);
@@ -6050,6 +6170,37 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 if sender_id == PlayerId::SERVER && name == EVENT_REMOTE_SHOT {
                     if let Some(shot) = RemoteShot::decode(&payload) {
                         rt.world_sync.queue_remote_shot(shot);
+                    }
+                    continue;
+                }
+                if sender_id == PlayerId::SERVER && name == EVENT_WEAPON_DROP_SYNC {
+                    if let Some(chunk) = WeaponDropSyncChunk::decode(&payload) {
+                        rt.weapon_drops.apply_sync(chunk, Instant::now());
+                    }
+                    continue;
+                }
+                if sender_id == PlayerId::SERVER && name == EVENT_WEAPON_DROP_SPAWN {
+                    if let Some(drop) = WeaponDrop::decode(&payload) {
+                        rt.weapon_drops.apply_spawn(drop, Instant::now());
+                    }
+                    continue;
+                }
+                if sender_id == PlayerId::SERVER && name == EVENT_WEAPON_DROP_REMOVE {
+                    if let Some(rem) = WeaponDropRemove::decode(&payload) {
+                        let _ = rt.weapon_drops.apply_remove(rem);
+                    }
+                    continue;
+                }
+                if sender_id == PlayerId::SERVER
+                    && name == americasm_proto::EVENT_WEAPON_PICKUP_DENIED
+                {
+                    // The weapon is still on the ground: say why the key press did nothing.
+                    if let Some(denied) = americasm_proto::WeaponPickupDenied::decode(&payload)
+                        && rt.weapon_drops.get(denied.drop_id).is_some()
+                    {
+                        crate::overlay_d3d12::push_toast(
+                            crate::weapon_drops::pickup_denied_notice(denied.reason).to_owned(),
+                        );
                     }
                     continue;
                 }
@@ -8890,6 +9041,7 @@ fn run_script_tick_inner(paused: bool) {
         }
 
         tick_photo_mode(&mut rt, title, local_ped, local_state.as_ref(), now);
+        tick_weapon_drops(&mut rt, title, local_ped, local_state.as_ref(), now);
         tick_capture_key(&mut rt, title, local_state.as_ref());
         flush_cam_trace();
 
@@ -9653,7 +9805,7 @@ fn run_script_tick_inner(paused: bool) {
                         }
                     });
                 }
-                let world_texts = rt_ref
+                let mut world_texts: Vec<WorldTextRender> = rt_ref
                     .resources
                     .active_world_texts()
                     .into_iter()
@@ -9664,6 +9816,9 @@ fn run_script_tick_inner(paused: bool) {
                         max_dist: t.max_dist,
                     })
                     .collect();
+                let can_pick_up = !rt_ref.local_downed
+                    && (lp.flags & (player_flags::DEAD | player_flags::IN_VEHICLE)) == 0;
+                world_texts.extend(rt_ref.weapon_drops.to_world_texts(lp.pos, can_pick_up));
                 let mut nametags = Vec::with_capacity(rt_ref.scratch_remote_peds.len());
                 let remote_meta = rt_ref.transport.remote_players();
                 let bags = rt_ref.transport.state_bags();
@@ -10226,6 +10381,66 @@ fn run_script_tick_inner(paused: bool) {
                         }
                     }
                 }
+            }
+
+            // Shared on-foot NPC replication (`V3_SHARED_NPCS`): nearest 24 on-foot ambient NPCs
+            // within 120 m owned and streamed to server, remote copies spawned and interpolated,
+            // and hits on remote NPC copies routed attacker -> server -> owner.
+            if !in_creator
+                && rt_ref
+                    .transport
+                    .negotiated_lmp3_caps()
+                    .contains(americasm_proto::Lmp3Capabilities::V3_SHARED_NPCS)
+                && let Some(lid) = rt_ref.transport.local_player_id()
+            {
+                let incoming_npc_dmg = rt_ref.transport.drain_npc_damage();
+                if !incoming_npc_dmg.is_empty() {
+                    let _ = unsafe {
+                        rt_ref
+                            .world_sync
+                            .apply_incoming_shared_npc_damage(title, &incoming_npc_dmg)
+                    };
+                }
+                let npc_assigns = rt_ref.transport.drain_npc_assignments();
+                let npc_despawns = rt_ref.transport.drain_npc_despawns();
+                let npc_transfers = rt_ref.transport.drain_npc_ownership_transfers();
+                let tick_ms = rt_ref.transport.local_tick_ms();
+                let batch_opt = unsafe {
+                    rt_ref.world_sync.step_shared_npcs(
+                        title,
+                        lid,
+                        local_ped,
+                        lp.pos,
+                        rt_ref.transport.shared_npcs(),
+                        &npc_assigns,
+                        &npc_despawns,
+                        &npc_transfers,
+                        now,
+                        tick_ms,
+                    )
+                };
+                if let Some(batch) = batch_opt {
+                    let _ = rt_ref.transport.send_local_npc_batch(&batch);
+                }
+                let outgoing_npc_dmg = unsafe {
+                    rt_ref.world_sync.poll_remote_npc_damage_hits(
+                        title,
+                        lid,
+                        local_ped,
+                        rt_ref.held_weapon,
+                        now,
+                    )
+                };
+                for dmg in outgoing_npc_dmg {
+                    let _ = rt_ref.transport.send_npc_damage(&dmg);
+                }
+                let _ = unsafe {
+                    rt_ref.world_sync.apply_shared_npc_crowd_thinning_iter(
+                        lp.pos,
+                        rt_ref.scratch_remote_peds.iter().map(|(_, st)| st.pos),
+                        1.0 / 60.0,
+                    )
+                };
             }
 
             // 48 kHz Opus voice TX/RX proximity spatial pump (strictly MP-connected, lazy WASAPI).
@@ -14913,8 +15128,34 @@ mod f06_production_wiring_tests {
             rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED),
             "client must negotiate V3_VEHICLE_EXTENDED now that car condition sync is wired"
         );
+        assert!(
+            !rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_SHARED_NPCS),
+            "V3_SHARED_NPCS must remain OFF by default until live 2-client verification passes"
+        );
         // Buffered ACKs were drained & flushed on `EVENT_LMP3_ACK`!
         assert!(rt.world_sync.take_pending_spawn_acks().is_empty());
+    }
+
+    #[test]
+    fn shared_npcs_are_advertised_only_when_the_tester_opts_in() {
+        let default_caps = client_lmp3_caps_for(false);
+        assert_eq!(default_caps, Lmp3Capabilities::CLIENT_IMPLEMENTED);
+        assert!(!default_caps.contains(Lmp3Capabilities::V3_SHARED_NPCS));
+
+        let opted_in = client_lmp3_caps_for(true);
+        assert!(opted_in.contains(Lmp3Capabilities::V3_SHARED_NPCS));
+        assert_eq!(
+            opted_in.bits() & !Lmp3Capabilities::V3_SHARED_NPCS.bits(),
+            Lmp3Capabilities::CLIENT_IMPLEMENTED.bits(),
+            "the switch adds shared NPCs and nothing else"
+        );
+
+        // A server that supports shared NPCs only runs them with a client that asked.
+        let server_ack = encode_lmp3_hello_payload(Lmp3Capabilities::IMPLEMENTED);
+        let off = apply_lmp3_ack(default_caps, &server_ack).expect("ack");
+        assert!(!off.active_caps.contains(Lmp3Capabilities::V3_SHARED_NPCS));
+        let on = apply_lmp3_ack(opted_in, &server_ack).expect("ack");
+        assert!(on.active_caps.contains(Lmp3Capabilities::V3_SHARED_NPCS));
     }
 
     impl RestartHoldBackend for crate::restart_hold::RestartHoldState {

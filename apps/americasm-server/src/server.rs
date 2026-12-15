@@ -62,9 +62,28 @@ use americasm_proto::{
 };
 // Drivers' inputs relayed beside the vehicle snapshots.
 use americasm_proto::{VehicleInputs, append_vehicle_inputs_ext, vehicle_inputs_ext_len};
+// Shared on-foot NPC replication (`V3_SHARED_NPCS`).
+use americasm_proto::{
+    EVENT_LMP3_NPC_ASSIGN, EVENT_LMP3_NPC_DAMAGE, EVENT_LMP3_NPC_DESPAWN, LocalNpcBatch,
+    NpcDamageWire, encode_npc_assignments, encode_npc_despawns,
+};
+use crate::shared_npc::{
+    AuthoritativeSharedNpc, SharedNpcManager, ViewerNpcState, ViewerSnapshotScratch,
+};
 // Deleted vehicles leave every client at once.
 use americasm_proto::{
     EVENT_VEHICLE_REMOVED, MAX_VEHICLES_REMOVED_PER_EVENT, encode_vehicle_removed,
+};
+// Server-authoritative ground weapon drops & pickups (Sync #9).
+use americasm_proto::{
+    EVENT_WEAPON_DROP_REMOVE, EVENT_WEAPON_DROP_REQUEST, EVENT_WEAPON_DROP_SPAWN,
+    EVENT_WEAPON_DROP_SYNC, EVENT_WEAPON_PICKUP_DENIED, EVENT_WEAPON_PICKUP_REQUEST,
+    WeaponDropRemove, WeaponDropRemoveReason, WeaponDropRequest, WeaponPickupDenied,
+    WeaponPickupDeniedReason, WeaponPickupRequest, encode_weapon_drop_sync_chunks,
+};
+use crate::weapon_drops::{
+    PickupRejectReason, RecentWeaponDrop, WeaponDropStore, weapon_class_default_ammo,
+    weapon_class_max_ammo,
 };
 use americasm_scripting::{
     CapabilityPolicy, DeferralAction, DeferralKind, EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE,
@@ -117,6 +136,18 @@ use crate::security::{
 use crate::voice_router::VoiceRouter;
 use crate::webhook::{WebhookDispatcher, WebhookHandle};
 use crate::world_state::WorldStateManager;
+
+/// What a joining player can claim against a full server (see `Server::join_fits_capacity`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotClaim {
+    None,
+    CrashGrace,
+    RestartPriority,
+}
+
+/// Longest unread wait credited to movement checks after a server stall. Past this the server
+/// is so far behind that players are being dropped anyway.
+const MAX_RECEIVE_LAG: Duration = Duration::from_secs(5);
 
 /// Maximum incoming UDP datagrams processed per `step()` call.
 const MAX_RECV_PER_STEP: usize = 4096;
@@ -226,6 +257,9 @@ pub const EVENT_SERVER_POLICY: &str = "cta:server_policy";
 
 /// Encrypted post-handshake LMP3 capability negotiation request (`client -> server`).
 pub const EVENT_LMP3_HELLO: &str = "__americasm:lmp3:hello";
+/// Reserved internal prefix for ground weapon drop events (server -> client broadcasts cannot be
+/// forged by clients).
+const WEAPON_DROP_EVENT_PREFIX: &str = "__americasm:weapon_drop:";
 /// Encrypted post-handshake LMP3 capability negotiation reply (`server -> client`).
 pub const EVENT_LMP3_ACK: &str = "__americasm:lmp3:ack";
 /// Former LMP3 telemetry event name. The server no longer sends it (no client read it); kept
@@ -2525,6 +2559,15 @@ struct ClientSlot {
     life_generation: u32,
     /// Life generation in which a death was already recorded for this client.
     last_death_life_gen: Option<u32>,
+    /// Life generation in which a death weapon drop was already processed (idempotency guard).
+    last_death_drop_life_gen: Option<u32>,
+    /// The last weapon this player dropped: the same weapon cannot be dropped again until the
+    /// player's game has caught up with the drop (see [`RecentWeaponDrop`]).
+    recent_weapon_drop: Option<RecentWeaponDrop>,
+    /// Server-tracked ammo per canonical game weapon item (`game_item_for(hash)`).
+    weapon_ammo: HashMap<u32, u32>,
+    /// Server-tracked attachment hashes per canonical game weapon item (`game_item_for(hash)`).
+    weapon_attachments: HashMap<u32, Vec<u32>>,
     /// Timestamp of the last authoritative respawn or revive (guards delayed pre-revive `PlayerDied`).
     last_revive_at: Option<Instant>,
     /// Timestamp of the last server-confirmed lethal PvP hit (suppresses false Godmode kicks from
@@ -2562,6 +2605,8 @@ struct ClientSlot {
     /// Set once the handshake build descriptor was taken (it is exempt from the event budget once).
     build_info_seen: bool,
     federated_identities: Vec<String>,
+    /// Per-viewer shared NPC replication & damage rate-limit tracking (`V3_SHARED_NPCS`).
+    viewer_npcs: ViewerNpcState,
 }
 
 /// Hard per-client cap on tracked `V3_ENTITY_SPAWN_ACK` IDs to bound memory under floods.
@@ -2616,6 +2661,13 @@ impl ClientSlot {
     fn uses_vehicle_timestamp(&self) -> bool {
         self.negotiated_lmp3_caps
             .contains(Lmp3Capabilities::V3_VEHICLE_TIMESTAMP)
+    }
+
+    /// Returns `true` when this peer negotiated `V3_SHARED_NPCS` shared on-foot NPC replication.
+    #[inline]
+    fn uses_shared_npcs(&self) -> bool {
+        self.negotiated_lmp3_caps
+            .contains(Lmp3Capabilities::V3_SHARED_NPCS)
     }
 
     /// Returns `true` when this peer is eligible to receive ownership of `net_id`:
@@ -3088,8 +3140,11 @@ pub struct Server {
     discover_ip_buckets: HashMap<IpAddr, (TokenBucket, Instant)>,
     state_bags: StateBagStore,
     entity_authority: EntityAuthority,
+    shared_npcs: SharedNpcManager,
+    shared_npc_egress_bytes: u64,
     lag_comp: LagCompensator,
     world_state: WorldStateManager,
+    weapon_drops: WeaponDropStore,
     sp_switches: SpDisableSwitches,
     traffic_density: u8,
     ped_density: u8,
@@ -3204,6 +3259,12 @@ pub struct Server {
     /// Last time a UDP receive error was logged, and how many were suppressed since (rate limit).
     udp_recv_err_logged_at: Option<Instant>,
     udp_recv_err_suppressed: u64,
+    /// Step clock of the last drain that found the socket empty. Anything read later arrived
+    /// after it, which bounds how long a packet sat unread while the server was behind.
+    recv_empty_at: Option<Instant>,
+    /// How long the packets read in this step may have waited unread beyond a normal tick
+    /// (zero while the server keeps up). Movement checks judge them at their earliest arrival.
+    receive_lag: Duration,
     tx_buf: Vec<u8>,
     wire_tx_buf: Vec<u8>,
     plain_rx_buf: Vec<u8>,
@@ -3227,6 +3288,9 @@ pub struct Server {
     scratch_ordered_msgs: Vec<ReliableMsg>,
     scratch_migrations: Vec<OwnershipTransfer>,
     scratch_timed_out: Vec<PlayerId>,
+    scratch_npc_peers: Vec<(PlayerId, [f32; 3], u32, bool)>,
+    scratch_npc_viewers: Vec<PlayerId>,
+    scratch_npc_snapshot: ViewerSnapshotScratch,
     scratch_mirror_ids: Vec<PlayerId>,
     scratch_mirror_vehs: Vec<(PlayerId, NetEntityId)>,
     scratch_prio_candidates: Vec<(usize, u32, f32, bool, bool)>,
@@ -4056,6 +4120,8 @@ impl Server {
         let (clip_written_tx, clip_written_rx) = mpsc::channel::<String>();
         // `config` moves into the struct below, so its PvP switch is read first.
         let enable_pvp = config.enable_pvp;
+        let max_players = config.max_players;
+        let weapon_drop_ttl_ms = config.weapon_drop_expiry_secs.saturating_mul(1_000);
 
         let mut server = Self {
             config,
@@ -4073,9 +4139,12 @@ impl Server {
             discover_global_bucket: TokenBucket::new(100.0, 100.0, now),
             discover_ip_buckets: HashMap::new(),
             state_bags,
+            shared_npcs: SharedNpcManager::with_max_players(max_players),
+            shared_npc_egress_bytes: 0,
             entity_authority,
             lag_comp: LagCompensator::new(),
             world_state,
+            weapon_drops: WeaponDropStore::new(weapon_drop_ttl_ms),
             sp_switches,
             traffic_density: 100,
             ped_density: 100,
@@ -4161,6 +4230,8 @@ impl Server {
             consumed_reconnect_nonces: HashMap::new(),
             udp_recv_err_logged_at: None,
             udp_recv_err_suppressed: 0,
+            recv_empty_at: None,
+            receive_lag: Duration::ZERO,
             tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             wire_tx_buf: Vec::with_capacity(MAX_WIRE_PACKET_SIZE),
             plain_rx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
@@ -4178,6 +4249,9 @@ impl Server {
             scratch_ordered_msgs: Vec::with_capacity(8),
             scratch_migrations: Vec::with_capacity(8),
             scratch_timed_out: Vec::with_capacity(8),
+            scratch_npc_peers: Vec::with_capacity(64),
+            scratch_npc_viewers: Vec::with_capacity(64),
+            scratch_npc_snapshot: ViewerSnapshotScratch::with_capacity(),
             scratch_mirror_ids: Vec::new(),
             scratch_mirror_vehs: Vec::new(),
             scratch_prio_candidates: Vec::with_capacity(128),
@@ -4704,6 +4778,7 @@ impl Server {
                     now_ms,
                 );
                 self.dispatch_presentation_deliveries(&pres_deliveries, now);
+                self.send_weapon_drop_sync(player_id, bucket, true, now);
             }
         }
 
@@ -5593,16 +5668,23 @@ impl Server {
     /// atomically replaces `granted_weapons`, strips any baked-in archetype guns from the ped body,
     /// and re-stows legitimately owned firearms across join / character creation / model swaps (`WPN-03`).
     fn sync_player_loadout(&mut self, player_id: PlayerId, cta_id: &str, now: Instant) {
-        let args: Vec<americasm_scripting::ScriptValue> = self
+        let weapon_hashes: Vec<u32> = self
             .economy
             .get(cta_id)
-            .map(|acc| {
-                acc.weapons
-                    .iter()
-                    .map(|&hash| americasm_scripting::ScriptValue::Int(i64::from(hash)))
-                    .collect()
-            })
+            .map(|acc| acc.weapons.iter().copied().collect())
             .unwrap_or_default();
+        if let Some(c) = self.clients.get_mut(&player_id) {
+            for &hash in &weapon_hashes {
+                let item = americasm_proto::game_weapons::game_item_for(hash);
+                c.weapon_ammo
+                    .entry(item)
+                    .or_insert_with(|| weapon_class_default_ammo(hash));
+            }
+        }
+        let args: Vec<americasm_scripting::ScriptValue> = weapon_hashes
+            .into_iter()
+            .map(|hash| americasm_scripting::ScriptValue::Int(i64::from(hash)))
+            .collect();
         let Ok(payload) = americasm_scripting::encode_script_args(&args) else {
             return;
         };
@@ -5617,6 +5699,599 @@ impl Server {
             },
             now,
         );
+    }
+
+    /// Sends the full active ground-weapon-drop list for `bucket` to `player_id` (late join / bucket switch).
+    /// When `send_if_empty` is `false` (initial join), empty buckets send zero wire frames.
+    fn send_weapon_drop_sync(
+        &mut self,
+        player_id: PlayerId,
+        bucket: u32,
+        send_if_empty: bool,
+        now: Instant,
+    ) {
+        let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+        let drops = self.weapon_drops.snapshot_for_bucket(bucket, now_ms);
+        if drops.is_empty() && !send_if_empty {
+            return;
+        }
+        for chunk in encode_weapon_drop_sync_chunks(&drops) {
+            let _ = self.queue_client_reliable(
+                player_id,
+                ReliableLane::Events,
+                ReliableMsg::NetEvent {
+                    sender_id: PlayerId::SERVER,
+                    target: EventTarget::Player(player_id),
+                    name: EVENT_WEAPON_DROP_SYNC.to_owned(),
+                    payload: chunk,
+                },
+                now,
+            );
+        }
+    }
+
+    fn broadcast_weapon_drop_remove(
+        &mut self,
+        bucket: u32,
+        rem: WeaponDropRemove,
+        now: Instant,
+    ) {
+        self.broadcast_reliable_in_bucket(
+            bucket,
+            ReliableMsg::NetEvent {
+                sender_id: PlayerId::SERVER,
+                target: EventTarget::Broadcast,
+                name: EVENT_WEAPON_DROP_REMOVE.to_owned(),
+                payload: rem.encode(),
+            },
+            None,
+            now,
+        );
+    }
+
+    fn prune_expired_weapon_drops(&mut self, now: Instant) {
+        if self.weapon_drops.is_empty() {
+            return;
+        }
+        let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+        for expired in self.weapon_drops.prune_expired(now_ms) {
+            self.broadcast_weapon_drop_remove(
+                expired.routing_bucket,
+                WeaponDropRemove {
+                    drop_id: expired.id,
+                    reason: WeaponDropRemoveReason::Expired,
+                    picker_id: PlayerId::NONE,
+                },
+                now,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_weapon_drop_script_map(
+        drop_id: Option<u32>,
+        weapon_hash: u32,
+        ammo: u32,
+        attachments: &[u32],
+        pos: [f32; 3],
+        owner_id: PlayerId,
+        reason: Option<&str>,
+        expires_at_ms: Option<u64>,
+    ) -> ScriptValue {
+        let mut map = BTreeMap::new();
+        if let Some(id) = drop_id {
+            map.insert("dropId".to_owned(), ScriptValue::Int(i64::from(id)));
+        }
+        map.insert(
+            "weaponHash".to_owned(),
+            ScriptValue::Int(i64::from(weapon_hash)),
+        );
+        map.insert("ammo".to_owned(), ScriptValue::Int(i64::from(ammo)));
+        map.insert(
+            "attachments".to_owned(),
+            ScriptValue::Array(
+                attachments
+                    .iter()
+                    .map(|&h| ScriptValue::Int(i64::from(h)))
+                    .collect(),
+            ),
+        );
+        map.insert("x".to_owned(), ScriptValue::Float(f64::from(pos[0])));
+        map.insert("y".to_owned(), ScriptValue::Float(f64::from(pos[1])));
+        map.insert("z".to_owned(), ScriptValue::Float(f64::from(pos[2])));
+        map.insert(
+            "ownerId".to_owned(),
+            ScriptValue::Int(i64::from(owner_id.raw())),
+        );
+        if let Some(r) = reason {
+            map.insert("reason".to_owned(), ScriptValue::Str(r.to_owned()));
+        }
+        if let Some(exp) = expires_at_ms {
+            map.insert(
+                "expiresAtMs".to_owned(),
+                ScriptValue::Int(i64::try_from(exp).unwrap_or(i64::MAX)),
+            );
+        }
+        ScriptValue::Map(map)
+    }
+
+    /// Idempotent per-death weapon drop helper shared by lethal `DamageAck` and `PlayerDied`.
+    ///
+    /// Uses `death_life_gen` so a single death touching both paths can drop at most one weapon,
+    /// and never runs unless the server owner explicitly opted into `drop_weapon_on_death = true`.
+    fn try_drop_weapon_on_death(
+        &mut self,
+        victim_id: PlayerId,
+        death_life_gen: u32,
+        drop_pos: [f32; 3],
+        now: Instant,
+    ) -> Option<u32> {
+        if !self.config.drop_weapon_on_death {
+            return None;
+        }
+        let held_weapon = {
+            let client = self.clients.get_mut(&victim_id)?;
+            if client.last_death_drop_life_gen == Some(death_life_gen) {
+                return None;
+            }
+            client.last_death_drop_life_gen = Some(death_life_gen);
+            client.latest_state.weapon_hash
+        };
+        if held_weapon == 0 {
+            return None;
+        }
+        self.handle_player_weapon_drop(victim_id, held_weapon, None, drop_pos, "death", now)
+    }
+
+    /// Server-authoritative weapon drop handler (manual keybind `"drop"` or `"death"`).
+    ///
+    /// Security invariants:
+    /// - For manual drops (`reason == "drop"`), requires `weapon_hash == latest_state.weapon_hash`
+    ///   so clients cannot spawn arbitrary unheld weapons.
+    /// - Ground ammo comes strictly from server-tracked `weapon_ammo` (or class-capped fallback for
+    ///   untracked SP weapons when `disable_sp_economy == false`) — never trusting client `9999`.
+    /// - Attachments come strictly from server-tracked `weapon_attachments` (never minting
+    ///   client-fabricated component hashes).
+    /// - Only touches persistent economy ownership when `disable_sp_economy` is `true`.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_player_weapon_drop(
+        &mut self,
+        player_id: PlayerId,
+        weapon_hash: u32,
+        client_ammo_hint: Option<u32>,
+        drop_pos: [f32; 3],
+        reason: &str,
+        now: Instant,
+    ) -> Option<u32> {
+        use americasm_proto::game_weapons::{game_item_for, is_handheld_item, is_unarmed};
+        if weapon_hash == 0
+            || is_unarmed(weapon_hash)
+            || is_handheld_item(weapon_hash)
+            || !drop_pos.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let is_manual = reason == "drop";
+        let item = game_item_for(weapon_hash);
+        let max_ammo = weapon_class_max_ammo(weapon_hash);
+        let default_ammo = weapon_class_default_ammo(weapon_hash);
+        let (identity_id, authoritative_ammo, server_attachments) = {
+            let c = self.clients.get(&player_id)?;
+            // The weapon already went on the ground a moment ago. The player's game may not
+            // have heard yet and still reports it as held, so a death or a second key press
+            // must not drop a second copy.
+            if c.recent_weapon_drop
+                .is_some_and(|recent| recent.blocks(item, now))
+            {
+                tracing::debug!(
+                    %player_id,
+                    weapon_hash = format_args!("0x{weapon_hash:08x}"),
+                    reason,
+                    "rejected repeat drop of a weapon that was just dropped"
+                );
+                return None;
+            }
+            if is_manual && (!c.has_state || c.latest_state.weapon_hash != weapon_hash) {
+                tracing::debug!(
+                    %player_id,
+                    requested = format_args!("0x{weapon_hash:08x}"),
+                    held = format_args!("0x{:08x}", c.latest_state.weapon_hash),
+                    "rejected weapon drop for hash not matching held weapon"
+                );
+                return None;
+            }
+            let ammo = match c.weapon_ammo.get(&item).copied() {
+                Some(tracked) => tracked.min(max_ammo),
+                None if self.config.disable_sp_economy => default_ammo.min(max_ammo),
+                None => client_ammo_hint
+                    .map_or(default_ammo, |hint| hint.min(default_ammo))
+                    .min(max_ammo),
+            };
+            let atts = c.weapon_attachments.get(&item).cloned().unwrap_or_default();
+            (c.identity_id.as_str().to_owned(), ammo, atts)
+        };
+
+        if self.config.disable_sp_economy && !self.economy.owns_weapon(&identity_id, weapon_hash) {
+            tracing::debug!(
+                %player_id,
+                weapon_hash = format_args!("0x{weapon_hash:08x}"),
+                "rejected weapon drop for unowned weapon under disable_sp_economy"
+            );
+            return None;
+        }
+
+        let clean_attachments = americasm_proto::sanitize_attachments(&server_attachments);
+        if !self.resource_mgr.catalog().running().is_empty() {
+            let hook_data = Self::build_weapon_drop_script_map(
+                None,
+                weapon_hash,
+                authoritative_ammo,
+                &clean_attachments,
+                drop_pos,
+                player_id,
+                Some(reason),
+                None,
+            );
+            let canceled = self
+                .resource_mgr
+                .dispatch_server_hook(
+                    "OnWeaponDrop",
+                    None,
+                    vec![ScriptValue::Int(i64::from(player_id.raw())), hook_data],
+                )
+                .unwrap_or(false);
+            self.flush_script_outputs(now);
+            if canceled {
+                return None;
+            }
+        }
+
+        // Re-read client state, ownership, and store capacity after script hook before revoking.
+        let (identity_id, bucket) = {
+            let c = self.clients.get(&player_id)?;
+            if c.recent_weapon_drop
+                .is_some_and(|recent| recent.blocks(item, now))
+            {
+                return None;
+            }
+            if is_manual && (!c.has_state || c.latest_state.weapon_hash != weapon_hash) {
+                return None;
+            }
+            (c.identity_id.as_str().to_owned(), c.routing_bucket)
+        };
+        if self.config.disable_sp_economy && !self.economy.owns_weapon(&identity_id, weapon_hash) {
+            return None;
+        }
+        let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+        if !self.weapon_drops.can_accept_drop(player_id, now_ms) {
+            return None;
+        }
+
+        // Only touch persistent economy ownership when `disable_sp_economy` is enabled.
+        let to_remove: Vec<u32> = if self.config.disable_sp_economy {
+            let revoked = self.economy.revoke_weapon_matching(&identity_id, weapon_hash);
+            if revoked.is_empty() {
+                return None;
+            }
+            self.persist_economy(&identity_id);
+            self.sync_player_economy_bag(player_id, &identity_id, now);
+            revoked
+        } else {
+            vec![weapon_hash]
+        };
+
+        for h in to_remove {
+            if let Ok(payload) = encode_script_args(&[ScriptValue::Int(i64::from(h))]) {
+                let _ = self.queue_client_reliable(
+                    player_id,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        target: EventTarget::Player(player_id),
+                        sender_id: PlayerId::SERVER,
+                        name: "combat:remove_weapon".to_owned(),
+                        payload,
+                    },
+                    now,
+                );
+            }
+        }
+        if let Some(c) = self.clients.get_mut(&player_id) {
+            c.weapon_ammo.remove(&item);
+            c.weapon_attachments.remove(&item);
+            if game_item_for(c.latest_state.weapon_hash) == item {
+                c.latest_state.weapon_hash = 0;
+            }
+            c.recent_weapon_drop = Some(RecentWeaponDrop::new(item, now));
+        }
+
+        let (drop, evicted) = self
+            .weapon_drops
+            .spawn(
+                weapon_hash,
+                authoritative_ammo,
+                clean_attachments,
+                drop_pos,
+                player_id,
+                bucket,
+                now_ms,
+                None,
+            )
+            .ok()?;
+
+        if let Some(old) = evicted {
+            self.broadcast_weapon_drop_remove(
+                old.routing_bucket,
+                WeaponDropRemove {
+                    drop_id: old.id,
+                    reason: WeaponDropRemoveReason::Cleared,
+                    picker_id: PlayerId::NONE,
+                },
+                now,
+            );
+        }
+
+        let wire = drop.to_wire(now_ms).encode();
+        self.broadcast_reliable_in_bucket(
+            drop.routing_bucket,
+            ReliableMsg::NetEvent {
+                sender_id: PlayerId::SERVER,
+                target: EventTarget::Broadcast,
+                name: EVENT_WEAPON_DROP_SPAWN.to_owned(),
+                payload: wire,
+            },
+            None,
+            now,
+        );
+
+        if !self.resource_mgr.catalog().running().is_empty() {
+            let committed = Self::build_weapon_drop_script_map(
+                Some(drop.id),
+                drop.weapon_hash,
+                drop.ammo,
+                &drop.attachments,
+                drop.position,
+                drop.owner,
+                Some(reason),
+                Some(drop.expires_at_ms),
+            );
+            let _ = self.resource_mgr.dispatch_server_hook(
+                "weaponDropped",
+                None,
+                vec![ScriptValue::Int(i64::from(player_id.raw())), committed],
+            );
+            self.flush_script_outputs(now);
+        }
+
+        Some(drop.id)
+    }
+
+    /// `true` when the player is in a vehicle, by the seat the server gave them or by their
+    /// own latest state.
+    fn player_is_seated(&self, player_id: PlayerId) -> bool {
+        self.entity_authority.player_seat(player_id).is_some()
+            || self.clients.get(&player_id).is_some_and(|c| {
+                c.has_state && (c.latest_state.flags & player_flags::IN_VEHICLE) != 0
+            })
+    }
+
+    /// Tells one player that their pickup was refused and the weapon is still on the ground.
+    fn send_weapon_pickup_denied(
+        &mut self,
+        picker_id: PlayerId,
+        drop_id: u32,
+        reason: WeaponPickupDeniedReason,
+        now: Instant,
+    ) {
+        let _ = self.queue_client_reliable(
+            picker_id,
+            ReliableLane::Events,
+            ReliableMsg::NetEvent {
+                sender_id: PlayerId::SERVER,
+                target: EventTarget::Player(picker_id),
+                name: EVENT_WEAPON_PICKUP_DENIED.to_owned(),
+                payload: WeaponPickupDenied { drop_id, reason }.encode(),
+            },
+            now,
+        );
+    }
+
+    /// Strictly server-arbitrated pickup handler (`E` within 1.5 m).
+    ///
+    /// Simultaneous requests for the same `drop_id` execute sequentially on the server tick and
+    /// `commit_pickup` atomically removes the drop on the first winner, preventing duplicates.
+    fn handle_player_weapon_pickup(
+        &mut self,
+        picker_id: PlayerId,
+        req: WeaponPickupRequest,
+        now: Instant,
+    ) -> bool {
+        if self.lag_comp.is_dead(picker_id) || self.has_pending_respawn(picker_id) {
+            return false;
+        }
+        let Some((picker_pos, picker_bucket)) = self
+            .clients
+            .get(&picker_id)
+            .filter(|c| c.has_state)
+            .map(|c| (c.latest_state.pos, c.routing_bucket))
+        else {
+            return false;
+        };
+
+        let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+        let candidate = match self.weapon_drops.validate_pickup(
+            req.drop_id,
+            picker_pos,
+            picker_bucket,
+            now_ms,
+        ) {
+            Ok(drop) => drop.clone(),
+            Err(PickupRejectReason::Expired) => {
+                self.prune_expired_weapon_drops(now);
+                return false;
+            }
+            Err(_) => return false,
+        };
+
+        // Weapons are picked up on foot. A seated player is refused here as well as in the
+        // game, so a modified game cannot grab a weapon through the car door.
+        if self.player_is_seated(picker_id) {
+            self.send_weapon_pickup_denied(
+                picker_id,
+                candidate.id,
+                WeaponPickupDeniedReason::InVehicle,
+                now,
+            );
+            return false;
+        }
+
+        if !self.resource_mgr.catalog().running().is_empty() {
+            let hook_data = Self::build_weapon_drop_script_map(
+                Some(candidate.id),
+                candidate.weapon_hash,
+                candidate.ammo,
+                &candidate.attachments,
+                candidate.position,
+                candidate.owner,
+                None,
+                Some(candidate.expires_at_ms),
+            );
+            let canceled = self
+                .resource_mgr
+                .dispatch_server_hook(
+                    "OnWeaponPickup",
+                    None,
+                    vec![ScriptValue::Int(i64::from(picker_id.raw())), hook_data],
+                )
+                .unwrap_or(false);
+            self.flush_script_outputs(now);
+            if canceled {
+                return false;
+            }
+        }
+
+        // Re-check picker still connected, alive and on foot after script hook before atomic claim.
+        if self.lag_comp.is_dead(picker_id)
+            || self.has_pending_respawn(picker_id)
+            || self.player_is_seated(picker_id)
+        {
+            return false;
+        }
+        let Some(identity_id) = self
+            .clients
+            .get(&picker_id)
+            .map(|c| c.identity_id.as_str().to_owned())
+        else {
+            return false;
+        };
+        // The script hook may have removed the drop.
+        if self.weapon_drops.get(req.drop_id).is_none() {
+            return false;
+        }
+
+        // Only mutate persistent economy ownership when `disable_sp_economy` is ON; otherwise
+        // simply deliver the weapon in-session without creating a permanent economy grant.
+        // The grant is saved before the drop leaves the ground: if it cannot be saved, the
+        // weapon stays where it is for the next try and the player is told.
+        let newly_granted = self.config.disable_sp_economy
+            && !self
+                .economy
+                .get(&identity_id)
+                .is_some_and(|account| account.weapons.contains(&candidate.weapon_hash));
+        if self.config.disable_sp_economy {
+            if !self.set_equipment_grant(&identity_id, candidate.weapon_hash, true) {
+                tracing::warn!(
+                    %picker_id,
+                    drop_id = candidate.id,
+                    "weapon pickup refused: the grant could not be saved, drop kept on the ground"
+                );
+                self.send_weapon_pickup_denied(
+                    picker_id,
+                    candidate.id,
+                    WeaponPickupDeniedReason::NotSaved,
+                    now,
+                );
+                return false;
+            }
+            self.sync_player_economy_bag(picker_id, &identity_id, now);
+        }
+
+        let Some(drop) = self.weapon_drops.commit_pickup(req.drop_id) else {
+            // Cannot happen (the drop was there a moment ago and nothing ran in between), but
+            // a grant must never outlive a pickup that did not take the weapon off the ground.
+            if newly_granted {
+                let _ = self.set_equipment_grant(&identity_id, candidate.weapon_hash, false);
+                self.sync_player_economy_bag(picker_id, &identity_id, now);
+            }
+            return false;
+        };
+
+        if let Some(picker) = self.clients.get_mut(&picker_id) {
+            let item = americasm_proto::game_weapons::game_item_for(drop.weapon_hash);
+            // The picker holds this weapon again: a later drop of it is a new drop.
+            if picker
+                .recent_weapon_drop
+                .is_some_and(|recent| recent.item == item)
+            {
+                picker.recent_weapon_drop = None;
+            }
+            let max_ammo = weapon_class_max_ammo(drop.weapon_hash);
+            let prev = picker.weapon_ammo.get(&item).copied().unwrap_or(0);
+            picker
+                .weapon_ammo
+                .insert(item, prev.saturating_add(drop.ammo).min(max_ammo));
+            if !drop.attachments.is_empty() {
+                picker
+                    .weapon_attachments
+                    .insert(item, drop.attachments.clone());
+            }
+        }
+        if let Ok(payload) = encode_script_args(&[
+            ScriptValue::Int(i64::from(drop.weapon_hash)),
+            ScriptValue::Int(i64::from(drop.ammo)),
+        ]) {
+            let _ = self.queue_client_reliable(
+                picker_id,
+                ReliableLane::Events,
+                ReliableMsg::NetEvent {
+                    target: EventTarget::Player(picker_id),
+                    sender_id: PlayerId::SERVER,
+                    name: "combat:give_weapon".to_owned(),
+                    payload,
+                },
+                now,
+            );
+        }
+
+        self.broadcast_weapon_drop_remove(
+            drop.routing_bucket,
+            WeaponDropRemove {
+                drop_id: drop.id,
+                reason: WeaponDropRemoveReason::PickedUp,
+                picker_id,
+            },
+            now,
+        );
+
+        if !self.resource_mgr.catalog().running().is_empty() {
+            let committed = Self::build_weapon_drop_script_map(
+                Some(drop.id),
+                drop.weapon_hash,
+                drop.ammo,
+                &drop.attachments,
+                drop.position,
+                drop.owner,
+                None,
+                Some(drop.expires_at_ms),
+            );
+            let _ = self.resource_mgr.dispatch_server_hook(
+                "weaponPickedUp",
+                None,
+                vec![ScriptValue::Int(i64::from(picker_id.raw())), committed],
+            );
+            self.flush_script_outputs(now);
+        }
+
+        true
     }
 
     /// Delivers an owner-private player State Bag delta (see [`owner_private_bag_owner`]) to
@@ -6998,6 +7673,16 @@ impl Server {
                         tracing::warn!(%target_id, "equipment grant rejected by economy store");
                         continue;
                     }
+                    if let Some(c) = self.clients.get_mut(&target_id) {
+                        let item = americasm_proto::game_weapons::game_item_for(weapon_hash);
+                        let capped = ammo.min(weapon_class_max_ammo(weapon_hash));
+                        c.weapon_ammo.insert(item, capped);
+                        if c.recent_weapon_drop
+                            .is_some_and(|recent| recent.item == item)
+                        {
+                            c.recent_weapon_drop = None;
+                        }
+                    }
                     self.sync_player_economy_bag(target_id, identity_id.as_str(), now);
                     if let Ok(payload) = encode_script_args(&[
                         ScriptValue::Int(i64::from(weapon_hash)),
@@ -7028,6 +7713,11 @@ impl Server {
                     if !self.set_equipment_grant(identity_id.as_str(), weapon_hash, false) {
                         tracing::warn!(%target_id, "equipment removal rejected by economy store");
                         continue;
+                    }
+                    if let Some(c) = self.clients.get_mut(&target_id) {
+                        let item = americasm_proto::game_weapons::game_item_for(weapon_hash);
+                        c.weapon_ammo.remove(&item);
+                        c.weapon_attachments.remove(&item);
                     }
                     self.sync_player_economy_bag(target_id, identity_id.as_str(), now);
                     if let Ok(payload) =
@@ -7709,6 +8399,46 @@ impl Server {
             .insert(identity_id.to_owned(), token.expires_unix_secs);
         self.queue_grace.record_disconnect(identity_id, now);
         true
+    }
+
+    fn join_slot_claim(&self, crash_grace: bool, restart_priority: bool) -> SlotClaim {
+        if restart_priority {
+            SlotClaim::RestartPriority
+        } else if crash_grace {
+            SlotClaim::CrashGrace
+        } else {
+            SlotClaim::None
+        }
+    }
+
+    /// Whether one more player fits under `max_players`.
+    ///
+    /// A crash-grace hold (a player dropped without a kick) keeps the slot for its owner for a
+    /// few minutes: everyone else must leave room for the holds still waiting, and the owner
+    /// takes the slot the hold kept free. The slot count itself is never passed that way; before
+    /// this, a full server that dropped players for lag let them all back in on their holds and
+    /// went over the limit. Only a signed restart-priority token (handed out by a graceful
+    /// restart) still admits its owner on a full server, as promised in the restart notice.
+    fn join_fits_capacity(&self, slot: SlotClaim, now: Instant) -> bool {
+        let max = usize::from(self.config.max_players);
+        let online = self.total_player_count();
+        match slot {
+            SlotClaim::RestartPriority => true,
+            SlotClaim::CrashGrace => online < max,
+            SlotClaim::None => {
+                online < max && online.saturating_add(self.crash_grace_reserved(now)) < max
+            }
+        }
+    }
+
+    /// Crash-grace holds still waiting for their owner, not counting restart-priority holders
+    /// (those get in on their token and do not keep a slot free).
+    fn crash_grace_reserved(&self, now: Instant) -> usize {
+        let now_unix = BanList::now_unix_secs();
+        self.queue_grace
+            .active_holders(now)
+            .filter(|id| !self.has_priority_reconnect_slot(id, now_unix))
+            .count()
     }
 
     #[inline]
@@ -8425,6 +9155,14 @@ impl Server {
                 if !self.set_equipment_grant(&cta_id, weapon_hash, true) {
                     return (format!("Could not save equipment for #{player_id}."), false);
                 }
+                if let Some(c) = self.clients.get_mut(&player_id) {
+                    let item = americasm_proto::game_weapons::game_item_for(weapon_hash);
+                    c.weapon_ammo
+                        .insert(item, weapon_class_default_ammo(weapon_hash));
+                    if c.recent_weapon_drop.is_some_and(|recent| recent.item == item) {
+                        c.recent_weapon_drop = None;
+                    }
+                }
                 let now = Instant::now();
                 self.sync_player_economy_bag(player_id, &cta_id, now);
                 let pkt = self.clients.get_mut(&player_id).map(|c| {
@@ -8745,6 +9483,17 @@ impl Server {
         let mut ran_tick = false;
         let mut phases = [0u64; STEP_PHASES.len()];
         let mut lap = step_started;
+        // A packet read now arrived after the last drain that emptied the socket. Past one tick
+        // of that gap the server is behind, and states that left a client seconds apart can be
+        // read together. Movement checks get the gap so they judge time, not read order.
+        self.receive_lag = self
+            .recv_empty_at
+            .map_or(Duration::ZERO, |empty_at| {
+                now.saturating_duration_since(empty_at)
+                    .saturating_sub(self.tick_interval)
+            })
+            .min(MAX_RECEIVE_LAG);
+        self.anticheat_v2.set_receive_lag(self.receive_lag);
         // 1. Drain incoming UDP packets directly via stack buffer (0 heap allocations per datagram).
         let mut rx_buf = [0u8; MAX_WIRE_PACKET_SIZE + 64];
         let mut received = 0usize;
@@ -8759,6 +9508,9 @@ impl Server {
                     if e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::Interrupted =>
                 {
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        self.recv_empty_at = Some(now);
+                    }
                     break;
                 }
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
@@ -8782,6 +9534,7 @@ impl Server {
         // 2. Evict timed-out clients, expired connecting deferrals, & stale pending handshake sessions.
         self.evict_timed_out(now);
         self.evict_timed_out_connecting(now);
+        self.prune_expired_weapon_drops(now);
         if now.saturating_duration_since(self.last_housekeeping) >= Duration::from_secs(5) {
             self.last_housekeeping = now;
             self.pending_sessions.retain(|_, p| {
@@ -9702,17 +10455,11 @@ impl Server {
                 // Check server capacity (unless reconnecting from same socket, holding a crash-grace
                 // slot, or holding a verified graceful-restart priority slot).
                 let is_existing = self.addr_to_id.contains_key(&src);
-                let has_crash_grace = self
-                    .queue_grace
-                    .has_active_grace(res.identity_id.as_str(), now)
-                    || self.has_priority_reconnect_slot(
-                        res.identity_id.as_str(),
-                        BanList::now_unix_secs(),
-                    );
-                if !is_existing
-                    && !has_crash_grace
-                    && self.total_player_count() >= usize::from(self.config.max_players)
-                {
+                let slot = self.join_slot_claim(
+                    self.queue_grace.has_active_grace(res.identity_id.as_str(), now),
+                    self.has_priority_reconnect_slot(res.identity_id.as_str(), BanList::now_unix_secs()),
+                );
+                if !is_existing && !self.join_fits_capacity(slot, now) {
                     let reject = encode_handshake_reject(client_random, "server full");
                     self.send_wire_bytes(src, &reject);
                     return;
@@ -9856,15 +10603,12 @@ impl Server {
             return;
         }
 
-        // Peek only: `finalize_client_join` consumes the hold and re-checks capacity (grace-01).
-        let has_crash_grace = self
-            .queue_grace
-            .has_active_grace(pending.identity_id.as_str(), now)
-            || self.has_priority_reconnect_slot(
-                pending.identity_id.as_str(),
-                BanList::now_unix_secs(),
-            );
-        if self.total_player_count() >= usize::from(self.config.max_players) && !has_crash_grace {
+        // Peek only: `finalize_client_join` consumes the hold and re-checks capacity.
+        let slot = self.join_slot_claim(
+            self.queue_grace.has_active_grace(pending.identity_id.as_str(), now),
+            self.has_priority_reconnect_slot(pending.identity_id.as_str(), BanList::now_unix_secs()),
+        );
+        if !self.join_fits_capacity(slot, now) {
             let mut ch = ReliableChannel::new();
             let disc = ch.queue_reliable(
                 ReliableMsg::Disconnect {
@@ -10179,11 +10923,12 @@ impl Server {
             .reconnect_priority_slots
             .remove(pending.identity_id.as_str())
             .is_some_and(|exp| exp >= now_unix);
-        let has_crash_grace = self
+        let had_crash_grace = self
             .queue_grace
-            .consume_grace(pending.identity_id.as_str(), now)
-            || has_priority_slot;
-        if self.total_player_count() >= usize::from(self.config.max_players) && !has_crash_grace {
+            .consume_grace(pending.identity_id.as_str(), now);
+        let has_crash_grace = had_crash_grace || has_priority_slot;
+        let slot = self.join_slot_claim(had_crash_grace, has_priority_slot);
+        if !self.join_fits_capacity(slot, now) {
             let mut ch = ReliableChannel::new();
             let disc = ch.queue_reliable(
                 ReliableMsg::Disconnect {
@@ -10487,6 +11232,10 @@ impl Server {
                 last_self_death_report: None,
                 life_generation: 1,
                 last_death_life_gen: None,
+                last_death_drop_life_gen: None,
+                recent_weapon_drop: None,
+                weapon_ammo: HashMap::new(),
+                weapon_attachments: HashMap::new(),
                 last_revive_at: None,
                 last_lethal_hit_at: None,
                 creator_stage_entry_allowed,
@@ -10511,6 +11260,7 @@ impl Server {
                 build_info: None,
                 build_info_seen: false,
                 federated_identities: Vec::new(),
+                viewer_npcs: ViewerNpcState::default(),
             },
         );
         self.addr_to_id.insert(src, player_id);
@@ -10556,6 +11306,7 @@ impl Server {
         self.economy_bridge.register_player(player_id, acc_snapshot);
         self.sync_player_economy_bag(player_id, &cta_str, now);
         self.sync_player_loadout(player_id, &cta_str, now);
+        self.send_weapon_drop_sync(player_id, initial_bucket, false, now);
 
         // F06: register joining player in persistent block registry, send opaque roster + persisted blocks.
         if self
@@ -10774,6 +11525,10 @@ impl Server {
                     self.handle_voice_frame(client_id, frame, now);
                     return;
                 }
+                PacketPayload::Unreliable(UnreliableMsg::LocalNpcBatch(batch)) => {
+                    self.handle_local_npc_batch(client_id, batch, now);
+                    return;
+                }
                 PacketPayload::Unreliable(UnreliableMsg::Keepalive {
                     nonce,
                     client_time_ms,
@@ -10793,6 +11548,7 @@ impl Server {
                 PacketPayload::Unreliable(
                     UnreliableMsg::StateSnapshot { .. }
                     | UnreliableMsg::VehicleSnapshot { .. }
+                    | UnreliableMsg::CompactNpcSnapshot { .. }
                     | UnreliableMsg::KeepaliveAck { .. },
                 )
                 | PacketPayload::AckOnly => {
@@ -10978,10 +11734,12 @@ impl Server {
             });
 
         // Single lookup for anticheat validation + locked character model check (0 String clones on happy path!).
+        let receive_lag = self.receive_lag;
         let locked_model_or_err = {
             let Some(client) = self.clients.get_mut(&client_id) else {
                 return;
             };
+            client.guard.set_receive_lag(receive_lag);
             if enable_anticheat
                 && let Err(violation) = client.guard.validate_state_authoritative(
                     client_id,
@@ -11442,6 +12200,11 @@ impl Server {
             client.latest_state_client_ms = client_ms;
             client.awaiting_respawn_until = None;
             client.has_state = true;
+            if let Some(recent) = client.recent_weapon_drop.as_mut() {
+                recent.note_held_item(americasm_proto::game_weapons::game_item_for(
+                    state.weapon_hash,
+                ));
+            }
             client.latest_state = state;
         }
         if let Some((vid, client_ms)) = exact_vehicle_stamp
@@ -11943,6 +12706,7 @@ impl Server {
                 self.world_vehicles_dirty = true;
                 {
                     let authority = &self.entity_authority;
+                    let earliest_arrival = now.checked_sub(self.receive_lag).unwrap_or(now);
                     if let Some(c) = self.clients.get_mut(&client_id) {
                         if created && !req_net_id.is_valid() && pkt_seq != 0 {
                             c.anonymous_registration = Some(AnonymousRegistration {
@@ -12030,7 +12794,11 @@ impl Server {
                                 }
                             }
                         }
-                        c.last_vehicle_update_at.insert(net_id, now);
+                        let stamp = c
+                            .last_vehicle_update_at
+                            .get(&net_id)
+                            .map_or(earliest_arrival, |&prev| earliest_arrival.max(prev.min(now)));
+                        c.last_vehicle_update_at.insert(net_id, stamp);
                         if c.last_vehicle_update_at.len() > 16 {
                             c.last_vehicle_update_at
                                 .retain(|id, _| authority.owner_of(*id) == Some(client_id));
@@ -12704,6 +13472,17 @@ impl Server {
                 }
                 if let Some(shooter) = self.clients.get_mut(&client_id) {
                     shooter.last_combat_active = Some(now);
+                    if ev.weapon_hash != 0
+                        && !americasm_proto::game_weapons::is_close_range(ev.weapon_hash)
+                        && !americasm_proto::game_weapons::is_handheld_item(ev.weapon_hash)
+                    {
+                        let item = americasm_proto::game_weapons::game_item_for(ev.weapon_hash);
+                        let entry = shooter
+                            .weapon_ammo
+                            .entry(item)
+                            .or_insert_with(|| weapon_class_default_ammo(ev.weapon_hash));
+                        *entry = entry.saturating_sub(1);
+                    }
                 }
                 self.relay_remote_shot(client_id, shooter_bucket, shooter_pos, &ev, now);
                 let shot_pos = shooter_pos.unwrap_or(ev.origin);
@@ -12840,10 +13619,13 @@ impl Server {
                     );
                 }
                 if ack.accepted && ack.lethal {
-                    if let Some(victim) = self.clients.get_mut(&ack.victim_id) {
+                    let death_life_gen = if let Some(victim) = self.clients.get_mut(&ack.victim_id) {
                         victim.last_death_life_gen = Some(victim.life_generation);
                         victim.last_lethal_hit_at = Some(now);
-                    }
+                        Some(victim.life_generation)
+                    } else {
+                        None
+                    };
                     let (victim_pos, victim_name) = self.clients.get(&ack.victim_id).map_or(
                         (ack.hit_pos, format!("Player {}", ack.victim_id.raw())),
                         |c| (c.latest_state.pos, c.nickname.clone()),
@@ -12917,6 +13699,9 @@ impl Server {
                             None,
                             now,
                         );
+                    }
+                    if let Some(life_gen) = death_life_gen {
+                        let _ = self.try_drop_weapon_on_death(ack.victim_id, life_gen, victim_pos, now);
                     }
                     if !self.script_owns_respawn(ack.victim_id) {
                         self.trigger_server_respawn(ack.victim_id, now);
@@ -13018,6 +13803,7 @@ impl Server {
                     );
                     self.flush_script_outputs(now);
                 }
+                let _ = self.try_drop_weapon_on_death(client_id, life_gen, death_pos, now);
                 let pending_script_respawn = self.has_pending_respawn(client_id);
                 let claimed =
                     self.script_revived_in_hook.remove(&client_id) || pending_script_respawn;
@@ -13777,8 +14563,13 @@ impl Server {
                     self.provisional_unverified_vehicles.remove(&net_id);
                     let server_ms =
                         now.saturating_duration_since(self.started_at).as_millis() as u64;
+                    let earliest_arrival = now.checked_sub(self.receive_lag).unwrap_or(now);
                     if let Some(c) = self.clients.get_mut(&sender_id) {
-                        c.last_vehicle_update_at.insert(net_id, now);
+                        let stamp = c
+                            .last_vehicle_update_at
+                            .get(&net_id)
+                            .map_or(earliest_arrival, |&prev| earliest_arrival.max(prev.min(now)));
+                        c.last_vehicle_update_at.insert(net_id, stamp);
                         if let Some(client_ms) = c
                             .send_timeline
                             .receiver_to_sender_ms(server_ms)
@@ -13786,6 +14577,58 @@ impl Server {
                         {
                             self.vehicle_relay_stamps.insert(net_id, (sender_id, client_ms));
                         }
+                    }
+                }
+            }
+            return;
+        }
+
+        // LMP3.1 `V3_SHARED_NPCS`: attacker -> server -> owner authoritative NPC damage routing.
+        if target == EventTarget::Server && name == EVENT_LMP3_NPC_DAMAGE {
+            if let Some(report) = NpcDamageWire::decode(&payload) {
+                let server_tick = u64::from(self.server_tick);
+                let tick_rate_hz = u32::from(self.config.tick_rate_hz.max(1));
+                let lag_alive =
+                    !self.lag_comp.is_dead(sender_id) && self.lag_comp.health(sender_id) > 0.0;
+                let routed = self
+                    .clients
+                    .get_mut(&sender_id)
+                    .filter(|c| c.uses_shared_npcs() && c.has_state)
+                    .and_then(|c| {
+                        let attacker_alive =
+                            lag_alive && (c.latest_state.flags & player_flags::DEAD) == 0;
+                        let attacker_weapon = c.latest_state.weapon_hash;
+                        self.shared_npcs
+                            .validate_and_route_damage(
+                                sender_id,
+                                c.latest_state.pos,
+                                c.routing_bucket,
+                                attacker_alive,
+                                attacker_weapon,
+                                &report,
+                                server_tick,
+                                tick_rate_hz,
+                                &mut c.viewer_npcs,
+                            )
+                            .ok()
+                    });
+                if let Some((owner_id, forward)) = routed
+                    && let Some(fwd_payload) = forward.encode()
+                {
+                    let bytes = fwd_payload.len() as u64;
+                    if self.queue_client_reliable(
+                        owner_id,
+                        ReliableLane::Events,
+                        ReliableMsg::NetEvent {
+                            sender_id: PlayerId::SERVER,
+                            target: EventTarget::Player(owner_id),
+                            name: EVENT_LMP3_NPC_DAMAGE.to_owned(),
+                            payload: fwd_payload,
+                        },
+                        now,
+                    ) {
+                        self.shared_npc_egress_bytes =
+                            self.shared_npc_egress_bytes.saturating_add(bytes);
                     }
                 }
             }
@@ -14134,6 +14977,59 @@ impl Server {
                     tracing::debug!(%sender_id, health = hp, armor = ?vitals.armor, "client health applied");
                 }
             }
+            return;
+        }
+
+        // Server-authoritative weapon drops & pickups (Sync #9).
+        // Carried inside standard ReliableMsg::NetEvent frames under `__americasm:weapon_drop:*`
+        // (zero wire changes; old clients safely ignore unknown S2C events and old servers ignore
+        // C2S requests without namespace-spoof strikes; see `americasm_proto::weapon_drops`).
+        if target == EventTarget::Server && name == EVENT_WEAPON_DROP_REQUEST {
+            let allowed = self
+                .clients
+                .get_mut(&sender_id)
+                .is_some_and(|c| c.guard.allow_weapon_drop(now));
+            if !allowed {
+                return;
+            }
+            if let Some(req) = WeaponDropRequest::decode(&payload) {
+                let alive_pos = self
+                    .clients
+                    .get(&sender_id)
+                    .filter(|c| c.has_state)
+                    .map(|c| c.latest_state.pos)
+                    .filter(|_| {
+                        !self.lag_comp.is_dead(sender_id) && !self.has_pending_respawn(sender_id)
+                    });
+                if let Some(pos) = alive_pos {
+                    let _ = self.handle_player_weapon_drop(
+                        sender_id,
+                        req.weapon_hash,
+                        Some(req.ammo),
+                        pos,
+                        "drop",
+                        now,
+                    );
+                }
+            }
+            return;
+        }
+        if target == EventTarget::Server && name == EVENT_WEAPON_PICKUP_REQUEST {
+            let allowed = self
+                .clients
+                .get_mut(&sender_id)
+                .is_some_and(|c| c.guard.allow_weapon_pickup(now));
+            if !allowed {
+                return;
+            }
+            if let Some(req) = WeaponPickupRequest::decode(&payload) {
+                let _ = self.handle_player_weapon_pickup(sender_id, req, now);
+            }
+            return;
+        }
+        if name.to_ascii_lowercase().starts_with(WEAPON_DROP_EVENT_PREFIX) {
+            // Drop any other client-sent `__americasm:weapon_drop:*` event (e.g. forged spawn /
+            // remove / sync or non-Server target) before relay or Lua dispatch.
             return;
         }
 
@@ -16696,6 +17592,231 @@ impl Server {
                     .saturating_add(client.egress_bytes_sent.saturating_sub(before_bytes));
             }
         }
+        self.broadcast_shared_npcs(now);
+    }
+
+    /// Returns the count of currently active server-authoritative shared on-foot NPCs.
+    pub fn shared_npc_count(&self) -> usize {
+        self.shared_npcs.len()
+    }
+
+    /// Returns a read-only view of an active shared on-foot NPC by `NetEntityId`.
+    pub fn shared_npc(&self, net_id: NetEntityId) -> Option<&AuthoritativeSharedNpc> {
+        self.shared_npcs.get(net_id)
+    }
+
+    /// Cumulative shared NPC stale-epoch rejections (T-008 fencing).
+    pub fn shared_npc_stale_epoch_rejects(&self) -> u64 {
+        self.shared_npcs.stale_epoch_rejects_total
+    }
+
+    /// Cumulative shared NPC ownership migrations.
+    pub fn shared_npc_migrations(&self) -> u64 {
+        self.shared_npcs.migrations_total
+    }
+
+    /// Cumulative wire bytes transmitted for shared NPC replication snapshots/events.
+    pub fn shared_npc_egress_bytes(&self) -> u64 {
+        self.shared_npc_egress_bytes
+    }
+
+    /// Cumulative validated shared NPC damage reports routed to authoritative owners.
+    pub fn shared_npc_damage_routed(&self) -> u64 {
+        self.shared_npcs.damage_routed_total
+    }
+
+    fn handle_local_npc_batch(
+        &mut self,
+        client_id: PlayerId,
+        batch: LocalNpcBatch,
+        now: Instant,
+    ) {
+        let Some((bucket, owner_pos)) = self
+            .clients
+            .get(&client_id)
+            .filter(|c| c.uses_shared_npcs() && c.has_state)
+            .map(|c| (c.routing_bucket, c.latest_state.pos))
+        else {
+            return;
+        };
+        let server_tick = u64::from(self.server_tick);
+        let mut next_id = self.next_vehicle_id;
+        let vehicles = &self.vehicles;
+        let outcome = {
+            let shared_npcs = &mut self.shared_npcs;
+            let auth = &mut self.entity_authority;
+            shared_npcs.ingest_local_batch(
+                client_id,
+                bucket,
+                owner_pos,
+                &batch,
+                server_tick,
+                auth,
+                |auth_ref| loop {
+                    let candidate = NetEntityId(next_id);
+                    next_id = next_id.wrapping_add(1);
+                    if next_id == 0 {
+                        next_id = 1;
+                    }
+                    if candidate.is_valid()
+                        && !vehicles.contains_key(&candidate)
+                        && auth_ref.vehicle(candidate).is_none()
+                        && auth_ref.ownership_lease(candidate).is_none()
+                    {
+                        return candidate;
+                    }
+                },
+            )
+        };
+        self.next_vehicle_id = next_id;
+        // The owner still reports NPCs this server has already dropped: tell it, so it forgets
+        // those ids and registers the pedestrians again.
+        if !outcome.dropped_net_ids.is_empty() {
+            let tick_rate_hz = u32::from(self.config.tick_rate_hz.max(1));
+            let may_notify = self
+                .clients
+                .get_mut(&client_id)
+                .is_some_and(|c| c.viewer_npcs.allow_dropped_notice(server_tick, tick_rate_hz));
+            if may_notify {
+                for payload in encode_npc_despawns(&outcome.dropped_net_ids) {
+                    let bytes = payload.len() as u64;
+                    if self.queue_client_reliable(
+                        client_id,
+                        ReliableLane::Events,
+                        ReliableMsg::NetEvent {
+                            sender_id: PlayerId::SERVER,
+                            target: EventTarget::Player(client_id),
+                            name: EVENT_LMP3_NPC_DESPAWN.to_owned(),
+                            payload,
+                        },
+                        now,
+                    ) {
+                        self.shared_npc_egress_bytes =
+                            self.shared_npc_egress_bytes.saturating_add(bytes);
+                    }
+                }
+            }
+        }
+        if !outcome.assignments.is_empty() {
+            for payload in encode_npc_assignments(&outcome.assignments) {
+                let bytes = payload.len() as u64;
+                if self.queue_client_reliable(
+                    client_id,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::SERVER,
+                        target: EventTarget::Player(client_id),
+                        name: EVENT_LMP3_NPC_ASSIGN.to_owned(),
+                        payload,
+                    },
+                    now,
+                ) {
+                    self.shared_npc_egress_bytes =
+                        self.shared_npc_egress_bytes.saturating_add(bytes);
+                }
+            }
+        }
+    }
+
+    fn broadcast_shared_npcs(&mut self, now: Instant) {
+        if self.shared_npcs.is_empty() {
+            return;
+        }
+        let server_tick = self.server_tick;
+        let server_tick_u64 = u64::from(server_tick);
+        let server_time_ms = self.elapsed_ms_u32(now);
+        let tick_rate_hz = u32::from(self.config.tick_rate_hz.max(1));
+
+        // Run migration & corpse/stale cleanup every 5 ticks (~200 ms at 25 Hz).
+        if server_tick.is_multiple_of(5) {
+            self.scratch_npc_peers.clear();
+            for c in self.clients.values() {
+                if c.has_state {
+                    self.scratch_npc_peers.push((
+                        c.player_id,
+                        c.latest_state.pos,
+                        c.routing_bucket,
+                        c.uses_shared_npcs(),
+                    ));
+                }
+            }
+            let maint = self.shared_npcs.migrate_and_prune(
+                server_tick_u64,
+                tick_rate_hz,
+                &self.scratch_npc_peers,
+                &mut self.entity_authority,
+            );
+            for (bucket, transfer) in maint.transfers {
+                self.onesync_epoch_migrations_total =
+                    self.onesync_epoch_migrations_total.saturating_add(1);
+                self.broadcast_ownership_epoch_transfer(bucket, &transfer, now);
+            }
+        }
+
+        // Build and send scoped LOD-paced `CompactNpcSnapshot` + despawns per `V3_SHARED_NPCS`
+        // viewer using reusable scratch buffers (zero per-tick per-viewer allocations).
+        self.scratch_npc_viewers.clear();
+        for c in self.clients.values() {
+            if c.has_state && c.uses_shared_npcs() {
+                self.scratch_npc_viewers.push(c.player_id);
+            }
+        }
+        for idx in 0..self.scratch_npc_viewers.len() {
+            let viewer_id = self.scratch_npc_viewers[idx];
+            let Some(c) = self.clients.get_mut(&viewer_id) else {
+                continue;
+            };
+            self.shared_npcs.build_viewer_snapshot_into(
+                viewer_id,
+                c.latest_state.pos,
+                c.routing_bucket,
+                server_tick_u64,
+                tick_rate_hz,
+                &mut c.viewer_npcs,
+                &mut self.scratch_npc_snapshot,
+            );
+            if !self.scratch_npc_snapshot.despawns.is_empty() {
+                for payload in encode_npc_despawns(&self.scratch_npc_snapshot.despawns) {
+                    let bytes = payload.len() as u64;
+                    if self.queue_client_reliable(
+                        viewer_id,
+                        ReliableLane::Events,
+                        ReliableMsg::NetEvent {
+                            sender_id: PlayerId::SERVER,
+                            target: EventTarget::Player(viewer_id),
+                            name: EVENT_LMP3_NPC_DESPAWN.to_owned(),
+                            payload,
+                        },
+                        now,
+                    ) {
+                        self.shared_npc_egress_bytes =
+                            self.shared_npc_egress_bytes.saturating_add(bytes);
+                    }
+                }
+            }
+            if !self.scratch_npc_snapshot.updates.is_empty() {
+                let updates = self.scratch_npc_snapshot.updates.clone();
+                let pkt = match self.clients.get_mut(&viewer_id) {
+                    Some(c) => c.reliable.build_unreliable(
+                        UnreliableMsg::CompactNpcSnapshot {
+                            server_tick,
+                            server_time_ms,
+                            npcs: updates,
+                        },
+                    ),
+                    None => continue,
+                };
+                self.send_to_client_id(viewer_id, &pkt);
+                let delta = self.wire_tx_buf.len() as u64;
+                if let Some(c) = self.clients.get_mut(&viewer_id) {
+                    c.egress_bytes_sent = c.egress_bytes_sent.saturating_add(delta);
+                }
+                self.shared_npc_egress_bytes =
+                    self.shared_npc_egress_bytes.saturating_add(delta);
+                self.sync_egress_bytes_total =
+                    self.sync_egress_bytes_total.saturating_add(delta);
+            }
+        }
     }
 
     fn evict_timed_out(&mut self, now: Instant) {
@@ -17346,6 +18467,57 @@ impl Server {
                 self.onesync_epoch_migrations_total.saturating_add(1);
             let bucket = self.entity_authority.bucket_of(transfer.net_id);
             self.broadcast_ownership_epoch_transfer(bucket, &transfer, now);
+        }
+        // Migrate or clean up any shared on-foot NPCs owned by the departing peer.
+        if !self.shared_npcs.is_empty() {
+            let npc_peers: Vec<(PlayerId, [f32; 3], u32, bool)> = self
+                .clients
+                .values()
+                .filter(|c| c.has_state)
+                .map(|c| {
+                    (
+                        c.player_id,
+                        c.latest_state.pos,
+                        c.routing_bucket,
+                        c.uses_shared_npcs(),
+                    )
+                })
+                .collect();
+            let npc_maint = self.shared_npcs.on_owner_disconnect(
+                client_id,
+                &npc_peers,
+                u64::from(self.server_tick),
+                &mut self.entity_authority,
+            );
+            for (bucket, transfer) in npc_maint.transfers {
+                self.onesync_epoch_migrations_total =
+                    self.onesync_epoch_migrations_total.saturating_add(1);
+                self.broadcast_ownership_epoch_transfer(bucket, &transfer, now);
+            }
+            if !npc_maint.despawned.is_empty() {
+                let payloads = encode_npc_despawns(&npc_maint.despawned);
+                let viewers: Vec<PlayerId> = self
+                    .clients
+                    .values()
+                    .filter(|c| c.uses_shared_npcs())
+                    .map(|c| c.player_id)
+                    .collect();
+                for vid in viewers {
+                    for payload in &payloads {
+                        let _ = self.queue_client_reliable(
+                            vid,
+                            ReliableLane::Events,
+                            ReliableMsg::NetEvent {
+                                sender_id: PlayerId::SERVER,
+                                target: EventTarget::Player(vid),
+                                name: EVENT_LMP3_NPC_DESPAWN.to_owned(),
+                                payload: payload.clone(),
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
         }
         // Every ending the server decides is told to the client: kicks, bans and anticheat
         // kicks used to drop the session silently, so the kicked game kept running (and kept
@@ -18387,6 +19559,8 @@ impl Server {
             if candidate.is_valid()
                 && !self.vehicles.contains_key(&candidate)
                 && self.entity_authority.vehicle(candidate).is_none()
+                && self.entity_authority.ownership_lease(candidate).is_none()
+                && !self.shared_npcs.contains(candidate)
             {
                 return candidate;
             }

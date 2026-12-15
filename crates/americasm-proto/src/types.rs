@@ -827,6 +827,14 @@ pub enum UnreliableMsg {
     },
     /// LMP2 encrypted unreliable 3D proximity or radio voice frame.
     VoiceFrame(VoiceFrame),
+    /// Owner -> server unreliable batch of up to 24 nearest on-foot NPCs (`V3_SHARED_NPCS`).
+    LocalNpcBatch(crate::shared_npc::LocalNpcBatch),
+    /// Server -> viewer compact quantized shared NPC snapshot (`V3_SHARED_NPCS`).
+    CompactNpcSnapshot {
+        server_tick: u32,
+        server_time_ms: u32,
+        npcs: Vec<crate::shared_npc::SharedNpcState>,
+    },
 }
 
 /// Independent ordered reliable stream lanes (eliminates cross-subsystem head-of-line blocking).

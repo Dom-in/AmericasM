@@ -20,8 +20,8 @@ Items 1–5 are on `dev/3.0`. Nothing below has been checked in game yet.
 |---|---|---|---|
 | 6 | **Explosions** (grenades, cars, gas tanks) show only for the player who saw them. **Done on the branch.** | Each game asks every frame whether an explosion is within 250 m, narrows down where by halving boxes to 2 m, and tells the server once. The server checks it came from that player, within 400 m, at most 8 a second, and drops a second report of the same blast within 4 m and 1.5 s. Others play it with fire, sound and shake but no damage. | M |
 | 7 | **Headlights and high beams** aren't synced. | Read from the car's own state store through two game functions (offsets in the 1.0.2.1 binary), set with SET_VEHICLE_LIGHTS and SET_VEHICLE_FULLBEAM. The read needs those offsets confirmed on our build. | S–M |
-| 8 | **Shared NPCs**: each player sees different pedestrians. | The nearest 24 on-foot NPCs within 120 m are owned by the game that made them and copied to everyone else. Hits on a copy go to the server and then to the owner, whose game applies the damage. Each game's own crowd is thinned near players so totals stay the same. | L |
-| 9 | **Weapons dropped and picked up** between players. | The server keeps the list of weapons on the ground. A player drops their gun on death (or with a key), others see a tag where it lies, and the first to press E within 1.5 m gets it. | M |
+| 8 | **Shared NPCs**: each player sees different pedestrians. **Done on the branch, switched off** until the two-client check below passes (start both clients with `AMERICASM_SHARED_NPCS=1` to test). | The nearest 24 on-foot NPCs within 120 m are owned by the game that made them and copied to everyone else. Hits on a copy go to the server and then to the owner, whose game applies the damage. Each game's own crowd is thinned near players so totals stay the same. | L |
+| 9 | **Weapons dropped and picked up** between players. **Done on the branch.** | The server keeps the list of weapons on the ground. A player drops their gun on death (or with a key), others see a tag where it lies, and the first to press E within 1.5 m gets it. | M |
 | 10 | **Lower relay delay.** Our server sends positions on a 25 Hz tick, which adds 0–40 ms (20 ms on average). | Each position update goes straight on to the players who can see it, with updates batched for at most 10 ms. Measure with the existing net-feel replay before and after. | S |
 | 11 | **Per-player smoothing delay.** We use one render delay for everyone. | Each remote player gets their own delay: 90th percentile of how late their updates arrive, plus one send interval and 10 ms. It rises at 0.15 ms per ms and falls at 0.03 ms per ms. Our own frame hitches over 150 ms don't count. That helps when players have very different pings. | S |
 | 12 | **Damage to parked cars**: only the driver reports damage, so a parked car someone shoots stays whole for others. **Done on the branch.** | The client also reads the cars it owns within 30 m, not just the one it drives. Our server already accepts reports from a car's owner. | S |
@@ -82,6 +82,28 @@ Siren sound, horn and indicators: no native for them is known in this game build
     - Other steps can be tried without a new build by setting `AMERICASM_ABILITY_PROBE` to a step list (the top of `crates/americasm-client-asi/src/ability_probe.rs` lists them), for example `AMERICASM_ABILITY_PROBE="wait:8000;n:disabled:p,i1,b0;pad:ls+rs:1500;watch:5000"`.
 20. Default server (all three `disable_native_*` switches `false`): Tab opens the game's weapon wheel with your weapons in it, Q in a car opens the game's radio panel and its lights, trunk and lock buttons work and show for a second player, and the phone opens. Note any that opens empty or not at all: those need their game script found like check 19.
 21. Set `disable_native_weapon_wheel = true` and the same for the radio panel and phone. Tab, Q and the phone key no longer open the game's versions, and a script using `GetStorySwitch` (the bundled weapon wheel) opens on Tab instead.
+
+## In-game check for 8 (shared NPCs, two clients)
+
+Start both clients with `AMERICASM_SHARED_NPCS=1`. Without it the feature is off and nothing below applies.
+
+22. A and B stand on the same busy street. Each pedestrian A sees, B sees in the same place, with the same model, walking the same way, feet on the ground on slopes too. The street is about as crowded as it is for one player alone, not twice as full.
+23. A shoots a pedestrian that B's game owns (one that was there before A arrived). It reacts and dies on both screens, once. A hits one with a fist: it loses a little health, not a quarter of it per frame.
+24. A shoots a pedestrian once. Then B runs it over or it falls or burns. A's log shows no second damage report for it: later damage from something else is not counted as A's.
+25. A stands in a crowd of more than 24 pedestrians and walks back and forth for two minutes so pedestrians keep moving in and out of A's nearest 24. On B's screen no pedestrian freezes for good or doubles, also for ones that come back after about 6 seconds.
+26. A walks 200 m away and back while B stays. The pedestrians near B keep moving for B the whole time. When A is back there are no doubles.
+27. A leaves the server. The pedestrians A's game owned keep walking for B, or disappear if nobody is near them. C joins late and sees the same pedestrians as B.
+
+Still unverified in game for 8: the three crowd density calls, the damaged-by check and its reset, the forced death call, and reading a pedestrian's model and population type. One more thing to watch: when a pedestrian is handed from A to B while A can still see it, A's game keeps its own original next to B's copy. If doubles show up in 25 or 26, that is the cause.
+
+## In-game check for 9 (weapon drops, two clients)
+
+28. A holds a pistol and presses G. The pistol leaves A's hand, the weapon lies at A's feet with a name tag on both screens, and the tag shows `[E]` only for a player within 1.5 m.
+29. B walks up and presses E. B gets the pistol with the ammo it had, the weapon and its tag disappear on both screens, and A cannot pick it up any more. A and B pressing E at the same moment: exactly one of them gets it.
+30. A presses G twice fast, and in another try presses G and dies right after (server with `drop_weapon_on_death = true`). One gun lies on the ground each time, never two.
+31. B sits in a car next to a dropped gun. The tag shows no `[E]`, E does nothing for the gun, and after getting out B can pick it up.
+32. C joins late and sees the guns that are on the ground. An unclaimed gun disappears for everyone after `weapon_drop_expiry_secs`.
+33. Tag text is readable and not cut off at 1080p and 4K, and the weapon sits on the ground, not in it or above it.
 
 ## Launcher check for the 3.0 patch notes
 

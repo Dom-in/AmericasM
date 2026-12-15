@@ -39,7 +39,7 @@ pub const LAUNCHER_CMD_FILENAME: &str = "Play-AmericasM.cmd";
 /// Maximum bytes read from `install_path.txt` (prevents unbounded reads).
 const MAX_SAVED_PATH_BYTES: u64 = 1024;
 /// Maximum immediate subdirectories inspected per root during bounded shallow auto-detection.
-const MAX_SUBDIRS_PER_ROOT: usize = 64;
+const MAX_SUBDIRS_PER_ROOT: usize = 256;
 
 /// System directories skipped during bounded shallow drive-root auto-detection.
 const IGNORED_ROOT_DIRS: &[&str] = &[
@@ -215,16 +215,66 @@ fn dir_has_known_host_exe(dir: &Path) -> bool {
         .any(|name| dir.join(name).is_file())
 }
 
+/// `true` when `dir` (not a symlink/junction) holds any known supported host runner executable
+/// either at `<dir>\<exe>` or `<dir>\bin\<exe>` (O(1) `is_file()` checks, zero binary reads).
+fn dir_has_any_known_runner(dir: &Path, known_exes: &[String]) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+        return false;
+    }
+    let bin = dir.join("bin");
+    let has_bin = bin.is_dir();
+    known_exes
+        .iter()
+        .any(|exe| dir.join(exe).is_file() || (has_bin && bin.join(exe).is_file()))
+}
+
+fn collect_known_runner_names(local_appdata: Option<&Path>) -> (Vec<String>, Vec<String>) {
+    let specs = crate::host::known_host_specs(local_appdata);
+    let mut exes = Vec::new();
+    let mut folders = Vec::new();
+    let push_unique_ci = |list: &mut Vec<String>, val: &str| {
+        if !val.is_empty() && !list.iter().any(|x| x.eq_ignore_ascii_case(val)) {
+            list.push(val.to_owned());
+        }
+    };
+    for spec in &specs {
+        push_unique_ci(&mut folders, &spec.name);
+        for exe in &spec.exe_names {
+            push_unique_ci(&mut exes, exe);
+            let stem = exe.trim_end_matches(".exe");
+            push_unique_ci(&mut folders, stem);
+        }
+    }
+    for common in [
+        "VODKA",
+        "larp",
+        "Hyperport",
+        "OceanDrive",
+        "Victory",
+        "Ravana",
+    ] {
+        push_unique_ci(&mut folders, common);
+    }
+    (exes, folders)
+}
+
 /// Orders detected folders so the one most likely to be the player's game comes first: a host
 /// folder Setup was started from (`preferred`), then an existing AmericasM install, then a
 /// configured host (program + `game-dir.txt`), then the rest. The order within each group is
 /// kept.
 pub fn rank_install_candidates(mut found: Vec<PathBuf>, preferred: &[PathBuf]) -> Vec<PathBuf> {
+    let local_appdata = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let (known_exes, _) = collect_known_runner_names(local_appdata.as_deref());
     let score = |dir: &Path| -> u8 {
         let installed = dir.join(MODS_SUBDIR).join(crate::ASI_FILENAME).is_file()
             || dir.join(VERSION_FILENAME).is_file();
         let configured = dir.join("game-dir.txt").is_file();
-        let known_host = dir_has_known_host_exe(&dir.join("bin")) || dir_has_known_host_exe(dir);
+        let known_host = dir_has_any_known_runner(dir, &known_exes);
         let base = match (installed, configured, known_host) {
             (true, _, _) => 3,
             (false, true, true) => 2,
@@ -241,26 +291,108 @@ pub fn rank_install_candidates(mut found: Vec<PathBuf>, preferred: &[PathBuf]) -
     found
 }
 
-/// Per-user folders where people commonly unpack games (`Downloads`, `Desktop`, `Documents`,
-/// `Games`), searched one level deep like the drive roots.
-fn user_game_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(home) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        let home = PathBuf::from(home);
-        for sub in [
-            "Downloads",
-            "Desktop",
-            "Documents",
-            "Games",
-            "OneDrive\\Desktop",
-        ] {
-            let dir = home.join(sub);
-            if dir.is_dir() {
-                roots.push(dir);
+/// Environment roots inspected by [`discover_install_candidates`]. Separated from process env so
+/// auto-detection of every supported runner is deterministically unit-testable without depending
+/// on the host PC layout.
+#[derive(Clone, Debug, Default)]
+pub struct AutoDetectEnv {
+    pub exe_dir: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
+    pub user_profile: Option<PathBuf>,
+    pub local_app_data: Option<PathBuf>,
+    pub app_data: Option<PathBuf>,
+    pub program_files: Vec<PathBuf>,
+    pub drive_roots: Vec<PathBuf>,
+    pub extra_hints: Vec<PathBuf>,
+}
+
+impl AutoDetectEnv {
+    pub fn from_system() -> Self {
+        let env_dir = |name: &str| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let cwd = std::env::current_dir().ok();
+        let user_profile = env_dir("USERPROFILE");
+        let local_app_data = env_dir("LOCALAPPDATA");
+        let app_data = env_dir("APPDATA");
+        let mut program_files = Vec::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(d) = env_dir(key)
+                && d.is_dir()
+                && !program_files.contains(&d)
+            {
+                program_files.push(d);
+            }
+        }
+        let mut drive_roots = Vec::new();
+        #[cfg(windows)]
+        {
+            for letter in b'C'..=b'Z' {
+                let root = PathBuf::from(format!("{}:\\", letter as char));
+                if root.is_dir() {
+                    drive_roots.push(root);
+                }
+            }
+        }
+        let mut extra_hints = Vec::new();
+        if let Some(saved) = default_saved_path_file()
+            .as_deref()
+            .and_then(load_saved_install_path)
+        {
+            extra_hints.push(saved);
+        }
+        if let Some(layout) = crate::AppDataLayout::resolve()
+            && let Ok(cfg) = crate::read_appdata_launcher_config(&layout)
+            && let Some(dir) = cfg.target_runtime_dir
+            && dir.is_dir()
+        {
+            extra_hints.push(dir);
+        }
+        Self {
+            exe_dir,
+            cwd,
+            user_profile,
+            local_app_data,
+            app_data,
+            program_files,
+            drive_roots,
+            extra_hints,
+        }
+    }
+}
+
+/// Reads optional VODKA roaming config path hints (`%APPDATA%\app.skuza.vodka\launcher-config.json`)
+/// without ever scanning large files.
+fn vodka_config_dir_hints(app_data: Option<&Path>) -> Vec<PathBuf> {
+    let Some(roaming) = app_data else {
+        return Vec::new();
+    };
+    let cfg_path = roaming
+        .join(crate::game_dir::VODKA_APP_IDENTIFIER)
+        .join(crate::game_dir::VODKA_CONFIG_FILENAME);
+    let Some(text) = crate::game_dir::read_text(&cfg_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for field in ["installDir", "vodkaDir", "runtimeDir", "dataDir"] {
+        if let Some(raw) = crate::game_dir::parse_vodka_field(&text, "paths", field) {
+            let p = PathBuf::from(raw.trim());
+            if p.is_absolute() && p.is_dir() {
+                if let Some(parent) = p.parent()
+                    && parent.is_dir()
+                {
+                    out.push(parent.to_path_buf());
+                }
+                out.push(p);
             }
         }
     }
-    roots
+    out
 }
 
 fn dir_has_host_exe(dir: &Path) -> bool {
@@ -273,7 +405,11 @@ fn dir_has_host_exe(dir: &Path) -> bool {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".exe") && !IGNORED_EXES.contains(&lower.as_str()) && path.is_file() {
+        if lower.ends_with(".exe")
+            && !IGNORED_EXES.contains(&lower.as_str())
+            && lower != crate::game_dir::GAME_EXE_FILENAME
+            && path.is_file()
+        {
             return true;
         }
     }
@@ -284,18 +420,38 @@ fn dir_has_host_exe(dir: &Path) -> bool {
 /// [`MAX_SUBDIRS_PER_ROOT`] entries per root) returning candidate host runtime directories.
 /// Designed to finish in `< 100 ms` across all mounted drives without ever recursing deeply.
 pub fn scan_shallow_candidates(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let (known_exes, _) = collect_known_runner_names(None);
+    scan_shallow_candidates_with(roots, &[], &known_exes)
+}
+
+fn scan_shallow_candidates_with(
+    roots: &[PathBuf],
+    direct_dirs: &[PathBuf],
+    known_exes: &[String],
+) -> Vec<PathBuf> {
     let mut results = Vec::new();
     let mut seen = HashSet::new();
 
     let mut push_unique = |p: PathBuf| {
-        let key = p.to_string_lossy().to_ascii_lowercase();
+        let key = p
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
         if seen.insert(key) {
             results.push(p);
         }
     };
 
+    let matches_dir = |p: &Path| dir_has_any_known_runner(p, known_exes) || is_likely_host_runtime_dir(p);
+
+    for dir in direct_dirs {
+        if matches_dir(dir) {
+            push_unique(dir.clone());
+        }
+    }
+
     for root in roots {
-        if is_likely_host_runtime_dir(root) {
+        if matches_dir(root) {
             push_unique(root.clone());
         }
         let Ok(entries) = fs::read_dir(root) else {
@@ -309,7 +465,7 @@ pub fn scan_shallow_candidates(roots: &[PathBuf]) -> Vec<PathBuf> {
             if IGNORED_ROOT_DIRS.contains(&name.to_ascii_lowercase().as_str()) {
                 continue;
             }
-            if is_likely_host_runtime_dir(&path) {
+            if matches_dir(&path) {
                 push_unique(path);
             }
         }
@@ -317,18 +473,53 @@ pub fn scan_shallow_candidates(roots: &[PathBuf]) -> Vec<PathBuf> {
     results
 }
 
-/// Auto-scans current executable directory, parent directory, current working directory, and
-/// top-level folders on mounted drive roots (`C:\`..`Z:\`) in `< 100 ms`.
-pub fn auto_detect_install_dirs() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    let mut preferred = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
+/// Resolves actual on-disk folder casing (stripping Windows `\\?\` verbatim prefix) so
+/// case-insensitive probes like `base.join("vodka")` display the real directory name (`VODKA`).
+fn real_display_dir(path: &Path) -> PathBuf {
+    let Ok(canon) = fs::canonicalize(path) else {
+        return path.to_path_buf();
+    };
+    #[cfg(windows)]
     {
-        roots.push(dir.to_path_buf());
-        preferred.push(dir.to_path_buf());
+        let s = canon.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    canon
+}
+
+/// Discovers and ranks candidate host runtime folders across all supported AmericasM runners
+/// (`vodka.exe`, `larp.exe`, `victory.exe`, `hyperport.exe`, `ravana.exe`, signed/profile forks,
+/// and existing installs) from the locations described by `env`.
+pub fn discover_install_candidates(env: &AutoDetectEnv) -> Vec<PathBuf> {
+    let (known_exes, known_folders) = collect_known_runner_names(env.local_app_data.as_deref());
+    let mut roots = Vec::new();
+    let mut direct_dirs = Vec::new();
+    let mut preferred = Vec::new();
+
+    let push_dir = |list: &mut Vec<PathBuf>, p: PathBuf| {
+        if p.is_dir() && !list.contains(&p) {
+            list.push(p);
+        }
+    };
+    let push_probed_dir = |list: &mut Vec<PathBuf>, p: PathBuf| {
+        if p.is_dir() {
+            let real = real_display_dir(&p);
+            if !list.contains(&real) {
+                list.push(real);
+            }
+        }
+    };
+
+    if let Some(dir) = &env.exe_dir {
+        push_dir(&mut roots, dir.clone());
+        preferred.push(dir.clone());
         if let Some(parent) = dir.parent() {
-            roots.push(parent.to_path_buf());
+            push_dir(&mut roots, parent.to_path_buf());
             // Setup copied into `<game>\bin\` belongs to `<game>`.
             if dir
                 .file_name()
@@ -338,24 +529,97 @@ pub fn auto_detect_install_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
+    if let Some(cwd) = &env.cwd {
         preferred.push(cwd.clone());
-        roots.push(cwd);
+        push_dir(&mut roots, cwd.clone());
     }
-    roots.extend(user_game_roots());
 
-    #[cfg(windows)]
-    {
-        for letter in b'C'..=b'Z' {
-            let root = PathBuf::from(format!("{}:\\", letter as char));
-            if root.is_dir() {
-                roots.push(root.join("Games"));
-                roots.push(root);
+    // Explicit hints first (saved `install_path.txt`, `launcher_config.json`, VODKA roaming config).
+    for hint in &env.extra_hints {
+        push_probed_dir(&mut direct_dirs, hint.clone());
+    }
+    for hint in vodka_config_dir_hints(env.app_data.as_deref()) {
+        push_probed_dir(&mut direct_dirs, hint);
+    }
+
+    // Standard Windows runner install bases: probe known runner subfolder names directly in O(1)
+    // FIRST so large directories (`%LOCALAPPDATA%` with 100+ apps) never truncate `VODKA`, etc.,
+    // then also include the base for bounded shallow scanning.
+    let mut app_bases: Vec<PathBuf> = Vec::new();
+    if let Some(la) = &env.local_app_data {
+        push_dir(&mut app_bases, la.clone());
+        push_dir(&mut app_bases, la.join("Programs"));
+    }
+    if let Some(ad) = &env.app_data {
+        push_dir(&mut app_bases, ad.clone());
+    }
+    for pf in &env.program_files {
+        push_dir(&mut app_bases, pf.clone());
+    }
+    for base in &app_bases {
+        for folder in &known_folders {
+            let direct = base.join(folder);
+            if direct.is_dir() {
+                push_probed_dir(&mut direct_dirs, direct);
+            }
+        }
+        push_dir(&mut roots, base.clone());
+    }
+
+    if let Some(home) = &env.user_profile {
+        for sub in [
+            "Downloads",
+            "Desktop",
+            "Documents",
+            "Games",
+            "OneDrive\\Desktop",
+        ] {
+            let dir = home.join(sub);
+            if dir.is_dir() {
+                for folder in &known_folders {
+                    let direct = dir.join(folder);
+                    if direct.is_dir() {
+                        push_probed_dir(&mut direct_dirs, direct);
+                    }
+                }
+                push_dir(&mut roots, dir);
             }
         }
     }
 
-    rank_install_candidates(scan_shallow_candidates(&roots), &preferred)
+    for root in &env.drive_roots {
+        if root.is_dir() {
+            let games = root.join("Games");
+            if games.is_dir() {
+                for folder in &known_folders {
+                    let direct = games.join(folder);
+                    if direct.is_dir() {
+                        push_probed_dir(&mut direct_dirs, direct);
+                    }
+                }
+                push_dir(&mut roots, games);
+            }
+            for folder in &known_folders {
+                let direct = root.join(folder);
+                if direct.is_dir() {
+                    push_probed_dir(&mut direct_dirs, direct);
+                }
+            }
+            push_dir(&mut roots, root.clone());
+        }
+    }
+
+    rank_install_candidates(
+        scan_shallow_candidates_with(&roots, &direct_dirs, &known_exes),
+        &preferred,
+    )
+}
+
+/// Auto-scans current executable directory, parent directory, current working directory, standard
+/// Windows app folders (`%LOCALAPPDATA%`, `%APPDATA%`, `%PROGRAMFILES%`), user folders, and
+/// top-level folders on mounted drive roots (`C:\`..`Z:\`) for every supported AmericasM runner.
+pub fn auto_detect_install_dirs() -> Vec<PathBuf> {
+    discover_install_candidates(&AutoDetectEnv::from_system())
 }
 
 /// Opens a native Windows Folder Picker dialog (`System.Windows.Forms.FolderBrowserDialog`)
@@ -553,4 +817,127 @@ exit /b 1\r\n";
 
     atomic_write(&launcher_path, script.as_bytes())?;
     Ok(launcher_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_locator_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn auto_detect_finds_all_supported_runners_including_localappdata_vodka_and_skips_game_exe() {
+        let root = fresh_dir("all_runners");
+        let local_appdata = root.join("LocalAppData");
+        let roaming = root.join("Roaming");
+        let program_files = root.join("ProgramFiles");
+        let user_profile = root.join("UserProfile");
+        let drive_c = root.join("DriveC");
+
+        // Create 80 alphabetical decoy folders inside LocalAppData before `VODKA` to verify
+        // direct known-runner probing never truncates `VODKA`.
+        for i in 0..80 {
+            fs::create_dir_all(local_appdata.join(format!("App_{i:03}"))).unwrap();
+        }
+        // 1. VODKA in `%LOCALAPPDATA%\VODKA\vodka.exe`
+        let vodka_dir = local_appdata.join("VODKA");
+        fs::create_dir_all(&vodka_dir).unwrap();
+        fs::write(vodka_dir.join("vodka.exe"), b"MZ").unwrap();
+
+        // 2. larp in `C:\Games\LarpBuild\bin\larp.exe`
+        let larp_bin_dir = drive_c.join("Games").join("LarpBuild");
+        fs::create_dir_all(larp_bin_dir.join("bin")).unwrap();
+        fs::write(larp_bin_dir.join("bin").join("larp.exe"), b"MZ").unwrap();
+
+        // 3. larp directly at root in `%USERPROFILE%\Desktop\LarpDirect\larp.exe`
+        let larp_direct_dir = user_profile.join("Desktop").join("LarpDirect");
+        fs::create_dir_all(&larp_direct_dir).unwrap();
+        fs::write(larp_direct_dir.join("larp.exe"), b"MZ").unwrap();
+
+        // 4. OceanDrive (`victory.exe`) in `%ProgramFiles%\OceanDrive`
+        let oceandrive_dir = program_files.join("OceanDrive");
+        fs::create_dir_all(&oceandrive_dir).unwrap();
+        fs::write(oceandrive_dir.join("victory.exe"), b"MZ").unwrap();
+
+        // 5. Hyperport (`hyperport.exe`) in `%LOCALAPPDATA%\Programs\Hyperport`
+        let hyperport_dir = local_appdata.join("Programs").join("Hyperport");
+        fs::create_dir_all(&hyperport_dir).unwrap();
+        fs::write(hyperport_dir.join("hyperport.exe"), b"MZ").unwrap();
+
+        // 6. Ravana (`ravana.exe`) in `%USERPROFILE%\Downloads\RavanaBuild`
+        let ravana_dir = user_profile.join("Downloads").join("RavanaBuild");
+        fs::create_dir_all(&ravana_dir).unwrap();
+        fs::write(ravana_dir.join("ravana.exe"), b"MZ").unwrap();
+
+        // 7. Custom user runner declared via `%LOCALAPPDATA%\AmericasM\americasm-hosts.toml`
+        let am_dir = local_appdata.join("AmericasM");
+        fs::create_dir_all(&am_dir).unwrap();
+        fs::write(
+            am_dir.join(crate::host::HOSTS_FILE_NAME),
+            "[[host]]\nname = \"customfork\"\nexe = \"customfork.exe\"\n",
+        )
+        .unwrap();
+        let custom_dir = drive_c.join("Games").join("CustomForkBuild");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::write(custom_dir.join("customfork.exe"), b"MZ").unwrap();
+
+        // 8. Raw game files folder with a 120 MB `game_scarlett_master.exe` MUST be skipped and stay fast.
+        let raw_game_dir = drive_c.join("Games").join("TitleFiles");
+        fs::create_dir_all(&raw_game_dir).unwrap();
+        let big = fs::File::create(raw_game_dir.join(crate::game_dir::GAME_EXE_FILENAME)).unwrap();
+        big.set_len(120 * 1024 * 1024).unwrap();
+        drop(big);
+
+        let env = AutoDetectEnv {
+            exe_dir: None,
+            cwd: None,
+            user_profile: Some(user_profile),
+            local_app_data: Some(local_appdata),
+            app_data: Some(roaming),
+            program_files: vec![program_files],
+            drive_roots: vec![drive_c],
+            extra_hints: Vec::new(),
+        };
+
+        let started = std::time::Instant::now();
+        let found = discover_install_candidates(&env);
+        let elapsed = started.elapsed();
+        let _ = fs::remove_dir_all(&root);
+
+        for expected in [
+            &vodka_dir,
+            &larp_bin_dir,
+            &larp_direct_dir,
+            &oceandrive_dir,
+            &hyperport_dir,
+            &ravana_dir,
+            &custom_dir,
+        ] {
+            assert!(
+                found.contains(expected),
+                "expected auto-detect to find {} in {found:?}",
+                expected.display()
+            );
+        }
+        assert!(
+            !found.contains(&raw_game_dir),
+            "raw game files folder (game_scarlett_master.exe) must never appear as a host runner"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "discover_install_candidates across all runners + 120MB game exe took {elapsed:?}"
+        );
+    }
 }

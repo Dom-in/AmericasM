@@ -74,6 +74,7 @@ pub mod session_switch;
 pub mod settings_mirror;
 pub mod settings_mouse;
 pub mod settings_tabs;
+pub mod shared_npcs;
 pub mod sig_cache;
 pub mod sp_isolation;
 pub mod spawn_budget;
@@ -93,6 +94,7 @@ pub mod vehicle_inputs;
 pub mod wardrobe_full;
 pub mod model_sweep;
 pub mod wardrobe_sweep;
+pub mod weapon_drops;
 pub mod world_props;
 pub mod world_sync;
 
