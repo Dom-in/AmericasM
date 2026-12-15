@@ -1421,6 +1421,9 @@ impl JsResourceVm {
                 }
                 "GetCurrentResourceName" => return Ok(JsValue::Str(self.resource.as_str().into())),
                 "RegisterNetEvent" => return self.builtin_register_event(args, true),
+                "SetNetEventRateLimit" => {
+                    return self.builtin_set_net_event_rate_limit(args, host);
+                }
                 "RegisterTypedNetEvent" => return self.builtin_register_typed_event(args),
                 "AddEventHandler" => return self.builtin_register_event(args, false),
                 "onResourceStart" => return self.builtin_lifecycle_hook("onResourceStart", args),
@@ -1557,6 +1560,42 @@ impl JsResourceVm {
             map.entry(event_name.to_string()).or_default().push(func.clone());
         } else if is_net {
             self.net_events.entry(event_name.to_string()).or_default();
+        }
+        Ok(JsValue::Null)
+    }
+
+    fn builtin_set_net_event_rate_limit(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        if self.side != ScriptSide::Server {
+            return Err(ScriptError::PermissionDenied(
+                "SetNetEventRateLimit is restricted to server-side scripts".to_owned(),
+            ));
+        }
+        let refuse = |message: String| ScriptError::Runtime {
+            resource: self.resource.clone(),
+            message,
+        };
+        let integer = |what: &str, v: Option<&JsValue>| match v {
+            Some(JsValue::Int(n)) => Ok(*n),
+            Some(JsValue::Float(f)) if f.is_finite() && f.fract() == 0.0 => Ok(*f as i64),
+            _ => Err(refuse(format!(
+                "SetNetEventRateLimit: {what} must be a whole number"
+            ))),
+        };
+        let Some(JsValue::Str(name)) = args.first() else {
+            return Err(refuse(
+                "SetNetEventRateLimit: the event name must be a string".to_owned(),
+            ));
+        };
+        let count = integer("count", args.get(1))?;
+        let window = integer("windowMs", args.get(2))?;
+        if let Some(limiter) = host.net_event_limiter() {
+            limiter
+                .set(&self.resource, name, count, window)
+                .map_err(refuse)?;
         }
         Ok(JsValue::Null)
     }

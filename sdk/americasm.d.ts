@@ -877,7 +877,15 @@ declare const exports: AmericasmExportsTable;
 declare function RegisterNetEvent(eventName: string, handler?: (...args: any[]) => void): void;
 
 /**
- * [shared] Registers a handler function for a local, engine-originated, or registered network event. Built-in server events include `playerConnecting`, `playerJoining`, `playerDropped`, `playerDied`, `OnWeaponDamage`, and `americasm:shotFired(source, data)` where `data` is `{ source, weaponHash, x, y, z, hit, victimId, count }` (coalesced to <= ~10 events/s per player via `count`).
+ * [server] Lets each player send a network event to the server at most `count` times in any `windowMs` milliseconds. Extra events are dropped before any handler runs, in every resource. The server logs it and raises `onNetEventRateLimited(player, eventName)`, at most once per window (and once a second) for each player and event. The limit ends when the resource that set it stops. Events the server sends itself are not counted.
+ * @param eventName Name of the network event.
+ * @param count Events allowed per window, 1 to 1000.
+ * @param windowMs Window length in milliseconds, 1 to 3600000 (one hour).
+ */
+declare function SetNetEventRateLimit(eventName: string, count: number, windowMs: number): void;
+
+/**
+ * [shared] Registers a handler function for a local, engine-originated, or registered network event. Built-in server events include `playerConnecting`, `playerJoining`, `playerDropped`, `playerDied`, `OnWeaponDamage`, `onNetEventRateLimited(player, eventName)` (see `SetNetEventRateLimit`), and `americasm:shotFired(source, data)` where `data` is `{ source, weaponHash, x, y, z, hit, victimId, count }` (coalesced to <= ~10 events/s per player via `count`).
  * @param eventName Name of the event to listen for (e.g. `onResourceStart`, `americasm:shotFired`).
  * @param handler Callback receiving event arguments.
  */

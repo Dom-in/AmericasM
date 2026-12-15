@@ -58,10 +58,35 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "RegisterNetEvent('cta:hello', function(msg) print(msg) end)",
     },
     ApiDocEntry {
+        name: "SetNetEventRateLimit",
+        category: "Events",
+        side: "server",
+        summary: "Lets each player send a network event to the server at most `count` times in any `windowMs` milliseconds. Extra events are dropped before any handler runs, in every resource. The server logs it and raises `onNetEventRateLimited(player, eventName)`, at most once per window (and once a second) for each player and event. The limit ends when the resource that set it stops. Events the server sends itself are not counted.",
+        params: &[
+            ApiParamDoc {
+                name: "eventName",
+                lua_type: "string",
+                description: "Name of the network event.",
+            },
+            ApiParamDoc {
+                name: "count",
+                lua_type: "integer",
+                description: "Events allowed per window, 1 to 1000.",
+            },
+            ApiParamDoc {
+                name: "windowMs",
+                lua_type: "integer",
+                description: "Window length in milliseconds, 1 to 3600000 (one hour).",
+            },
+        ],
+        returns: "nil",
+        example: "SetNetEventRateLimit('shop:buy', 3, 10000)",
+    },
+    ApiDocEntry {
         name: "AddEventHandler",
         category: "Events",
         side: "shared",
-        summary: "Registers a handler function for a local, engine-originated, or registered network event. Built-in server events include `playerConnecting`, `playerJoining`, `playerDropped`, `playerDied`, `OnWeaponDamage`, and `americasm:shotFired(source, data)` where `data` is `{ source, weaponHash, x, y, z, hit, victimId, count }` (coalesced to <= ~10 events/s per player via `count`).",
+        summary: "Registers a handler function for a local, engine-originated, or registered network event. Built-in server events include `playerConnecting`, `playerJoining`, `playerDropped`, `playerDied`, `OnWeaponDamage`, `onNetEventRateLimited(player, eventName)` (see `SetNetEventRateLimit`), and `americasm:shotFired(source, data)` where `data` is `{ source, weaponHash, x, y, z, hit, victimId, count }` (coalesced to <= ~10 events/s per player via `count`).",
         params: &[
             ApiParamDoc {
                 name: "eventName",

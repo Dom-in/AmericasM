@@ -88,7 +88,8 @@ use crate::weapon_drops::{
 };
 use americasm_scripting::{
     CapabilityPolicy, DeferralAction, DeferralKind, EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE,
-    EconomyBridge, MAX_RPC_INFLIGHT_PER_PLAYER, MAX_RPC_REQUESTS_PER_SEC, OutboundEvent,
+    EconomyBridge, MAX_RPC_INFLIGHT_PER_PLAYER, MAX_RPC_REQUESTS_PER_SEC, NetEventVerdict,
+    OutboundEvent,
     RESERVED_SYSTEM_EVENT_PREFIX, RoutingBucketOp, ScriptValue, ServerWorldOp, decode_script_args,
     encode_script_args,
 };
@@ -15501,6 +15502,23 @@ impl Server {
             EventTarget::Server => {
                 tracing::debug!(%sender_id, %name, bytes = payload.len(), "received server NetEvent");
                 if !self.resource_mgr.catalog().running().is_empty() {
+                    if let NetEventVerdict::Drop { report } =
+                        self.resource_mgr.check_net_event_limit(sender_id, &name, now)
+                    {
+                        if report {
+                            tracing::warn!(
+                                security_event = "script_event_rate_limit",
+                                %sender_id,
+                                event = %name,
+                                "dropping NetEvent over the limit a resource set"
+                            );
+                            self.sync_script_snapshot();
+                            self.resource_mgr
+                                .dispatch_net_event_rate_limited(sender_id, &name);
+                            self.flush_script_outputs(now);
+                        }
+                        return;
+                    }
                     self.sync_script_snapshot();
                     if let Err(err) = self
                         .resource_mgr

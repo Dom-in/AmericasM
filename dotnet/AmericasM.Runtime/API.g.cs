@@ -261,6 +261,12 @@ public static class ServerNatives
     /// <param name="name">Map name label (&lt;= 4096 bytes, no NUL/CRLF).</param>
     public static void SetMapName(string name) => Natives.Call("SetMapName", name);
 
+    /// <summary>Lets each player send a network event to the server at most `count` times in any `windowMs` milliseconds. Extra events are dropped before any handler runs, in every resource. The server logs it and raises `onNetEventRateLimited(player, eventName)`, at most once per window (and once a second) for each player and event. The limit ends when the resource that set it stops. Events the server sends itself are not counted.</summary>
+    /// <param name="eventName">Name of the network event.</param>
+    /// <param name="count">Events allowed per window, 1 to 1000.</param>
+    /// <param name="windowMs">Window length in milliseconds, 1 to 3600000 (one hour).</param>
+    public static void SetNetEventRateLimit(string eventName, long count, long windowMs) => Natives.Call("SetNetEventRateLimit", eventName, count, windowMs);
+
     /// <summary>Sets the health of a ped this resource spawned with SpawnServerPed (`ped_damage` capability required on `api_version &gt;= 2`). 0 kills the ped and fires `pedDied(netId, 0, 0)`; above 0 heals it, or revives a dead ped. Health is capped at the ped's max health and every player sees the change. Peds spawned by a resource with `ped_damage` can be shot by players: the server checks each hit (attacker alive, same routing bucket, in range of the held weapon, at most the weapon's damage, at most 16 hits a second) and tells only the owning resource through `pedDamaged(netId, attacker, weaponHash, damage, healthLeft, lethal)` and, on a kill, `pedDied(netId, killer, weaponHash)`. A dead ped's body is removed after the spawn option `death_seconds` (default 30, 0 keeps it).</summary>
     /// <param name="netId">ServerPed NetEntityId returned by SpawnServerPed.</param>
     /// <param name="health">New health, 0 up to the ped's max health.</param>
