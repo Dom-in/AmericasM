@@ -79,7 +79,7 @@ impl StandaloneOverlayUi {
 
         // 1. Full-width cinematic high-color Hero Banner (cached once per resize).
         let hero_rect = HitRect::new(cx, hero_y, content_w, hero_h);
-        let radius_phys = canvas.to_phys(14).max(1) as u32;
+        let radius_phys = canvas.to_phys(3).max(1) as u32;
         blit_cached_hero(
             canvas,
             hero_rect.x,
@@ -223,13 +223,13 @@ impl StandaloneOverlayUi {
             rect.y,
             rect.w,
             rect.h,
-            9,
+            3,
             top,
             bot,
             Some(COL_PAUSE_BRAND_GREEN_DARK),
             Some([0xFF, 0xFF, 0xFF, 0x26]),
         );
-        let (tw, th) = OverlayCanvas::measure_text(label, FONT, 15, 600);
+        let (tw, th) = canvas.text_size(label, FONT, 15, 600);
         let content_w = 18 + 8 + tw;
         let sx = rect.x + (rect.w - content_w) / 2;
         draw_icon(
@@ -258,7 +258,7 @@ impl StandaloneOverlayUi {
             rect.y,
             rect.w,
             rect.h,
-            12,
+            3,
             [0x18, 0x1F, 0x29, 0xEE],
             [0x13, 0x18, 0x21, 0xF2],
             Some(COL_BORDER),
@@ -362,7 +362,7 @@ impl StandaloneOverlayUi {
                 fav_rect.y,
                 fav_rect.w,
                 fav_rect.h,
-                8,
+                3,
                 Some(mix_rgba(COL_BG_SURFACE, COL_BG_HOVER, fav_hov)),
                 Some(if is_fav { COL_HEALTH_MID } else { COL_BORDER }),
             );
@@ -450,7 +450,7 @@ impl StandaloneOverlayUi {
             COL_TEXT_SECONDARY,
         );
         let view_lbl = "View all servers";
-        let (vw, vh) = OverlayCanvas::measure_text(view_lbl, FONT, 12, 600);
+        let (vw, vh) = canvas.text_size(view_lbl, FONT, 12, 600);
         let view_r = HitRect::new(rect.x + rect.w - (vw + 20), rect.y, vw + 20, 26);
         let vhov = self.hover_mix(HitAction::SelectTab(BrowserTab::All));
         if vhov > 0.01 {
@@ -459,7 +459,7 @@ impl StandaloneOverlayUi {
                 view_r.y,
                 view_r.w,
                 view_r.h,
-                7,
+                3,
                 Some(mix_rgba(COL_BG_APP, COL_BG_HOVER, vhov)),
                 None,
             );
@@ -546,7 +546,7 @@ impl StandaloneOverlayUi {
             let tag_y = (hy + 52 + name_extra).max(sub_y + sub_h + 8);
             let mut tx = x;
             for tag in srv.tags.iter().filter(|t| !t.trim().is_empty()).take(3) {
-                let (tw, _) = OverlayCanvas::measure_text(tag, FONT, 11, 600);
+                let (tw, _) = canvas.text_size(tag, FONT, 11, 600);
                 let pw = tw + 14;
                 if tx + pw > x + w {
                     break;
@@ -580,7 +580,7 @@ impl StandaloneOverlayUi {
                 fav_rect.y,
                 fav_rect.w,
                 fav_rect.h,
-                8,
+                3,
                 Some(mix_rgba(COL_BG_ROW_ALT, COL_BG_HOVER, fav_hov)),
                 Some(if is_fav { COL_HEALTH_MID } else { COL_BORDER }),
             );
@@ -677,13 +677,13 @@ impl StandaloneOverlayUi {
                 r.y,
                 r.w,
                 r.h,
-                9,
+                3,
                 Some(mix_rgba(COL_BG_INSET, COL_BG_HOVER, hov)),
                 Some(mix_rgba(COL_BORDER, COL_ACCENT_BRAND, hov * 0.7)),
             );
             let icon_col = mix_rgba(COL_TEXT_SECONDARY, COL_BRAND_BRIGHT, hov);
             draw_icon(canvas, icon, r.x + 12, r.y + (r.h - 16) / 2, 16, icon_col);
-            let (_, th) = OverlayCanvas::measure_text(label, FONT, 14, 600);
+            let (_, th) = canvas.text_size(label, FONT, 14, 600);
             canvas.draw_text_clipped(
                 r.x + 36,
                 r.y + (r.h - th) / 2,
@@ -695,7 +695,7 @@ impl StandaloneOverlayUi {
                 mix_rgba(COL_TEXT_PRIMARY, COL_TEXT_CRISP, hov),
             );
             let count_s = count.to_string();
-            let (cw, ch) = OverlayCanvas::measure_text(&count_s, FONT, 12, 600);
+            let (cw, ch) = canvas.text_size(&count_s, FONT, 12, 600);
             let pill_w = (cw + 14).max(26);
             canvas.round_rect(
                 r.x + r.w - pill_w - 10,
@@ -883,7 +883,7 @@ impl StandaloneOverlayUi {
             fav_rect.y,
             fav_rect.w,
             fav_rect.h,
-            8,
+            3,
             Some(mix_rgba(COL_BG_ROW_ALT, COL_BG_HOVER, fav_hov)),
             Some(if is_fav { COL_HEALTH_MID } else { COL_BORDER }),
         );
@@ -961,7 +961,7 @@ impl StandaloneOverlayUi {
                     r.y,
                     r.w,
                     r.h,
-                    8,
+                    3,
                     Some(mix_rgba(COL_BG_CARD, COL_BG_HOVER, hov)),
                     None,
                 );
@@ -971,7 +971,7 @@ impl StandaloneOverlayUi {
             }
             let icon_col = mix_rgba(COL_TEXT_SECONDARY, COL_BRAND_BRIGHT, hov);
             draw_icon(canvas, icon, r.x + 10, r.y + (r.h - 16) / 2, 16, icon_col);
-            let (_, th) = OverlayCanvas::measure_text(label, FONT, 14, 500);
+            let (_, th) = canvas.text_size(label, FONT, 14, 500);
             canvas.draw_text_clipped(
                 r.x + 34,
                 r.y + (r.h - th) / 2,
@@ -983,7 +983,7 @@ impl StandaloneOverlayUi {
                 mix_rgba(COL_TEXT_PRIMARY, COL_TEXT_CRISP, hov),
             );
             let count_s = count.to_string();
-            let (cw, ch) = OverlayCanvas::measure_text(&count_s, FONT, 12, 600);
+            let (cw, ch) = canvas.text_size(&count_s, FONT, 12, 600);
             let pill_w = (cw + 14).max(26);
             canvas.round_rect(
                 r.x + r.w - pill_w - 8,
