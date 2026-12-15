@@ -21,6 +21,9 @@ use crate::process_mem::{MAX_USER_ADDR, MIN_USER_ADDR};
 
 /// Values from here up are checked against any committed memory; below, against writable memory.
 pub const HIGH_ADDR_MIN: u64 = 0x1_0000_0000;
+/// Windows' fixed shared system pages (`KUSER_SHARED_DATA` at `0x7FFE0000` and the rest of its
+/// 64 KiB block). They sit at the same address in every process, so they are always refused.
+pub const FIXED_SYSTEM_PAGES: std::ops::Range<u64> = 0x7FFE_0000..0x7FFF_0000;
 /// Usable bytes of one guarded region (a string of up to 4096 bytes plus NUL fits).
 pub const REGION_BYTES: usize = 8 * 1024;
 /// Inaccessible bytes after each region.
@@ -81,6 +84,9 @@ pub struct PageState {
 fn is_live_address(v: u64, probe: &impl Fn(usize) -> Option<PageState>) -> bool {
     if v < MIN_USER_ADDR as u64 || v > MAX_USER_ADDR as u64 {
         return false;
+    }
+    if FIXED_SYSTEM_PAGES.contains(&v) {
+        return true;
     }
     match probe(v as usize) {
         Some(p) if v >= HIGH_ADDR_MIN => p.committed,
@@ -263,7 +269,7 @@ mod tests {
         match addr {
             0x7ff6_0000_0000..0x7ff7_0000_0000 => page(true, false),
             0x0040_0000..0x0040_1000 => page(true, true),
-            0x7ffe_0000..0x7ffe_1000 => page(true, false),
+            0x7ffe_0000..0x7ffe_1000 | 0x0050_0000..0x0050_1000 => page(true, false),
             _ => page(false, false),
         }
     }
@@ -301,7 +307,7 @@ mod tests {
             &[
                 NativeArg::Int(0x6471_F11F),
                 NativeArg::Int(-0x2B1D_E9A1),
-                NativeArg::Int(0x7ffe_0010), // read-only low page: a hash may land there
+                NativeArg::Int(0x0050_0010), // read-only low page: a hash may land there
                 NativeArg::Handle([0x0044_0051, 0]),
                 NativeArg::Float(1.0),
                 NativeArg::Vector([-1200.5, 350.25, 42.0]),
@@ -318,6 +324,11 @@ mod tests {
         assert!(call(UNKNOWN, &[NativeArg::Int(1), NativeArg::Int(GAME)]).is_err());
         assert!(call(UNKNOWN, &[NativeArg::Handle([7, GAME as u64])]).is_err());
         assert!(call(UNKNOWN, &[NativeArg::Int(0x0040_0010)]).is_err());
+        // Windows' fixed shared pages, mapped or not, read-only or not.
+        assert!(call(UNKNOWN, &[NativeArg::Int(0x7ffe_0000)]).is_err());
+        assert!(call(UNKNOWN, &[NativeArg::Int(0x7ffe_f000)]).is_err());
+        assert!(call(UNKNOWN, &[NativeArg::Float(f32::from_bits(0x7ffe_0014))]).is_err());
+        call(UNKNOWN, &[NativeArg::Int(0x7fff_0000)]).unwrap();
         // A float's bits as a low writable address.
         assert!(call(UNKNOWN, &[NativeArg::Float(f32::from_bits(0x0040_0010))]).is_err());
         // A vector packs x and y into one 64-bit slot.
