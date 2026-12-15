@@ -303,6 +303,36 @@ impl JsScriptRuntime {
     }
 }
 
+impl JsScriptRuntime {
+    /// Runs the `setTimeout` / `setInterval` / `setImmediate` callbacks due after `dt_ms` more
+    /// milliseconds, in every loaded resource. One failing resource does not stop the others;
+    /// the first error is returned.
+    pub fn tick_with_bridge(
+        &mut self,
+        dt_ms: u32,
+        host: &dyn ScriptHostApi,
+        mut bridge: Option<&mut dyn ExportBridge>,
+    ) -> Result<(), ScriptError> {
+        let mut first_err = None;
+        for (name, vm) in &mut self.vms {
+            if vm.pending_timers() == 0 {
+                vm.run_timers(dt_ms, host, &mut bridge)?;
+                continue;
+            }
+            let start = Instant::now();
+            if let Err(e) = vm.run_timers(dt_ms, host, &mut bridge) {
+                host.log(name, &format!("timer callback failed: {e}"));
+                first_err.get_or_insert(e);
+            }
+            if let Some(m) = self.metrics.get_mut(name) {
+                m.last_tick_us = start.elapsed().as_micros() as u64;
+                m.memory_bytes = vm.estimated_memory_bytes();
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+}
+
 impl ScriptRuntime for JsScriptRuntime {
     fn language(&self) -> &'static str {
         "js"
@@ -341,8 +371,8 @@ impl ScriptRuntime for JsScriptRuntime {
         self.call_export_with_bridge(resource, export, args, host, None)
     }
 
-    fn tick(&mut self, _dt_ms: u32, _host: &dyn ScriptHostApi) -> Result<(), ScriptError> {
-        Ok(())
+    fn tick(&mut self, dt_ms: u32, host: &dyn ScriptHostApi) -> Result<(), ScriptError> {
+        self.tick_with_bridge(dt_ms, host, None)
     }
 
     fn metrics(&self, resource: &str) -> Option<ResourceMetrics> {
@@ -399,6 +429,48 @@ mod tests {
         assert_eq!(count, 1, "errors: {errs:?}");
         let bundle = catalog.start_with_deps(name).unwrap().pop().unwrap();
         (root, bundle)
+    }
+
+    #[test]
+    fn js_timers_run_on_ticks_and_can_be_cleared() {
+        let script = r#"
+            let fired = [];
+            let ticks = 0;
+            setTimeout((tag) => { fired.push(tag); }, 100, "late");
+            setImmediate(() => { fired.push("now"); });
+            let gone = setTimeout(() => { fired.push("cleared"); }, 10);
+            clearTimeout(gone);
+            let iv = setInterval(() => {
+                ticks += 1;
+                if (ticks == 3) { clearInterval(iv); }
+            }, 20);
+            exports.register("state", () => JSON.stringify({ fired: fired, ticks: ticks }));
+        "#;
+        let (root, bundle) = make_temp_js_resource("js_timers", script);
+        let host = InMemoryHostApi::new();
+        let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+        rt.load_resource(&bundle, &host).unwrap();
+        let state = |rt: &mut JsScriptRuntime| {
+            rt.call_export("js_timers", "state", vec![], &host).unwrap()
+        };
+        assert_eq!(
+            state(&mut rt),
+            ScriptValue::Str(r#"{"fired":[],"ticks":0}"#.to_owned())
+        );
+        rt.tick(0, &host).unwrap();
+        assert_eq!(
+            state(&mut rt),
+            ScriptValue::Str(r#"{"fired":["now"],"ticks":0}"#.to_owned())
+        );
+        for _ in 0..10 {
+            rt.tick(20, &host).unwrap();
+        }
+        assert_eq!(
+            state(&mut rt),
+            ScriptValue::Str(r#"{"fired":["now","late"],"ticks":3}"#.to_owned())
+        );
+        assert_eq!(rt.vms["js_timers"].pending_timers(), 0);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

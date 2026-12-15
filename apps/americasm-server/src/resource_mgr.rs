@@ -1334,12 +1334,44 @@ impl ResourceManager {
         self.tick(numerator / rate)
     }
 
-    /// Ticks all running Lua resources (with watchdog isolation & bounded incremental GC).
+    /// Ticks all running Lua resources (with watchdog isolation & bounded incremental GC), then
+    /// runs the JS resources' due timers (`setTimeout`, `setInterval`, `setImmediate`).
     pub fn tick(&mut self, dt_ms: u32) -> Result<(), ScriptError> {
         if self.catalog.running().is_empty() {
             return Ok(());
         }
-        self.runtime.tick(dt_ms, &self.host)
+        let lua = self.runtime.tick(dt_ms, &self.host);
+        let lua_rt = &mut self.runtime;
+        let wasm_rt = &mut self.wasm_runtime;
+        let host = &self.host;
+        let runtimes = &self.resource_runtimes;
+        let mut bridge =
+            |caller: &str, target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
+                match runtimes
+                    .get(target_res)
+                    .copied()
+                    .unwrap_or(ResourceRuntimeKind::Lua)
+                {
+                    ResourceRuntimeKind::Lua => lua_rt.call_export_from(
+                        Some(bridge_invoker(caller, "@js")),
+                        target_res,
+                        export_name,
+                        args,
+                        host,
+                    ),
+                    ResourceRuntimeKind::Wasm => {
+                        wasm_rt.call_export(target_res, export_name, args, host)
+                    }
+                    ResourceRuntimeKind::Js => Err(ScriptError::ExportNotFound {
+                        resource: target_res.to_owned(),
+                        export: export_name.to_owned(),
+                    }),
+                }
+            };
+        let js = self
+            .js_runtime
+            .tick_with_bridge(dt_ms, host, Some(&mut bridge));
+        lua.and(js)
     }
 
     /// Calls an exported Lua, JS, or WASM function directly (enabling cross-language calls).

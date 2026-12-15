@@ -93,6 +93,23 @@ where
     }
 }
 
+#[derive(Clone, Copy)]
+enum TimerKind {
+    Timeout,
+    Interval,
+    Immediate,
+}
+
+impl TimerKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Timeout => "setTimeout",
+            Self::Interval => "setInterval",
+            Self::Immediate => "setImmediate",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct JsFunc {
     pub params: Arc<[String]>,
@@ -267,6 +284,26 @@ pub struct JsResourceVm {
     call_depth: usize,
     eval_depth: usize,
     estimated_memory: usize,
+    /// Pending `setTimeout` / `setInterval` / `setImmediate` callbacks.
+    timers: Vec<JsTimer>,
+    next_timer_id: i64,
+    /// Milliseconds of runtime ticks seen by this VM, the clock timers run on.
+    clock_ms: u64,
+}
+
+/// Most timers one resource may have pending at once.
+pub const MAX_JS_TIMERS: usize = 1024;
+/// Shortest repeat of a `setInterval`, so one timer cannot run on every tick forever.
+pub const MIN_JS_INTERVAL_MS: u64 = 10;
+
+#[derive(Clone, Debug)]
+struct JsTimer {
+    id: i64,
+    due_ms: u64,
+    /// `Some(ms)` for `setInterval`.
+    every_ms: Option<u64>,
+    func: JsFunc,
+    args: Vec<JsValue>,
 }
 
 impl JsResourceVm {
@@ -290,7 +327,116 @@ impl JsResourceVm {
             call_depth: 0,
             eval_depth: 0,
             estimated_memory: 0,
+            timers: Vec::new(),
+            next_timer_id: 1,
+            clock_ms: 0,
         }
+    }
+
+    /// Number of timers waiting to run.
+    pub fn pending_timers(&self) -> usize {
+        self.timers.len()
+    }
+
+    /// Advances this VM's clock by `dt_ms` and runs every timer now due, oldest first. A timer
+    /// set while this runs waits for a later tick. Returns the first error; the other due timers
+    /// still run.
+    pub fn run_timers(
+        &mut self,
+        dt_ms: u32,
+        host: &dyn ScriptHostApi,
+        bridge: &mut Option<&mut dyn ExportBridge>,
+    ) -> Result<(), ScriptError> {
+        self.clock_ms = self.clock_ms.saturating_add(u64::from(dt_ms));
+        if self.timers.is_empty() {
+            return Ok(());
+        }
+        let now = self.clock_ms;
+        let mut due: Vec<i64> = self
+            .timers
+            .iter()
+            .filter(|t| t.due_ms <= now)
+            .map(|t| t.id)
+            .collect();
+        due.sort_by_key(|id| {
+            self.timers
+                .iter()
+                .find(|t| t.id == *id)
+                .map_or((u64::MAX, *id), |t| (t.due_ms, *id))
+        });
+        let mut first_err = None;
+        for id in due {
+            // A callback that ran earlier this tick may have cleared this one.
+            let Some(pos) = self.timers.iter().position(|t| t.id == id) else {
+                continue;
+            };
+            let timer = if let Some(every) = self.timers[pos].every_ms {
+                let t = &mut self.timers[pos];
+                t.due_ms = now.saturating_add(every);
+                t.clone()
+            } else {
+                self.timers.remove(pos)
+            };
+            if let Err(e) = self.call_func(&timer.func, timer.args, host, bridge) {
+                // A failing interval stops, like an uncaught throw in its callback would
+                // otherwise repeat the error every few milliseconds.
+                self.timers.retain(|t| t.id != id);
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    fn builtin_set_timer(
+        &mut self,
+        args: Vec<JsValue>,
+        kind: TimerKind,
+    ) -> Result<JsValue, ScriptError> {
+        let mut it = args.into_iter();
+        let Some(JsValue::Func(func)) = it.next() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: format!("{}: the first argument must be a function", kind.name()),
+            });
+        };
+        let delay = match kind {
+            TimerKind::Immediate => 0,
+            _ => match it.next() {
+                Some(JsValue::Int(ms)) => u64::try_from(ms).unwrap_or(0),
+                Some(JsValue::Float(ms)) if ms.is_finite() && ms > 0.0 => ms.min(u64::MAX as f64) as u64,
+                _ => 0,
+            },
+        };
+        let rest: Vec<JsValue> = it.collect();
+        if self.timers.len() >= MAX_JS_TIMERS {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: format!("{}: more than {MAX_JS_TIMERS} timers pending", kind.name()),
+            });
+        }
+        let every_ms = matches!(kind, TimerKind::Interval).then(|| delay.max(MIN_JS_INTERVAL_MS));
+        let id = self.next_timer_id;
+        self.next_timer_id = self.next_timer_id.wrapping_add(1).max(1);
+        self.timers.push(JsTimer {
+            id,
+            due_ms: self.clock_ms.saturating_add(every_ms.unwrap_or(delay)),
+            every_ms,
+            func,
+            args: rest,
+        });
+        Ok(JsValue::Int(id))
+    }
+
+    fn builtin_clear_timer(&mut self, args: &[JsValue]) -> JsValue {
+        let id = match args.first() {
+            Some(JsValue::Int(id)) => Some(*id),
+            Some(JsValue::Float(f)) if f.is_finite() => Some(*f as i64),
+            _ => None,
+        };
+        if let Some(id) = id {
+            self.timers.retain(|t| t.id != id);
+        }
+        JsValue::Null
     }
 
     pub fn estimated_memory_bytes(&self) -> usize {
@@ -1267,6 +1413,12 @@ impl JsResourceVm {
             }
             match name.as_str() {
                 "print" => return self.builtin_print(args, host),
+                "setTimeout" => return self.builtin_set_timer(args, TimerKind::Timeout),
+                "setInterval" => return self.builtin_set_timer(args, TimerKind::Interval),
+                "setImmediate" => return self.builtin_set_timer(args, TimerKind::Immediate),
+                "clearTimeout" | "clearInterval" | "clearImmediate" => {
+                    return Ok(self.builtin_clear_timer(&args));
+                }
                 "GetCurrentResourceName" => return Ok(JsValue::Str(self.resource.as_str().into())),
                 "RegisterNetEvent" => return self.builtin_register_event(args, true),
                 "RegisterTypedNetEvent" => return self.builtin_register_typed_event(args),
