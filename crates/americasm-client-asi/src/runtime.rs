@@ -163,6 +163,32 @@ pub const fn untag_ptr(ptr: u64) -> usize {
 /// Fast-path lock-free flag checked by `scrThread::CreateThread` detour.
 static BLOCK_STORY_SCRIPTS: AtomicBool = AtomicBool::new(false);
 
+/// How many game script threads were asked for so far, and how many of those were refused.
+static SCRIPT_THREADS_ASKED: AtomicU64 = AtomicU64::new(0);
+static SCRIPT_THREADS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Game script threads asked for so far, and how many of those the story filter refused.
+pub fn script_thread_counts() -> (u64, u64) {
+    (
+        SCRIPT_THREADS_ASKED.load(Ordering::Relaxed),
+        SCRIPT_THREADS_REFUSED.load(Ordering::Relaxed),
+    )
+}
+
+/// Test setting `AMERICASM_SCRIPT_DENY=<hex list>`: more programs the thread filter refuses.
+fn extra_denied_scripts() -> &'static [u32] {
+    static EXTRA: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    EXTRA.get_or_init(|| {
+        let list = crate::boot_spawn::parse_script_hash_list(
+            &std::env::var("AMERICASM_SCRIPT_DENY").unwrap_or_default(),
+        );
+        if !list.is_empty() {
+            crate::diag_log::log("story_scripts", &format!("test_deny={list:08x?}"));
+        }
+        list
+    })
+}
+
 /// The `scrThread::CreateThread` detour is installed, so [`SCRIPT_THREAD_SEEN`] can be trusted (PR #45).
 static SCRIPT_THREAD_HOOKED: AtomicBool = AtomicBool::new(false);
 /// The title has started at least one script thread: its script engine is running (PR #45).
@@ -10952,13 +10978,15 @@ extern "C" fn on_vehicle_validate_after(regs: *mut HookRegs, _user: usize) {
 extern "C" fn on_create_thread(regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::on_create_thread", (), || {
         SCRIPT_THREAD_SEEN.store(true, Ordering::Relaxed);
+        SCRIPT_THREADS_ASKED.fetch_add(1, Ordering::Relaxed);
         if !BLOCK_STORY_SCRIPTS.load(Ordering::Relaxed) || regs.is_null() {
             return;
         }
         // SAFETY: `regs` is our valid 16-byte aligned HookRegs frame.
         let r = unsafe { &mut *regs };
         let prog_hash = r.rcx as u32;
-        if STORY_DENY_HASHES.contains(&prog_hash) {
+        if STORY_DENY_HASHES.contains(&prog_hash) || extra_denied_scripts().contains(&prog_hash) {
+            SCRIPT_THREADS_REFUSED.fetch_add(1, Ordering::Relaxed);
             r.rcx = 0;
         }
     });

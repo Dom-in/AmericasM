@@ -288,6 +288,28 @@ pub fn enforce_mp_timescale_one(scales_addr: usize, eff_addr: usize, active: boo
     true
 }
 
+/// The lowest of the game's time scales right now (the 7 slots and the one in effect), for
+/// tests that check nothing slows the game down. `None` when they were not found.
+pub fn lowest_time_scale() -> Option<f32> {
+    let scales = FWTIMER_SCALES_ADDR.load(Ordering::Acquire);
+    let eff = EFFECTIVE_TIMESCALE_ADDR.load(Ordering::Acquire);
+    if !is_plausible_user_ptr(scales)
+        || !is_plausible_user_ptr(eff)
+        || !crate::discovery::is_readable_range(scales, FWTIMER_SCALE_SLOT_COUNT * 4)
+        || !crate::discovery::is_readable_range(eff, 4)
+    {
+        return None;
+    }
+    // SAFETY: both spans were checked readable just above.
+    unsafe {
+        let mut low = std::ptr::read_volatile(eff as *const f32);
+        for i in 0..FWTIMER_SCALE_SLOT_COUNT {
+            low = low.min(std::ptr::read_volatile((scales + i * 4) as *const f32));
+        }
+        Some(low)
+    }
+}
+
 /// Active AOB-resolved V2 stability hooks (MP-only; automatically unhooked & deactivated on `Drop`).
 pub struct StabilityHooks {
     _prune_ped_hook: Option<CallSiteHook>,

@@ -35,8 +35,11 @@
 //! - `never:FIELD=0|1` is the opposite: `PASS` when no reading in that span had the value.
 //! - `pace:PERCENT` logs `PASS` or `FAIL`: whether the game's own clock ran at that share of
 //!   real time or more through the last `watch` or `watchon`. Each of those ends with a line
-//!   `pace game_ms=.. wall_ms=.. percent=.. ticks=..` (`ticks` counts script frames), so slow
-//!   motion and a drop in frame rate both show.
+//!   `pace game_ms=.. wall_ms=.. percent=.. ticks=.. frames=.. stopped=.. threads=.. refused=..
+//!   scale_min=..`: client ticks and game frames in the watch, game script runs the script
+//!   filter stopped, script threads the game asked for and how many were refused, and the
+//!   lowest time scale seen. A `stopped_by` line after it names the scripts stopped so far.
+//!   Slow motion, a drop in frame rate and scripts started over and over all show there.
 //!
 //! `AMERICASM_ABILITY_PROBE=highlight-on` runs [`HIGHLIGHT_ON_STEPS`], the scripted check that
 //! highlight mode answers both sticks; `highlight-off` runs [`HIGHLIGHT_OFF_STEPS`], the check
@@ -77,6 +80,8 @@ pub const IS_PLAYER_FREE_FOCUSING: u64 = 0xF8F7_1B7D_E5AE_4019;
 pub const MODIFY_INFINITE_TRAIL_VISION: u64 = 0x4FA3_C27C_D75E_C409;
 /// The game's clock in milliseconds. It runs slower in slow motion.
 pub const GET_GAME_TIMER: u64 = 0x582C_0998_B098_1713;
+/// The number of frames the game has drawn.
+pub const GET_FRAME_COUNT: u64 = 0x030E_FF3E_8820_56A7;
 
 /// Short names a step list can use in place of a hash.
 pub const NATIVE_NAMES: &[(&str, u64)] = &[
@@ -534,6 +539,36 @@ pub trait Game {
     /// Whether the player sits in a vehicle, and the raw flags of its lights when readable.
     fn vehicle(&mut self) -> (bool, Option<u32>);
     fn log(&mut self, line: &str);
+    /// What the client counted so far, for the `pace` line.
+    fn counters(&mut self) -> Counters {
+        Counters::default()
+    }
+    /// The scripts the script filter stopped so far with how often, most stopped first, as
+    /// `0xHASH=N` joined by spaces. Empty when there are none.
+    fn stopped_by(&mut self) -> String {
+        String::new()
+    }
+}
+
+/// Running totals the client keeps, and the lowest time scale right now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Counters {
+    /// Game script runs the script filter stopped.
+    pub stopped: u64,
+    /// Game script threads asked for, and how many of those were refused.
+    pub threads: u64,
+    pub refused: u64,
+    pub scale: Option<f32>,
+}
+
+/// Everything a `pace` line compares between the start and the end of a watch.
+#[derive(Clone, Copy, Debug)]
+struct PaceMark {
+    wall_ms: u64,
+    game_ms: u32,
+    ticks: u32,
+    frames: Option<u32>,
+    counters: Counters,
 }
 
 /// Reads both abilities through `game`.
@@ -580,8 +615,12 @@ pub struct Runner {
     seen_false: u8,
     /// Script frames so far: one per [`Runner::step`].
     ticks: u32,
-    /// Where the running watch began: real time, the game's clock, and `ticks`.
-    pace_from: Option<(u64, u32, u32)>,
+    /// Where the running watch began.
+    pace_from: Option<PaceMark>,
+    /// The lowest time scale seen in the running watch.
+    scale_min: Option<f32>,
+    /// The `stopped_by` line logged last, so it is not repeated unchanged.
+    stopped_line: String,
     /// The last finished watch: the game's milliseconds and the real ones.
     pace: Option<(u64, u64)>,
 }
@@ -610,6 +649,8 @@ impl Runner {
             seen_false: 0,
             ticks: 0,
             pace_from: None,
+            scale_min: None,
+            stopped_line: String::new(),
             pace: None,
         }
     }
@@ -617,24 +658,52 @@ impl Runner {
     /// Starts measuring the game's clock against real time for a watch.
     fn pace_start(&mut self, now_ms: u64, game: &mut dyn Game) {
         self.pace = None;
-        self.pace_from = game_clock(game).map(|g| (now_ms, g, self.ticks));
+        let counters = game.counters();
+        self.scale_min = counters.scale;
+        self.pace_from = game_clock(game).map(|game_ms| PaceMark {
+            wall_ms: now_ms,
+            game_ms,
+            ticks: self.ticks,
+            frames: game.call(GET_FRAME_COUNT, &[], Ret::Int).map(|v| v as u32),
+            counters,
+        });
     }
 
     /// Ends the measure a watch began, and logs it.
     fn pace_end(&mut self, now_ms: u64, game: &mut dyn Game) {
-        let Some((from_ms, from_game, from_ticks)) = self.pace_from.take() else {
+        let Some(from) = self.pace_from.take() else {
             return;
         };
         let Some(game_now) = game_clock(game) else {
             return;
         };
-        let game_ms = u64::from(game_now.wrapping_sub(from_game));
-        let wall_ms = now_ms.saturating_sub(from_ms);
+        let game_ms = u64::from(game_now.wrapping_sub(from.game_ms));
+        let wall_ms = now_ms.saturating_sub(from.wall_ms);
+        let frames = game
+            .call(GET_FRAME_COUNT, &[], Ret::Int)
+            .zip(from.frames)
+            .map_or_else(
+                || "?".to_owned(),
+                |(now, then)| (now as u32).wrapping_sub(then).to_string(),
+            );
+        let c = game.counters();
+        let scale = self
+            .scale_min
+            .map_or_else(|| "?".to_owned(), |s| format!("{s:.2}"));
         game.log(&format!(
-            "pace game_ms={game_ms} wall_ms={wall_ms} percent={} ticks={}",
+            "pace game_ms={game_ms} wall_ms={wall_ms} percent={} ticks={} frames={frames} \
+             stopped={} threads={} refused={} scale_min={scale}",
             pace_percent(game_ms, wall_ms),
-            self.ticks.wrapping_sub(from_ticks)
+            self.ticks.wrapping_sub(from.ticks),
+            c.stopped.wrapping_sub(from.counters.stopped),
+            c.threads.wrapping_sub(from.counters.threads),
+            c.refused.wrapping_sub(from.counters.refused),
         ));
+        let stopped = game.stopped_by();
+        if !stopped.is_empty() && stopped != self.stopped_line {
+            game.log(&format!("stopped_by {stopped}"));
+            self.stopped_line = stopped;
+        }
         self.pace = Some((game_ms, wall_ms));
     }
 
@@ -667,6 +736,9 @@ impl Runner {
         self.ticks = self.ticks.wrapping_add(1);
         if let Some(until) = self.until {
             if self.watching {
+                if let Some(now) = game.counters().scale {
+                    self.scale_min = Some(self.scale_min.map_or(now, |low| low.min(now)));
+                }
                 let r = read(game);
                 self.note(&r);
                 if self.watch_lines < WATCH_MAX_LINES && self.last.is_none_or(|l| l.differs(&r)) {
@@ -1016,6 +1088,30 @@ impl Game for MpGame {
     fn log(&mut self, line: &str) {
         crate::diag_log::log("ability_probe", line);
     }
+
+    fn counters(&mut self) -> Counters {
+        let (threads, refused) = crate::runtime::script_thread_counts();
+        Counters {
+            stopped: crate::boot_spawn::suppressed_script_count(),
+            threads,
+            refused,
+            scale: crate::stability_hooks::lowest_time_scale(),
+        }
+    }
+
+    fn stopped_by(&mut self) -> String {
+        format_stopped(&crate::boot_spawn::stopped_script_counts())
+    }
+}
+
+/// The twelve most stopped scripts as `0xHASH=N`, joined by spaces.
+pub fn format_stopped(counts: &[(u32, u64)]) -> String {
+    counts
+        .iter()
+        .take(12)
+        .map(|(hash, n)| format!("0x{hash:08x}={n}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Once per script tick in the world, while [`active`].
@@ -1182,6 +1278,8 @@ pub const TRACED: &[(&str, u64, bool)] = &[
     ("mask_remove", 0x800A_CB87_A958_7917, true),
     ("focus_preset_off", 0xBDA0_EE0E_3985_B6EF, false),
     ("free_focusing", IS_PLAYER_FREE_FOCUSING, false),
+    ("time_scale", 0xAF7A_B7A9_697D_509F, false),
+    ("game_paused", 0xD74E_21B5_0513_F772, false),
 ];
 
 /// Most cells of a traced call that are logged.
@@ -2003,9 +2101,11 @@ mod tests {
             lines,
             vec![
                 "FAIL pace>=90 got=?",
-                "pace game_ms=990 wall_ms=1000 percent=99 ticks=2",
+                "pace game_ms=990 wall_ms=1000 percent=99 ticks=2 frames=0 stopped=0 threads=0 \
+                 refused=0 scale_min=?",
                 "PASS pace>=90 got=99",
-                "pace game_ms=500 wall_ms=1000 percent=50 ticks=1",
+                "pace game_ms=500 wall_ms=1000 percent=50 ticks=1 frames=0 stopped=0 threads=0 \
+                 refused=0 scale_min=?",
                 "FAIL pace>=90 got=50",
                 "PASS pace>=40 got=50",
             ]

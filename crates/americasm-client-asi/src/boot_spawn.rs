@@ -114,22 +114,25 @@ pub const SCR_THREAD_STATE_KILLED: u8 = 5;
 ///   drawcalls; blocking it leaves the renderer stuck at ~36 draws/frame).
 ///
 /// Every other game script is suppressed, apart from [`STORY_MAIN_SCRIPT`] (allowed at start-up
-/// unless switched off) and the scripts added at run time.
+/// when switched on) and the scripts added at run time.
 pub const MP_SCRIPT_ALLOWLIST: &[u32] = &[0xb407_af85];
 
 /// The game's main story script (`Story000`).
 ///
-/// It runs in multiplayer because the game's own controls hang off it: it gives the player's
-/// character the highlight and focus abilities and reads their buttons, along with the weapon
-/// wheel and the controls of the car the player drives. The scripts it starts (intro, credits,
-/// missions and the rest of the story) are not on the list, so they stay suppressed.
+/// The game's own controls hang off it: it gives the player's character the highlight and
+/// focus abilities and reads their buttons, along with the radio wheel of the car the player
+/// drives. The scripts it starts (intro, credits, missions and the rest of the story) are not
+/// on the list, so they stay suppressed.
+///
+/// It is off for now: in the first game runs with it on, the game ran at about half speed.
+/// Until that is fixed it runs only when asked for.
 pub const STORY_MAIN_SCRIPT: u32 = 0x5b5e_effe;
 
-/// Whether [`STORY_MAIN_SCRIPT`] runs, from the value of `AMERICASM_STORY_SCRIPT`: on unless it
-/// is `0` or `off` (a test setting, to compare against a game without the script).
+/// Whether [`STORY_MAIN_SCRIPT`] runs, from the value of `AMERICASM_STORY_SCRIPT`: only when it
+/// is `1` or `on`.
 pub fn story_main_script_on(env_value: &str) -> bool {
     let v = env_value.trim();
-    !(v == "0" || v.eq_ignore_ascii_case("off"))
+    v == "1" || v.eq_ignore_ascii_case("on")
 }
 
 /// 16-byte aligned `Vec4` required by RAGE9 `vmovaps` calls (`SetPosAndVel`, `RequestCollisionAtCoord`,
@@ -229,6 +232,47 @@ pub fn note_script_seen(prog_hash: u32) -> bool {
     false
 }
 
+/// How often each program was stopped by `JustNoScript` (open addressing, hash 0 = free).
+static STOPPED_BY_HASH: [(AtomicU32, AtomicU64); 128] =
+    [const { (AtomicU32::new(0), AtomicU64::new(0)) }; 128];
+
+/// Counts one stopped run of `prog_hash`. Programs past the table's size are not counted.
+pub fn note_script_stopped(prog_hash: u32) {
+    if prog_hash == 0 {
+        return;
+    }
+    let n = STOPPED_BY_HASH.len();
+    let start = prog_hash.wrapping_mul(0x9E37_79B9) as usize % n;
+    for k in 0..n {
+        let (hash, count) = &STOPPED_BY_HASH[(start + k) % n];
+        let cur = hash.load(Ordering::Relaxed);
+        if cur == prog_hash
+            || (cur == 0
+                && hash
+                    .compare_exchange(0, prog_hash, Ordering::Relaxed, Ordering::Relaxed)
+                    .map_or_else(|now| now == prog_hash, |_| true))
+        {
+            count.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
+/// The stopped runs per program so far, most stopped first.
+pub fn stopped_script_counts() -> Vec<(u32, u64)> {
+    let mut out: Vec<(u32, u64)> = STOPPED_BY_HASH
+        .iter()
+        .map(|(h, c)| (h.load(Ordering::Relaxed), c.load(Ordering::Relaxed)))
+        .filter(|(h, _)| *h != 0)
+        .collect();
+    out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    out
+}
+
+/// Test setting `AMERICASM_SCRIPT_PARK=1`: a script that may not run is held where it is
+/// instead of being ended, so whatever started it does not start it again.
+static PARK_BLOCKED_SCRIPTS: AtomicBool = AtomicBool::new(false);
+
 /// Returns `true` if `prog_hash` is explicitly allowlisted to execute under MP `JustNoScript`.
 #[inline]
 pub fn is_allowlisted_script(prog_hash: u32) -> bool {
@@ -281,6 +325,16 @@ pub fn should_auto_pair_pad_slot0<M: ProcessMemory>(
 ///
 /// Returns `None` when `enabled == false` (SP dormant), allowlisted, or pointers fail bounds checks.
 pub fn suppress_vm_context_if_blocked(vm_ctx: usize, enabled: bool) -> Option<u32> {
+    stop_vm_context_if_blocked(vm_ctx, enabled, true)
+}
+
+/// [`suppress_vm_context_if_blocked`] without ending the thread: this run is skipped and the
+/// thread stays alive, to be skipped again on its next run.
+pub fn park_vm_context_if_blocked(vm_ctx: usize, enabled: bool) -> Option<u32> {
+    stop_vm_context_if_blocked(vm_ctx, enabled, false)
+}
+
+fn stop_vm_context_if_blocked(vm_ctx: usize, enabled: bool, end_thread: bool) -> Option<u32> {
     if !enabled || !is_plausible_user_ptr(vm_ctx) || !is_readable_range(vm_ctx, 0x18) {
         return None;
     }
@@ -312,7 +366,7 @@ pub fn suppress_vm_context_if_blocked(vm_ctx: usize, enabled: bool) -> Option<u3
         // SAFETY: verified writable byte at `scrVMContext::m_VmState (+0x10)`.
         unsafe { (vm_state_addr as *mut u8).write_unaligned(SCR_VM_STATE_SUPPRESSED) };
     }
-    if is_writable_range(thread_state_addr, 1) {
+    if end_thread && is_writable_range(thread_state_addr, 1) {
         // SAFETY: verified writable byte at `scrThread::m_State (+0x344)`.
         unsafe { (thread_state_addr as *mut u8).write_unaligned(SCR_THREAD_STATE_KILLED) };
     }
@@ -443,13 +497,24 @@ impl JustNoScriptHooks {
             };
         }
         let observe_only = env_mode.eq_ignore_ascii_case("log");
+        let park = std::env::var("AMERICASM_SCRIPT_PARK").is_ok_and(|v| v.trim() == "1");
+        PARK_BLOCKED_SCRIPTS.store(park, Ordering::Relaxed);
+        if park {
+            crate::diag_log::log("just_no_script", "park_blocked_scripts=on");
+        }
         let story_on =
             story_main_script_on(&std::env::var("AMERICASM_STORY_SCRIPT").unwrap_or_default());
         if story_on {
             allow_extra_script(STORY_MAIN_SCRIPT);
-        } else {
-            crate::diag_log::log("just_no_script", "story_main_script=off");
         }
+        crate::diag_log::log(
+            "just_no_script",
+            if story_on {
+                "story_main_script=on"
+            } else {
+                "story_main_script=off"
+            },
+        );
         // Test only: let the listed game scripts keep running, to find which one runs a mode.
         let allow =
             parse_script_hash_list(&std::env::var("AMERICASM_SCRIPT_ALLOW").unwrap_or_default());
@@ -641,8 +706,14 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
             }
             return;
         }
-        if let Some(prog_hash) = suppress_vm_context_if_blocked(r.rcx as usize, true) {
+        let stopped = if PARK_BLOCKED_SCRIPTS.load(Ordering::Relaxed) {
+            park_vm_context_if_blocked(r.rcx as usize, true)
+        } else {
+            suppress_vm_context_if_blocked(r.rcx as usize, true)
+        };
+        if let Some(prog_hash) = stopped {
             r.skip_call = 1;
+            note_script_stopped(prog_hash);
             let count = JUST_NO_SCRIPT_SUPPRESSED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
             if count <= 8 || count.is_multiple_of(128) {
                 crate::diag_log::log(

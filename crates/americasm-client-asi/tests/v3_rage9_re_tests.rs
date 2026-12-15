@@ -579,18 +579,18 @@ fn observe_mode_logs_each_script_once() {
 }
 
 #[test]
-fn the_main_story_script_runs_unless_the_test_setting_turns_it_off() {
+fn the_main_story_script_runs_only_when_the_setting_turns_it_on() {
     use americasm::boot_spawn::{
         MP_SCRIPT_ALLOWLIST, STORY_MAIN_SCRIPT, allow_extra_script, disallow_extra_script,
         is_allowlisted_script, story_main_script_on,
     };
-    assert!(story_main_script_on(""));
+    assert!(!story_main_script_on(""));
     assert!(story_main_script_on("1"));
-    assert!(story_main_script_on("on"));
+    assert!(story_main_script_on(" ON "));
     assert!(!story_main_script_on("0"));
-    assert!(!story_main_script_on(" OFF "));
+    assert!(!story_main_script_on("off"));
 
-    // It is let through at start-up, not built in, so the test setting can keep it out.
+    // It is let through at start-up, not built in, so the setting decides.
     assert_eq!(STORY_MAIN_SCRIPT, 0x5b5e_effe);
     assert!(!MP_SCRIPT_ALLOWLIST.contains(&STORY_MAIN_SCRIPT));
     assert!(allow_extra_script(STORY_MAIN_SCRIPT));
@@ -599,6 +599,73 @@ fn the_main_story_script_runs_unless_the_test_setting_turns_it_off() {
     assert!(!is_allowlisted_script(0xf024_c932));
     disallow_extra_script(STORY_MAIN_SCRIPT);
     assert!(!is_allowlisted_script(STORY_MAIN_SCRIPT));
+}
+
+#[test]
+fn stopped_scripts_are_counted_per_program_most_stopped_first() {
+    use americasm::ability_probe::format_stopped;
+    use americasm::boot_spawn::{note_script_stopped, stopped_script_counts};
+    // Hashes no other test stops, so the counts are this test's own.
+    let (a, b) = (0x57A9_0001_u32, 0x57A9_0002_u32);
+    for _ in 0..3 {
+        note_script_stopped(a);
+    }
+    note_script_stopped(b);
+    note_script_stopped(0);
+    let counts = stopped_script_counts();
+    let mine: Vec<(u32, u64)> = counts
+        .iter()
+        .copied()
+        .filter(|(h, _)| *h == a || *h == b)
+        .collect();
+    assert_eq!(mine, vec![(a, 3), (b, 1)]);
+    assert!(counts.iter().all(|(h, _)| *h != 0));
+    assert_eq!(
+        format_stopped(&[(a, 3), (b, 1)]),
+        "0x57a90001=3 0x57a90002=1"
+    );
+    assert_eq!(format_stopped(&[]), "");
+    // Only the twelve most stopped are named.
+    let many: Vec<(u32, u64)> = (1..=20).map(|k| (k, 100 - u64::from(k))).collect();
+    assert_eq!(format_stopped(&many).split(' ').count(), 12);
+}
+
+#[test]
+fn a_parked_script_is_skipped_but_its_thread_is_left_alive() {
+    use americasm::boot_spawn::{
+        SCR_THREAD_PROG_HASH_OFF, SCR_THREAD_STATE_KILLED, SCR_THREAD_STATE_OFF,
+        SCR_VM_CTX_OWNER_THREAD_OFF, SCR_VM_CTX_STATE_OFF, SCR_VM_STATE_SUPPRESSED,
+        park_vm_context_if_blocked, suppress_vm_context_if_blocked,
+    };
+    let mut thread = [0u8; 0x3A0];
+    thread[SCR_THREAD_PROG_HASH_OFF..SCR_THREAD_PROG_HASH_OFF + 4]
+        .copy_from_slice(&0xCAFE_F00D_u32.to_le_bytes());
+    thread[SCR_THREAD_STATE_OFF] = 1;
+    let mut vm_ctx = [0u8; 0x40];
+    vm_ctx[SCR_VM_CTX_OWNER_THREAD_OFF..SCR_VM_CTX_OWNER_THREAD_OFF + 8]
+        .copy_from_slice(&(thread.as_ptr() as usize).to_le_bytes());
+    vm_ctx[SCR_VM_CTX_STATE_OFF] = 1;
+    let addr = vm_ctx.as_ptr() as usize;
+
+    // Off (singleplayer): nothing is touched.
+    assert_eq!(park_vm_context_if_blocked(addr, false), None);
+    assert_eq!(vm_ctx[SCR_VM_CTX_STATE_OFF], 1);
+
+    // The memory checks behind the rest only answer on Windows.
+    if !cfg!(windows) {
+        return;
+    }
+    // Parked: this run is skipped, the thread keeps its state.
+    assert_eq!(park_vm_context_if_blocked(addr, true), Some(0xCAFE_F00D));
+    assert_eq!(vm_ctx[SCR_VM_CTX_STATE_OFF], SCR_VM_STATE_SUPPRESSED);
+    assert_eq!(thread[SCR_THREAD_STATE_OFF], 1);
+    // Ended, as before: the thread is marked for the game to recycle.
+    vm_ctx[SCR_VM_CTX_STATE_OFF] = 1;
+    assert_eq!(
+        suppress_vm_context_if_blocked(addr, true),
+        Some(0xCAFE_F00D)
+    );
+    assert_eq!(thread[SCR_THREAD_STATE_OFF], SCR_THREAD_STATE_KILLED);
 }
 
 #[test]
