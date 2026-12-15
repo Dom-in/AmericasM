@@ -497,6 +497,22 @@ pub fn args_get_vehicle_max_passengers(veh: NativeGuid) -> NativeCallArgs {
     a
 }
 
+/// Lock status for [`args_set_vehicle_doors_locked`]: anyone may open the doors.
+pub const VEHICLE_LOCK_UNLOCKED: i32 = 1;
+/// Lock status for [`args_set_vehicle_doors_locked`]: the doors stay shut.
+pub const VEHICLE_LOCK_LOCKED: i32 = 2;
+
+/// Builds args for `SET_VEHICLE_DOORS_LOCKED(veh, lock_status)`.
+pub fn args_set_vehicle_doors_locked(veh: NativeGuid, locked: bool) -> NativeCallArgs {
+    let mut a = NativeCallArgs::new();
+    a.push_guid(veh).push_i32(if locked {
+        VEHICLE_LOCK_LOCKED
+    } else {
+        VEHICLE_LOCK_UNLOCKED
+    });
+    a
+}
+
 /// Builds args for `IS_VEHICLE_SEAT_FREE(veh, seat_index) -> bool`.
 pub fn args_is_vehicle_seat_free(veh: NativeGuid, seat_index: i32) -> NativeCallArgs {
     let mut a = NativeCallArgs::with_returns(1);
