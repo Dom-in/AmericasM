@@ -289,7 +289,6 @@ end
 
 RegisterKeyMapping("+americasm_voice_range", "Cycle Voice Proximity Range", "keyboard", "F11")
 RegisterKeyMapping("+americasm_radio", "Open Handheld Radio", "keyboard", "P")
-RegisterKeyMapping("+americasm_car_radio", "Vehicle Radio Wheel", "keyboard", "Q")
 
 RegisterCommand("+americasm_voice_range", function(_src, _args)
     local nextIdx = (effectiveRangeIdx() % #VoiceUiConfig.ranges) + 1
@@ -316,16 +315,7 @@ end, false)
 
 RegisterCommand("-americasm_radio", function(_src, _args) end, false)
 
--- Strictly gated on IsPlayerInVehicle(): on-foot Q cover/combat stays 100% untouched.
-RegisterCommand("+americasm_car_radio", function(_src, _args)
-    if not isInVehicle() then
-        return
-    end
-    if not carWheelOpen and nowMs() - carClosedAt >= CAR_REOPEN_GUARD_MS then
-        openCarRadioWheel()
-    end
-end, false)
-
+-- In a car, Q opens the game's own radio wheel; this resource binds no car radio key.
 RegisterNetEvent("cta:voice:requestRange", function(rangeId)
     requestRangeById(rangeId)
 end)
@@ -333,19 +323,6 @@ end)
 RegisterNetEvent("cta:voice:txState", function(active)
     transmitting = (active == true)
 end)
-
-RegisterCommand("-americasm_car_radio", function(_src, _args)
-    if not carWheelOpen then
-        return
-    end
-    if carPendingOpen ~= nil and carRenderedSeq ~= carPendingOpen.seq then
-        closeCarRadioWheel("release_before_ready")
-        return
-    end
-    if type(SendNUIMessage) == "function" then
-        pcall(SendNUIMessage, { action = "carRadioRelease", seq = carRenderedSeq })
-    end
-end, false)
 
 local function isCoreUiStreamerActive()
     if type(exports) == "table" and exports["americasm-core-ui"] ~= nil then
@@ -649,6 +626,6 @@ AddEventHandler("onResourceStart", function(resName)
             applyStreamerModeState(true)
         end
         TriggerServerEvent("cta:voice:requestSync")
-        print("americasm-voice-ui client v2 HUD ready (F11 range cycle, P comms radio, Q in-car radio wheel, /radio)")
+        print("americasm-voice-ui client v2 HUD ready (F11 range cycle, P comms radio, /radio; Q in a car opens the game radio)")
     end
 end)
