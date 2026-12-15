@@ -34,6 +34,10 @@ const INITIAL_HANDSHAKE_BURST: usize = 5;
 pub const DEFAULT_SNAPBACK_THRESHOLD_M: f32 = 0.5;
 /// Default single-step position discontinuity threshold in meters.
 pub const DEFAULT_DISCONTINUITY_THRESHOLD_M: f32 = 3.0;
+/// Fastest a stress client is assumed to move between two samples. Peers the server sends at a low
+/// rate (out of the nearest 64, or far away) move several metres between samples; only a step
+/// longer than the threshold plus this speed times the gap counts as a discontinuity.
+pub const MAX_PLAUSIBLE_SPEED_MPS: f32 = 10.0;
 /// Default circular orbit radius in meters (keeps all clients well inside `NEAR_RADIUS_M = 120 m`).
 const DEFAULT_ORBIT_RADIUS_M: f32 = 25.0;
 /// Default tangential movement speed in m/s (realistic jog/sprint speed).
@@ -123,6 +127,8 @@ pub struct SnapshotMotionTracker {
     discontinuity_threshold_m: f32,
     last_seen_key: Option<(u64, u32)>,
     last_pos: Option<[f32; 3]>,
+    /// Server time of `last_pos`, when known.
+    last_time_ms: Option<u64>,
     travel_dir: Option<[f32; 3]>,
     backward_accum_m: f32,
     pub samples_processed: u64,
@@ -140,6 +146,7 @@ impl SnapshotMotionTracker {
             discontinuity_threshold_m: discontinuity_threshold_m.max(0.1),
             last_seen_key: None,
             last_pos: None,
+            last_time_ms: None,
             travel_dir: None,
             backward_accum_m: 0.0,
             samples_processed: 0,
@@ -155,6 +162,7 @@ impl SnapshotMotionTracker {
     /// so previously buffered ramp-up snapshots are not re-evaluated.
     pub fn reset_measurement(&mut self, current_pos: Option<[f32; 3]>) {
         self.last_pos = current_pos;
+        // The baseline keeps its time, so the first measured step gets its gap allowance.
         self.travel_dir = None;
         self.backward_accum_m = 0.0;
         self.samples_processed = 0;
@@ -178,15 +186,30 @@ impl SnapshotMotionTracker {
             }
             self.last_seen_key = Some(key);
             if record_anomalies {
-                self.push_position(state.pos);
+                self.push_position_at(state.pos, Some(server_time_ms));
             } else {
                 self.last_pos = Some(state.pos);
+                self.last_time_ms = Some(server_time_ms);
             }
         }
     }
 
-    /// Evaluates a single chronological position sample `[x, y, z]`.
+    /// Evaluates a single chronological position sample `[x, y, z]` with no time attached.
     pub fn push_position(&mut self, pos: [f32; 3]) {
+        self.push_position_at(pos, None);
+    }
+
+    /// Evaluates a sample taken at server time `time_ms`. With a time, a step is only a
+    /// discontinuity when it is longer than the threshold plus [`MAX_PLAUSIBLE_SPEED_MPS`] times
+    /// the gap since the last sample, so a peer sent at a low rate is not one.
+    pub fn push_position_at(&mut self, pos: [f32; 3], time_ms: Option<u64>) {
+        let gap_s = match (self.last_time_ms, time_ms) {
+            (Some(a), Some(b)) if b > a => (b - a) as f32 / 1000.0,
+            _ => 0.0,
+        };
+        if time_ms.is_some() {
+            self.last_time_ms = time_ms;
+        }
         self.samples_processed += 1;
         let Some(prev) = self.last_pos else {
             self.last_pos = Some(pos);
@@ -204,7 +227,7 @@ impl SnapshotMotionTracker {
         if dist > self.max_step_m {
             self.max_step_m = dist;
         }
-        if dist > self.discontinuity_threshold_m {
+        if dist > self.discontinuity_threshold_m + MAX_PLAUSIBLE_SPEED_MPS * gap_s {
             self.position_discontinuities += 1;
             self.first_discontinuity_sample
                 .get_or_insert(self.samples_processed);
@@ -1245,5 +1268,41 @@ mod tests {
         assert!(!report.passed());
         report.min_peer_samples = MIN_FRESH_SAMPLES_PER_PEER;
         assert!(report.passed());
+    }
+
+    #[test]
+    fn a_peer_sent_at_a_low_rate_is_not_a_discontinuity() {
+        let mut t = SnapshotMotionTracker::new(
+            DEFAULT_SNAPBACK_THRESHOLD_M,
+            DEFAULT_DISCONTINUITY_THRESHOLD_M,
+        );
+        // 1 Hz updates of a peer jogging at 6 m/s: 6 m steps one second apart.
+        for i in 0..5u64 {
+            t.push_position_at([i as f32 * 6.0, 0.0, 0.0], Some(1_000 * i));
+        }
+        assert_eq!(t.position_discontinuities, 0);
+        // The same 6 m in one 40 ms tick is a jump.
+        t.push_position_at([30.0, 0.0, 0.0], Some(4_040));
+        assert_eq!(t.position_discontinuities, 1);
+        // A teleport is one whatever the gap: 200 m after 2 s.
+        t.push_position_at([230.0, 0.0, 0.0], Some(6_040));
+        assert_eq!(t.position_discontinuities, 2);
+        // Without a time, the plain threshold applies, as before.
+        let mut plain = SnapshotMotionTracker::new(
+            DEFAULT_SNAPBACK_THRESHOLD_M,
+            DEFAULT_DISCONTINUITY_THRESHOLD_M,
+        );
+        plain.push_position([0.0, 0.0, 0.0]);
+        plain.push_position([6.0, 0.0, 0.0]);
+        assert_eq!(plain.position_discontinuities, 1);
+        // Re-baselining for the measurement keeps the time of the kept position.
+        let mut t2 = SnapshotMotionTracker::new(
+            DEFAULT_SNAPBACK_THRESHOLD_M,
+            DEFAULT_DISCONTINUITY_THRESHOLD_M,
+        );
+        t2.push_position_at([0.0, 0.0, 0.0], Some(1_000));
+        t2.reset_measurement(Some([0.0, 0.0, 0.0]));
+        t2.push_position_at([6.0, 0.0, 0.0], Some(2_000));
+        assert_eq!(t2.position_discontinuities, 0);
     }
 }
