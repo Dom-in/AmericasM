@@ -28,6 +28,7 @@ pub mod sandbox;
 mod dui_lua;
 mod settings_tab_lua;
 mod world_env_lua;
+mod vehicle_plate_lua;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3603,6 +3604,8 @@ impl LuaScriptRuntime {
             self.install_world_env(&globals, lua, &res_arc)?;
         }
         self.install_world_env_reads(&globals, lua)?;
+        // 8c. Number plates: `GetVehiclePlate` (both sides) and `SetVehiclePlate` (server only).
+        self.install_vehicle_plates(&globals, lua, &res_arc)?;
 
         // 8c. F12 typed network event helpers + server-only F13 persistent scheduled tasks.
         self.install_typed_events_and_scheduler(

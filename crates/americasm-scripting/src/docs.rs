@@ -2236,6 +2236,39 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "RemovePlayerWeapon(src, 0x1b06d571)",
     },
     ApiDocEntry {
+        name: "GetVehiclePlate",
+        category: "Vehicles",
+        side: "shared",
+        summary: "The vehicle's number plate text from its replicated veh:plate state bag, or an empty string when it has none.",
+        params: &[ApiParamDoc {
+            name: "vehicleId",
+            lua_type: "integer",
+            description: "Network ID of the vehicle.",
+        }],
+        returns: "string",
+        example: "local plate = GetVehiclePlate(vehicleId)",
+    },
+    ApiDocEntry {
+        name: "SetVehiclePlate",
+        category: "Vehicles",
+        side: "server",
+        summary: "Sets the vehicle's number plate: keeps up to 8 of A-Z, 0-9, space and '-', in upper case, and stores it in the replicated veh:plate state bag. Clients apply it, and persisted vehicles keep it. Returns false for an invalid vehicle ID.",
+        params: &[
+            ApiParamDoc {
+                name: "vehicleId",
+                lua_type: "integer",
+                description: "Network ID of the vehicle.",
+            },
+            ApiParamDoc {
+                name: "text",
+                lua_type: "string",
+                description: "The new plate text.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetVehiclePlate(vehicleId, \"GARAGE 1\")",
+    },
+    ApiDocEntry {
         name: "SpawnServerVehicle",
         category: "Vehicles",
         side: "server",

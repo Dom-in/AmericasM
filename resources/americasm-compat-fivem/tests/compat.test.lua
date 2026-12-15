@@ -57,18 +57,6 @@ local found = Test.callServerExport("americasm-compat-fivem", "FindDataVehicle",
 Test.assert(type(found) == "table" and found.model == "mycar" and found.resource == "my-cars", "vehicle found by model name")
 Test.assertEq(#Test.callServerExport("americasm-compat-fivem", "GetDataVehicles"), 2, "vehicles listed")
 
--- Plates live in the vehicle's veh:plate state bag: the server cleans and stores them, and
--- client scripts read them back through the vehicle handle. (The harness does not copy server
--- bags into the client's script cache, so only the client's empty case is checked here.)
-Test.assert(Test.callServerExport("americasm-compat-fivem", "SetVehicleNumberPlateText", 42, "ab-12 c!d") == true,
-    "server sets a plate")
-Test.assertEq(Test.callServerExport("americasm-compat-fivem", "GetVehicleNumberPlateText", 42), "AB-12 CD",
-    "server reads the cleaned plate")
-Test.assertEq(Test.callServerExport("americasm-compat-fivem", "GetVehicleNumberPlateText", 43), "",
-    "a vehicle without a plate reads empty")
-Test.assertEq(Test.callClientExport("americasm-compat-fivem", "GetVehicleNumberPlateText", 5), "",
-    "a handle that is not a vehicle has no plate")
-
 -- Motion from position samples: 0.5 m per 100 ms reads 5 m/s; a teleport or a sample older
 -- than a second restarts the measurement instead of reporting a wrong speed.
 local function step(m, x, t)

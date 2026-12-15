@@ -7999,3 +7999,94 @@ GlobalState.ws_off = (id == nil and string.find(err, "disabled") ~= nil)
     assert_eq!(host.get_state_bag(BagTarget::Global, "ws_off"), Some(BagValue::Bool(true)));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn server_scripts_set_and_read_vehicle_plates() {
+    let (dir, bundle) = make_resource(
+        "vehicle_plates",
+        "plates",
+        r#"
+AddEventHandler("plates:run", function()
+    GlobalState.set_ok = SetVehiclePlate(42, "ab-12 c!d")
+    GlobalState.plate = GetVehiclePlate(42)
+    GlobalState.none = GetVehiclePlate(43)
+    GlobalState.bad_set = SetVehiclePlate(0, "X")
+    GlobalState.bad_get = GetVehiclePlate("car")
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "plates:run".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    let bag = |key: &str| host.get_state_bag(BagTarget::Global, key);
+    assert_eq!(bag("set_ok"), Some(BagValue::Bool(true)));
+    assert_eq!(bag("plate"), Some(BagValue::Str("AB-12 CD".to_owned())));
+    assert_eq!(bag("none"), Some(BagValue::Str(String::new())));
+    assert_eq!(bag("bad_set"), Some(BagValue::Bool(false)));
+    assert_eq!(bag("bad_get"), Some(BagValue::Str(String::new())));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn client_scripts_read_the_plate_the_server_replicated() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_client_plates_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"client-plates\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+RegisterNetEvent("plates:read", function()
+    GlobalState.plate = GetVehiclePlate(42)
+    GlobalState.none = GetVehiclePlate(43)
+    GlobalState.no_setter = SetVehiclePlate == nil
+end)
+"#,
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    rt.sync_host_cache(
+        std::collections::HashMap::new(),
+        [(
+            BagTarget::Entity(americasm_proto::NetEntityId(42)),
+            "veh:plate".to_owned(),
+            BagValue::Str("LS 4521".to_owned()),
+        )],
+    );
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "plates:read".to_owned(),
+            source: Some(PlayerId::SERVER),
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    let bag = |key: &str| host.get_state_bag(BagTarget::Global, key);
+    assert_eq!(bag("plate"), Some(BagValue::Str("LS 4521".to_owned())));
+    assert_eq!(bag("none"), Some(BagValue::Str(String::new())));
+    assert_eq!(bag("no_setter"), Some(BagValue::Bool(true)));
+    let _ = fs::remove_dir_all(dir);
+}

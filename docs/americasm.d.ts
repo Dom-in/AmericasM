@@ -148,8 +148,6 @@ interface AmericasmExports_americasm_compat_fivem {
   GetPlayerPed(playerId?: number): number;
   /** Returns an ordered list of currently connected player IDs tracked by the compat adapter. */
   GetPlayers(): number[];
-  /** Plate text in the vehicle's veh:plate state bag, or an empty string. */
-  GetVehicleNumberPlateText(netId: number): string;
   /** Evaluates native AmericasM ACE permission for a player ID and permission object. */
   IsAceAllowed(src: number, object: string): boolean;
   /** Returns true if the specified entity handle is dead. */
@@ -172,8 +170,6 @@ interface AmericasmExports_americasm_compat_fivem {
   SetGameType(name: string): boolean;
   /** Sets the server mapname ServerInfo ConVar. */
   SetMapName(name: string): boolean;
-  /** Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag. */
-  SetVehicleNumberPlateText(netId: number, text: string): boolean;
 }
 
 /** Opt-in ESX-style and QBCore-style bridge for converted FiveM resources: getSharedObject / GetCoreObject, xPlayer / Player money, accounts, jobs, items, metadata, server callbacks, usable items, commands, notifications, player events and locales. Uses americasm-economy and americasm-inventory when they run; works on its own otherwise. Converted resources that depend on es_extended or qb-core import it automatically. (v1.0.0) */
@@ -1704,6 +1700,19 @@ declare function GivePlayerWeapon(targetId: number, weaponHash: number | string,
  * @param weaponHash Weapon hash or name.
  */
 declare function RemovePlayerWeapon(targetId: number, weaponHash: number | string): boolean;
+
+/**
+ * [shared] The vehicle's number plate text from its replicated veh:plate state bag, or an empty string when it has none.
+ * @param vehicleId Network ID of the vehicle.
+ */
+declare function GetVehiclePlate(vehicleId: number): string;
+
+/**
+ * [server] Sets the vehicle's number plate: keeps up to 8 of A-Z, 0-9, space and '-', in upper case, and stores it in the replicated veh:plate state bag. Clients apply it, and persisted vehicles keep it. Returns false for an invalid vehicle ID.
+ * @param vehicleId Network ID of the vehicle.
+ * @param text The new plate text.
+ */
+declare function SetVehiclePlate(vehicleId: number, text: string): boolean;
 
 /**
  * [server] Spawns an authoritative server vehicle with optional plate, RGB colors, health, lock state, and persistence; auto-disposed on resource stop unless opts.persist == true.
