@@ -107,6 +107,14 @@ Still unverified in game for 8: the three crowd density calls, the damaged-by ch
 32. C joins late and sees the guns that are on the ground. An unclaimed gun disappears for everyone after `weapon_drop_expiry_secs`.
 33. Tag text is readable and not cut off at 1080p and 4K, and the weapon sits on the ground, not in it or above it.
 
+## In-game check for remote cars that kept being rebuilt
+
+In one run a player's position was thrown between two places 790 m apart about 7 times a second (the server putting the player back, something in the game moving the player away again). The game created the parked server cars at one end and removed them 50 to 100 ms later, 293 times in 19 s.
+
+34. A stands next to two parked server cars. Teleport A 800 m away and straight back five times within a few seconds (an admin teleport loop, or the same run as before). On A's screen the two cars never blink. In A's `americasm.log` no `remote_veh_despawn ... reason=out_of_range` line has an `age_ms` under 1500, and there is no `remote_veh_spawn` for those two cars during the loop.
+35. A teleports 800 m away and stays. The cars near the old spot are removed once, about 1.5 s later. The cars at the new spot appear within about a second of arriving.
+36. A stands still and a script spawns a car next to A. It appears as fast as before, with no added wait.
+
 ## Launcher check for the 3.0 patch notes
 
 20. Start the 3.0 launcher with no `news-cache.json` and no network. Home shows the offline notes with AmericasM 3.0 first, its three sections (What's New, Improvements, Fixes) read in full in the reader, and no text is cut off or overlaps at 100% and 150% Windows scaling.

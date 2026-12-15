@@ -332,6 +332,76 @@ const VEH_STREAM_OUT_RADIUS_M: f32 = 400.0;
 /// each frame (12:59Z, 16 fps); the game streams its own parked cars past this anyway.
 const IDLE_VEH_STREAM_IN_RADIUS_M: f32 = 220.0;
 const IDLE_VEH_STREAM_OUT_RADIUS_M: f32 = 260.0;
+/// A remote car is removed only after it has been out of range this long without a break. A
+/// local position that is somewhere else for a frame or two does not cost the car.
+const VEH_STREAM_OUT_GRACE: Duration = Duration::from_millis(1500);
+/// The local player moving further than this between two ticks is a jump (a teleport or a
+/// server correction), not movement. Smaller than the gap between the in and out radii, so a
+/// position that swings by less cannot carry a car across both.
+const VEH_STREAM_JUMP_M: f32 = 30.0;
+/// After a jump no new remote car is created for this long: the position may jump straight back.
+const VEH_STREAM_SETTLE: Duration = Duration::from_millis(500);
+
+/// Decides which listed remote cars should exist while the local position is not steady.
+///
+/// The cars are streamed by distance from the local player. When that position is thrown back
+/// and forth between two far places several times a second (a server correction fighting
+/// whatever moves the player), every swing used to create the cars at one end and destroy them
+/// 50 to 100 ms later at the other (293 times in 19 s in one run). Here a car that exists stays
+/// until it has been out of range for [`VEH_STREAM_OUT_GRACE`], and a car that does not exist is
+/// not created until the position has been steady for [`VEH_STREAM_SETTLE`].
+#[derive(Default)]
+struct VehStreamGate {
+    last_local_pos: Option<[f32; 3]>,
+    last_jump_at: Option<Instant>,
+    out_of_range_since: HashMap<NetEntityId, Instant>,
+}
+
+impl VehStreamGate {
+    /// Records the local position for this tick and notes a jump. Call once per tick, first.
+    fn note_local_pos(&mut self, local_pos: [f32; 3], now: Instant) {
+        if !is_valid_world_pos(local_pos) {
+            self.last_local_pos = None;
+            return;
+        }
+        if let Some(prev) = self.last_local_pos
+            && dist_sq_2d(prev, local_pos) > VEH_STREAM_JUMP_M * VEH_STREAM_JUMP_M
+        {
+            self.last_jump_at = Some(now);
+        }
+        self.last_local_pos = Some(local_pos);
+    }
+
+    /// `true` while the local position jumped less than [`VEH_STREAM_SETTLE`] ago.
+    fn unsettled(&self, now: Instant) -> bool {
+        self.last_jump_at
+            .is_some_and(|at| now.saturating_duration_since(at) < VEH_STREAM_SETTLE)
+    }
+
+    /// Whether a listed car should exist this tick. `tracked` says it exists now, `in_range`
+    /// is the plain distance check (out radius for a tracked car, in radius otherwise).
+    fn wanted(&mut self, id: NetEntityId, tracked: bool, in_range: bool, now: Instant) -> bool {
+        if in_range {
+            self.out_of_range_since.remove(&id);
+            return tracked || !self.unsettled(now);
+        }
+        if !tracked {
+            self.out_of_range_since.remove(&id);
+            return false;
+        }
+        let since = *self.out_of_range_since.entry(id).or_insert(now);
+        now.saturating_duration_since(since) < VEH_STREAM_OUT_GRACE
+    }
+
+    /// Drops the timers of cars that no longer exist.
+    fn retain_tracked(&mut self, tracked: impl Fn(NetEntityId) -> bool) {
+        self.out_of_range_since.retain(|&id, _| tracked(id));
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
 /// A local car is bound to a server car only this close to the server's spot. A shared car is
 /// listed where it stood (0 m away); a car of the same model merely passing by is not it.
 const ADOPT_MATCH_RADIUS_M: f32 = 2.0;
@@ -384,6 +454,18 @@ pub fn is_idle_server_vehicle(st: &VehicleState) -> bool {
     st.owner == PlayerId::NONE
         && st.seat_occupants.is_empty()
         && st.vel.iter().map(|v| v * v).sum::<f32>() < 0.25
+}
+
+/// Squared distance from the local player within which a remote car is in range: the out
+/// radius for a car that exists (`tracked`), the in radius for one that does not.
+fn veh_stream_radius_sq(st: &VehicleState, tracked: bool) -> f32 {
+    let radius = match (is_idle_server_vehicle(st), tracked) {
+        (true, true) => IDLE_VEH_STREAM_OUT_RADIUS_M,
+        (true, false) => IDLE_VEH_STREAM_IN_RADIUS_M,
+        (false, true) => VEH_STREAM_OUT_RADIUS_M,
+        (false, false) => VEH_STREAM_IN_RADIUS_M,
+    };
+    radius * radius
 }
 
 /// Recovery cadence (in script ticks) when a confirmed remote rider is observed outside its
@@ -3251,6 +3333,8 @@ pub struct StandaloneWorldSync {
     ped_spawn_cooldown: HashMap<PlayerId, Instant>,
     pending_veh_models: HashMap<u64, Instant>,
     veh_spawn_cooldown: HashMap<NetEntityId, Instant>,
+    /// Keeps remote cars from being rebuilt on every swing of an unsteady local position.
+    veh_stream_gate: VehStreamGate,
     promoted_local_vehs: HashMap<usize, Instant>,
     /// How often each of our own parked cars was offered to the server (population owner).
     ambient_share_tries: HashMap<usize, u8>,
@@ -6304,6 +6388,7 @@ impl StandaloneWorldSync {
         self.rider_positions.clear();
         self.ped_spawn_cooldown.clear();
         self.veh_spawn_cooldown.clear();
+        self.veh_stream_gate.clear();
         self.promoted_local_vehs.clear();
         self.ambient_share_tries.clear();
         self.ambient_prev_pos.clear();
@@ -6858,6 +6943,7 @@ impl StandaloneWorldSync {
         self.ped_spawn_cooldown.clear();
         self.pending_veh_models.clear();
         self.veh_spawn_cooldown.clear();
+        self.veh_stream_gate.clear();
         self.promoted_local_vehs.clear();
         self.ambient_share_tries.clear();
         self.ambient_prev_pos.clear();
@@ -8303,18 +8389,16 @@ impl StandaloneWorldSync {
         // Stream remote vehicles by distance (with hysteresis). The engine deletes vehicles created
         // in terrain it has not streamed in, so spawning far ones re-created them every second.
         let stream_by_distance = is_valid_world_pos(local_pos);
+        self.veh_stream_gate.note_local_pos(local_pos, now);
         for &(id, ref st) in remote_vehicles {
             let tracked = self.vehicles.contains_key(&id);
-            let radius = match (is_idle_server_vehicle(st), tracked) {
-                (true, true) => IDLE_VEH_STREAM_OUT_RADIUS_M,
-                (true, false) => IDLE_VEH_STREAM_IN_RADIUS_M,
-                (false, true) => VEH_STREAM_OUT_RADIUS_M,
-                (false, false) => VEH_STREAM_IN_RADIUS_M,
-            };
-            if !stream_by_distance
-                || id == local_veh_net_id
-                || dist_sq_2d(st.pos, local_pos) <= radius * radius
-            {
+            // The car the local player sits in is never streamed out or held back.
+            let own = id == local_veh_net_id;
+            let in_range = !stream_by_distance
+                || own
+                || dist_sq_2d(st.pos, local_pos) <= veh_stream_radius_sq(st, tracked);
+            // A position that is elsewhere for a moment neither removes a car nor creates one.
+            if self.veh_stream_gate.wanted(id, tracked, in_range, now) || own {
                 self.scratch_live_vehs.insert(id);
             }
         }
@@ -8362,6 +8446,10 @@ impl StandaloneWorldSync {
                 );
             }
         }
+
+        let vehicles = &self.vehicles;
+        self.veh_stream_gate
+            .retain_tracked(|id| vehicles.contains_key(&id));
 
         self.pending_veh_models
             .retain(|_, started| now.saturating_duration_since(*started) < MODEL_REQ_TIMEOUT);
@@ -17316,6 +17404,263 @@ mod layout_tests {
     const _: () = assert!(ADOPT_MATCH_RADIUS_M < 4.0);
     const _: () = assert!(IDLE_VEH_STREAM_IN_RADIUS_M < IDLE_VEH_STREAM_OUT_RADIUS_M);
     const _: () = assert!(IDLE_VEH_STREAM_OUT_RADIUS_M < VEH_STREAM_IN_RADIUS_M);
+    // A swing too small to count as a jump cannot carry a car across both of its radii.
+    const _: () =
+        assert!(VEH_STREAM_JUMP_M < IDLE_VEH_STREAM_OUT_RADIUS_M - IDLE_VEH_STREAM_IN_RADIUS_M);
+    const _: () = assert!(VEH_STREAM_JUMP_M < VEH_STREAM_OUT_RADIUS_M - VEH_STREAM_IN_RADIUS_M);
+
+    /// The snap-back spot and the two parked server cars next to it from the 10:10Z run, and
+    /// the place 790 m away the player kept being moved to.
+    const SNAP_BACK_POS: [f32; 3] = [-5320.2, 3462.4, 35.5];
+    const HELD_AWAY_POS: [f32; 3] = [-5000.0, 2740.0, 34.0];
+
+    fn parked_cars_by_the_snap_back_spot() -> Vec<(NetEntityId, VehicleState)> {
+        let parked = |pos| VehicleState {
+            owner: PlayerId::NONE,
+            pos,
+            ..VehicleState::default()
+        };
+        vec![
+            (NetEntityId(3), parked([-5306.9, 3463.3, 66.7])),
+            (NetEntityId(4), parked([-5341.0, 3455.1, 66.1])),
+        ]
+    }
+
+    /// Runs the gate over one tick the way the car sync does: a wanted car that does not
+    /// exist is created, an unwanted one that exists is destroyed. Returns (created, destroyed).
+    fn stream_tick(
+        gate: &mut VehStreamGate,
+        tracked: &mut HashSet<NetEntityId>,
+        cars: &[(NetEntityId, VehicleState)],
+        local_pos: [f32; 3],
+        now: Instant,
+    ) -> (u32, u32) {
+        let (mut created, mut destroyed) = (0, 0);
+        gate.note_local_pos(local_pos, now);
+        for (id, st) in cars {
+            let exists = tracked.contains(id);
+            let in_range = dist_sq_2d(st.pos, local_pos) <= veh_stream_radius_sq(st, exists);
+            match (gate.wanted(*id, exists, in_range, now), exists) {
+                (true, false) => {
+                    tracked.insert(*id);
+                    created += 1;
+                }
+                (false, true) => {
+                    tracked.remove(id);
+                    destroyed += 1;
+                }
+                _ => {}
+            }
+        }
+        gate.retain_tracked(|id| tracked.contains(&id));
+        (created, destroyed)
+    }
+
+    #[test]
+    fn a_position_thrown_back_and_forth_does_not_rebuild_the_nearby_cars() {
+        let cars = parked_cars_by_the_snap_back_spot();
+        let t0 = Instant::now();
+        let tick = Duration::from_millis(50);
+        let mut gate = VehStreamGate::default();
+        let mut tracked = HashSet::new();
+
+        // The player has been held far away for a while: the two cars do not exist here.
+        let mut now = t0;
+        for _ in 0..40 {
+            let (created, _) = stream_tick(&mut gate, &mut tracked, &cars, HELD_AWAY_POS, now);
+            assert_eq!(created, 0);
+            now += tick;
+        }
+
+        // 19 s of the server putting the player back by the cars for one frame in three.
+        let (mut created, mut destroyed) = (0, 0);
+        for frame in 0..380 {
+            let pos = if frame % 3 == 0 {
+                SNAP_BACK_POS
+            } else {
+                HELD_AWAY_POS
+            };
+            let (c, d) = stream_tick(&mut gate, &mut tracked, &cars, pos, now);
+            created += c;
+            destroyed += d;
+            now += tick;
+        }
+        assert_eq!(
+            (created, destroyed),
+            (0, 0),
+            "cars by the snap-back spot were built and torn down while the position swung"
+        );
+
+        // Once the player really stands there, both cars appear, half a second later at most.
+        let arrived = now;
+        let mut appeared_at = None;
+        for _ in 0..40 {
+            let (c, d) = stream_tick(&mut gate, &mut tracked, &cars, SNAP_BACK_POS, now);
+            assert_eq!(d, 0);
+            if c > 0 {
+                assert_eq!(c, 2);
+                appeared_at.get_or_insert(now);
+            }
+            now += tick;
+        }
+        let waited = appeared_at.expect("cars appear once the position is steady") - arrived;
+        assert!(waited <= VEH_STREAM_SETTLE + tick, "{waited:?}");
+        assert_eq!(tracked.len(), 2);
+    }
+
+    #[test]
+    fn cars_that_exist_survive_the_swings_and_go_once_the_player_has_really_left() {
+        let cars = parked_cars_by_the_snap_back_spot();
+        let t0 = Instant::now();
+        let tick = Duration::from_millis(50);
+        let mut gate = VehStreamGate::default();
+        let mut tracked = HashSet::new();
+
+        // Standing by the cars: both are created on the first tick, with no wait.
+        assert_eq!(
+            stream_tick(&mut gate, &mut tracked, &cars, SNAP_BACK_POS, t0),
+            (2, 0)
+        );
+        let mut now = t0 + tick;
+
+        // The position is somewhere else two frames in three: nothing is torn down.
+        for frame in 0..380 {
+            let pos = if frame % 3 == 0 {
+                SNAP_BACK_POS
+            } else {
+                HELD_AWAY_POS
+            };
+            assert_eq!(
+                stream_tick(&mut gate, &mut tracked, &cars, pos, now),
+                (0, 0),
+                "frame {frame}"
+            );
+            now += tick;
+        }
+
+        // Back for good, then gone for good: each car is removed exactly once, and only after
+        // it was out of range for the whole grace time.
+        let _ = stream_tick(&mut gate, &mut tracked, &cars, SNAP_BACK_POS, now);
+        now += tick;
+        let left = now;
+        let mut removed_at = None;
+        let mut removed = 0;
+        for _ in 0..80 {
+            let (c, d) = stream_tick(&mut gate, &mut tracked, &cars, HELD_AWAY_POS, now);
+            assert_eq!(c, 0);
+            if d > 0 {
+                removed += d;
+                removed_at.get_or_insert(now);
+            }
+            now += tick;
+        }
+        assert_eq!(removed, 2);
+        let lingered = removed_at.expect("cars go once the player stays away") - left;
+        assert!(lingered >= VEH_STREAM_OUT_GRACE, "{lingered:?}");
+        assert!(lingered <= VEH_STREAM_OUT_GRACE + tick, "{lingered:?}");
+        assert!(tracked.is_empty());
+    }
+
+    #[test]
+    fn steady_play_streams_cars_exactly_as_before() {
+        let t0 = Instant::now();
+        let tick = Duration::from_millis(50);
+        let mut gate = VehStreamGate::default();
+        let mut tracked = HashSet::new();
+        let car_at = |x: f32| {
+            vec![(
+                NetEntityId(9),
+                VehicleState {
+                    owner: PlayerId::NONE,
+                    pos: [x, 0.0, 0.0],
+                    ..VehicleState::default()
+                },
+            )]
+        };
+        let cars = car_at(0.0);
+
+        // Driving towards a parked car at 40 m/s: it is created on the tick it comes within
+        // the in radius, not later.
+        let mut now = t0;
+        let mut x = IDLE_VEH_STREAM_IN_RADIUS_M + 20.0;
+        let mut created_at_x = None;
+        while x > 100.0 {
+            let (c, d) = stream_tick(&mut gate, &mut tracked, &cars, [x, 0.0, 0.0], now);
+            assert_eq!(d, 0);
+            if c == 1 {
+                created_at_x = Some(x);
+            }
+            x -= 2.0;
+            now += tick;
+        }
+        let created_at_x = created_at_x.expect("the car is created on the way in");
+        assert!(created_at_x <= IDLE_VEH_STREAM_IN_RADIUS_M);
+        assert!(created_at_x > IDLE_VEH_STREAM_IN_RADIUS_M - 2.0);
+
+        // A script puts a second car next to the standing player: created on the same tick.
+        let mut cars = cars;
+        cars.push((
+            NetEntityId(10),
+            VehicleState {
+                owner: PlayerId::NONE,
+                pos: [105.0, 3.0, 0.0],
+                ..VehicleState::default()
+            },
+        ));
+        assert_eq!(
+            stream_tick(&mut gate, &mut tracked, &cars, [100.0, 0.0, 0.0], now),
+            (1, 0)
+        );
+        now += tick;
+
+        // A correction of a few metres is not a jump: a third car still appears at once.
+        let _ = stream_tick(&mut gate, &mut tracked, &cars, [80.0, 0.0, 0.0], now);
+        now += tick;
+        cars.push((
+            NetEntityId(11),
+            VehicleState {
+                owner: PlayerId::NONE,
+                pos: [90.0, 3.0, 0.0],
+                ..VehicleState::default()
+            },
+        ));
+        assert_eq!(
+            stream_tick(&mut gate, &mut tracked, &cars, [100.0, 0.0, 0.0], now),
+            (1, 0)
+        );
+        now += tick;
+
+        // Stepping past the out radius for a second and back keeps every car.
+        let outside = [IDLE_VEH_STREAM_OUT_RADIUS_M + 115.0, 0.0, 0.0];
+        for _ in 0..20 {
+            assert_eq!(
+                stream_tick(&mut gate, &mut tracked, &cars, outside, now),
+                (0, 0)
+            );
+            now += tick;
+        }
+        assert_eq!(
+            stream_tick(&mut gate, &mut tracked, &cars, [100.0, 0.0, 0.0], now),
+            (0, 0)
+        );
+        assert_eq!(tracked.len(), 3);
+    }
+
+    #[test]
+    fn a_car_the_server_no_longer_lists_keeps_no_timer() {
+        let t0 = Instant::now();
+        let mut gate = VehStreamGate::default();
+        gate.note_local_pos([0.0; 3], t0);
+        assert!(gate.wanted(NetEntityId(5), true, false, t0));
+        assert_eq!(gate.out_of_range_since.len(), 1);
+        // The car is gone from the game: its timer goes with it.
+        gate.retain_tracked(|_| false);
+        assert!(gate.out_of_range_since.is_empty());
+        // No valid local position (loading): nothing counts as a jump.
+        gate.note_local_pos([f32::NAN, 0.0, 0.0], t0);
+        gate.note_local_pos([5000.0, 0.0, 0.0], t0);
+        assert!(!gate.unsettled(t0));
+    }
 
     #[test]
     fn a_fall_through_the_world_after_a_teleport_is_put_back() {
