@@ -816,11 +816,24 @@ impl ClientResourceManager {
             }
         };
         let bundles_arc = Arc::clone(&self.shared_bundles);
+        // A refused file reaches the page as a bare 403, so the log is the only place a server
+        // owner can see why a page stays blank (an inline <script>, say). Once per URL.
+        let refused = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
         let resolver: AssetResolver = Arc::new(move |url: &str| {
             let guard = bundles_arc
                 .read()
                 .map_err(|_| NuiError::AssetNotFound(url.to_owned()))?;
-            VirtualHostMapper::resolve_bundle_map(&guard, url)
+            let res = VirtualHostMapper::resolve_bundle_map(&guard, url);
+            if let Err(e) = &res
+                && let mut seen = refused
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                && seen.len() < 256
+                && seen.insert(url.to_owned())
+            {
+                crate::diag_log::log("nui_asset_refused", &format!("url={url} err={e}"));
+            }
+            res
         });
         let attached = self.nui.try_attach_live_webview2_with_dir(
             parent_hwnd,
