@@ -252,9 +252,8 @@ body {
   font-size: 0.84rem;
   font-weight: 500;
   color: var(--silver);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
   max-width: 40%;
 }
 
