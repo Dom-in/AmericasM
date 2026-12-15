@@ -101,7 +101,7 @@ pub fn invoke(
         crate::diag_log::log("native_call_refused", &e);
         return Err(e);
     }
-    let result = ARENA.with(|cell| {
+    ARENA.with(|cell| {
         let mut cell = cell.borrow_mut();
         if cell.is_none() {
             *cell = native_guard::GuardedArena::new();
@@ -110,12 +110,7 @@ pub fn invoke(
             .as_mut()
             .ok_or_else(|| "native argument buffers are unavailable".to_owned())?;
         call_with_arena(handler, args, &packed, &ptr_slots, want_string, return_count, arena)
-    });
-    if result.is_ok() {
-        // A script turning a car's lights on or off: the driver's light state follows it.
-        crate::vehicle_lights::note_script_call(hash, &packed);
-    }
-    result
+    })
 }
 
 thread_local! {
