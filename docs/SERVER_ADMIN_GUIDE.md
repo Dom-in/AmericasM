@@ -161,11 +161,11 @@ With `disable_sp_economy = true` a dropped weapon leaves the player's saved load
 
 The `[story]` section of `server.toml` decides which of the game's story and singleplayer features players get. Every player on the server gets the same set, whatever their own `multiplayer.ini` says, and a change made from the admin panel or API reaches players already in the game. Leave a switch out to keep its default.
 
-| Switch | Default | What `false` does |
+| Switch | Default | What it does |
 |---|---|---|
-| `disable_highlight_mode` | `true` | Brings back highlight mode (both sticks: loot and doors glow) |
-| `disable_alarm_highlight` | `true` | Alarmed doors glow red in highlight mode |
-| `disable_focus_mode` | `true` | Brings back focus mode, without slow motion |
+| `disable_highlight_mode` | `false` | `true` hides highlight mode (both sticks: loot and doors glow) |
+| `disable_alarm_highlight` | `false` | `true` hides the red glow on alarmed doors in highlight mode |
+| `disable_focus_mode` | `false` | `true` hides focus mode. Focus mode never slows time in multiplayer |
 | `disable_native_weapon_wheel` | `false` | `true` hides the game's weapon and gear wheel so your own script can use the key |
 | `disable_native_radio_panel` | `false` | `true` hides the game's radio panel in cars (stations, lights, trunk, locks) |
 | `disable_native_phone` | `false` | `true` hides the game's phone |
@@ -175,7 +175,7 @@ A typo or a value other than `true` or `false` stops the server at start with th
 
 Scripts read any switch with `GetStorySwitch("name")`, which returns `true`, `false`, or `nil` for a name that isn't a switch. A replacement weapon wheel, for example, shows itself when `GetStorySwitch("disable_native_weapon_wheel")` is `true`. Hiding a game system keeps its key free for scripts: they still see the key press, the game doesn't.
 
-Highlight, alarm and focus mode reach every player already, but the game side that turns them back on is still being built. Until then, setting them to `false` does nothing.
+The game's own systems are on in multiplayer unless a switch hides them: highlight and focus mode, the weapon wheel, the phone, and in a car the radio wheel with its vehicle entries. The game's main story script runs to drive them, while the story itself (intro, missions, cutscenes, phone calls) stays off. Time always runs at normal speed, also while an ability is in use.
 
 ---
 

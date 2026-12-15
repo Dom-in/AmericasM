@@ -191,7 +191,7 @@ pub(super) fn draw_card_frame(canvas: &mut OverlayCanvas, rect: HitRect, hover: 
         rect.y,
         rect.w,
         rect.h,
-        12,
+        3,
         top,
         bot,
         Some(border),
@@ -209,10 +209,10 @@ pub(super) fn draw_pill_badge(
     border: [u8; 4],
     fg: [u8; 4],
 ) -> i32 {
-    let (tw, th) = OverlayCanvas::measure_text(label, FONT, 11, 600);
+    let (tw, th) = canvas.text_size(label, FONT, 11, 600);
     let pw = tw + 14;
     let ph = 22;
-    canvas.round_rect(x, y, pw, ph, 6, Some(bg), Some(border));
+    canvas.round_rect(x, y, pw, ph, 3, Some(bg), Some(border));
     canvas.draw_text_styled(x + 7, y + (ph - th) / 2, label, FONT, 11, 600, fg);
     pw
 }
@@ -255,7 +255,7 @@ pub(super) fn draw_ping_indicator(
     ping_ms: Option<u32>,
 ) {
     let (label, col) = format_ping_badge(ping_ms);
-    let (_, th) = OverlayCanvas::measure_text(&label, FONT, 13, 600);
+    let (_, th) = canvas.text_size(&label, FONT, 13, 600);
     canvas.fill_circle((x + 5) as f32, (y + th / 2 + 1) as f32, 3.6, col);
     canvas.draw_text_styled(x + 14, y, &label, FONT, 13, 600, col);
 }
@@ -281,7 +281,7 @@ pub(super) fn draw_text_input_field(
     } else {
         mix_rgba(COL_BORDER, [0x45, 0x57, 0x70, 0xFF], hover)
     };
-    canvas.round_rect(rect.x, rect.y, rect.w, rect.h, 9, Some(bg), Some(border));
+    canvas.round_rect(rect.x, rect.y, rect.w, rect.h, 3, Some(bg), Some(border));
 
     let text_x = if let Some(ic) = leading_icon {
         draw_icon(
@@ -309,7 +309,7 @@ pub(super) fn draw_text_input_field(
         COL_TEXT_PRIMARY
     };
     let max_text_w = (rect.x + rect.w - text_x - 14).max(20);
-    let (tw, th) = OverlayCanvas::measure_text(display, font, 14, 500);
+    let (tw, th) = canvas.text_size(display, font, 14, 500);
     let ty = rect.y + (rect.h - th) / 2;
     canvas.draw_text_clipped(text_x, ty, max_text_w, display, font, 14, 500, text_col);
 
@@ -370,6 +370,31 @@ fn wrap_words(
         lines.push(current);
     }
     lines
+}
+
+/// The headline part of a server name. Owners often pack taglines into the name
+/// ("Harbor City RP | Serious RP | Custom Economy"); cards and list rows show the part before
+/// the first " | " or " - " and the server drawer shows the whole name, so nothing is lost.
+pub(super) fn server_title(name: &str) -> &str {
+    let cut = [" | ", " - ", " — ", " – "]
+        .iter()
+        .filter_map(|sep| name.find(sep))
+        .min()
+        .unwrap_or(name.len());
+    let title = name[..cut].trim();
+    if title.is_empty() { name.trim() } else { title }
+}
+
+/// A link as people say it: no `https://`, no `www.` and no trailing slash
+/// (`https://www.example.com/` reads `example.com`).
+pub(super) fn display_link(url: &str) -> String {
+    let t = url.trim();
+    let t = t
+        .strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"))
+        .unwrap_or(t);
+    let t = t.strip_prefix("www.").unwrap_or(t);
+    t.trim_end_matches('/').to_owned()
 }
 
 /// Smallest font size text is shrunk to: below this it gets hard to read at 720p, so boxes
@@ -480,10 +505,10 @@ fn text_fits_box_from(
     })
 }
 
-/// Draws a server's description in a `max_w` x `max_h` slot under its name, whole and at no
-/// its normal 12 px. A description too long for the slot is left for the server drawer (which
-/// shows all of it) and the slot shows the server's address instead, so nothing is cut or
-/// shortened. Returns the height used.
+/// Draws a server's description in a `max_w` x `max_h` slot under its name, whole and at its
+/// normal 12 px. A description too long for the slot is left out (the server drawer shows all
+/// of it) so cards and rows stay uncluttered; a server with no description shows its address.
+/// Nothing is cut or shortened. Returns the height used.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_description_or_address(
     canvas: &mut OverlayCanvas,
@@ -492,7 +517,7 @@ pub(super) fn draw_description_or_address(
     max_w: i32,
     max_h: i32,
     description: Option<&str>,
-    address: &str,
+    address: Option<&str>,
     color: [u8; 4],
 ) -> i32 {
     let max_h = max_h.max(wrapped_line_step(12));
@@ -501,6 +526,9 @@ pub(super) fn draw_description_or_address(
     {
         return draw_text_box(canvas, x, y, max_w, max_h, desc, FONT, 12, 400, color);
     }
+    let Some(address) = address.filter(|_| description.is_none_or(|d| d.trim().is_empty())) else {
+        return 0;
+    };
     let address_h = text_box_height(canvas, FONT, address, max_w, wrapped_line_step(12), 12, 400);
     draw_text_box(canvas, x, y, max_w, address_h, address, FONT, 12, 400, color)
 }
@@ -536,7 +564,7 @@ impl StandaloneOverlayUi {
         let total_players: usize = self.servers.iter().map(|s| usize::from(s.players)).sum();
 
         // 1. Left Navigation Rail.
-        self.render_left_nav_rail(canvas, rail_w, h, total_servers, total_players);
+        self.render_left_nav_rail(canvas, rail_w, h, total_servers);
 
         // 2. Top Status Bar (spanning right of left rail).
         let main_x = rail_w;
@@ -562,8 +590,6 @@ impl StandaloneOverlayUi {
                     content_y,
                     main_w,
                     content_h,
-                    total_servers,
-                    total_players,
                 );
             }
             BrowserView::ServerList => {
@@ -594,7 +620,6 @@ impl StandaloneOverlayUi {
         rail_w: i32,
         h: i32,
         total_servers: usize,
-        total_players: usize,
     ) {
         canvas.fill_rect(0, 0, rail_w, h, COL_BG_RAIL);
         canvas.fill_rect(rail_w - 1, 0, 1, h, COL_BORDER);
@@ -608,7 +633,7 @@ impl StandaloneOverlayUi {
                 brand_rect.y,
                 brand_rect.w,
                 brand_rect.h,
-                10,
+                3,
                 Some(mix_rgba(COL_BG_RAIL, COL_BG_SURFACE, brand_hov)),
                 None,
             );
@@ -677,7 +702,7 @@ impl StandaloneOverlayUi {
             pill_y,
             rail_w - 24,
             item_h,
-            9,
+            3,
             COL_BG_SURFACE,
             COL_BG_CARD,
             Some(COL_BORDER),
@@ -696,7 +721,7 @@ impl StandaloneOverlayUi {
                     rect.y,
                     rect.w,
                     rect.h,
-                    9,
+                    3,
                     Some(mix_rgba(COL_BG_RAIL, COL_BG_HOVER, hov * 0.65)),
                     None,
                 );
@@ -712,7 +737,7 @@ impl StandaloneOverlayUi {
                 mix_rgba(COL_TEXT_SECONDARY, COL_TEXT_PRIMARY, hov)
             };
             draw_icon(canvas, icon, rect.x + 14, rect.y + (item_h - 17) / 2, 17, icon_col);
-            let (_, th) = OverlayCanvas::measure_text(label, FONT, 14, 600);
+            let (_, th) = canvas.text_size(label, FONT, 14, 600);
             let badge_space = if badge.is_some() { 42 } else { 12 };
             canvas.draw_text_clipped(
                 rect.x + 40,
@@ -726,7 +751,7 @@ impl StandaloneOverlayUi {
             );
             if let Some(count) = badge {
                 let s = count.to_string();
-                let (cw, ch) = OverlayCanvas::measure_text(&s, FONT, 11, 600);
+                let (cw, ch) = canvas.text_size(&s, FONT, 11, 600);
                 let pw = (cw + 12).max(24);
                 let px = rect.x + rect.w - pw - 10;
                 let py = rect.y + (item_h - 20) / 2;
@@ -757,27 +782,25 @@ impl StandaloneOverlayUi {
         let foot_y = h - foot_h - 32;
         if foot_y > nav_top + 6 * item_step + 16 {
             let fr = HitRect::new(12, foot_y, rail_w - 24, foot_h);
-            canvas.round_rect(fr.x, fr.y, fr.w, fr.h, 10, Some(COL_BG_INSET), Some(COL_BORDER));
-            canvas.fill_circle((fr.x + 16) as f32, (fr.y + 19) as f32, 3.8, COL_STATUS_ONLINE);
+            canvas.round_rect(fr.x, fr.y, fr.w, fr.h, 3, Some(COL_BG_INSET), Some(COL_BORDER));
             canvas.draw_text_clipped(
-                fr.x + 26,
+                fr.x + 14,
                 fr.y + 12,
-                fr.w - 36,
-                "LMP3 Encrypted",
+                fr.w - 28,
+                concat!("AmericasM ", env!("CARGO_PKG_VERSION")),
                 FONT,
                 12,
                 600,
                 COL_TEXT_PRIMARY,
             );
-            let live_str = format!("{total_players} online · v{}", env!("CARGO_PKG_VERSION"));
             canvas.draw_text_clipped(
-                fr.x + 12,
-                fr.y + 34,
-                fr.w - 24,
-                &live_str,
+                fr.x + 14,
+                fr.y + 32,
+                fr.w - 28,
+                "Connections are encrypted",
                 FONT,
-                11,
-                500,
+                12,
+                400,
                 COL_TEXT_MUTED,
             );
             let diag_r = HitRect::new(fr.x + 8, fr.y + 54, fr.w - 16, 24);
@@ -788,7 +811,7 @@ impl StandaloneOverlayUi {
                     diag_r.y,
                     diag_r.w,
                     diag_r.h,
-                    6,
+                    3,
                     Some(mix_rgba(COL_BG_INSET, COL_BG_HOVER, dh)),
                     None,
                 );
@@ -832,7 +855,7 @@ impl StandaloneOverlayUi {
             BrowserView::DirectConnect => "Direct Connect",
             BrowserView::Settings => "Settings",
         };
-        let (title_w, title_h) = OverlayCanvas::measure_text(page_title, FONT, 17, 700);
+        let (title_w, title_h) = canvas.text_size(page_title, FONT, 17, 700);
         canvas.draw_text_styled(
             x0 + 24,
             (top_h - title_h) / 2,
@@ -856,7 +879,7 @@ impl StandaloneOverlayUi {
             quit_r.y,
             quit_r.w,
             quit_r.h,
-            8,
+            3,
             Some(mix_rgba(COL_BG_SURFACE, COL_DANGER, qh)),
             Some(mix_rgba(COL_BORDER, COL_DANGER, qh)),
         );
@@ -874,7 +897,7 @@ impl StandaloneOverlayUi {
             ref_r.y,
             ref_r.w,
             ref_r.h,
-            8,
+            3,
             Some(mix_rgba(COL_BG_SURFACE, COL_BG_HOVER, rh)),
             Some(mix_rgba(COL_BORDER, [0x47, 0x5B, 0x76, 0xFF], rh)),
         );
@@ -886,7 +909,7 @@ impl StandaloneOverlayUi {
             16,
             mix_rgba(COL_LOGO_SILVER, COL_TEXT_CRISP, rh),
         );
-        let (_, rth) = OverlayCanvas::measure_text("Refresh", FONT, 13, 600);
+        let (_, rth) = canvas.text_size("Refresh", FONT, 13, 600);
         canvas.draw_text_styled(
             ref_r.x + 33,
             ref_r.y + (ref_r.h - rth) / 2,
@@ -901,7 +924,7 @@ impl StandaloneOverlayUi {
 
         // + Direct Connect quick toggle pill.
         let dc_label = "+ Direct Connect";
-        let (dc_tw, dc_th) = OverlayCanvas::measure_text(dc_label, FONT, 13, 600);
+        let (dc_tw, dc_th) = canvas.text_size(dc_label, FONT, 13, 600);
         let dc_w = dc_tw + 24;
         rx -= dc_w;
         let dc_r = HitRect::new(rx, 11, dc_w, 34);
@@ -916,7 +939,7 @@ impl StandaloneOverlayUi {
         } else {
             mix_rgba(COL_BORDER, [0x47, 0x5B, 0x76, 0xFF], dh)
         };
-        canvas.round_rect(dc_r.x, dc_r.y, dc_r.w, dc_r.h, 8, Some(dc_bg), Some(dc_border));
+        canvas.round_rect(dc_r.x, dc_r.y, dc_r.w, dc_r.h, 3, Some(dc_bg), Some(dc_border));
         canvas.draw_text_styled(
             dc_r.x + (dc_r.w - dc_tw) / 2,
             dc_r.y + (dc_r.h - dc_th) / 2,
@@ -946,7 +969,7 @@ impl StandaloneOverlayUi {
                     COL_TEXT_SECONDARY,
                 )
             };
-            let (sw, sh) = OverlayCanvas::measure_text(&text, FONT, 12, 500);
+            let (sw, sh) = canvas.text_size(&text, FONT, 12, 500);
             let pill_w = (sw + 38).min(status_max_w);
             canvas.round_rect(
                 status_x,
@@ -984,7 +1007,7 @@ impl StandaloneOverlayUi {
 
         let pad = 24;
         let label = "Direct Connect";
-        let (lw, lh) = OverlayCanvas::measure_text(label, FONT, 14, 600);
+        let (lw, lh) = canvas.text_size(label, FONT, 14, 600);
         canvas.draw_text_styled(
             x0 + pad,
             y + (bar_h - lh) / 2,
@@ -1010,7 +1033,7 @@ impl StandaloneOverlayUi {
             self.hover_mix(HitAction::FocusDirectConnect),
             self.caret_epoch,
             self.accessibility.reduced_motion,
-            OverlayFont::Consolas,
+            FONT,
             Some(NavIcon::DirectConnect),
         );
         self.hit_rects
@@ -1056,7 +1079,7 @@ impl StandaloneOverlayUi {
         let mut sort_widths = [0i32; 3];
         let mut total_sort_w = seg_pad * 2;
         for (i, s) in sort_items.iter().enumerate() {
-            let (tw, _) = OverlayCanvas::measure_text(s.label(), FONT, 12, 600);
+            let (tw, _) = canvas.text_size(s.label(), FONT, 12, 600);
             let chevron_extra = if self.browser_sort == *s { 12 } else { 0 };
             sort_widths[i] = tw + 22 + chevron_extra;
             total_sort_w += sort_widths[i] + 2;
@@ -1068,7 +1091,7 @@ impl StandaloneOverlayUi {
             sort_track.y,
             sort_track.w,
             sort_track.h,
-            9,
+            3,
             Some(COL_BG_INSET),
             Some(COL_BORDER),
         );
@@ -1085,7 +1108,7 @@ impl StandaloneOverlayUi {
                     r.y,
                     r.w,
                     r.h,
-                    6,
+                    3,
                     Some(COL_PILL_ACTIVE_BG),
                     Some(COL_ACCENT_BRAND),
                 );
@@ -1095,12 +1118,12 @@ impl StandaloneOverlayUi {
                     r.y,
                     r.w,
                     r.h,
-                    6,
+                    3,
                     Some(mix_rgba(COL_BG_INSET, COL_BG_HOVER, hov * 0.7)),
                     None,
                 );
             }
-            let (tw, th) = OverlayCanvas::measure_text(sort.label(), FONT, 12, 600);
+            let (tw, th) = canvas.text_size(sort.label(), FONT, 12, 600);
             let label_x = if active {
                 r.x + (r.w - (tw + 11)) / 2
             } else {
@@ -1142,7 +1165,7 @@ impl StandaloneOverlayUi {
             (self.hide_full, "Hide Full", HitAction::ToggleHideFull),
             (self.hide_empty, "Hide Empty", HitAction::ToggleHideEmpty),
         ] {
-            let (tw, th) = OverlayCanvas::measure_text(label, FONT, 13, 600);
+            let (tw, th) = canvas.text_size(label, FONT, 13, 600);
             let pw = tw + 40;
             rx -= pw;
             let r = HitRect::new(rx, cy, pw, row1_h);
@@ -1157,7 +1180,7 @@ impl StandaloneOverlayUi {
             } else {
                 mix_rgba(COL_BORDER, [0x47, 0x5B, 0x76, 0xFF], hov)
             };
-            canvas.round_rect(r.x, r.y, r.w, r.h, 9, Some(bg), Some(border));
+            canvas.round_rect(r.x, r.y, r.w, r.h, 3, Some(bg), Some(border));
             // Crisp rounded vector checkbox inside pill.
             let cb_x = r.x + 11;
             let cb_y = r.y + (r.h - 16) / 2;
@@ -1166,7 +1189,7 @@ impl StandaloneOverlayUi {
                 cb_y,
                 16,
                 16,
-                4,
+                3,
                 Some(if active { COL_ACCENT_BRAND } else { COL_BG_INSET }),
                 Some(if active { COL_BRAND_BRIGHT } else { COL_BORDER }),
             );
@@ -1217,7 +1240,7 @@ impl StandaloneOverlayUi {
                 );
             let action = HitAction::SetBrowserTag(tag);
             let label = tag.label();
-            let (tw, th) = OverlayCanvas::measure_text(label, FONT, 12, 600);
+            let (tw, th) = canvas.text_size(label, FONT, 12, 600);
             let pw = tw + 22;
             let r = HitRect::new(px, cy, pw, pill_h);
             let hov = self.hover_mix(action);
@@ -1231,7 +1254,7 @@ impl StandaloneOverlayUi {
             } else {
                 COL_BORDER
             };
-            canvas.round_rect(r.x, r.y, r.w, r.h, 8, Some(bg), Some(border));
+            canvas.round_rect(r.x, r.y, r.w, r.h, 3, Some(bg), Some(border));
             canvas.draw_text_styled(
                 r.x + (r.w - tw) / 2,
                 r.y + (r.h - th) / 2,
@@ -1256,7 +1279,7 @@ impl StandaloneOverlayUi {
         ] {
             let active = self.tab == tab;
             let action = HitAction::SelectTab(tab);
-            let (tw, th) = OverlayCanvas::measure_text(label, FONT, 12, 600);
+            let (tw, th) = canvas.text_size(label, FONT, 12, 600);
             let pw = tw + 22;
             if px + pw > base_x + avail_w - 150 {
                 break;
@@ -1269,7 +1292,7 @@ impl StandaloneOverlayUi {
                 mix_rgba(COL_BG_SURFACE, COL_BG_HOVER, hov)
             };
             let border = if active { COL_ACCENT_BLUE } else { COL_BORDER };
-            canvas.round_rect(r.x, r.y, r.w, r.h, 8, Some(bg), Some(border));
+            canvas.round_rect(r.x, r.y, r.w, r.h, 3, Some(bg), Some(border));
             canvas.draw_text_styled(
                 r.x + (r.w - tw) / 2,
                 r.y + (r.h - th) / 2,
@@ -1289,7 +1312,7 @@ impl StandaloneOverlayUi {
 
         let visible = self.visible_servers();
         let count_str = format!("{} servers · {} online", visible.len(), total_players);
-        let (ctw, cth) = OverlayCanvas::measure_text(&count_str, FONT, 12, 500);
+        let (ctw, cth) = canvas.text_size(&count_str, FONT, 12, 500);
         if base_x + avail_w - ctw > px + 10 {
             canvas.draw_text_styled(
                 base_x + avail_w - ctw,
@@ -1329,14 +1352,14 @@ impl StandaloneOverlayUi {
             cy,
             table_w,
             table_h,
-            12,
+            3,
             Some(COL_BG_DRAWER),
             Some(COL_BORDER),
         );
 
         let hdr_h = 36;
         canvas.fill_rect(base_x + 1, cy + hdr_h, table_w - 2, 1, COL_BORDER);
-        let (_, hdr_th) = OverlayCanvas::measure_text("SERVER", FONT, 11, 700);
+        let (_, hdr_th) = canvas.text_size("SERVER", FONT, 11, 700);
         let hdr_ty = cy + (hdr_h - hdr_th) / 2;
 
         let col_fav_x = base_x + table_w - 48;
@@ -1347,7 +1370,7 @@ impl StandaloneOverlayUi {
 
         canvas.draw_text_styled(base_x + 18, hdr_ty, "SERVER", FONT, 11, 700, COL_TEXT_MUTED);
         if show_tags {
-            let (tw, _) = OverlayCanvas::measure_text("TAGS", FONT, 11, 700);
+            let (tw, _) = canvas.text_size("TAGS", FONT, 11, 700);
             canvas.draw_text_styled(
                 (col_tags_right - tw).max(base_x + 240),
                 hdr_ty,
@@ -1380,7 +1403,7 @@ impl StandaloneOverlayUi {
                 COL_TEXT_SECONDARY,
             );
         } else {
-            let (_, name_th) = OverlayCanvas::measure_text("Ag", FONT, 15, 600);
+            let (_, name_th) = canvas.text_size("Ag", FONT, 15, 600);
             // A row whose name needs more lines than fit at 12 px grows taller instead.
             let table_bottom = cy + table_h - 4;
             let mut next_ry = cy + hdr_h + 4;
@@ -1395,7 +1418,7 @@ impl StandaloneOverlayUi {
                 let name_need = text_box_height(
                     canvas,
                     FONT,
-                    &self.display_server_name(&srv.name, &srv.endpoint),
+                    server_title(&self.display_server_name(&srv.name, &srv.endpoint)),
                     wide_w,
                     row_h - 12,
                     15,
@@ -1422,7 +1445,7 @@ impl StandaloneOverlayUi {
                 } else {
                     None
                 };
-                canvas.round_rect(row_r.x, row_r.y, row_r.w, row_r.h, 8, Some(bg), border);
+                canvas.round_rect(row_r.x, row_r.y, row_r.w, row_r.h, 3, Some(bg), border);
                 if is_sel {
                     canvas.round_rect(
                         row_r.x + 1,
@@ -1451,7 +1474,7 @@ impl StandaloneOverlayUi {
                 // A name too long for its column takes the tag chips' space in this row (the
                 // drawer still lists the tags).
                 let name_one_line_w = OverlayCanvas::measure_text(
-                    &self.display_server_name(&srv.name, &srv.endpoint),
+                    server_title(&self.display_server_name(&srv.name, &srv.endpoint)),
                     FONT,
                     canvas.physical_font_size(15),
                     600,
@@ -1477,7 +1500,7 @@ impl StandaloneOverlayUi {
                         tags.push(access_tag);
                     }
                     for tag in tags.iter().rev() {
-                        let (tw, _) = OverlayCanvas::measure_text(tag, FONT, 11, 600);
+                        let (tw, _) = canvas.text_size(tag, FONT, 11, 600);
                         let pw = tw + 14;
                         if tag_right - pw < min_name_end {
                             break;
@@ -1508,7 +1531,8 @@ impl StandaloneOverlayUi {
                 } else {
                     &srv.name
                 };
-                let shown_name = self.display_server_name(raw_name, &srv.endpoint);
+                let full_name = self.display_server_name(raw_name, &srv.endpoint);
+                let shown_name = server_title(&full_name);
                 let name_max_w = ((if show_tags && !wide_name { tag_right } else { col_players_x })
                     - name_x
                     - 12)
@@ -1516,7 +1540,7 @@ impl StandaloneOverlayUi {
                 let text_top = row_r.y + (row_r.h - 36) / 2;
                 // A long name wraps (and shrinks if it must) over the subtitle's line too; the
                 // description preview is then left for the drawer.
-                let one_line = wrap_words(canvas, FONT, &shown_name, name_max_w, 15, 600).len() == 1;
+                let one_line = wrap_words(canvas, FONT, shown_name, name_max_w, 15, 600).len() == 1;
                 if one_line {
                     draw_text_box(
                         canvas,
@@ -1524,7 +1548,7 @@ impl StandaloneOverlayUi {
                         text_top,
                         name_max_w,
                         name_th,
-                        &shown_name,
+                        shown_name,
                         FONT,
                         15,
                         600,
@@ -1537,7 +1561,7 @@ impl StandaloneOverlayUi {
                         name_max_w,
                         wrapped_line_step(12),
                         srv.description.as_deref(),
-                        &self.display_server_endpoint(&srv.endpoint),
+                        Some(&self.display_server_endpoint(&srv.endpoint)),
                         COL_TEXT_SECONDARY,
                     );
                 } else {
@@ -1548,7 +1572,7 @@ impl StandaloneOverlayUi {
                         box_top,
                         name_max_w,
                         row_r.h - 8,
-                        &shown_name,
+                        shown_name,
                         FONT,
                         15,
                         600,
@@ -1597,7 +1621,7 @@ impl StandaloneOverlayUi {
                         fav_r.y,
                         fav_r.w,
                         fav_r.h,
-                        8,
+                        3,
                         Some(mix_rgba(bg, COL_BG_HOVER, fav_hov)),
                         None,
                     );
@@ -1633,7 +1657,7 @@ impl StandaloneOverlayUi {
             rect.y,
             rect.w,
             rect.h,
-            12,
+            3,
             [0x19, 0x20, 0x2B, 0xFF],
             COL_BG_DRAWER,
             Some(COL_BORDER),
@@ -1646,7 +1670,7 @@ impl StandaloneOverlayUi {
 
         // Top tinted hero banner inside drawer (top corners cleanly rounded to match frame).
         let banner_h = 112;
-        let radius_phys = canvas.to_phys(12).max(1) as u32;
+        let radius_phys = canvas.to_phys(3).max(1) as u32;
         blit_cached_hero(
             canvas,
             rect.x,
@@ -1673,42 +1697,17 @@ impl StandaloneOverlayUi {
             close_r.y,
             close_r.w,
             close_r.h,
-            8,
+            3,
             Some(mix_rgba([0x15, 0x1A, 0x22, 0xD8], COL_BG_HOVER, ch)),
             Some(COL_BORDER),
         );
         draw_icon(canvas, NavIcon::Close, close_r.x + 8, close_r.y + 8, 16, COL_TEXT_CRISP);
         self.hit_rects.push((close_r, HitAction::CloseServerDrawer));
 
-        // Server monogram overlapping banner seam + ServerProfile badge on right.
+        // Server monogram overlapping the banner seam.
         let shown_name = self.display_server_name(&srv.name, &srv.endpoint).into_owned();
         let shown_ep = self.display_server_endpoint(&srv.endpoint).into_owned();
         draw_server_monogram(canvas, rect.x + pad, rect.y + banner_h - 32, 52, &shown_name);
-        let (prof_label, prof_bg, prof_border, prof_fg) = match srv.profile {
-            ServerProfile::High => (
-                "HIGH PROFILE",
-                COL_PILL_ACTIVE_BG,
-                COL_ACCENT_BRAND,
-                COL_BRAND_BRIGHT,
-            ),
-            ServerProfile::Standard => (
-                "STANDARD PROFILE",
-                COL_TAG_BG,
-                COL_BORDER,
-                COL_LOGO_SILVER,
-            ),
-        };
-        let (prof_tw, _) = OverlayCanvas::measure_text(prof_label, FONT, 11, 600);
-        let prof_pw = prof_tw + 14;
-        draw_pill_badge(
-            canvas,
-            rect.x + rect.w - pad - prof_pw,
-            rect.y + banner_h - 4,
-            prof_label,
-            prof_bg,
-            prof_border,
-            prof_fg,
-        );
 
         let mut dy = rect.y + banner_h + 30;
         // The drawer is where a long server name is shown whole: it wraps onto a second line.
@@ -1734,7 +1733,7 @@ impl StandaloneOverlayUi {
             inner_w,
             wrapped_line_step(12),
             &shown_ep,
-            OverlayFont::Consolas,
+            FONT,
             12,
             400,
             COL_TEXT_SECONDARY,
@@ -1757,7 +1756,7 @@ impl StandaloneOverlayUi {
 
         // Tile 1: Players + capacity bar.
         let t1 = HitRect::new(rect.x + pad, dy, tile_w, tile_h);
-        canvas.round_rect(t1.x, t1.y, t1.w, t1.h, 8, Some(COL_BG_INSET), Some(COL_BORDER));
+        canvas.round_rect(t1.x, t1.y, t1.w, t1.h, 3, Some(COL_BG_INSET), Some(COL_BORDER));
         canvas.draw_text_styled(t1.x + 10, t1.y + 8, "PLAYERS", FONT, 10, 700, COL_TEXT_MUTED);
         let pop_s = format!("{}/{}", srv.players, srv.max_players);
         canvas.draw_text_clipped(
@@ -1782,7 +1781,7 @@ impl StandaloneOverlayUi {
 
         // Tile 2: Ping.
         let t2 = HitRect::new(t1.x + tile_w + tile_gap, dy, tile_w, tile_h);
-        canvas.round_rect(t2.x, t2.y, t2.w, t2.h, 8, Some(COL_BG_INSET), Some(COL_BORDER));
+        canvas.round_rect(t2.x, t2.y, t2.w, t2.h, 3, Some(COL_BG_INSET), Some(COL_BORDER));
         canvas.draw_text_styled(t2.x + 10, t2.y + 8, "PING", FONT, 10, 700, COL_TEXT_MUTED);
         draw_ping_indicator(canvas, t2.x + 10, t2.y + 28, ping_opt);
 
@@ -1793,7 +1792,7 @@ impl StandaloneOverlayUi {
             inner_w - tile_w * 2 - tile_gap * 2,
             tile_h,
         );
-        canvas.round_rect(t3.x, t3.y, t3.w, t3.h, 8, Some(COL_BG_INSET), Some(COL_BORDER));
+        canvas.round_rect(t3.x, t3.y, t3.w, t3.h, 3, Some(COL_BG_INSET), Some(COL_BORDER));
         canvas.draw_text_styled(t3.x + 10, t3.y + 8, "ACCESS", FONT, 10, 700, COL_TEXT_MUTED);
         canvas.draw_text_clipped(
             t3.x + 10,
@@ -1829,7 +1828,7 @@ impl StandaloneOverlayUi {
                 .as_deref()
                 .filter(|d| !d.trim().is_empty())
                 .unwrap_or(
-                    "Encrypted AmericasM dedicated community server with LMP3 transport and modular resources.",
+                    "This server has no description yet.",
                 );
             // The drawer is where the whole description is shown: it gets the room down to the
             // buttons (tags are left out when it needs it) and shrinks only if that's not enough.
@@ -1855,7 +1854,7 @@ impl StandaloneOverlayUi {
             let mut tx = rect.x + pad;
             let mut row_count = 0;
             for tag in srv.tags.iter().filter(|t| !t.trim().is_empty()).take(8) {
-                let (tw, _) = OverlayCanvas::measure_text(tag, FONT, 11, 600);
+                let (tw, _) = canvas.text_size(tag, FONT, 11, 600);
                 let pw = tw + 14;
                 if tx + pw > rect.x + pad + inner_w {
                     tx = rect.x + pad;
@@ -1893,16 +1892,21 @@ impl StandaloneOverlayUi {
                 COL_TEXT_MUTED,
             );
             dy += 20;
-            for (kind, val) in [("Web", srv.website.as_deref()), ("Discord", srv.discord.as_deref())] {
+            for (kind, val) in [("Website", srv.website.as_deref()), ("Discord", srv.discord.as_deref())] {
                 if let Some(url) = val.filter(|s| !s.trim().is_empty())
                     && dy + 32 < footer_top
                 {
+                    let shown = display_link(url);
+                    let val_w = inner_w - 86;
+                    let val_h =
+                        text_box_height(canvas, FONT, &shown, val_w, wrapped_line_step(12), 12, 400);
+                    let row_h = val_h + 12;
                     canvas.round_rect(
                         rect.x + pad,
                         dy,
                         inner_w,
-                        28,
-                        7,
+                        row_h,
+                        3,
                         Some(COL_BG_INSET),
                         Some(COL_BORDER),
                     );
@@ -1911,21 +1915,23 @@ impl StandaloneOverlayUi {
                         dy + 7,
                         kind,
                         FONT,
-                        11,
-                        700,
-                        COL_ACCENT_BLUE,
+                        12,
+                        600,
+                        COL_TEXT_MUTED,
                     );
-                    canvas.draw_text_clipped(
-                        rect.x + pad + 66,
+                    draw_text_box(
+                        canvas,
+                        rect.x + pad + 76,
                         dy + 7,
-                        inner_w - 76,
-                        url,
-                        OverlayFont::Consolas,
-                        11,
+                        val_w,
+                        val_h,
+                        &shown,
+                        FONT,
+                        12,
                         400,
                         COL_TEXT_SECONDARY,
                     );
-                    dy += 34;
+                    dy += row_h + 6;
                 }
             }
         }
@@ -1944,7 +1950,7 @@ impl StandaloneOverlayUi {
             copy_r.y,
             copy_r.w,
             copy_r.h,
-            8,
+            3,
             Some(if copied {
                 COL_PILL_ACTIVE_BG
             } else {
@@ -1953,7 +1959,7 @@ impl StandaloneOverlayUi {
             Some(if copied { COL_STATUS_ONLINE } else { COL_BORDER }),
         );
         let copy_lbl = if copied { "Copied!" } else { "Copy IP" };
-        let (copy_tw, copy_th) = OverlayCanvas::measure_text(copy_lbl, FONT, 13, 600);
+        let (copy_tw, copy_th) = canvas.text_size(copy_lbl, FONT, 13, 600);
         let copy_cx = copy_r.x + (copy_r.w - (15 + 7 + copy_tw)) / 2;
         draw_icon(
             canvas,
@@ -1988,12 +1994,12 @@ impl StandaloneOverlayUi {
             fav_r.y,
             fav_r.w,
             fav_r.h,
-            8,
+            3,
             Some(mix_rgba(COL_BG_SURFACE, COL_BG_HOVER, fhov)),
             Some(if is_fav { COL_HEALTH_MID } else { COL_BORDER }),
         );
         let fav_lbl = if is_fav { "Favorited" } else { "Favorite" };
-        let (fav_tw, fav_th) = OverlayCanvas::measure_text(fav_lbl, FONT, 13, 600);
+        let (fav_tw, fav_th) = canvas.text_size(fav_lbl, FONT, 13, 600);
         let fav_cx = fav_r.x + (fav_r.w - (20 + 6 + fav_tw)) / 2;
         favorite_mark(canvas, HitRect::new(fav_cx, fav_r.y, 20, fav_r.h), is_fav);
         canvas.draw_text_styled(
@@ -2061,7 +2067,7 @@ impl StandaloneOverlayUi {
             ix,
             cy + 72,
             iw,
-            "Enter any hostname or IPv4:port. Sessions negotiate LMP3 ChaCha20-Poly1305 encryption automatically.",
+            "Type the server's address, like play.example.org:30120. The port is optional.",
             14,
             400,
             COL_TEXT_SECONDARY,
@@ -2083,7 +2089,7 @@ impl StandaloneOverlayUi {
             self.hover_mix(HitAction::FocusDirectConnect),
             self.caret_epoch,
             self.accessibility.reduced_motion,
-            OverlayFont::Consolas,
+            FONT,
             Some(NavIcon::DirectConnect),
         );
         self.hit_rects
@@ -2115,7 +2121,7 @@ impl StandaloneOverlayUi {
             .or_else(|| self.server_pings.get(&norm_key).copied());
 
         let preview_title = if let Some(ref srv) = matched {
-            self.display_server_name(&srv.name, &srv.endpoint).into_owned()
+            server_title(&self.display_server_name(&srv.name, &srv.endpoint)).to_owned()
         } else if !norm_ep.is_empty() {
             self.display_server_endpoint(&norm_ep).into_owned()
         } else {
@@ -2137,7 +2143,7 @@ impl StandaloneOverlayUi {
             preview_r.y,
             preview_r.w,
             preview_r.h,
-            12,
+            3,
             Some(COL_BG_DRAWER),
             Some(COL_BORDER),
         );
@@ -2171,10 +2177,9 @@ impl StandaloneOverlayUi {
         );
         let status_sub = if let Some(ref srv) = matched {
             format!(
-                "{} / {} players online  ·  {}  ·  LMP3 AEAD Ready",
+                "{} / {} players online",
                 srv.players,
                 srv.max_players,
-                self.display_server_endpoint(&srv.endpoint)
             )
         } else if let Some(ref msg) = self.direct_ping_status {
             msg.clone()
@@ -2201,7 +2206,7 @@ impl StandaloneOverlayUi {
             let cap_w = 148;
             let cap_x = cx + col_w - 26 - cap_w;
             let pop_lbl = format!("{} / {} slots", srv.players, srv.max_players);
-            let (ptw, _) = OverlayCanvas::measure_text(&pop_lbl, FONT, 12, 600);
+            let (ptw, _) = canvas.text_size(&pop_lbl, FONT, 12, 600);
             canvas.draw_text_styled(
                 cap_x + cap_w - ptw,
                 cy + 50,
@@ -2229,7 +2234,7 @@ impl StandaloneOverlayUi {
                     saved.name.as_str()
                 };
                 let shown = self.display_server_name(label, &saved.endpoint);
-                row_h.max(text_box_height(canvas, FONT, &shown, recent_name_w, row_h - 12, 14, 600) + 12)
+                row_h.max(text_box_height(canvas, FONT, server_title(&shown), recent_name_w, row_h - 12, 14, 600) + 12)
             })
             .collect();
         let rem_h = (y0 + area_h - cy - 28).max(132);
@@ -2277,7 +2282,7 @@ impl StandaloneOverlayUi {
                     rr.y,
                     rr.w,
                     rr.h,
-                    9,
+                    3,
                     Some(mix_rgba(COL_BG_INSET, COL_BG_HOVER, hov)),
                     Some(COL_BORDER),
                 );
@@ -2286,19 +2291,20 @@ impl StandaloneOverlayUi {
                 } else {
                     saved.name.as_str()
                 };
-                let shown_n = self.display_server_name(label_name, &saved.endpoint);
+                let shown_full = self.display_server_name(label_name, &saved.endpoint);
+                let shown_n = server_title(&shown_full);
                 let shown_e = self.display_server_endpoint(&saved.endpoint);
-                draw_server_monogram(canvas, rr.x + 10, rr.y + 8, 34, &shown_n);
+                draw_server_monogram(canvas, rr.x + 10, rr.y + 8, 34, shown_n);
                 let name_w = rr.w - 230;
                 let name_one_line =
-                    wrap_words(canvas, FONT, &shown_n, name_w, 14, 600).len() == 1;
+                    wrap_words(canvas, FONT, shown_n, name_w, 14, 600).len() == 1;
                 draw_text_box(
                     canvas,
                     rr.x + 54,
                     if name_one_line { rr.y + 7 } else { rr.y + 3 },
                     name_w,
                     if name_one_line { wrapped_line_step(14) } else { rr.h - 6 },
-                    &shown_n,
+                    shown_n,
                     FONT,
                     14,
                     600,
@@ -2313,7 +2319,7 @@ impl StandaloneOverlayUi {
                         name_w,
                         rr.h - 30,
                         &shown_e,
-                        OverlayFont::Consolas,
+                        FONT,
                         11,
                         400,
                         COL_TEXT_SECONDARY,
@@ -2386,7 +2392,7 @@ impl StandaloneOverlayUi {
                 rr.y,
                 rr.w,
                 rr.h,
-                9,
+                3,
                 Some(mix_rgba(COL_BG_INSET, COL_BG_HOVER, hov * 0.6)),
                 Some(COL_BORDER),
             );
@@ -2444,14 +2450,14 @@ impl StandaloneOverlayUi {
             HitAction::CycleA11yTextScale,
         );
 
-        canvas.round_rect(rx, c2.y + 138, rw, 74, 9, Some(COL_BG_INSET), Some(COL_BORDER));
+        canvas.round_rect(rx, c2.y + 138, rw, 74, 3, Some(COL_BG_INSET), Some(COL_BORDER));
         canvas.draw_text_styled(rx + 12, c2.y + 148, "DIRECTORY", FONT, 10, 700, COL_TEXT_MUTED);
         canvas.draw_text_clipped(
             rx + 12,
             c2.y + 166,
             rw - 24,
             &self.masterlist_url,
-            OverlayFont::Consolas,
+            FONT,
             12,
             400,
             COL_LOGO_SILVER,
@@ -2460,7 +2466,7 @@ impl StandaloneOverlayUi {
             rx + 12,
             c2.y + 188,
             rw - 24,
-            concat!("AmericasM v", env!("CARGO_PKG_VERSION"), "  ·  LMP3 ChaCha20-Poly1305"),
+            concat!("AmericasM ", env!("CARGO_PKG_VERSION")),
             FONT,
             11,
             500,
@@ -2501,9 +2507,8 @@ impl StandaloneOverlayUi {
             || lower.contains("mitm");
         let cw = 560.min(w - 40).max(340);
         // A server name that wraps onto a second line makes the dialog one line taller.
-        let card_name = self
-            .display_server_name(&card.server_name, &card.endpoint)
-            .into_owned();
+        let card_name =
+            server_title(&self.display_server_name(&card.server_name, &card.endpoint)).to_owned();
         let one_line = wrapped_line_step(16);
         let name_room = if wrap_words(canvas, FONT, &card_name, cw - 48, 16, 600).len() > 1 {
             text_box_height(canvas, FONT, &card_name, cw - 48, 2 * one_line, 16, 600)
@@ -2535,7 +2540,7 @@ impl StandaloneOverlayUi {
             cy,
             cw,
             ch,
-            14,
+            3,
             COL_BG_SURFACE,
             COL_BG_SIDEBAR,
             Some(COL_BORDER),
@@ -2653,7 +2658,7 @@ impl StandaloneOverlayUi {
         canvas.draw_text_styled(
             px + 42,
             top_y + 22,
-            "LMP3 ENCRYPTED SESSION",
+            "MULTIPLAYER",
             FONT,
             10,
             600,
@@ -2671,7 +2676,7 @@ impl StandaloneOverlayUi {
 
         let elapsed_secs = self.loading_started_at.map_or(0, |t| t.elapsed().as_secs());
         let elapsed_str = format!("Elapsed {:02}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
-        let (ew, eh) = OverlayCanvas::measure_text(&elapsed_str, OverlayFont::Consolas, 12, 600);
+        let (ew, eh) = canvas.text_size(&elapsed_str, FONT, 12, 600);
         let el_w = ew + 28;
         let el_x = cancel_r.x - el_w - 10;
         canvas.round_rect(
@@ -2679,7 +2684,7 @@ impl StandaloneOverlayUi {
             top_y,
             el_w,
             34,
-            8,
+            3,
             Some([0x15, 0x1A, 0x22, 0xE0]),
             Some(COL_BORDER),
         );
@@ -2688,7 +2693,7 @@ impl StandaloneOverlayUi {
             el_x + 21,
             top_y + (34 - eh) / 2,
             &elapsed_str,
-            OverlayFont::Consolas,
+            FONT,
             12,
             600,
             COL_LOGO_SILVER,
@@ -2722,9 +2727,9 @@ impl StandaloneOverlayUi {
         let raw_title = active_theme
             .filter(|t| !t.title.is_empty())
             .map_or(self.loading_server_name.as_str(), |t| t.title.as_str());
-        let display_title = self
-            .display_server_name(raw_title, &self.loading_endpoint)
-            .into_owned();
+        // The headline part of the name; the subtitle carries the server's tagline.
+        let display_title = server_title(&self.display_server_name(raw_title, &self.loading_endpoint))
+            .to_owned();
         let title_line = wrapped_line_step(28);
         let title_room = if wrap_words(canvas, FONT, &display_title, left_w, 28, 700).len() > 1 {
             text_box_height(canvas, FONT, &display_title, left_w, 2 * title_line, 28, 700)
@@ -2762,7 +2767,7 @@ impl StandaloneOverlayUi {
             py,
             panel_w,
             panel_h,
-            14,
+            3,
             [0x19, 0x20, 0x2B, 0xF2],
             [0x13, 0x18, 0x21, 0xF6],
             Some(COL_BORDER),
@@ -2839,14 +2844,14 @@ impl StandaloneOverlayUi {
         // Stage label left, bold percentage right.
         let stage_label = self
             .loading_stage
-            .label_with_progress(self.loading_resource_synced, self.loading_resource_total);
+            .label();
         let pct_str = format!("{display_pct}%");
-        let (pw, _) = OverlayCanvas::measure_text(&pct_str, OverlayFont::Consolas, 16, 700);
+        let (pw, _) = canvas.text_size(&pct_str, FONT, 16, 700);
         canvas.draw_text_clipped(
             left_x,
             ly,
             (left_w - pw - 16).max(80),
-            &stage_label,
+            stage_label,
             FONT,
             15,
             600,
@@ -2856,7 +2861,7 @@ impl StandaloneOverlayUi {
             left_x + left_w - pw,
             ly,
             &pct_str,
-            OverlayFont::Consolas,
+            FONT,
             16,
             700,
             if failing {
@@ -2869,7 +2874,7 @@ impl StandaloneOverlayUi {
 
         // Smooth Rounded 10px Progress Bar with sheen fill.
         let bar_h = 10;
-        canvas.round_rect(left_x, ly, left_w, bar_h, 5, Some(COL_BG_INSET), Some(COL_BORDER));
+        canvas.round_rect(left_x, ly, left_w, bar_h, 3, Some(COL_BG_INSET), Some(COL_BORDER));
         let fill_w = ((left_w as f32) * (smooth_pct.clamp(0.0, 100.0) / 100.0)).round() as i32;
         if fill_w > 0 {
             let fill_top = if failing {
@@ -2883,7 +2888,7 @@ impl StandaloneOverlayUi {
                 ly,
                 fill_w.clamp(bar_h, left_w),
                 bar_h,
-                5,
+                3,
                 fill_top,
                 fill_bot,
                 None,
@@ -2914,7 +2919,7 @@ impl StandaloneOverlayUi {
                 steps_y,
                 left_w,
                 fh,
-                10,
+                3,
                 Some(COL_BG_INSET),
                 Some(COL_DANGER),
             );
@@ -3030,7 +3035,7 @@ impl StandaloneOverlayUi {
                     COL_TEXT_MUTED
                 };
                 let weight = if idx == cur_idx { 700 } else { 500 };
-                let (lw, _) = OverlayCanvas::measure_text(short_names[i], FONT, 12, weight);
+                let (lw, _) = canvas.text_size(short_names[i], FONT, 12, weight);
                 let lx_lbl = (nx - lw / 2).clamp(left_x, (left_x + left_w - lw).max(left_x));
                 canvas.draw_text_styled(
                     lx_lbl,
@@ -3054,39 +3059,37 @@ impl StandaloneOverlayUi {
             // The tip wraps onto up to three lines; the box grows to hold them.
             let tip_text = active_theme
                 .and_then(|t| t.active_tip(elapsed_secs))
-                .unwrap_or("Your session uses Ed25519 identity verification and LMP3 AEAD encryption.");
+                .unwrap_or("Hold Z in game to see everyone on the server.");
             let tip_rows = wrap_words(canvas, FONT, tip_text, rw - 26, 12, 500).len().clamp(1, 3) as i32;
             let tip_h = 30 + tip_rows * 18;
-            // Discord and website links share one line when they fit, else one line each.
-            let link_texts: Vec<(String, [u8; 4])> = active_theme
+            // Discord and website as a muted label plus the short link (no https://www.),
+            // sharing one line when they fit, else one line each.
+            let link_texts: Vec<(&str, String, [u8; 4])> = active_theme
                 .map(|t| {
                     [
-                        (!t.discord_url.is_empty())
-                            .then(|| (format!("Discord: {}", t.discord_url), COL_ACCENT_BLUE)),
-                        (!t.website_url.is_empty())
-                            .then(|| (format!("Web: {}", t.website_url), COL_LOGO_SILVER)),
+                        (!t.discord_url.trim().is_empty())
+                            .then(|| ("Discord", display_link(&t.discord_url), COL_ACCENT_BLUE)),
+                        (!t.website_url.trim().is_empty())
+                            .then(|| ("Website", display_link(&t.website_url), COL_TEXT_SECONDARY)),
                     ]
                     .into_iter()
                     .flatten()
                     .collect()
                 })
                 .unwrap_or_default();
-            let link_w = |s: &str| {
-                OverlayCanvas::measure_text(
-                    s,
-                    OverlayFont::Consolas,
-                    canvas.physical_font_size(11),
-                    600,
-                )
-                .0
+            let link_px = canvas.physical_font_size(12);
+            let link_w = |label: &str, value: &str| {
+                OverlayCanvas::measure_text(label, FONT, link_px, 600).0
+                    + canvas.to_phys(8)
+                    + OverlayCanvas::measure_text(value, FONT, link_px, 500).0
             };
             let links_one_line = canvas.to_phys(rw)
-                >= link_texts.iter().map(|(s, _)| link_w(s)).sum::<i32>()
-                    + canvas.to_phys(20) * (link_texts.len() as i32 - 1).max(0);
+                >= link_texts.iter().map(|(l, v, _)| link_w(l, v)).sum::<i32>()
+                    + canvas.to_phys(24) * (link_texts.len() as i32 - 1).max(0);
             let links_h = match (link_texts.len(), links_one_line) {
                 (0, _) => 0,
                 (1, _) | (_, true) => 28,
-                _ => 46,
+                _ => 48,
             };
             let box_h = (inner_h - tip_h - links_h - 14).max(110);
 
@@ -3095,7 +3098,7 @@ impl StandaloneOverlayUi {
                 inner_y,
                 rw,
                 box_h,
-                10,
+                3,
                 Some([0x1B, 0x22, 0x2C, 0xDC]),
                 Some(COL_BORDER),
             );
@@ -3192,16 +3195,16 @@ impl StandaloneOverlayUi {
                         by,
                         30,
                         22,
-                        5,
+                        3,
                         Some(COL_BG_INSET),
                         Some(COL_BORDER),
                     );
-                    let (kw, kh) = OverlayCanvas::measure_text(key, OverlayFont::Consolas, 11, 700);
+                    let (kw, kh) = canvas.text_size(key, FONT, 11, 700);
                     canvas.draw_text_styled(
                         rx + 16 + (30 - kw) / 2,
                         by + (22 - kh) / 2,
                         key,
-                        OverlayFont::Consolas,
+                        FONT,
                         11,
                         700,
                         COL_LOGO_SILVER,
@@ -3226,7 +3229,7 @@ impl StandaloneOverlayUi {
                 tip_y,
                 rw,
                 tip_h,
-                8,
+                3,
                 Some(COL_BG_INSET),
                 Some(COL_BORDER),
             );
@@ -3253,25 +3256,26 @@ impl StandaloneOverlayUi {
             );
 
             // Optional Discord / Website footer links.
-            let ly_foot = tip_y + tip_h + 8;
             let mut lx_foot = rx;
-            let mut row_y = ly_foot;
-            for (s, col) in &link_texts {
-                let max_w = (rx + rw - lx_foot).max(40);
+            let mut row_y = tip_y + tip_h + 8;
+            for (label, value, col) in &link_texts {
+                let (lw, _) = canvas.text_size(label, FONT, 12, 600);
+                canvas.draw_text_styled(lx_foot, row_y, label, FONT, 12, 600, COL_TEXT_MUTED);
+                let vx = lx_foot + lw + 8;
                 canvas.draw_text_clipped(
-                    lx_foot,
+                    vx,
                     row_y,
-                    max_w,
-                    s,
-                    OverlayFont::Consolas,
-                    11,
-                    600,
+                    (rx + rw - vx).max(40),
+                    value,
+                    FONT,
+                    12,
+                    500,
                     *col,
                 );
                 if links_one_line {
-                    lx_foot += OverlayCanvas::measure_text(s, OverlayFont::Consolas, 11, 600).0 + 20;
+                    lx_foot = vx + canvas.text_size(value, FONT, 12, 500).0 + 24;
                 } else {
-                    row_y += 18;
+                    row_y += 20;
                 }
             }
         }

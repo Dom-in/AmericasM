@@ -2590,6 +2590,8 @@ impl OverlayCanvas {
             }
             cx = cx.saturating_add(glyph.advance.max(1));
         }
+        #[cfg(test)]
+        note_text_rect(text, [phys_x, phys_y, cx.min(phys_clip_right), phys_y + i32::from(phys_px)]);
     }
 
     /// Physical font size at which `text` fits in `avail` physical pixels, shrinking from
@@ -2613,6 +2615,18 @@ impl OverlayCanvas {
             px_size
         } else {
             ((px_size as f32 * self.dpi_scale).round() as u16).clamp(8, 128)
+        }
+    }
+
+    /// Logical `(width, height)` of `text` as this canvas really draws it: measured at the
+    /// scaled physical size and converted back, so layouts sized with it hold on 1440p and 4K
+    /// even where glyph widths don't scale exactly with the font size.
+    pub fn text_size(&self, text: &str, font: OverlayFont, px_size: u16, weight: u16) -> (i32, i32) {
+        let (w, h) = Self::measure_text(text, font, self.physical_font_size(px_size), weight);
+        if (self.dpi_scale - 1.0).abs() < 0.001 {
+            (w, h)
+        } else {
+            ((w as f32 / self.dpi_scale).ceil() as i32, (h as f32 / self.dpi_scale).ceil() as i32)
         }
     }
 
@@ -6375,7 +6389,7 @@ impl StandaloneOverlayUi {
                 rect.y,
                 rect.w,
                 rect.h,
-                8,
+                3,
                 top,
                 bot,
                 Some(COL_PAUSE_BRAND_GREEN_DARK),
@@ -6389,7 +6403,7 @@ impl StandaloneOverlayUi {
                 rect.y,
                 rect.w,
                 rect.h,
-                8,
+                3,
                 bg,
                 bg,
                 Some(border),
@@ -9949,13 +9963,9 @@ fn draw_ground_ring(
 
 /// The player's own name in a small card to the right of the pause map cursor (`x`, `y` in canvas
 /// coordinates), kept on screen. Nothing is drawn without a name or a cursor position.
-/// Product name and build shown in the watermark: `AmericasM 2.0.0 · <git sha>`.
+/// Just the product and version; the build hash is in Diagnostics (F8) and the logs.
 pub fn watermark_text() -> String {
-    format!(
-        "AmericasM {} \u{b7} {}",
-        env!("CARGO_PKG_VERSION"),
-        env!("AMERICASM_GIT_SHA")
-    )
+    format!("AmericasM {}", env!("CARGO_PKG_VERSION"))
 }
 
 /// The small see-through product and build line in the bottom-left corner (under the minimap),
@@ -9969,9 +9979,9 @@ fn render_watermark(canvas: &mut OverlayCanvas) {
         10,
         y,
         &watermark_text(),
-        OverlayFont::SegoeUi,
-        11,
-        600,
+        OverlayFont::Outfit,
+        12,
+        500,
         WATERMARK,
     );
 }
@@ -12178,6 +12188,37 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn note_text_cut(text: &str) {
     TEXT_CUTS.with(|c| c.borrow_mut().push(text.to_owned()));
+}
+
+
+#[cfg(test)]
+thread_local! {
+    static TEXT_RECTS: std::cell::RefCell<Vec<(String, [i32; 4])>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test builds: records where each text run was drawn, in physical pixels.
+#[cfg(test)]
+pub(crate) fn note_text_rect(text: &str, rect: [i32; 4]) {
+    if rect[2] > rect[0] && !text.trim().is_empty() {
+        TEXT_RECTS.with(|r| r.borrow_mut().push((text.to_owned(), rect)));
+    }
+}
+
+/// Test builds: text runs drawn since the last call that overlap another run by more than 2 px.
+#[cfg(test)]
+pub(crate) fn take_text_overlaps() -> Vec<String> {
+    let rects = TEXT_RECTS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let mut out = Vec::new();
+    for (i, (ta, a)) in rects.iter().enumerate() {
+        for (tb, b) in &rects[i + 1..] {
+            let ox = a[2].min(b[2]) - a[0].max(b[0]);
+            let oy = a[3].min(b[3]) - a[1].max(b[1]);
+            if ox > 2 && oy > 2 {
+                out.push(format!("overlap: {ta:?} / {tb:?}"));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

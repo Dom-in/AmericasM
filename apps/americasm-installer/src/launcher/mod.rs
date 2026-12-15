@@ -3369,6 +3369,8 @@ pub fn render_offscreen_png_with_inspector(
         };
     }
     st.onboarding_dismissed = true;
+    // The shots show the notes shipped in this build, not whatever this PC has cached.
+    st.news = NewsFeed::builtin_fallback();
     st.entries = entries;
     st.refreshed_once = true;
     st.showcase = showcase
@@ -3469,6 +3471,65 @@ mod render_tests {
         vec![a, b, c, d, e, f]
     }
 
+    /// Renders every launcher page at 100%, 125%, 150% and 200% Windows scaling with the DPI
+    /// forced on the offscreen target (the monitor's own DPI is never read), and checks each
+    /// frame comes out at the full physical size. Set LAUNCHER_SHOTS to keep the PNGs.
+    #[test]
+    fn launcher_pages_render_at_every_scaling() {
+        let keep = std::env::var_os("LAUNCHER_SHOTS").map(PathBuf::from);
+        let out = keep.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("americasm-launcher-dpi-{}", std::process::id()))
+        });
+        std::fs::create_dir_all(&out).unwrap();
+        let showcase = vec![(
+            "harbor.example.net:30120".to_owned(),
+            Showcase {
+                description: Some("A grounded roleplay city with weekly events.".to_owned()),
+                website: Some("https://harbor.example.net".to_owned()),
+                discord: Some("https://discord.gg/example".to_owned()),
+                ..Default::default()
+            },
+        )];
+        for (dpi, pct) in [(96.0_f32, 100), (120.0, 125), (144.0, 150), (192.0, 200)] {
+            // The tall Home and Detail frames show everything below the fold too
+            // (the patch notes and the whole server-info panel).
+            for (page, name, size) in [
+                (Page::Home, "home", (1280.0_f32, 800.0_f32)),
+                (Page::Servers, "servers", (1280.0, 800.0)),
+                (Page::Detail, "detail", (1280.0, 800.0)),
+                (Page::Direct, "direct", (1280.0, 800.0)),
+                (Page::Settings, "settings", (1280.0, 800.0)),
+                (Page::Home, "home-full", (1280.0, 2000.0)),
+                (Page::Detail, "detail-full", (1280.0, 1400.0)),
+            ] {
+                let path = out.join(format!("launcher-{name}-{pct}pct.png"));
+                render_offscreen_png(
+                    page,
+                    Some("harbor.example.net:30120"),
+                    sample(),
+                    showcase.clone(),
+                    size,
+                    dpi,
+                    &path,
+                )
+                .unwrap();
+                let png = std::fs::read(&path).unwrap();
+                assert_eq!(&png[1..4], b"PNG", "{name} at {pct}%");
+                let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+                let s = dpi / 96.0;
+                assert_eq!(
+                    (dim(16), dim(20)),
+                    ((size.0 * s) as u32, (size.1 * s) as u32),
+                    "{name} at {pct}% is not drawn at full resolution"
+                );
+                assert!(png.len() > 20_000, "{name} at {pct}% looks empty");
+            }
+        }
+        if keep.is_none() {
+            let _ = std::fs::remove_dir_all(&out);
+        }
+    }
+
     #[test]
     #[ignore = "writes screenshots; run with --ignored"]
     fn render_all_pages() {
@@ -3505,6 +3566,7 @@ mod render_tests {
         for (dpi, sz, tag) in [
             (96.0, (1280.0, 800.0), "1x"),
             (144.0, (1280.0, 800.0), "15x"),
+            (192.0, (1280.0, 800.0), "2x"),
             (96.0, (960.0, 620.0), "small"),
             (96.0, (1920.0, 1040.0), "big"),
         ] {

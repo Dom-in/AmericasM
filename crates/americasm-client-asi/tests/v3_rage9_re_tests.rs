@@ -544,3 +544,234 @@ fn diag_log_rotates_prev_session_and_records_lockfree_crash_breadcrumbs() {
     assert!(text.contains("bc_marker_alpha"));
     assert!(text.contains("bc_marker_beta"));
 }
+
+#[test]
+fn script_allow_list_parses_and_survives_add_remove() {
+    use americasm::boot_spawn::{
+        allow_extra_script, disallow_extra_script, is_allowlisted_script, parse_script_hash_list,
+    };
+    assert_eq!(
+        parse_script_hash_list(" 0xE435BF6C, 48391b87,zz,,0x0 "),
+        vec![0xE435_BF6C, 0x4839_1B87]
+    );
+    assert!(parse_script_hash_list("").is_empty());
+
+    let h = 0x7A11_0001;
+    assert!(!is_allowlisted_script(h));
+    assert!(allow_extra_script(h));
+    assert!(allow_extra_script(h), "adding twice is fine");
+    assert!(is_allowlisted_script(h));
+    disallow_extra_script(h);
+    assert!(!is_allowlisted_script(h));
+    assert!(!allow_extra_script(0));
+    assert!(!is_allowlisted_script(0));
+    // The built-in render-init script stays allowed.
+    assert!(is_allowlisted_script(0xb407_af85));
+}
+
+#[test]
+fn observe_mode_logs_each_script_once() {
+    use americasm::boot_spawn::note_script_seen;
+    assert!(note_script_seen(0x5EE0_0001));
+    assert!(!note_script_seen(0x5EE0_0001));
+    assert!(note_script_seen(0x5EE0_0002));
+    assert!(!note_script_seen(0));
+}
+
+#[test]
+fn the_main_story_script_runs_unless_the_test_setting_turns_it_off() {
+    use americasm::boot_spawn::{
+        MP_SCRIPT_ALLOWLIST, STORY_MAIN_SCRIPT, allow_extra_script, disallow_extra_script,
+        is_allowlisted_script, story_main_script_on,
+    };
+    assert!(story_main_script_on(""));
+    assert!(story_main_script_on("1"));
+    assert!(story_main_script_on("on"));
+    assert!(!story_main_script_on("0"));
+    assert!(!story_main_script_on(" OFF "));
+
+    // It is let through at start-up, not built in, so the test setting can keep it out.
+    assert_eq!(STORY_MAIN_SCRIPT, 0x5b5e_effe);
+    assert!(!MP_SCRIPT_ALLOWLIST.contains(&STORY_MAIN_SCRIPT));
+    assert!(allow_extra_script(STORY_MAIN_SCRIPT));
+    assert!(is_allowlisted_script(STORY_MAIN_SCRIPT));
+    // The scripts it starts stay out: intro and credits, for one.
+    assert!(!is_allowlisted_script(0xf024_c932));
+    disallow_extra_script(STORY_MAIN_SCRIPT);
+    assert!(!is_allowlisted_script(STORY_MAIN_SCRIPT));
+}
+
+#[test]
+fn stopped_scripts_are_counted_per_program_most_stopped_first() {
+    use americasm::ability_probe::format_stopped;
+    use americasm::boot_spawn::{note_script_stopped, stopped_script_counts};
+    // Hashes no other test stops, so the counts are this test's own.
+    let (a, b) = (0x57A9_0001_u32, 0x57A9_0002_u32);
+    for _ in 0..3 {
+        note_script_stopped(a);
+    }
+    note_script_stopped(b);
+    note_script_stopped(0);
+    let counts = stopped_script_counts();
+    let mine: Vec<(u32, u64)> = counts
+        .iter()
+        .copied()
+        .filter(|(h, _)| *h == a || *h == b)
+        .collect();
+    assert_eq!(mine, vec![(a, 3), (b, 1)]);
+    assert!(counts.iter().all(|(h, _)| *h != 0));
+    assert_eq!(
+        format_stopped(&[(a, 3), (b, 1)]),
+        "0x57a90001=3 0x57a90002=1"
+    );
+    assert_eq!(format_stopped(&[]), "");
+    // Only the twelve most stopped are named.
+    let many: Vec<(u32, u64)> = (1..=20).map(|k| (k, 100 - u64::from(k))).collect();
+    assert_eq!(format_stopped(&many).split(' ').count(), 12);
+}
+
+#[test]
+fn a_parked_script_is_skipped_but_its_thread_is_left_alive() {
+    use americasm::boot_spawn::{
+        SCR_THREAD_PROG_HASH_OFF, SCR_THREAD_STATE_KILLED, SCR_THREAD_STATE_OFF,
+        SCR_VM_CTX_OWNER_THREAD_OFF, SCR_VM_CTX_STATE_OFF, SCR_VM_STATE_SUPPRESSED,
+        park_vm_context_if_blocked, suppress_vm_context_if_blocked,
+    };
+    let mut thread = [0u8; 0x3A0];
+    thread[SCR_THREAD_PROG_HASH_OFF..SCR_THREAD_PROG_HASH_OFF + 4]
+        .copy_from_slice(&0xCAFE_F00D_u32.to_le_bytes());
+    thread[SCR_THREAD_STATE_OFF] = 1;
+    let mut vm_ctx = [0u8; 0x40];
+    vm_ctx[SCR_VM_CTX_OWNER_THREAD_OFF..SCR_VM_CTX_OWNER_THREAD_OFF + 8]
+        .copy_from_slice(&(thread.as_ptr() as usize).to_le_bytes());
+    vm_ctx[SCR_VM_CTX_STATE_OFF] = 1;
+    let addr = vm_ctx.as_ptr() as usize;
+
+    // Off (singleplayer): nothing is touched.
+    assert_eq!(park_vm_context_if_blocked(addr, false), None);
+    assert_eq!(vm_ctx[SCR_VM_CTX_STATE_OFF], 1);
+
+    // The memory checks behind the rest only answer on Windows.
+    if !cfg!(windows) {
+        return;
+    }
+    // Parked: this run is skipped, the thread keeps its state.
+    assert_eq!(park_vm_context_if_blocked(addr, true), Some(0xCAFE_F00D));
+    assert_eq!(vm_ctx[SCR_VM_CTX_STATE_OFF], SCR_VM_STATE_SUPPRESSED);
+    assert_eq!(thread[SCR_THREAD_STATE_OFF], 1);
+    // Ended, as before: the thread is marked for the game to recycle.
+    vm_ctx[SCR_VM_CTX_STATE_OFF] = 1;
+    assert_eq!(
+        suppress_vm_context_if_blocked(addr, true),
+        Some(0xCAFE_F00D)
+    );
+    assert_eq!(vm_ctx[SCR_VM_CTX_STATE_OFF], SCR_VM_STATE_SUPPRESSED);
+    assert_eq!(thread[SCR_THREAD_STATE_OFF], SCR_THREAD_STATE_KILLED);
+}
+
+#[test]
+fn ability_switches_pick_the_slots_to_turn_off() {
+    use americasm::story_abilities::{FOCUS_SLOT, HIGHLIGHT_SLOT, slots_off};
+    use americasm_proto::SpDisableSwitches;
+
+    // The game's own modes are on unless the server hides them.
+    let mut sw = SpDisableSwitches::default();
+    assert_eq!(slots_off(&sw), [false, false]);
+
+    sw.disable_highlight_mode = true;
+    let off = slots_off(&sw);
+    assert!(off[HIGHLIGHT_SLOT] && !off[FOCUS_SLOT]);
+
+    sw.disable_focus_mode = true;
+    assert_eq!(slots_off(&sw), [true, true]);
+
+    sw.disable_highlight_mode = false;
+    let off = slots_off(&sw);
+    assert!(!off[HIGHLIGHT_SLOT] && off[FOCUS_SLOT]);
+    assert_ne!(FOCUS_SLOT, HIGHLIGHT_SLOT);
+}
+
+#[test]
+fn an_ability_is_told_once_when_on_and_again_and_again_when_off() {
+    use americasm::story_abilities::plan;
+
+    // Nothing hidden, nothing told: no call at all, refresh or not.
+    assert_eq!(plan([false, false], [false, false], false), [None, None]);
+    assert_eq!(plan([false, false], [false, false], true), [None, None]);
+
+    // A switch flips: only its slot is told.
+    assert_eq!(
+        plan([false, false], [false, true], false),
+        [None, Some(true)]
+    );
+    assert_eq!(
+        plan([false, true], [false, false], false),
+        [None, Some(false)]
+    );
+
+    // Nothing changed: quiet until a refresh, which repeats only the slots that are off.
+    assert_eq!(plan([true, false], [true, false], false), [None, None]);
+    assert_eq!(plan([true, false], [true, false], true), [Some(true), None]);
+    assert_eq!(
+        plan([true, true], [false, true], true),
+        [Some(false), Some(true)]
+    );
+}
+
+#[test]
+fn ability_switches_follow_the_character_and_the_clock() {
+    use americasm::native_invoker::NativeGuid;
+    use americasm::story_abilities::{REFRESH_EVERY, Told};
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let ped = NativeGuid([1, 2]);
+    let other = NativeGuid([3, 4]);
+    let mut told = Told::default();
+
+    // Everything shown: never anything to do, for any character.
+    assert!(told.idle([false, false], t0));
+    assert_eq!(told.due(ped, [false, false], t0), [None, None]);
+
+    // The server hides highlight mode: told at once.
+    let want = [false, true];
+    assert!(!told.idle(want, t0));
+    assert_eq!(told.due(ped, want, t0), [None, Some(true)]);
+    told.done(ped, want, t0);
+
+    // Then quiet until the refresh time, when it is told again.
+    let soon = t0 + REFRESH_EVERY / 2;
+    assert!(told.idle(want, soon));
+    let later = t0 + REFRESH_EVERY + Duration::from_millis(1);
+    assert!(!told.idle(want, later));
+    assert_eq!(told.due(ped, want, later), [None, Some(true)]);
+    told.done(ped, want, later);
+
+    // A new character starts with every ability on, so it is told what is off.
+    let respawn = later + REFRESH_EVERY + Duration::from_millis(1);
+    assert_eq!(told.due(other, want, respawn), [None, Some(true)]);
+    told.done(other, want, respawn);
+
+    // The server shows it again: told at once, without waiting for the refresh.
+    let shown = respawn + Duration::from_millis(10);
+    assert!(!told.idle([false, false], shown));
+    assert_eq!(told.due(other, [false, false], shown), [None, Some(false)]);
+    told.done(other, [false, false], shown);
+    assert!(told.idle([false, false], shown + REFRESH_EVERY * 10));
+}
+
+#[test]
+fn ability_switches_reach_the_client_through_the_server_bag() {
+    use americasm::story_abilities::slots_off;
+    use americasm_proto::SpDisableSwitches;
+    let sw = SpDisableSwitches {
+        disable_highlight_mode: true,
+        disable_focus_mode: true,
+        ..SpDisableSwitches::default()
+    };
+    let mut client = SpDisableSwitches::default();
+    client.apply_bits(&sw.to_bits());
+    assert_eq!(slots_off(&client), [true, true]);
+    client.apply_bits(&SpDisableSwitches::default().to_bits());
+    assert_eq!(slots_off(&client), [false, false]);
+}

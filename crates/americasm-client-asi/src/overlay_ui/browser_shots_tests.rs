@@ -457,7 +457,7 @@ fn long_text_servers() -> Vec<ServerListing> {
 /// "...", or is shrunk below 12 px (below its own size for smaller labels). Text measurement depends on the fonts of the
 /// machine running it, so run it on Windows for final numbers.
 #[test]
-#[ignore = "writes PNG screenshots at six resolutions; run with --ignored"]
+#[ignore = "writes PNG screenshots at twelve resolutions; run with --ignored"]
 fn long_text_is_never_cut_on_startup_screens() {
     let out_dir = std::env::var("OVERLAY_SHOTS")
         .map(PathBuf::from)
@@ -485,6 +485,8 @@ fn long_text_is_never_cut_on_startup_screens() {
             "No exploiting, modding, cheating or abusing game bugs; report them to staff instead.".to_owned(),
         ],
     };
+    // 16:9 from 720p to 4K (the overlay scales above 1080p), plus 4:3, 5:4, 16:10 and
+    // ultrawide screens.
     let resolutions = [
         (1280, 720),
         (1366, 768),
@@ -492,6 +494,12 @@ fn long_text_is_never_cut_on_startup_screens() {
         (1920, 1080),
         (2560, 1440),
         (3840, 2160),
+        (1280, 1024),
+        (1440, 1080),
+        (1680, 1050),
+        (1920, 1200),
+        (2560, 1080),
+        (3440, 1440),
     ];
     let mut report = Vec::new();
     for (pw, ph) in resolutions {
@@ -499,8 +507,15 @@ fn long_text_is_never_cut_on_startup_screens() {
         canvas.resize_physical(pw, ph);
         let mut shoot = |ui: &mut StandaloneOverlayUi, name: &str| {
             let _ = take_text_cuts();
+            let _ = take_text_overlaps();
             ui.render(&mut canvas, &hud);
             let mut cuts = take_text_cuts();
+            // The disconnect dialog sits on top of the dimmed page behind it, so only its own
+            // text is checked for cuts there, not for overlap with that page.
+            let overlaps = take_text_overlaps();
+            if name != "disconnect" {
+                cuts.extend(overlaps);
+            }
             cuts.sort();
             cuts.dedup();
             let file = format!("{name}_{pw}x{ph}.png");

@@ -294,7 +294,7 @@ pub struct SpDisableSwitches {
     pub server_controls_time_weather: bool,
     pub server_controls_population: bool,
 
-    // --- Story abilities (off in MP unless the server turns them on) ---
+    // --- Story abilities (on unless the server hides them) ---
     /// Hides the highlight mode (both sticks: loot and doors glow).
     pub disable_highlight_mode: bool,
     /// Hides the red tint on alarmed doors in highlight mode.
@@ -335,9 +335,9 @@ impl Default for SpDisableSwitches {
             block_platform_online: true,
             server_controls_time_weather: true,
             server_controls_population: false,
-            disable_highlight_mode: true,
-            disable_alarm_highlight: true,
-            disable_focus_mode: true,
+            disable_highlight_mode: false,
+            disable_alarm_highlight: false,
+            disable_focus_mode: false,
             disable_native_weapon_wheel: false,
             disable_native_radio_panel: false,
             disable_native_phone: false,
@@ -441,12 +441,15 @@ impl SpDisableSwitches {
 
     /// The game controls each `disable_native_*` switch hides from the game when set
     /// (scripts still read them, so a scripted replacement can use the same key).
-    pub fn native_blocked_controls(&self) -> impl Iterator<Item = i64> {
+    ///
+    /// The radio panel's control is hidden only while the player is `in_vehicle`: on foot its
+    /// key and button belong to other things (taking cover, for one) that must keep working.
+    pub fn native_blocked_controls(&self, in_vehicle: bool) -> impl Iterator<Item = i64> {
         [
             // INPUT_SELECT_WEAPON
             (self.disable_native_weapon_wheel, 37),
             // INPUT_VEH_RADIO_WHEEL
-            (self.disable_native_radio_panel, 85),
+            (self.disable_native_radio_panel && in_vehicle, 85),
             // INPUT_PHONE
             (self.disable_native_phone, 27),
         ]

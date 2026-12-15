@@ -1522,9 +1522,14 @@ fn news(st: &mut State, g: &mut Gfx, r: R, tabs: bool) -> f32 {
     // Measure first so the card can be drawn under the text.
     let tab = st.news_tab.min(items.len().saturating_sub(1));
     let item = items.get(tab).cloned();
+    let title_t = ts::H2.wrap(1.25);
+    let title_w = |g: &mut Gfx, it: &americasm_installer::hub::news::NewsItem| {
+        w - g.measure(&it.date, ts::SMALL, 200.0).0 - 16.0
+    };
     let mut body_h = 0.0;
     if let Some(it) = &item {
-        body_h += 34.0 + 12.0;
+        let tw = title_w(g, it);
+        body_h += g.measure(&it.title, title_t, tw).1.max(34.0) + 12.0;
         if !it.summary.is_empty() {
             body_h += g.measure(&it.summary, ts::BODY.wrap(1.55), w).1 + 14.0;
         }
@@ -1631,19 +1636,16 @@ fn news(st: &mut State, g: &mut Gfx, r: R, tabs: bool) -> f32 {
     let old = g.alpha;
     g.alpha *= fade;
     let (dw, _) = g.measure(&it.date, ts::SMALL, 200.0);
-    g.text(
-        &it.title,
-        R::new(x, y, w - dw - 16.0, 34.0),
-        left(ts::H2),
-        TEXT,
-    );
+    let tw = title_w(g, &it);
+    let th = g.measure(&it.title, title_t, tw).1.max(34.0);
+    g.text(&it.title, R::new(x, y, tw, th + 4.0), title_t, TEXT);
     g.text(
         &it.date,
         R::new(x + w - dw, y, dw, 34.0),
         left(ts::SMALL),
         TEXT_3,
     );
-    y += 46.0;
+    y += th + 12.0;
     if !it.summary.is_empty() {
         y += wrapped(g, &it.summary, x, y, w, ts::BODY, TEXT_2) + 14.0;
     }
@@ -1681,9 +1683,18 @@ fn news_split(st: &mut State, g: &mut Gfx, r: R) -> f32 {
     }
     let list_w = (r.w * 0.3).clamp(340.0, 440.0);
     let sel = st.news_tab.min(items.len() - 1);
-    let card_h = 128.0;
     let mut y = top;
     for (i, it) in items.iter().enumerate() {
+        // Each card grows to show its whole title and summary.
+        let pw = list_w - 40.0;
+        let title_t = ts::LABEL.wrap(1.3);
+        let title_h = g.measure(&it.title, title_t, pw).1.max(22.0);
+        let summary_h = if it.summary.is_empty() {
+            0.0
+        } else {
+            g.measure(&it.summary, ts::SMALL.wrap(1.55), pw).1 + 6.0
+        };
+        let card_h = 46.0 + title_h + summary_h + 18.0;
         let cr = R::new(r.x, y, list_w, card_h);
         let id = Id::NewsTab(i);
         hit(st, id.clone(), cr);
@@ -1712,7 +1723,6 @@ fn news_split(st: &mut State, g: &mut Gfx, r: R) -> f32 {
             g.round_stroke(cr, 14.0, ui::BLUE, 2.0);
         }
         let px = cr.x + 20.0;
-        let pw = cr.w - 40.0;
         let label = if it.version.is_empty() {
             title_case(&it.tag)
         } else {
@@ -1727,14 +1737,13 @@ fn news_split(st: &mut State, g: &mut Gfx, r: R) -> f32 {
         );
         g.text(
             &it.title,
-            R::new(px, cr.y + 46.0, pw, 24.0),
-            left(ts::LABEL),
+            R::new(px, cr.y + 46.0, pw, title_h + 4.0),
+            title_t,
             TEXT,
         );
-        let sr = R::new(px, cr.y + 74.0, pw, 40.0);
-        g.push_clip(sr);
-        wrapped(g, &it.summary, px, sr.y, pw, ts::SMALL, TEXT_2);
-        g.pop_clip();
+        if !it.summary.is_empty() {
+            wrapped(g, &it.summary, px, cr.y + 52.0 + title_h, pw, ts::SMALL, TEXT_2);
+        }
         y += card_h + 12.0;
     }
     let list_h = y - 12.0 - top;
@@ -1746,6 +1755,9 @@ fn news_split(st: &mut State, g: &mut Gfx, r: R) -> f32 {
     );
     40.0 + list_h.max(dh)
 }
+
+const WHITELIST_NOTE: &str =
+    "This server only lets in approved players. Apply on their website or Discord first.";
 
 fn inspector_drawer_w(view_w: f32) -> f32 {
     384.0f32.min((view_w - 48.0).max(300.0))
@@ -3067,10 +3079,12 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     }
     let trust_section_h = if trust_badges.is_empty() { 0.0 } else { 34.0 };
     let supports_f02 = server_supports_in_launcher_apply(&e);
+    // The approved-players note wraps to as many lines as the panel width needs.
+    let wl_note_h = g.measure(WHITELIST_NOTE, ts::SMALL.wrap(1.45), info_w - pad * 2.0).1;
     let wl_section_h = if supports_f02 {
         98.0
     } else if is_whitelisted(&e) {
-        56.0
+        wl_note_h + 16.0
     } else {
         0.0
     };
@@ -3255,12 +3269,12 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         ry += 94.0;
     } else if is_whitelisted(&e) {
         g.text(
-            "This server only lets in approved players. Apply on their website or Discord first.",
-            R::new(ir.x + pad, ry + 2.0, info_w - pad * 2.0, 44.0),
+            WHITELIST_NOTE,
+            R::new(ir.x + pad, ry + 2.0, info_w - pad * 2.0, wl_note_h + 4.0),
             ts::SMALL.wrap(1.45),
             ui::BLUE,
         );
-        ry += 56.0;
+        ry += wl_note_h + 16.0;
     }
     if links > 0 {
         ry += 8.0;

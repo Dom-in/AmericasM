@@ -3,7 +3,7 @@
 
 use super::browser_shell::{
     draw_capacity_bar, draw_card_frame, draw_icon, draw_pill_badge, draw_ping_indicator,
-    draw_description_or_address, draw_text_box, draw_text_input_field, text_box_height, wrapped_line_step,
+    draw_description_or_address, draw_text_box, server_title, draw_text_input_field, text_box_height, wrapped_line_step,
     NavIcon,
 };
 use super::hero_art::{HeroSurfaceKind, blit_cached_hero};
@@ -47,8 +47,6 @@ impl StandaloneOverlayUi {
         y0: i32,
         area_w: i32,
         area_h: i32,
-        total_servers: usize,
-        total_players: usize,
     ) {
         let pad_x = if area_w >= 1100 { 32 } else { 20 };
         let pad_y = if area_h >= 720 { 22 } else { 10 };
@@ -81,7 +79,7 @@ impl StandaloneOverlayUi {
 
         // 1. Full-width cinematic high-color Hero Banner (cached once per resize).
         let hero_rect = HitRect::new(cx, hero_y, content_w, hero_h);
-        let radius_phys = canvas.to_phys(14).max(1) as u32;
+        let radius_phys = canvas.to_phys(3).max(1) as u32;
         blit_cached_hero(
             canvas,
             hero_rect.x,
@@ -105,51 +103,16 @@ impl StandaloneOverlayUi {
             content_w - inset * 2
         };
 
-        // Left hero text stack: eyebrow pill -> bold title -> subtitle -> CTAs -> live stats.
+        // Left hero text stack: bold title -> subtitle -> Browse Servers. The online count lives
+        // in the top bar and Direct Connect in the sidebar, so neither repeats here.
         let mut hy = hero_y
             + if ultra_compact {
                 14
             } else if compact {
                 20
             } else {
-                (hero_h - 236).max(26) / 2
+                (hero_h - 160).max(26) / 2
             };
-
-        // Eyebrow badge with live online dot (width hugs text tightly).
-        let (eb_tw, eb_th) = OverlayCanvas::measure_text("AMERICASM CLIENT", FONT, 11, 700);
-        let badge_w = eb_tw + 38;
-        let badge_h = if ultra_compact { 22 } else { 26 };
-        canvas.round_rect(
-            cx + inset,
-            hy,
-            badge_w,
-            badge_h,
-            badge_h / 2,
-            Some([0x15, 0x1A, 0x22, 0xD8]),
-            Some([0x5B, 0x8E, 0x1C, 0x90]),
-        );
-        canvas.fill_circle(
-            (cx + inset + 14) as f32,
-            (hy + badge_h / 2) as f32,
-            3.5,
-            COL_STATUS_ONLINE,
-        );
-        canvas.draw_text_styled(
-            cx + inset + 25,
-            hy + (badge_h - eb_th) / 2,
-            "AMERICASM CLIENT",
-            FONT,
-            11,
-            700,
-            COL_LOGO_SILVER,
-        );
-        hy += if ultra_compact {
-            28
-        } else if compact {
-            34
-        } else {
-            42
-        };
 
         let title_px: u16 = if ultra_compact {
             24
@@ -186,7 +149,7 @@ impl StandaloneOverlayUi {
             hy += 38;
         }
 
-        // Hero CTA row: primary Browse Servers + secondary Direct Connect.
+        // Hero CTA: primary Browse Servers.
         let btn_h = if ultra_compact {
             34
         } else if compact {
@@ -202,62 +165,6 @@ impl StandaloneOverlayUi {
             "Browse Servers",
             NavIcon::Play,
             HitAction::SelectTab(BrowserTab::All),
-        );
-
-        let dc_btn_x = browse_rect.x + browse_rect.w + 12;
-        if dc_btn_x + 152 <= cx + inset + left_max_w {
-            let dc_rect = HitRect::new(dc_btn_x, hy, 152, btn_h);
-            let hov = self.hover_mix(HitAction::SelectDirectConnectView);
-            let bg = mix_rgba([0x15, 0x1A, 0x22, 0xDC], [0x23, 0x2C, 0x39, 0xEE], hov);
-            let border = mix_rgba(COL_BORDER, [0x4D, 0x62, 0x7E, 0xFF], hov);
-            canvas.round_rect(
-                dc_rect.x,
-                dc_rect.y,
-                dc_rect.w,
-                dc_rect.h,
-                9,
-                Some(bg),
-                Some(border),
-            );
-            draw_icon(
-                canvas,
-                NavIcon::DirectConnect,
-                dc_rect.x + 14,
-                dc_rect.y + (dc_rect.h - 16) / 2,
-                16,
-                COL_LOGO_SILVER,
-            );
-            let (_, th) = OverlayCanvas::measure_text("Direct Connect", FONT, 14, 600);
-            canvas.draw_text_styled(
-                dc_rect.x + 36,
-                dc_rect.y + (dc_rect.h - th) / 2,
-                "Direct Connect",
-                FONT,
-                14,
-                600,
-                COL_TEXT_PRIMARY,
-            );
-            self.hit_rects
-                .push((dc_rect, HitAction::SelectDirectConnectView));
-        }
-        hy += btn_h + if compact { 14 } else { 20 };
-
-        // Live network telemetry line under CTAs.
-        let stats_line = format!(
-            "{total_players} players online  ·  {} live {}",
-            total_servers,
-            if total_servers == 1 { "server" } else { "servers" }
-        );
-        canvas.fill_circle((cx + inset + 5) as f32, (hy + 8) as f32, 3.5, COL_STATUS_ONLINE);
-        canvas.draw_text_clipped(
-            cx + inset + 16,
-            hy,
-            left_max_w - 16,
-            &stats_line,
-            FONT,
-            13,
-            500,
-            COL_LOGO_SILVER,
         );
 
         // Floating Continue Playing CTA card inside right half of Hero Banner.
@@ -316,13 +223,13 @@ impl StandaloneOverlayUi {
             rect.y,
             rect.w,
             rect.h,
-            9,
+            3,
             top,
             bot,
             Some(COL_PAUSE_BRAND_GREEN_DARK),
             Some([0xFF, 0xFF, 0xFF, 0x26]),
         );
-        let (tw, th) = OverlayCanvas::measure_text(label, FONT, 15, 600);
+        let (tw, th) = canvas.text_size(label, FONT, 15, 600);
         let content_w = 18 + 8 + tw;
         let sx = rect.x + (rect.w - content_w) / 2;
         draw_icon(
@@ -351,7 +258,7 @@ impl StandaloneOverlayUi {
             rect.y,
             rect.w,
             rect.h,
-            12,
+            3,
             [0x18, 0x1F, 0x29, 0xEE],
             [0x13, 0x18, 0x21, 0xF2],
             Some(COL_BORDER),
@@ -382,8 +289,8 @@ impl StandaloneOverlayUi {
                         saved.name.as_str()
                     }
                 });
-            let shown_name = self.display_server_name(raw_name, &saved.endpoint).into_owned();
-            let shown_ep = self.display_server_endpoint(&saved.endpoint).into_owned();
+            let full_name = self.display_server_name(raw_name, &saved.endpoint).into_owned();
+            let shown_name = server_title(&full_name);
             let is_fav = self.favorites.contains(&key)
                 || self.favorites.contains(&saved.endpoint.to_ascii_lowercase());
 
@@ -401,13 +308,13 @@ impl StandaloneOverlayUi {
             }
 
             let mid_y = rect.y + 40;
-            draw_server_monogram(canvas, x, mid_y, 42, &shown_name);
+            draw_server_monogram(canvas, x, mid_y, 42, shown_name);
             // A long name wraps onto two lines, shrinks to 12 px at most, then takes more
-            // lines; the address and the player bar move down to make room.
+            // lines; the player bar moves down to make room.
             let name_room = text_box_height(
                 canvas,
                 FONT,
-                &shown_name,
+                shown_name,
                 w - 54,
                 2 * wrapped_line_step(17),
                 17,
@@ -419,36 +326,14 @@ impl StandaloneOverlayUi {
                 mid_y + 1,
                 w - 54,
                 name_room,
-                &shown_name,
+                shown_name,
                 FONT,
                 17,
                 600,
                 COL_TEXT_CRISP,
             );
-            let ep_y = mid_y + 1 + name_h.max(23);
-            let ep_h = draw_text_box(
-                canvas,
-                x + 54,
-                ep_y,
-                w - 54,
-                text_box_height(
-                    canvas,
-                    OverlayFont::Consolas,
-                    &shown_ep,
-                    w - 54,
-                    wrapped_line_step(12),
-                    12,
-                    400,
-                ),
-                &shown_ep,
-                OverlayFont::Consolas,
-                12,
-                400,
-                COL_TEXT_SECONDARY,
-            );
-
             // Live capacity bar.
-            let cap_y = (mid_y + 54).max(ep_y + ep_h + 12);
+            let cap_y = (mid_y + 54).max(mid_y + 1 + name_h + 12);
             let (players, max_players) = live.as_ref().map_or((0, 0), |s| (s.players, s.max_players));
             let pop_text = if max_players > 0 {
                 format!("{players} / {max_players} players")
@@ -477,7 +362,7 @@ impl StandaloneOverlayUi {
                 fav_rect.y,
                 fav_rect.w,
                 fav_rect.h,
-                8,
+                3,
                 Some(mix_rgba(COL_BG_SURFACE, COL_BG_HOVER, fav_hov)),
                 Some(if is_fav { COL_HEALTH_MID } else { COL_BORDER }),
             );
@@ -536,7 +421,7 @@ impl StandaloneOverlayUi {
                 self.hover_mix(HitAction::FocusDirectConnect),
                 self.caret_epoch,
                 self.accessibility.reduced_motion,
-                OverlayFont::Consolas,
+                FONT,
                 None,
             );
             self.hit_rects
@@ -565,7 +450,7 @@ impl StandaloneOverlayUi {
             COL_TEXT_SECONDARY,
         );
         let view_lbl = "View all servers";
-        let (vw, vh) = OverlayCanvas::measure_text(view_lbl, FONT, 12, 600);
+        let (vw, vh) = canvas.text_size(view_lbl, FONT, 12, 600);
         let view_r = HitRect::new(rect.x + rect.w - (vw + 20), rect.y, vw + 20, 26);
         let vhov = self.hover_mix(HitAction::SelectTab(BrowserTab::All));
         if vhov > 0.01 {
@@ -574,7 +459,7 @@ impl StandaloneOverlayUi {
                 view_r.y,
                 view_r.w,
                 view_r.h,
-                7,
+                3,
                 Some(mix_rgba(COL_BG_APP, COL_BG_HOVER, vhov)),
                 None,
             );
@@ -621,21 +506,22 @@ impl StandaloneOverlayUi {
 
             let x = cr.x + 18;
             let w = cr.w - 36;
-            let shown_name = self.display_server_name(&srv.name, &srv.endpoint).into_owned();
+            let full_name = self.display_server_name(&srv.name, &srv.endpoint).into_owned();
+            let shown_name = server_title(&full_name);
             let norm_key = normalize_server_endpoint(&srv.endpoint).to_ascii_lowercase();
             let is_fav = self.favorites.contains(&norm_key)
                 || self.favorites.contains(&srv.endpoint.to_ascii_lowercase());
 
             // Top header: monogram + name + description (or address).
             let hy = cr.y + 16;
-            draw_server_monogram(canvas, x, hy, 40, &shown_name);
+            draw_server_monogram(canvas, x, hy, 40, shown_name);
             let name_h = draw_text_box(
                 canvas,
                 x + 52,
                 hy,
                 w - 52,
-                text_box_height(canvas, FONT, &shown_name, w - 52, 2 * wrapped_line_step(16), 16, 600),
-                &shown_name,
+                text_box_height(canvas, FONT, shown_name, w - 52, 2 * wrapped_line_step(16), 16, 600),
+                shown_name,
                 FONT,
                 16,
                 600,
@@ -652,7 +538,7 @@ impl StandaloneOverlayUi {
                 w - 52,
                 stat_y - 8 - 30 - sub_y,
                 srv.description.as_deref(),
-                &self.display_server_endpoint(&srv.endpoint),
+                None,
                 COL_TEXT_SECONDARY,
             );
 
@@ -660,7 +546,7 @@ impl StandaloneOverlayUi {
             let tag_y = (hy + 52 + name_extra).max(sub_y + sub_h + 8);
             let mut tx = x;
             for tag in srv.tags.iter().filter(|t| !t.trim().is_empty()).take(3) {
-                let (tw, _) = OverlayCanvas::measure_text(tag, FONT, 11, 600);
+                let (tw, _) = canvas.text_size(tag, FONT, 11, 600);
                 let pw = tw + 14;
                 if tx + pw > x + w {
                     break;
@@ -694,7 +580,7 @@ impl StandaloneOverlayUi {
                 fav_rect.y,
                 fav_rect.w,
                 fav_rect.h,
-                8,
+                3,
                 Some(mix_rgba(COL_BG_ROW_ALT, COL_BG_HOVER, fav_hov)),
                 Some(if is_fav { COL_HEALTH_MID } else { COL_BORDER }),
             );
@@ -791,13 +677,13 @@ impl StandaloneOverlayUi {
                 r.y,
                 r.w,
                 r.h,
-                9,
+                3,
                 Some(mix_rgba(COL_BG_INSET, COL_BG_HOVER, hov)),
                 Some(mix_rgba(COL_BORDER, COL_ACCENT_BRAND, hov * 0.7)),
             );
             let icon_col = mix_rgba(COL_TEXT_SECONDARY, COL_BRAND_BRIGHT, hov);
             draw_icon(canvas, icon, r.x + 12, r.y + (r.h - 16) / 2, 16, icon_col);
-            let (_, th) = OverlayCanvas::measure_text(label, FONT, 14, 600);
+            let (_, th) = canvas.text_size(label, FONT, 14, 600);
             canvas.draw_text_clipped(
                 r.x + 36,
                 r.y + (r.h - th) / 2,
@@ -809,7 +695,7 @@ impl StandaloneOverlayUi {
                 mix_rgba(COL_TEXT_PRIMARY, COL_TEXT_CRISP, hov),
             );
             let count_s = count.to_string();
-            let (cw, ch) = OverlayCanvas::measure_text(&count_s, FONT, 12, 600);
+            let (cw, ch) = canvas.text_size(&count_s, FONT, 12, 600);
             let pill_w = (cw + 14).max(26);
             canvas.round_rect(
                 r.x + r.w - pill_w - 10,
@@ -840,19 +726,7 @@ impl StandaloneOverlayUi {
         let w = rect.w - 40;
         let y = rect.y + 16;
 
-        canvas.draw_text_styled(x, y, "HOST & STATUS", FONT, 11, 700, COL_TEXT_SECONDARY);
-        let sec_lbl = "LMP3 · ED25519 TOFU";
-        let (sec_tw, _) = OverlayCanvas::measure_text(sec_lbl, FONT, 11, 600);
-        let sec_pw = sec_tw + 14;
-        draw_pill_badge(
-            canvas,
-            x + w - sec_pw,
-            y - 3,
-            sec_lbl,
-            COL_PILL_ACTIVE_BG,
-            COL_ACCENT_BRAND,
-            COL_BRAND_BRIGHT,
-        );
+        canvas.draw_text_styled(x, y, "HOSTING", FONT, 11, 700, COL_TEXT_SECONDARY);
         canvas.draw_text_clipped(
             x,
             y + 26,
@@ -869,7 +743,7 @@ impl StandaloneOverlayUi {
             y + 52,
             w,
             2 * wrapped_line_step(13),
-            "Run americasm-server --init to launch an encrypted dedicated server.",
+            "Download the free AmericasM server from americasm.tech and run your own.",
             FONT,
             13,
             400,
@@ -940,14 +814,15 @@ impl StandaloneOverlayUi {
         };
 
         let srv = srv.clone();
-        let shown_name = self.display_server_name(&srv.name, &srv.endpoint).into_owned();
+        let full_name = self.display_server_name(&srv.name, &srv.endpoint).into_owned();
+        let shown_name = server_title(&full_name);
         let norm_key = normalize_server_endpoint(&srv.endpoint).to_ascii_lowercase();
         let is_fav = self.favorites.contains(&norm_key)
             || self.favorites.contains(&srv.endpoint.to_ascii_lowercase());
 
         let header_y = y + if tight { 20 } else { 26 };
         let mono_sz = if tight { 36 } else { 44 };
-        draw_server_monogram(canvas, x, header_y, mono_sz, &shown_name);
+        draw_server_monogram(canvas, x, header_y, mono_sz, shown_name);
         let name_px = if tight { 16 } else { 19 };
         let btn_h = if tight { 32 } else { 36 };
         let btn_y = rect.y + rect.h - btn_h - 12;
@@ -955,7 +830,7 @@ impl StandaloneOverlayUi {
         let name_room = text_box_height(
             canvas,
             FONT,
-            &shown_name,
+            shown_name,
             w - mono_sz - 12,
             2 * wrapped_line_step(name_px),
             name_px,
@@ -967,7 +842,7 @@ impl StandaloneOverlayUi {
             header_y,
             w - mono_sz - 12,
             name_room,
-            &shown_name,
+            shown_name,
             FONT,
             name_px,
             600,
@@ -985,7 +860,7 @@ impl StandaloneOverlayUi {
                 w - mono_sz - 12,
                 stat_y - 4 - sub_y,
                 srv.description.as_deref(),
-                &self.display_server_endpoint(&srv.endpoint),
+                None,
                 COL_TEXT_SECONDARY,
             );
         }
@@ -1008,7 +883,7 @@ impl StandaloneOverlayUi {
             fav_rect.y,
             fav_rect.w,
             fav_rect.h,
-            8,
+            3,
             Some(mix_rgba(COL_BG_ROW_ALT, COL_BG_HOVER, fav_hov)),
             Some(if is_fav { COL_HEALTH_MID } else { COL_BORDER }),
         );
@@ -1086,7 +961,7 @@ impl StandaloneOverlayUi {
                     r.y,
                     r.w,
                     r.h,
-                    8,
+                    3,
                     Some(mix_rgba(COL_BG_CARD, COL_BG_HOVER, hov)),
                     None,
                 );
@@ -1096,7 +971,7 @@ impl StandaloneOverlayUi {
             }
             let icon_col = mix_rgba(COL_TEXT_SECONDARY, COL_BRAND_BRIGHT, hov);
             draw_icon(canvas, icon, r.x + 10, r.y + (r.h - 16) / 2, 16, icon_col);
-            let (_, th) = OverlayCanvas::measure_text(label, FONT, 14, 500);
+            let (_, th) = canvas.text_size(label, FONT, 14, 500);
             canvas.draw_text_clipped(
                 r.x + 34,
                 r.y + (r.h - th) / 2,
@@ -1108,7 +983,7 @@ impl StandaloneOverlayUi {
                 mix_rgba(COL_TEXT_PRIMARY, COL_TEXT_CRISP, hov),
             );
             let count_s = count.to_string();
-            let (cw, ch) = OverlayCanvas::measure_text(&count_s, FONT, 12, 600);
+            let (cw, ch) = canvas.text_size(&count_s, FONT, 12, 600);
             let pill_w = (cw + 14).max(26);
             canvas.round_rect(
                 r.x + r.w - pill_w - 8,
@@ -1141,7 +1016,7 @@ impl StandaloneOverlayUi {
         let btn_h = if tight { 32 } else { 36 };
         let btn_y = rect.y + rect.h - btn_h - 12;
 
-        canvas.draw_text_styled(x, y, "HOST & STATUS", FONT, 11, 700, COL_TEXT_SECONDARY);
+        canvas.draw_text_styled(x, y, "HOSTING", FONT, 11, 700, COL_TEXT_SECONDARY);
         canvas.draw_text_clipped(
             x,
             y + if tight { 20 } else { 24 },
@@ -1157,34 +1032,10 @@ impl StandaloneOverlayUi {
             x,
             y + if tight { 44 } else { 50 },
             w,
-            "Run americasm-server --init to launch an encrypted dedicated server.",
+            "Download the free AmericasM server from americasm.tech and run your own.",
             12,
             COL_TEXT_SECONDARY,
         );
-
-        let well_y = (btn_y - 40).max(y + 84);
-        if well_y + 32 <= btn_y - 6 {
-            canvas.round_rect(
-                x,
-                well_y,
-                w,
-                30,
-                8,
-                Some(COL_BG_INSET),
-                Some(COL_BORDER),
-            );
-            draw_icon(canvas, NavIcon::Shield, x + 10, well_y + 7, 16, COL_STATUS_ONLINE);
-            canvas.draw_text_clipped(
-                x + 32,
-                well_y + 7,
-                w - 40,
-                "LMP3 AEAD · Ed25519 TOFU",
-                OverlayFont::Consolas,
-                12,
-                400,
-                COL_LOGO_SILVER,
-            );
-        }
 
         self.action_button(
             canvas,
