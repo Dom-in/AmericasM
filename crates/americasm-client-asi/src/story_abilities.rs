@@ -1,128 +1,155 @@
-//! The game's own highlight mode (both sticks: loot and doors glow), its red tint on alarmed
-//! doors, and focus mode, switched for every player by the server's `[story]` switches.
+//! The game's own highlight mode (both sticks: loot and doors glow) and focus mode, switched for
+//! every player by the server's `[story]` switches.
 //!
-//! In multiplayer `JustNoScript` kills every game script it does not know, and with them these
-//! modes. A switch set to `false` lets the scripts that run its mode keep running, and starts
-//! them when they are not; set back to `true`, they are taken off the list and `JustNoScript`
-//! stops them on their next run. Time stays at normal speed in multiplayer either way
-//! (`stability_hooks` locks the time scale), so focus mode never slows anyone down.
+//! Both are abilities the game gives the player's character, not scripts of their own. The
+//! game's main story script hands them out a few seconds after the world loads (see
+//! `boot_spawn::STORY_MAIN_SCRIPT`), and the game runs them from then on. A switch set to `true`
+//! turns its ability off on the player's character; set back to `false`, it is turned on again.
+//! Time stays at normal speed in multiplayer either way (`stability_hooks` locks the time
+//! scale), so focus mode never slows anyone down.
 
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use americasm_proto::SpDisableSwitches;
 
-use crate::discovery::ResolvedCombatVehicleSync;
+use crate::native_invoker::{NativeCallArgs, NativeGuid};
 
-/// The game scripts that run each mode, by the switch that hides it.
-/// Filled in from in-game check 19 in `docs/SYNC_GAP_LIST.md`.
-pub const ABILITY_SCRIPTS: &[(&str, &[u32])] = &[
-    ("disable_highlight_mode", &[]),
-    ("disable_alarm_highlight", &[]),
-    ("disable_focus_mode", &[]),
-];
+/// The game's "turn this ability off or on" call: `(ped, slot, off)`.
+pub const SET_ABILITY_OFF: u64 = 0x10FE_878A_519C_8447;
 
-/// Reads a test table in place of [`ABILITY_SCRIPTS`]:
-/// `disable_highlight_mode=0x1234,0x5678;disable_focus_mode=9abc`. Unknown switch names and bad
-/// hashes are skipped.
-pub fn parse_ability_scripts(raw: &str) -> Vec<(String, Vec<u32>)> {
-    raw.split(';')
-        .filter_map(|part| {
-            let (name, hashes) = part.split_once('=')?;
-            let name = name.trim();
-            ABILITY_SCRIPTS.iter().any(|(n, _)| *n == name).then(|| {
-                (
-                    name.to_owned(),
-                    crate::boot_spawn::parse_script_hash_list(hashes),
-                )
-            })
-        })
-        .collect()
+/// The ability slot of focus mode: the one with a meter.
+pub const FOCUS_SLOT: usize = 0;
+/// The ability slot of highlight mode.
+pub const HIGHLIGHT_SLOT: usize = 1;
+/// How many ability slots the player's character has.
+pub const SLOTS: usize = 2;
+
+/// A hidden ability is turned off again this often, because the story script hands the
+/// abilities out afresh after a respawn or a change of character.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(1);
+
+/// Which slots are off for `switches`.
+pub fn slots_off(switches: &SpDisableSwitches) -> [bool; SLOTS] {
+    let mut off = [false; SLOTS];
+    off[FOCUS_SLOT] = switches.disable_focus_mode;
+    off[HIGHLIGHT_SLOT] = switches.disable_highlight_mode;
+    off
 }
 
-/// The table in use: `AMERICASM_ABILITY_SCRIPTS` when set (tests), else [`ABILITY_SCRIPTS`].
-fn table() -> &'static [(String, Vec<u32>)] {
-    static TABLE: OnceLock<Vec<(String, Vec<u32>)>> = OnceLock::new();
-    TABLE.get_or_init(|| match std::env::var("AMERICASM_ABILITY_SCRIPTS") {
-        Ok(raw) if !raw.trim().is_empty() => {
-            let t = parse_ability_scripts(&raw);
-            crate::diag_log::log("story_abilities", &format!("test_table={t:x?}"));
-            t
+/// The calls to make, per slot: `Some(off)` to tell the game, `None` to leave the slot alone.
+///
+/// `told` is what the game was last told for this character (`false` for a new one: the game
+/// starts every ability on). A slot is told when what it should be has changed, and a slot that
+/// is off is told again on a `refresh`. A slot that is on is never told twice, so the game stays
+/// free to turn its own ability off for a while.
+pub fn plan(told: [bool; SLOTS], want: [bool; SLOTS], refresh: bool) -> [Option<bool>; SLOTS] {
+    let mut out = [None; SLOTS];
+    for slot in 0..SLOTS {
+        if want[slot] != told[slot] || (refresh && want[slot]) {
+            out[slot] = Some(want[slot]);
         }
-        _ => ABILITY_SCRIPTS
-            .iter()
-            .map(|(n, h)| ((*n).to_owned(), h.to_vec()))
-            .collect(),
-    })
-}
-
-/// The scripts that must run for `switches`, sorted and without repeats. The alarm tint only
-/// counts while highlight mode is on, and a script shared by a hidden and a shown mode runs.
-pub fn wanted_scripts(switches: &SpDisableSwitches, table: &[(String, Vec<u32>)]) -> Vec<u32> {
-    let mut out: Vec<u32> = table
-        .iter()
-        .filter(|(name, _)| switches.get(name) == Some(false))
-        .filter(|(name, _)| name != "disable_alarm_highlight" || !switches.disable_highlight_mode)
-        .flat_map(|(_, hashes)| hashes.iter().copied())
-        .filter(|h| *h != 0)
-        .collect();
-    out.sort_unstable();
-    out.dedup();
+    }
     out
 }
 
-/// What changes from `old` to `new` (both sorted): `(to start, to stop)`.
-pub fn plan(old: &[u32], new: &[u32]) -> (Vec<u32>, Vec<u32>) {
-    let add = new.iter().filter(|h| !old.contains(h)).copied().collect();
-    let drop = old.iter().filter(|h| !new.contains(h)).copied().collect();
-    (add, drop)
+/// What the game was last told, and for which character.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Told {
+    ped: Option<NativeGuid>,
+    off: [bool; SLOTS],
+    at: Option<Instant>,
 }
 
-/// The scripts let through so far.
-static APPLIED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+impl Told {
+    /// The calls due now for `ped` and `want`.
+    pub fn due(&self, ped: NativeGuid, want: [bool; SLOTS], now: Instant) -> [Option<bool>; SLOTS] {
+        let same_ped = self.ped == Some(ped);
+        let told = if same_ped { self.off } else { [false; SLOTS] };
+        let refresh = !same_ped
+            || self
+                .at
+                .is_none_or(|at| now.saturating_duration_since(at) >= REFRESH_EVERY);
+        plan(told, want, refresh)
+    }
 
-/// Brings the allow list in line with `switches`. Cheap; call whenever the switches may change,
-/// including before the world loads, so the game's own start of a script is not killed.
-pub fn sync(switches: &SpDisableSwitches) -> Vec<u32> {
-    let wanted = wanted_scripts(switches, table());
-    let Ok(mut applied) = APPLIED.lock() else {
-        return wanted;
-    };
-    let (add, drop) = plan(&applied, &wanted);
-    for h in &add {
-        if !crate::boot_spawn::allow_extra_script(*h) {
-            crate::diag_log::log(
-                "story_abilities",
-                &format!("allow_list_full hash=0x{h:08x}"),
-            );
+    /// True when there is nothing to do for `want` right now, whoever the character is: no
+    /// ability is or should be off, or the game was told the same within [`REFRESH_EVERY`].
+    pub fn idle(&self, want: [bool; SLOTS], now: Instant) -> bool {
+        if want == [false; SLOTS] && self.off == [false; SLOTS] {
+            return true;
         }
+        want == self.off
+            && self
+                .at
+                .is_some_and(|at| now.saturating_duration_since(at) < REFRESH_EVERY)
     }
-    for h in &drop {
-        crate::boot_spawn::disallow_extra_script(*h);
-        crate::hud_script_probe::forget(*h);
+
+    /// Notes that the game now knows `want` for `ped`.
+    pub fn done(&mut self, ped: NativeGuid, want: [bool; SLOTS], now: Instant) {
+        *self = Self {
+            ped: Some(ped),
+            off: want,
+            at: Some(now),
+        };
     }
-    if !add.is_empty() || !drop.is_empty() {
-        crate::diag_log::log(
-            "story_abilities",
-            &format!("on={add:08x?} off={drop:08x?} running={wanted:08x?}"),
-        );
-    }
-    applied.clone_from(&wanted);
-    wanted
 }
 
-/// Once per script tick in the world: syncs the list and keeps each wanted script running.
+static TOLD: Mutex<Told> = Mutex::new(Told {
+    ped: None,
+    off: [false; SLOTS],
+    at: None,
+});
+
+/// Once per client tick in the world: keeps the player's abilities in line with `switches`.
+/// `ped` looks up the local player's character, and is only asked when a call is due.
+///
+/// The client tick comes on more than one thread and the game answers these calls only on its
+/// script thread, so a tick on another thread leaves the work for the next one.
 ///
 /// # Safety
-/// Main thread only, inside the script tick.
+/// Inside the client tick. `ped` must give the local player's live character, or `None`.
 pub unsafe fn tick(
-    base: usize,
-    cv: &ResolvedCombatVehicleSync,
     switches: &SpDisableSwitches,
     now: Instant,
+    ped: impl FnOnce() -> Option<NativeGuid>,
 ) {
-    for hash in sync(switches) {
-        // SAFETY: same contract as this function.
-        unsafe { crate::hud_script_probe::keep_running(base, cv, hash, now) };
+    let want = slots_off(switches);
+    let Ok(mut told) = TOLD.lock() else {
+        return;
+    };
+    if told.idle(want, now) || !crate::native_invoker::is_on_script_main_thread() {
+        return;
     }
+    let Some(ped) = ped() else {
+        return;
+    };
+    let due = told.due(ped, want, now);
+    for (slot, off) in due.iter().enumerate() {
+        let Some(off) = *off else {
+            continue;
+        };
+        let mut args = NativeCallArgs::with_returns(0);
+        args.push_guid(ped);
+        args.push_i32(slot as i32);
+        args.push_bool(off);
+        // SAFETY: on the game's script thread, with the argument layout the game's own story
+        // script uses for this call.
+        if unsafe { crate::native_invoker::invoke_sync_optional(SET_ABILITY_OFF, &mut args) }
+            .is_none()
+        {
+            // Not answered: leave the note as it is, so the next tick tries again.
+            return;
+        }
+    }
+    if told.ped != Some(ped) || told.off != want {
+        crate::diag_log::log(
+            "story_abilities",
+            &format!(
+                "focus_off={} highlight_off={}",
+                want[FOCUS_SLOT], want[HIGHLIGHT_SLOT]
+            ),
+        );
+    }
+    told.done(ped, want, now);
 }

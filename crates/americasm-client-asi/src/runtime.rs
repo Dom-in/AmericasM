@@ -7237,11 +7237,6 @@ fn run_script_tick_inner(paused: bool) {
     if rt.world_ready && in_play {
         // SAFETY: main thread, inside the script tick; off unless AMERICASM_HUD_SCRIPT is set.
         unsafe { crate::hud_script_probe::tick(title.base, &title.combat_veh_sync, now) };
-        let switches = rt.config.switches;
-        // SAFETY: main thread, inside the script tick.
-        unsafe {
-            crate::story_abilities::tick(title.base, &title.combat_veh_sync, &switches, now)
-        };
     }
 
     // Custom content: mount each resource's stream folder and register its files with the
@@ -7277,7 +7272,6 @@ fn run_script_tick_inner(paused: bool) {
         rt.config.switches = switches;
         crate::diag_log::log("story_switches", story_bits.as_deref().unwrap_or("local"));
         rt.story_bits_applied = story_bits;
-        crate::story_abilities::sync(&switches);
         if rt.world_ready {
             BLOCK_STORY_SCRIPTS.store(switches.disable_story_missions, Ordering::Relaxed);
             crate::pause_ui::sync_switches(true, &switches);
@@ -7406,6 +7400,21 @@ fn run_script_tick_inner(paused: bool) {
     } else {
         (None, None)
     };
+    // The server's highlight and focus mode switches, on the player's own character.
+    if rt.world_ready && in_play {
+        let switches = rt.config.switches;
+        // SAFETY: inside the client tick, with the live local ped; the lookup only runs on
+        // the game's script thread.
+        unsafe {
+            crate::story_abilities::tick(&switches, now, || {
+                crate::world_sync::entity_ptr_to_native_guid(
+                    title.base,
+                    &title.combat_veh_sync,
+                    local_ped,
+                )
+            });
+        }
+    }
     // Test only: off unless AMERICASM_ABILITY_PROBE is set.
     if rt.world_ready && in_play && crate::ability_probe::active() {
         let cv = &title.combat_veh_sync;

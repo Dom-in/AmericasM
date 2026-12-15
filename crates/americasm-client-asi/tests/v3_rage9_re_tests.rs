@@ -579,74 +579,131 @@ fn observe_mode_logs_each_script_once() {
 }
 
 #[test]
-fn ability_switches_pick_the_scripts_to_run() {
-    use americasm::story_abilities::{parse_ability_scripts, plan, wanted_scripts};
-    use americasm_proto::SpDisableSwitches;
+fn the_main_story_script_runs_unless_the_test_setting_turns_it_off() {
+    use americasm::boot_spawn::{
+        MP_SCRIPT_ALLOWLIST, STORY_MAIN_SCRIPT, allow_extra_script, disallow_extra_script,
+        is_allowlisted_script, story_main_script_on,
+    };
+    assert!(story_main_script_on(""));
+    assert!(story_main_script_on("1"));
+    assert!(story_main_script_on("on"));
+    assert!(!story_main_script_on("0"));
+    assert!(!story_main_script_on(" OFF "));
 
-    let table = parse_ability_scripts(
-        "disable_highlight_mode=0x10,0x20; disable_alarm_highlight=30 ;disable_focus_mode=0x40;\
-         disable_wanted=0x99;junk",
-    );
-    assert_eq!(table.len(), 3, "only the three ability switches are read");
-
-    // Defaults keep every mode off.
-    let mut sw = SpDisableSwitches::default();
-    assert!(wanted_scripts(&sw, &table).is_empty());
-
-    // Alarm tint alone does nothing while highlight mode is off.
-    sw.disable_alarm_highlight = false;
-    assert!(wanted_scripts(&sw, &table).is_empty());
-
-    sw.disable_highlight_mode = false;
-    assert_eq!(wanted_scripts(&sw, &table), vec![0x10, 0x20, 0x30]);
-    sw.disable_alarm_highlight = true;
-    assert_eq!(wanted_scripts(&sw, &table), vec![0x10, 0x20]);
-
-    sw.disable_focus_mode = false;
-    let on = wanted_scripts(&sw, &table);
-    assert_eq!(on, vec![0x10, 0x20, 0x40]);
-
-    // Turning highlight back off stops only its scripts.
-    sw.disable_highlight_mode = true;
-    let after = wanted_scripts(&sw, &table);
-    assert_eq!(after, vec![0x40]);
-    assert_eq!(plan(&on, &after), (vec![], vec![0x10, 0x20]));
-    assert_eq!(plan(&after, &on), (vec![0x10, 0x20], vec![]));
+    // It is let through at start-up, not built in, so the test setting can keep it out.
+    assert_eq!(STORY_MAIN_SCRIPT, 0x5b5e_effe);
+    assert!(!MP_SCRIPT_ALLOWLIST.contains(&STORY_MAIN_SCRIPT));
+    assert!(allow_extra_script(STORY_MAIN_SCRIPT));
+    assert!(is_allowlisted_script(STORY_MAIN_SCRIPT));
+    // The scripts it starts stay out: intro and credits, for one.
+    assert!(!is_allowlisted_script(0xf024_c932));
+    disallow_extra_script(STORY_MAIN_SCRIPT);
+    assert!(!is_allowlisted_script(STORY_MAIN_SCRIPT));
 }
 
 #[test]
-fn a_script_shared_by_a_shown_and_a_hidden_mode_keeps_running() {
-    use americasm::story_abilities::{parse_ability_scripts, wanted_scripts};
+fn ability_switches_pick_the_slots_to_turn_off() {
+    use americasm::story_abilities::{FOCUS_SLOT, HIGHLIGHT_SLOT, slots_off};
     use americasm_proto::SpDisableSwitches;
-    let table = parse_ability_scripts("disable_highlight_mode=0x10;disable_focus_mode=0x10");
+
+    // The game's own modes are on unless the server hides them.
+    let mut sw = SpDisableSwitches::default();
+    assert_eq!(slots_off(&sw), [false, false]);
+
+    sw.disable_highlight_mode = true;
+    let off = slots_off(&sw);
+    assert!(off[HIGHLIGHT_SLOT] && !off[FOCUS_SLOT]);
+
+    sw.disable_focus_mode = true;
+    assert_eq!(slots_off(&sw), [true, true]);
+
+    sw.disable_highlight_mode = false;
+    let off = slots_off(&sw);
+    assert!(!off[HIGHLIGHT_SLOT] && off[FOCUS_SLOT]);
+    assert_ne!(FOCUS_SLOT, HIGHLIGHT_SLOT);
+}
+
+#[test]
+fn an_ability_is_told_once_when_on_and_again_and_again_when_off() {
+    use americasm::story_abilities::plan;
+
+    // Nothing hidden, nothing told: no call at all, refresh or not.
+    assert_eq!(plan([false, false], [false, false], false), [None, None]);
+    assert_eq!(plan([false, false], [false, false], true), [None, None]);
+
+    // A switch flips: only its slot is told.
+    assert_eq!(
+        plan([false, false], [false, true], false),
+        [None, Some(true)]
+    );
+    assert_eq!(
+        plan([false, true], [false, false], false),
+        [None, Some(false)]
+    );
+
+    // Nothing changed: quiet until a refresh, which repeats only the slots that are off.
+    assert_eq!(plan([true, false], [true, false], false), [None, None]);
+    assert_eq!(plan([true, false], [true, false], true), [Some(true), None]);
+    assert_eq!(
+        plan([true, true], [false, true], true),
+        [Some(false), Some(true)]
+    );
+}
+
+#[test]
+fn ability_switches_follow_the_character_and_the_clock() {
+    use americasm::native_invoker::NativeGuid;
+    use americasm::story_abilities::{REFRESH_EVERY, Told};
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let ped = NativeGuid([1, 2]);
+    let other = NativeGuid([3, 4]);
+    let mut told = Told::default();
+
+    // Everything shown: never anything to do, for any character.
+    assert!(told.idle([false, false], t0));
+    assert_eq!(told.due(ped, [false, false], t0), [None, None]);
+
+    // The server hides highlight mode: told at once.
+    let want = [false, true];
+    assert!(!told.idle(want, t0));
+    assert_eq!(told.due(ped, want, t0), [None, Some(true)]);
+    told.done(ped, want, t0);
+
+    // Then quiet until the refresh time, when it is told again.
+    let soon = t0 + REFRESH_EVERY / 2;
+    assert!(told.idle(want, soon));
+    let later = t0 + REFRESH_EVERY + Duration::from_millis(1);
+    assert!(!told.idle(want, later));
+    assert_eq!(told.due(ped, want, later), [None, Some(true)]);
+    told.done(ped, want, later);
+
+    // A new character starts with every ability on, so it is told what is off.
+    let respawn = later + REFRESH_EVERY + Duration::from_millis(1);
+    assert_eq!(told.due(other, want, respawn), [None, Some(true)]);
+    told.done(other, want, respawn);
+
+    // The server shows it again: told at once, without waiting for the refresh.
+    let shown = respawn + Duration::from_millis(10);
+    assert!(!told.idle([false, false], shown));
+    assert_eq!(told.due(other, [false, false], shown), [None, Some(false)]);
+    told.done(other, [false, false], shown);
+    assert!(told.idle([false, false], shown + REFRESH_EVERY * 10));
+}
+
+#[test]
+fn ability_switches_reach_the_client_through_the_server_bag() {
+    use americasm::story_abilities::slots_off;
+    use americasm_proto::SpDisableSwitches;
     let sw = SpDisableSwitches {
         disable_highlight_mode: true,
-        disable_focus_mode: false,
+        disable_focus_mode: true,
         ..SpDisableSwitches::default()
     };
-    assert_eq!(wanted_scripts(&sw, &table), vec![0x10]);
-}
-
-#[test]
-fn ability_switches_follow_the_server_bag() {
-    use americasm::boot_spawn::is_allowlisted_script;
-    use americasm::story_abilities::{ABILITY_SCRIPTS, sync};
-    use americasm_proto::SpDisableSwitches;
-    // Every ability switch has an entry, and every entry names a real switch.
-    for (name, _) in ABILITY_SCRIPTS {
-        assert!(SpDisableSwitches::default().get(name).is_some(), "{name}");
-    }
-    let mut sw = SpDisableSwitches::default();
-    let bits_off = sw.to_bits();
-    sw.disable_highlight_mode = false;
-    sw.disable_focus_mode = false;
     let mut client = SpDisableSwitches::default();
     client.apply_bits(&sw.to_bits());
-    assert!(!client.disable_highlight_mode && !client.disable_focus_mode);
-    // The built-in table follows the switches into the allow list, and back out.
-    let on = sync(&client);
-    assert!(on.iter().all(|h| is_allowlisted_script(*h)));
-    client.apply_bits(&bits_off);
-    assert!(sync(&client).is_empty());
-    assert!(on.iter().all(|h| !is_allowlisted_script(*h)));
+    assert_eq!(slots_off(&client), [true, true]);
+    client.apply_bits(&SpDisableSwitches::default().to_bits());
+    assert_eq!(slots_off(&client), [false, false]);
 }

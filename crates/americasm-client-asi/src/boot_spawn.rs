@@ -113,8 +113,24 @@ pub const SCR_THREAD_STATE_KILLED: u8 = 5;
 /// - `0xb407_af85`: core engine persistent/world-render-init script (required for full 3D world
 ///   drawcalls; blocking it leaves the renderer stuck at ~36 draws/frame).
 ///
-/// All SP Story / Prologue scripts (including `Story000` `0x5b5e_effe`) remain 100% suppressed.
+/// Every other game script is suppressed, apart from [`STORY_MAIN_SCRIPT`] (allowed at start-up
+/// unless switched off) and the scripts added at run time.
 pub const MP_SCRIPT_ALLOWLIST: &[u32] = &[0xb407_af85];
+
+/// The game's main story script (`Story000`).
+///
+/// It runs in multiplayer because the game's own controls hang off it: it gives the player's
+/// character the highlight and focus abilities and reads their buttons, along with the weapon
+/// wheel and the controls of the car the player drives. The scripts it starts (intro, credits,
+/// missions and the rest of the story) are not on the list, so they stay suppressed.
+pub const STORY_MAIN_SCRIPT: u32 = 0x5b5e_effe;
+
+/// Whether [`STORY_MAIN_SCRIPT`] runs, from the value of `AMERICASM_STORY_SCRIPT`: on unless it
+/// is `0` or `off` (a test setting, to compare against a game without the script).
+pub fn story_main_script_on(env_value: &str) -> bool {
+    let v = env_value.trim();
+    !(v == "0" || v.eq_ignore_ascii_case("off"))
+}
 
 /// 16-byte aligned `Vec4` required by RAGE9 `vmovaps` calls (`SetPosAndVel`, `RequestCollisionAtCoord`,
 /// `HasCollisionLoadedAround`, `CGame::CreatePlayer`, `CPed::Teleport`, `g_DefaultSpawnPos`).
@@ -427,6 +443,13 @@ impl JustNoScriptHooks {
             };
         }
         let observe_only = env_mode.eq_ignore_ascii_case("log");
+        let story_on =
+            story_main_script_on(&std::env::var("AMERICASM_STORY_SCRIPT").unwrap_or_default());
+        if story_on {
+            allow_extra_script(STORY_MAIN_SCRIPT);
+        } else {
+            crate::diag_log::log("just_no_script", "story_main_script=off");
+        }
         // Test only: let the listed game scripts keep running, to find which one runs a mode.
         let allow =
             parse_script_hash_list(&std::env::var("AMERICASM_SCRIPT_ALLOW").unwrap_or_default());
@@ -463,8 +486,9 @@ impl JustNoScriptHooks {
         // Do NOT skip `CTheScripts::StartStartupScript` itself — its internal
         // `CStreaming::LoadAllRequestedObjects()` call (`0x029df361`) runs at the engine's safe
         // post-InitSession boundary and finishes initial world/collision/population streaming.
-        // Instead, let `StartStartupScript` flush streaming and suppress `Story000` (`0x5b5eeffe`)
-        // cleanly inside `scr_thread_run_call_site` (keeping core engine script `0xb407af85` alive).
+        // Instead, let `StartStartupScript` flush streaming and suppress the story's scripts
+        // cleanly inside `scr_thread_run_call_site` (keeping core engine script `0xb407af85` and
+        // the main story script alive).
         let start_startup_script_hook: Option<CallSiteHook> = None;
         let _ = sfb.start_startup_script_call_site;
 

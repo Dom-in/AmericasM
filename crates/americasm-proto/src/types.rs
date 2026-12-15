@@ -294,7 +294,7 @@ pub struct SpDisableSwitches {
     pub server_controls_time_weather: bool,
     pub server_controls_population: bool,
 
-    // --- Story abilities (off in MP unless the server turns them on) ---
+    // --- Story abilities (on unless the server hides them) ---
     /// Hides the highlight mode (both sticks: loot and doors glow).
     pub disable_highlight_mode: bool,
     /// Hides the red tint on alarmed doors in highlight mode.
@@ -335,9 +335,9 @@ impl Default for SpDisableSwitches {
             block_platform_online: true,
             server_controls_time_weather: true,
             server_controls_population: false,
-            disable_highlight_mode: true,
-            disable_alarm_highlight: true,
-            disable_focus_mode: true,
+            disable_highlight_mode: false,
+            disable_alarm_highlight: false,
+            disable_focus_mode: false,
             disable_native_weapon_wheel: false,
             disable_native_radio_panel: false,
             disable_native_phone: false,

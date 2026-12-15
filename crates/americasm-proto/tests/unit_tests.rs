@@ -575,9 +575,9 @@ fn sp_disable_switches_defaults_and_full_matrix_roundtrip() {
             block_platform_online: false,
             server_controls_time_weather: false,
             server_controls_population: true,
-            disable_highlight_mode: false,
-            disable_alarm_highlight: true,
-            disable_focus_mode: false,
+            disable_highlight_mode: true,
+            disable_alarm_highlight: false,
+            disable_focus_mode: true,
             disable_native_weapon_wheel: true,
             disable_native_radio_panel: false,
             disable_native_phone: true,
@@ -2714,7 +2714,7 @@ fn signed_heartbeat_optional_metadata_backwards_compat_and_sanitization() {
 #[test]
 fn story_switch_bits_round_trip_and_tolerate_other_versions() {
     let mut sw = SpDisableSwitches {
-        disable_highlight_mode: false,
+        disable_highlight_mode: true,
         disable_wanted: true,
         ..SpDisableSwitches::default()
     };
@@ -2727,15 +2727,15 @@ fn story_switch_bits_round_trip_and_tolerate_other_versions() {
     // An older server sends fewer switches: the rest keep their value.
     let mut old = SpDisableSwitches::default();
     old.apply_bits(&bits[..21]);
-    assert!(old.disable_highlight_mode);
+    assert!(!old.disable_highlight_mode);
     assert!(old.disable_wanted);
     // A newer server sends more: extra characters are ignored.
     let mut new = SpDisableSwitches::default();
     new.apply_bits(&format!("{bits}1x0"));
     assert_eq!(new, sw);
 
-    assert!(sw.set("disable_focus_mode", false));
-    assert_eq!(sw.get("disable_focus_mode"), Some(false));
+    assert!(sw.set("disable_focus_mode", true));
+    assert_eq!(sw.get("disable_focus_mode"), Some(true));
     assert!(!sw.set("no_such_switch", true));
 
     // The game's own systems are on by default; turning one off hides its control.
