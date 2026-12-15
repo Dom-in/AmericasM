@@ -7,9 +7,12 @@ on:
       - dev/**
   pull_request:
 
+# Pull requests cancel their older run. Branch pushes don't: a busy branch would otherwise never
+# finish a run. GitHub keeps one run going plus the newest one waiting, so the branch is still
+# checked at the latest push without a backlog.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
