@@ -7967,41 +7967,48 @@ impl LuaScriptRuntime {
             }
         }
         let effective_args: &[ScriptValue] = validated_positional.as_deref().unwrap_or(&ev.args);
-        let typed_payload_sv: Option<ScriptValue> = if ev.source.is_some() {
-            if let Some(named) = validated_named {
-                Some(ScriptValue::Map(named))
-            } else if ev.args.len() == 1
-                && let ScriptValue::Map(m) = &ev.args[0]
-                && m.contains_key(TYPED_EVENT_ENVELOPE_VERSION_KEY)
-                && let Some(ScriptValue::Map(fields)) = m.get(TYPED_EVENT_ENVELOPE_FIELDS_KEY)
-            {
-                Some(ScriptValue::Map(fields.clone()))
-            } else if let Some((_, spec)) = self.typed_events.get(&ev.name) {
-                let mut fields = BTreeMap::new();
-                for (i, fspec) in spec.args.iter().enumerate() {
-                    if let Some(val) = effective_args.get(i)
-                        && !matches!(val, ScriptValue::Null)
-                    {
-                        fields.insert(fspec.name.clone(), val.clone());
-                    }
-                }
-                Some(ScriptValue::Map(fields))
-            } else if effective_args.len() == 1
-                && matches!(effective_args[0], ScriptValue::Map(_))
-            {
-                Some(effective_args[0].clone())
-            } else {
-                Some(ScriptValue::Map(BTreeMap::new()))
-            }
-        } else {
-            None
-        };
         {
             let mut br = self.bridge.lock_recover();
             br.sync_from_host(host);
             br.event_canceled = false;
         }
         self.collect_vms_into_scratch();
+        // Built lazily (first VM with a typed handler): cloning the payload map per network event
+        // was wasted work when no resource registered a typed handler.
+        let build_typed_payload =
+            |validated_named: Option<BTreeMap<String, ScriptValue>>| -> Option<ScriptValue> {
+                if ev.source.is_some() {
+                    if let Some(named) = validated_named {
+                        Some(ScriptValue::Map(named))
+                    } else if ev.args.len() == 1
+                        && let ScriptValue::Map(m) = &ev.args[0]
+                        && m.contains_key(TYPED_EVENT_ENVELOPE_VERSION_KEY)
+                        && let Some(ScriptValue::Map(fields)) =
+                            m.get(TYPED_EVENT_ENVELOPE_FIELDS_KEY)
+                    {
+                        Some(ScriptValue::Map(fields.clone()))
+                    } else if let Some((_, spec)) = self.typed_events.get(&ev.name) {
+                        let mut fields = BTreeMap::new();
+                        for (i, fspec) in spec.args.iter().enumerate() {
+                            if let Some(val) = effective_args.get(i)
+                                && !matches!(val, ScriptValue::Null)
+                            {
+                                fields.insert(fspec.name.clone(), val.clone());
+                            }
+                        }
+                        Some(ScriptValue::Map(fields))
+                    } else if effective_args.len() == 1
+                        && matches!(effective_args[0], ScriptValue::Map(_))
+                    {
+                        Some(effective_args[0].clone())
+                    } else {
+                        Some(ScriptValue::Map(BTreeMap::new()))
+                    }
+                } else {
+                    None
+                }
+            };
+        let mut typed_payload_cache: Option<Option<ScriptValue>> = None;
 
         let is_network = ev.source.is_some();
         let source_int = match ev.source {
@@ -8100,6 +8107,9 @@ impl LuaScriptRuntime {
                 continue;
             }
 
+            if typed_payload_cache.is_none() && !matches!(typed_funcs, EventFuncs::None) {
+                typed_payload_cache = Some(build_typed_payload(validated_named.take()));
+            }
             if vm.last_source != Some(source_int) {
                 let _ = vm.lua.globals().set("source", source_int);
                 vm.last_source = Some(source_int);
@@ -8157,8 +8167,9 @@ impl LuaScriptRuntime {
 
             let side = self.side;
             let call_one_typed = |vm: &mut ResourceVm, func: Function| -> Result<(), ScriptError> {
-                let payload_val = typed_payload_sv
+                let payload_val = typed_payload_cache
                     .as_ref()
+                    .and_then(Option::as_ref)
                     .map(|sv| script_to_lua_value(&vm.lua, sv))
                     .transpose()
                     .map_err(|e| ScriptError::Runtime {
