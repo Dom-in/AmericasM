@@ -13,7 +13,7 @@ Items 1–5 are on `dev/3.0`. Nothing below has been checked in game yet.
 | 3 | Dirt: set by scripts (car wash, mechanic), shown on every copy. | Done on the client side. The game has no known way to read dirt, so only scripts can set it. A server script API to set it is still needed. |
 | 4 | Wrecked cars blow up for everyone, including late joiners (quietly for them). | Done. Small protocol change: all clients need this build. |
 | 5 | Burnouts show on other players' screens. | Done. |
-| 13 | Fuel level: one tank per car, shared by every client. | Done at script level in the FiveM compat layer: `SetVehicleFuelLevel` and the driver's tank (reported on a change of 0.5% or more, at most once a second) write the car's `veh:fuel` state bag in percent, and every client applies it (waiting until the car is on that client). Not in the vehicle protocol. |
+| 13 | Fuel level: one tank per car, shared by every client. | Done at script level in the FiveM compat layer: `SetVehicleFuelLevel` and the driver's tank (reported on a change of 0.5% or more, at most once a second) write the car's `entity:custom:fuel` state bag in percent, and every client applies it (waiting until the car is on that client). Not in the vehicle protocol. |
 
 ## Still to do, in priority order
 

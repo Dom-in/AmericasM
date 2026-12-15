@@ -1814,19 +1814,19 @@ Compat._registerSideInstaller(function(installIfMissing)
         end
         return math.max(0.0, math.min(100.0, level / cap * 100.0))
     end
-    -- One shared tank per car: the level lives in the car's `veh:fuel` entity state bag (percent).
+    -- One shared tank per car: the level lives in the car's `entity:custom:fuel` entity state bag (percent).
     -- Scripts that set it, and the driver as the game burns fuel, write it; every client applies it.
     local lastShared, pendingFuel = {}, {}
     local function shareFuel(net, pct)
         lastShared[net] = pct
         if type(SetStateBag) == "function" then
-            SetStateBag("entity:" .. tostring(net), "veh:fuel", pct, true)
+            SetStateBag("entity:" .. tostring(net), "entity:custom:fuel", pct, true)
         end
     end
     camShims.SetVehicleFuelLevel = function(vehicle, level)
         setPetrol(vehicle, fraction(level))
         local net = Compat.VehicleNetId(vehicle)
-        if net then
+        if net and Compat.HasControlOf(vehicle) then -- the server drops writers that don't own the car
             shareFuel(net, fraction(level) * 100.0)
         end
     end
@@ -1842,7 +1842,7 @@ Compat._registerSideInstaller(function(installIfMissing)
         return true
     end
     if type(AddStateBagChangeHandler) == "function" then
-        AddStateBagChangeHandler("veh:fuel", nil, function(bag, _key, val)
+        AddStateBagChangeHandler("entity:custom:fuel", nil, function(bag, _key, val)
             local net = math.tointeger(tonumber(tostring(bag):match("^entity:(%d+)$")))
             if net and type(val) == "number" and not applyFuel(net, val) then
                 pendingFuel[net] = val -- the car is not on this client yet
@@ -1860,7 +1860,7 @@ Compat._registerSideInstaller(function(installIfMissing)
                 end
                 local veh = Compat.GetVehiclePedIsIn(Compat.PlayerPedId(), false)
                 local net = veh and veh ~= 0 and Compat.VehicleNetId(veh)
-                if net then
+                if net and Compat.HasControlOf(veh) then
                     local pct = camShims.GetVehicleFuelLevel(veh)
                     if lastShared[net] == nil or Compat.FuelShareDue(lastShared[net], pct) then
                         shareFuel(net, pct)
