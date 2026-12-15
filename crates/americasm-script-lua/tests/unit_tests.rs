@@ -6856,6 +6856,8 @@ exports("probe", function()
     local closest = GetClosestVehicle(12.0, 20.0, 3.0, 50.0, 0, 0)
     return {
         closest = closest,
+        closestByVector = GetClosestVehicle(vector3(12.0, 20.0, 3.0), 50.0, 0, 70),
+        nearByVector = IsAnyVehicleNearPoint(vector3(12.0, 20.0, 3.0), 5.0),
         nearYes = IsAnyVehicleNearPoint(12.0, 20.0, 3.0, 5.0),
         nearNo = IsAnyVehicleNearPoint(500.0, 500.0, 3.0, 5.0),
         isModel = IsVehicleModel(closest, 0x11223344),
@@ -6909,6 +6911,12 @@ end)
     let _ = fs::remove_dir_all(dir);
 
     assert_eq!(res.get("closest"), Some(&ScriptValue::Int(0x10_0000 + 42)));
+    // FiveM scripts pass the coordinates as one vector.
+    assert_eq!(
+        res.get("closestByVector"),
+        Some(&ScriptValue::Int(0x10_0000 + 42))
+    );
+    assert_eq!(res.get("nearByVector"), Some(&ScriptValue::Bool(true)));
     assert_eq!(res.get("nearYes"), Some(&ScriptValue::Bool(true)));
     assert_eq!(res.get("nearNo"), Some(&ScriptValue::Bool(false)));
     assert_eq!(res.get("isModel"), Some(&ScriptValue::Bool(true)));

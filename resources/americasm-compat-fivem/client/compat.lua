@@ -557,7 +557,16 @@ end
 
 --- `GetClosestVehicle(x, y, z, radius, modelHash, flags)`: nearest known vehicle within `radius`
 --- metres matching `modelHash` (any model when nil or 0), or 0.
-function Compat.GetClosestVehicle(x, y, z, radius, model, _flags)
+--- Accepts `(x, y, z, ...)` or `(vector3, ...)`, as FiveM natives do: returns x, y, z and the rest.
+local function coordsThen(x, ...)
+    if type(x) == "table" or type(x) == "userdata" then
+        return x.x, x.y, x.z, ...
+    end
+    return x, ...
+end
+
+function Compat.GetClosestVehicle(...)
+    local x, y, z, radius, model = coordsThen(...)
     if type(GetKnownVehicles) ~= "function" or type(GetVehicleState) ~= "function" then
         return 0
     end
@@ -586,7 +595,8 @@ function Compat.GetClosestVehicle(x, y, z, radius, model, _flags)
     return best
 end
 
-function Compat.IsAnyVehicleNearPoint(x, y, z, radius)
+function Compat.IsAnyVehicleNearPoint(...)
+    local x, y, z, radius = coordsThen(...)
     return Compat.GetClosestVehicle(x, y, z, radius, 0, 0) ~= 0
 end
 
