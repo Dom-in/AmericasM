@@ -6,24 +6,39 @@ use super::Page;
 pub use super::gfx::hex;
 use super::gfx::{Align, C, Gfx, R, T, VAlign, Weight};
 
-// AmericasM Design #2 palette.
-pub const BG_SIDEBAR: C = hex(0x151A21);
+// AmericasM Logo Palette (derived from assets/americasm-logo.svg & assets/americasm-icon.svg).
+pub const BG_INSET: C = hex(0x0E1319);
+pub const BG_INSET_SOFT: C = hex(0x11161E);
+pub const BG_RAIL: C = hex(0x151A22);
+pub const BG_TOPBAR: C = hex(0x171A21);
+pub const BG_SIDEBAR: C = hex(0x161C24);
 pub const BG_CANVAS: C = hex(0x1B222C);
-pub const BG_SURFACE: C = hex(0x232C39);
+pub const BG_SURFACE: C = hex(0x222B38);
 pub const BG_SURFACE_HI: C = hex(0x2A3545);
-pub const BG_INSET: C = hex(0x121820);
 pub const BORDER: C = hex(0x2E3A4B);
+pub const BORDER_SUBTLE: C = hex(0x232C3A);
+pub const TOP_HIGHLIGHT: C = C {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 0.07,
+};
+pub const WHITE: C = hex(0xFFFFFF);
 pub const TEXT: C = hex(0xF0F4F8);
-pub const TEXT_2: C = hex(0xA9BCCE);
-pub const TEXT_3: C = hex(0x7C8FA3);
+pub const SILVER: C = hex(0xDCE2E8);
+pub const TEXT_2: C = hex(0x9AB0C4);
+pub const TEXT_3: C = hex(0x6B7E91);
 pub const GREEN: C = hex(0x5B8E1C);
-pub const GREEN_HI: C = hex(0x6BA322);
-pub const GREEN_LIGHT: C = hex(0xADE264);
-pub const OK: C = hex(0x4CC27A);
-pub const WARN: C = hex(0xE8B04A);
-pub const DANGER: C = hex(0xF0716A);
-pub const BLUE: C = hex(0x6CB4F0);
-pub const STAR: C = hex(0xF2B84B);
+pub const GREEN_HI: C = hex(0x73B324);
+pub const GREEN_DEEP: C = hex(0x436C12);
+pub const GREEN_CTA: C = hex(0x4C7A17);
+pub const GREEN_CTA_HOVER_TOP: C = hex(0x659D20);
+pub const GREEN_CTA_PRESS: C = hex(0x3E6612);
+pub const OK: C = hex(0x38B261);
+pub const WARN: C = hex(0xE0A326);
+pub const DANGER: C = hex(0xD94444);
+pub const BLUE: C = hex(0x4CA3E8);
+pub const STAR: C = hex(0xE0A326);
 
 /// Every clickable or focusable thing in the launcher.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -32,12 +47,25 @@ pub enum Id {
     StatusPill,
     Play,
     Resume,
+    HomeServer(usize),
     NewsTab(usize),
     Filter(u8),
+    ToggleHideEmpty,
+    ToggleHideFull,
+    Sort(u8),
     Search,
     Refresh,
     Row(usize),
     RowStar(usize),
+    InspectorBackdrop,
+    InspectorClose,
+    InspectorFullDetail,
+    InspectorJoin,
+    InspectorFavorite,
+    InspectorCopyAddr,
+    InspectorPreDownload,
+    InspectorWebsite,
+    InspectorDiscord,
     Back,
     CopyAddr,
     Join,
@@ -113,8 +141,12 @@ impl Anim {
     }
 
     pub fn forget_rows(&mut self) {
-        self.vals
-            .retain(|(id, _), _| !matches!(id, Id::Row(_) | Id::RowStar(_) | Id::Recent(_)));
+        self.vals.retain(|(id, _), _| {
+            !matches!(
+                id,
+                Id::Row(_) | Id::RowStar(_) | Id::Recent(_) | Id::HomeServer(_)
+            )
+        });
     }
 }
 
@@ -143,8 +175,10 @@ pub enum BtnKind {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Icon {
+    Home,
     Globe,
     Link,
+    Sliders,
     Play,
     Search,
     Refresh,
@@ -164,7 +198,10 @@ pub enum Icon {
     Bell,
     Lan,
     Users,
-    Signal,
+    Clock,
+    SortDown,
+    SortUp,
+    Expand,
 }
 
 /// Draws a 24-unit line icon scaled into a `size` box at (x, y).
@@ -173,6 +210,56 @@ pub fn icon(g: &mut Gfx, ic: Icon, x: f32, y: f32, size: f32, c: C) {
     let p = |px: f32, py: f32| (x + px * s, y + py * s);
     let w = (1.9 * s).max(1.25);
     match ic {
+        Icon::Home => {
+            g.polyline(
+                &[p(3.5, 11.0), p(12.0, 4.0), p(20.5, 11.0)],
+                c,
+                w,
+                false,
+            );
+            g.polyline(
+                &[
+                    p(5.5, 9.8),
+                    p(5.5, 19.5),
+                    p(18.5, 19.5),
+                    p(18.5, 9.8),
+                ],
+                c,
+                w,
+                false,
+            );
+            g.polyline(
+                &[p(9.8, 19.5), p(9.8, 14.0), p(14.2, 14.0), p(14.2, 19.5)],
+                c,
+                w,
+                false,
+            );
+        }
+        Icon::Sliders => {
+            for (ly, kx) in [(6.5f32, 9.0f32), (12.0, 15.5), (17.5, 10.5)] {
+                g.line(x + 3.5 * s, y + ly * s, x + (kx - 2.6) * s, y + ly * s, c, w);
+                g.line(x + (kx + 2.6) * s, y + ly * s, x + 20.5 * s, y + ly * s, c, w);
+                g.circle_stroke(x + kx * s, y + ly * s, 2.3 * s, c, w);
+            }
+        }
+        Icon::Clock => {
+            g.circle_stroke(x + 12.0 * s, y + 12.0 * s, 8.5 * s, c, w);
+            g.polyline(&[p(12.0, 7.5), p(12.0, 12.0), p(15.5, 14.0)], c, w, false);
+        }
+        Icon::SortDown => {
+            g.line(x + 12.0 * s, y + 5.0 * s, x + 12.0 * s, y + 18.5 * s, c, w);
+            g.polyline(&[p(7.5, 14.0), p(12.0, 18.5), p(16.5, 14.0)], c, w, false);
+        }
+        Icon::SortUp => {
+            g.line(x + 12.0 * s, y + 19.0 * s, x + 12.0 * s, y + 5.5 * s, c, w);
+            g.polyline(&[p(7.5, 10.0), p(12.0, 5.5), p(16.5, 10.0)], c, w, false);
+        }
+        Icon::Expand => {
+            g.polyline(&[p(14.0, 4.5), p(19.5, 4.5), p(19.5, 10.0)], c, w, false);
+            g.line(x + 19.5 * s, y + 4.5 * s, x + 13.0 * s, y + 11.0 * s, c, w);
+            g.polyline(&[p(10.0, 19.5), p(4.5, 19.5), p(4.5, 14.0)], c, w, false);
+            g.line(x + 4.5 * s, y + 19.5 * s, x + 11.0 * s, y + 13.0 * s, c, w);
+        }
         Icon::Globe => {
             g.circle_stroke(x + 12.0 * s, y + 12.0 * s, 8.5 * s, c, w);
             g.line(x + 3.5 * s, y + 12.0 * s, x + 20.5 * s, y + 12.0 * s, c, w);
@@ -410,19 +497,6 @@ pub fn icon(g: &mut Gfx, ic: Icon, x: f32, y: f32, size: f32, c: C) {
             );
             g.polyline(&[p(17.5, 14.8), p(20.5, 16.8), p(21.2, 20.0)], c, w, false);
         }
-        Icon::Signal => {
-            for (i, hh) in [5.0f32, 9.0, 13.0, 17.0].iter().enumerate() {
-                let bx = 4.0 + i as f32 * 4.6;
-                g.line(
-                    x + bx * s,
-                    y + 20.0 * s,
-                    x + bx * s,
-                    y + (20.0 - hh) * s,
-                    c,
-                    w * 1.15,
-                );
-            }
-        }
     }
 }
 
@@ -481,62 +555,183 @@ pub struct Btn<'a> {
 }
 
 pub fn paint_button(g: &mut Gfx, r: R, b: &Btn<'_>) {
-    let (bg, bg_hi, fg, border) = match b.kind {
-        BtnKind::Primary => (
-            GREEN,
-            GREEN_HI,
-            C::rgb(255, 255, 255),
-            C::rgb(0, 0, 0).a(0.0),
-        ),
-        BtnKind::Secondary => (BG_SURFACE_HI, hex(0x34425A), TEXT, BORDER),
-        BtnKind::Ghost => (
-            BG_SURFACE.a(0.0),
-            BG_SURFACE_HI,
-            TEXT_2.mix(TEXT, b.hover),
-            C::rgb(0, 0, 0).a(0.0),
-        ),
-    };
     let dim = if b.enabled { 1.0 } else { 0.45 };
-    let rr = r.inset(b.press * 1.2, b.press * 1.0);
-    if b.kind == BtnKind::Primary && b.enabled {
-        g.round(rr.offset(0.0, 2.0), 10.0, GREEN.a(0.25 + 0.2 * b.hover));
-    }
-    g.round(rr, 10.0, bg.mix(bg_hi, b.hover).a(dim));
-    if b.kind == BtnKind::Primary {
-        g.gradient(
-            rr,
-            10.0,
-            (rr.x, rr.y),
-            (rr.x, rr.bottom()),
-            &[
-                (0.0, C::rgb(255, 255, 255).a(0.10)),
-                (0.55, C::rgb(255, 255, 255).a(0.0)),
-            ],
-        );
-    }
-    if border.a > 0.0 {
-        g.round_stroke(rr, 10.0, border.mix(hex(0x46566E), b.hover).a(dim), 1.0);
-    }
+    let rr = r.inset(b.press * 1.1, b.press * 0.9);
+    let radius = 8.0;
+    let fg = match b.kind {
+        BtnKind::Primary => {
+            if b.enabled {
+                g.round(
+                    rr.offset(0.0, 2.0),
+                    radius,
+                    GREEN_DEEP.a(0.35 + 0.15 * b.hover),
+                );
+            }
+            if b.press > 0.35 && b.enabled {
+                g.round(rr, radius, GREEN_CTA_PRESS.a(dim));
+            } else {
+                let top = GREEN.mix(GREEN_CTA_HOVER_TOP, b.hover).a(dim);
+                let bot = GREEN_DEEP.mix(GREEN_CTA, b.hover).a(dim);
+                g.gradient(
+                    rr,
+                    radius,
+                    (rr.x, rr.y),
+                    (rr.x, rr.bottom()),
+                    &[(0.0, top), (1.0, bot)],
+                );
+            }
+            g.round_stroke(
+                rr,
+                radius,
+                GREEN_HI.a((0.35 + 0.22 * b.hover) * dim),
+                1.0,
+            );
+            // Crisp 1px top inner highlight sheen.
+            g.fill(
+                R::new(rr.x + radius, rr.y + 1.0, (rr.w - radius * 2.0).max(0.0), 1.0),
+                WHITE.a(0.16 * dim),
+            );
+            WHITE
+        }
+        BtnKind::Secondary => {
+            let top = BG_SURFACE_HI.mix(hex(0x324054), b.hover).a(dim);
+            let bot = BG_SURFACE.mix(BG_SURFACE_HI, b.hover).a(dim);
+            if b.press > 0.35 && b.enabled {
+                g.round(rr, radius, BG_INSET_SOFT.a(dim));
+            } else {
+                g.gradient(
+                    rr,
+                    radius,
+                    (rr.x, rr.y),
+                    (rr.x, rr.bottom()),
+                    &[(0.0, top), (1.0, bot)],
+                );
+            }
+            g.round_stroke(rr, radius, BORDER.mix(hex(0x465872), b.hover).a(dim), 1.0);
+            g.fill(
+                R::new(rr.x + radius, rr.y + 1.0, (rr.w - radius * 2.0).max(0.0), 1.0),
+                TOP_HIGHLIGHT.a(dim),
+            );
+            TEXT
+        }
+        BtnKind::Ghost => {
+            if b.hover > 0.01 {
+                g.round(rr, radius, BG_SURFACE_HI.a(b.hover * 0.85 * dim));
+                g.round_stroke(rr, radius, BORDER.a(b.hover * 0.65 * dim), 1.0);
+            }
+            TEXT_2.mix(WHITE, b.hover)
+        }
+    };
     if b.focus {
-        g.round_stroke(rr.inset(-3.0, -3.0), 12.5, BLUE.a(0.9), 2.0);
+        g.round_stroke(rr.inset(-3.0, -3.0), radius + 2.5, BLUE.a(0.9), 2.0);
     }
     let fgc = fg.a(dim);
     if let Some(ic) = b.icon {
         let (tw, _) = g.measure(b.label, ts::BTN, 600.0);
         let total = if b.label.is_empty() {
-            18.0
+            17.0
         } else {
-            18.0 + 8.0 + tw
+            17.0 + 8.0 + tw
         };
         let x0 = rr.cx() - total / 2.0;
-        icon(g, ic, x0, rr.cy() - 9.0, 18.0, fgc);
+        icon(g, ic, x0, rr.cy() - 8.5, 17.0, fgc);
         if !b.label.is_empty() {
             let mut t = ts::BTN;
             t.align = Align::Left;
-            g.text(b.label, R::new(x0 + 26.0, rr.y, tw + 4.0, rr.h), t, fgc);
+            g.text(b.label, R::new(x0 + 25.0, rr.y, tw + 4.0, rr.h), t, fgc);
         }
     } else {
         g.text(b.label, rr, ts::BTN, fgc);
+    }
+}
+
+/// Elevated AmericasM card: grounded shadow, solid fill, crisp 1px border, and subtle top highlight.
+pub fn paint_card(g: &mut Gfx, r: R, radius: f32) {
+    g.shadow(r, radius, 0.48, 10.0);
+    g.round(r, radius, BG_SURFACE);
+    g.round_stroke(r, radius, BORDER, 1.0);
+    g.fill(
+        R::new(r.x + radius, r.y + 1.0, (r.w - radius * 2.0).max(0.0), 1.0),
+        TOP_HIGHLIGHT,
+    );
+}
+
+/// Visual player capacity fill bar (`#5B8E1C -> #73B324`, amber >= 85%, red when full).
+pub fn paint_capacity_bar(g: &mut Gfx, r: R, players: u16, max_players: u16) {
+    let rad = r.h / 2.0;
+    g.round(r, rad, BG_INSET);
+    let frac = if max_players == 0 {
+        0.0
+    } else {
+        (f32::from(players) / f32::from(max_players)).clamp(0.0, 1.0)
+    };
+    if players > 0 && max_players > 0 {
+        let fw = (r.w * frac).max(r.h.max(4.0)).min(r.w);
+        let fr = R::new(r.x, r.y, fw, r.h);
+        if players >= max_players {
+            g.round(fr, rad, DANGER);
+        } else if frac >= 0.85 {
+            g.round(fr, rad, WARN);
+        } else {
+            g.gradient(
+                fr,
+                rad,
+                (fr.x, fr.y),
+                (fr.right(), fr.y),
+                &[(0.0, GREEN), (1.0, GREEN_HI)],
+            );
+        }
+    }
+}
+
+/// Color-coded status dot for latency (online/ping).
+pub fn paint_ping_dot(g: &mut Gfx, cx: f32, cy: f32, ms: Option<u32>, online: Option<bool>) {
+    let col = match (ms, online) {
+        (Some(v), _) => ping_color(v),
+        (None, Some(true)) => OK,
+        _ => TEXT_3,
+    };
+    g.circle(cx, cy, 4.5, col.a(0.22));
+    g.circle(cx, cy, 3.0, col);
+}
+
+/// Clean vector toggle pill (e.g. Hide Empty / Hide Full) with rounded check box.
+pub fn paint_toggle_pill(
+    g: &mut Gfx,
+    r: R,
+    label: &str,
+    active: bool,
+    hover: f32,
+    focus: bool,
+) {
+    let bg = if active {
+        GREEN_DEEP.a(0.32).mix(GREEN.a(0.38), hover)
+    } else {
+        BG_INSET_SOFT.mix(BG_SURFACE_HI, hover * 0.7)
+    };
+    let border = if active {
+        GREEN_HI.a(0.75)
+    } else {
+        BORDER.mix(hex(0x465872), hover)
+    };
+    g.round(r, 8.0, bg);
+    g.round_stroke(r, 8.0, border, 1.0);
+    let box_r = R::new(r.x + 10.0, r.cy() - 7.0, 14.0, 14.0);
+    if active {
+        g.round(box_r, 4.0, GREEN);
+        icon(g, Icon::Check, box_r.x + 1.5, box_r.y + 1.5, 11.0, WHITE);
+    } else {
+        g.round(box_r, 4.0, BG_INSET);
+        g.round_stroke(box_r, 4.0, BORDER.mix(TEXT_2, hover * 0.5), 1.0);
+    }
+    g.text(
+        label,
+        R::new(box_r.right() + 7.0, r.y, (r.w - 34.0).max(0.0), r.h),
+        left(ts::SMALL_M),
+        if active { WHITE } else { TEXT_2.mix(TEXT, hover) },
+    );
+    if focus {
+        g.round_stroke(r.inset(-2.5, -2.5), 10.0, BLUE.a(0.9), 2.0);
     }
 }
 
@@ -829,7 +1024,7 @@ pub fn paint_textbox(
 
 /// Short human text for a ping in ms with its color.
 pub fn ping_color(ms: u32) -> C {
-    if ms < 70 {
+    if ms < 60 {
         OK
     } else if ms < 140 {
         WARN

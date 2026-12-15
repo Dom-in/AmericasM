@@ -72,10 +72,11 @@ pub use player_id::{
 };
 
 pub use locator::{
-    LAUNCHER_CMD_FILENAME, OFFICIAL_RELEASE_PUBKEY_HEX, SAVED_PATH_DIR, SAVED_PATH_FILENAME,
-    auto_detect_install_dirs, default_saved_path_file, is_likely_host_runtime_dir,
-    load_saved_install_path, pick_folder_dialog, rank_install_candidates, resolve_release_pubkey,
-    save_install_path, scan_shallow_candidates, write_launcher_script,
+    AutoDetectEnv, LAUNCHER_CMD_FILENAME, OFFICIAL_RELEASE_PUBKEY_HEX, SAVED_PATH_DIR,
+    SAVED_PATH_FILENAME, auto_detect_install_dirs, default_saved_path_file,
+    discover_install_candidates, is_likely_host_runtime_dir, load_saved_install_path,
+    pick_folder_dialog, rank_install_candidates, resolve_release_pubkey, save_install_path,
+    scan_shallow_candidates, write_launcher_script,
 };
 
 pub use program::{
@@ -106,12 +107,13 @@ pub use winhttp::{
     validate_allowed_https_url,
 };
 pub use wizard::{
-    FolderValidation, FriendlyError, GameLaunchSpec, HUB_SHORTCUT_FILENAME, InstallOptions,
-    LAUNCHER_CONFIG_REL, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec,
-    WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState, build_game_launch_spec,
-    build_game_launch_spec_with_appdata, build_game_launch_spec_with_options,
-    build_game_launch_spec_with_server, build_shortcut_specs, format_hub_shortcut_args,
-    format_launch_shortcut_args, friendly_error, host_display_name, prepare_isolated_launch_dirs,
+    FolderInspection, FolderValidation, FriendlyError, GameLaunchSpec, HUB_SHORTCUT_FILENAME,
+    InstallOptions, LAUNCHER_CONFIG_REL, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR,
+    ShortcutSpec, WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState,
+    build_game_launch_spec, build_game_launch_spec_with_appdata,
+    build_game_launch_spec_with_options, build_game_launch_spec_with_server, build_shortcut_specs,
+    format_hub_shortcut_args, format_launch_shortcut_args, friendly_error, host_display_name,
+    inspect_folder_for_wizard, prepare_isolated_launch_dirs,
     prepare_isolated_launch_dirs_with_appdata, read_launcher_config, refresh_keeps_shortcut,
     shortcut_belongs_to, validate_install_folder, write_launcher_config,
 };
