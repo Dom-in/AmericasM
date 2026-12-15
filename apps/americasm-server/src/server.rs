@@ -3677,7 +3677,19 @@ impl Server {
             resource_mgr.set_db_bridge(Some(db_handle.clone()));
             resource_mgr.set_kvp_bridge(Some(db_handle));
         }
-        resource_mgr.set_http_bridge(Some(Arc::new(webhook.handle())));
+        resource_mgr.set_http_bridge(Some(Arc::new(crate::http_fetch::ServerHttpBridge {
+            webhook: webhook.handle(),
+            fetch: crate::http_fetch::HttpFetcher::new(
+                config.webhook_allowed_hosts.clone(),
+                config.private_backend_hosts.clone(),
+            ),
+        })));
+        resource_mgr.set_websocket_bridge(Some(Arc::new(
+            crate::websocket::WebSocketManager::new(
+                config.websocket_allowed_hosts.clone(),
+                config.private_backend_hosts.clone(),
+            ),
+        )));
         resource_mgr.set_economy_bridge(Some(economy_bridge.clone()));
         // O01: isolate config-derived grants (`server.toml`, built-in defaults, `admin_identities`)
         // from SQLite-persisted ACE rows so temporary config admins never leak into SQLite.

@@ -179,6 +179,62 @@ pub trait HttpBridge: Send + Sync {
         body: &str,
         headers: &[(String, String)],
     ) -> Result<String, String>;
+
+    /// Sends one request off the tick thread and hands the answer to `done` (status, body and
+    /// headers), for the callback form of `PerformHttpRequest`. Returns at once.
+    fn request(
+        &self,
+        resource: &str,
+        url: &str,
+        method: &str,
+        body: &str,
+        headers: &[(String, String)],
+        done: Box<dyn FnOnce(HttpResponse) + Send>,
+    ) -> Result<(), String> {
+        let _ = (resource, url, method, body, headers, done);
+        Err("HTTP requests with a response callback are not supported on this server".to_owned())
+    }
+}
+
+/// Answer to a [`HttpBridge::request`]. `status` is 0 when no HTTP answer arrived (`error` says why).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
+    pub error: Option<String>,
+}
+
+/// Something that happened on a server-side WebSocket client connection, handed to the owning
+/// resource on its next tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebSocketEvent {
+    /// The handshake finished and the socket is ready for `WebSocketSend`.
+    Open { id: u64 },
+    /// One complete (reassembled) message from the backend.
+    Message { id: u64, data: Vec<u8>, binary: bool },
+    /// The connection ended. `code` is the close code (1006 when it dropped without one).
+    Close { id: u64, code: u16, reason: String },
+    /// A failure before or during the connection. A `Close` always follows.
+    Error { id: u64, message: String },
+}
+
+/// Host-supplied SSRF-safe outbound WebSocket client bridge for server-side resources.
+///
+/// All network I/O happens off the tick thread; the runtime pulls finished events with
+/// [`WebSocketBridge::drain_events`] once per tick and delivers them to the owning resource.
+pub trait WebSocketBridge: Send + Sync {
+    /// Starts connecting to `url` (`wss://` or `ws://`) and returns the connection id at once.
+    fn connect(&self, resource: &str, url: &str, headers: &[(String, String)])
+    -> Result<u64, String>;
+    /// Queues one text (`binary == false`) or binary message on an open connection.
+    fn send(&self, resource: &str, id: u64, data: &[u8], binary: bool) -> Result<(), String>;
+    /// Starts a clean close of one connection.
+    fn close(&self, resource: &str, id: u64, code: u16, reason: &str) -> Result<(), String>;
+    /// Closes every connection owned by `resource` and drops its undelivered events.
+    fn close_resource(&self, resource: &str);
+    /// Takes up to `max` pending events, oldest first, each tagged with its owning resource.
+    fn drain_events(&self, max: usize) -> Vec<(String, WebSocketEvent)>;
 }
 
 /// Host-supplied server-authoritative economy bridge invoked by Lua `GetPlayerMoney` /

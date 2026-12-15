@@ -14,6 +14,7 @@ pub mod db;
 pub mod economy;
 pub mod entity_authority;
 pub mod fanout_pool;
+pub mod http_fetch;
 pub mod instance_env;
 pub mod instance_state;
 pub mod interest;
@@ -38,6 +39,7 @@ pub mod voice_router;
 pub mod weapon_drops;
 pub mod webhook;
 pub mod webhook_queue;
+pub mod websocket;
 pub mod whitelist_apps;
 pub mod world_state;
 

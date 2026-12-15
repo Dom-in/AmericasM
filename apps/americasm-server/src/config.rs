@@ -1367,6 +1367,8 @@ const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "max_egress_bytes_per_sec",
     "allowed_client_builds",
     "webhook_allowed_hosts",
+    "websocket_allowed_hosts",
+    "private_backend_hosts",
     "max_connecting_queue",
     "connecting_timeout_ms",
     "visibility",
@@ -2440,6 +2442,14 @@ pub struct ServerConfig {
     /// Allowlist of hostnames permitted for server-side `PerformHttpRequest` webhooks.
     /// Default empty = outbound webhooks strictly DISABLED.
     pub webhook_allowed_hosts: Vec<String>,
+    /// Allowlist of backend hosts that server resources may open WebSocket client connections
+    /// to (`WebSocketConnect`). `host` allows ports 80/443, `host:port` allows that port.
+    /// Default empty = outbound WebSockets strictly DISABLED.
+    pub websocket_allowed_hosts: Vec<String>,
+    /// Exact `host:port` backends on a private network or this machine (e.g. `127.0.0.1:3000`)
+    /// that the callback form of `PerformHttpRequest` and `WebSocketConnect` may reach.
+    /// Cloud metadata and link-local addresses stay blocked. Default empty = none.
+    pub private_backend_hosts: Vec<String>,
     /// Maximum pending clients held simultaneously in `playerConnecting` deferrals (default `128`).
     pub max_connecting_queue: usize,
     /// Maximum milliseconds a `playerConnecting` deferral may stay pending before timeout (default `30_000`).
@@ -2709,6 +2719,8 @@ impl Default for ServerConfig {
             expected_game_build_hash: None,
             allowed_client_builds: Vec::new(),
             webhook_allowed_hosts: Vec::new(),
+            websocket_allowed_hosts: Vec::new(),
+            private_backend_hosts: Vec::new(),
             max_connecting_queue: 128,
             connecting_timeout_ms: 30_000,
             whitelist_only: false,
@@ -3072,6 +3084,14 @@ impl ServerConfig {
                 }
                 "webhook_allowed_hosts" => {
                     cfg.webhook_allowed_hosts =
+                        parse_string_list(val).into_iter().take(64).collect();
+                }
+                "websocket_allowed_hosts" => {
+                    cfg.websocket_allowed_hosts =
+                        parse_string_list(val).into_iter().take(64).collect();
+                }
+                "private_backend_hosts" => {
+                    cfg.private_backend_hosts =
                         parse_string_list(val).into_iter().take(64).collect();
                 }
                 "max_connecting_queue" => {
@@ -3667,6 +3687,24 @@ impl ServerConfig {
                         .take(64)
                         .collect();
                 }
+                "sv_private_backend_hosts" if tokens.len() >= 2 => {
+                    cfg.private_backend_hosts = tokens[1..]
+                        .join(",")
+                        .split(',')
+                        .map(|t| t.trim().to_owned())
+                        .filter(|t| !t.is_empty())
+                        .take(64)
+                        .collect();
+                }
+                "sv_websocket_allowed_hosts" if tokens.len() >= 2 => {
+                    cfg.websocket_allowed_hosts = tokens[1..]
+                        .join(",")
+                        .split(',')
+                        .map(|t| t.trim().to_owned())
+                        .filter(|t| !t.is_empty())
+                        .take(64)
+                        .collect();
+                }
                 // server.cfg twin of `allow_http_resources`: resources allowed to call
                 // PerformHttpRequest (Discord logging scripts), still limited to the host allowlist.
                 "sv_allow_http_resources" if tokens.len() >= 2 => {
@@ -3831,6 +3869,12 @@ impl ServerConfig {
         }
         if self.webhook_allowed_hosts.len() > 64 {
             self.webhook_allowed_hosts.truncate(64);
+        }
+        if self.websocket_allowed_hosts.len() > 64 {
+            self.websocket_allowed_hosts.truncate(64);
+        }
+        if self.private_backend_hosts.len() > 64 {
+            self.private_backend_hosts.truncate(64);
         }
         self.max_connecting_queue = self.max_connecting_queue.clamp(1, 1024);
         self.connecting_timeout_ms = self.connecting_timeout_ms.clamp(1_000, 300_000);

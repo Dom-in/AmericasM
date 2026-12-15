@@ -208,6 +208,8 @@ Set `[scripting] watchdog_hard_us` in `server.toml` (default `2000`, valid range
 
 To use `PerformHttpRequest`, allow the resource in `allow_http_resources` and the destination in `webhook_allowed_hosts`. In `server.cfg`, the matching settings are `sv_allow_http_resources "my-logs"` and `sv_webhook_allowed_hosts "discord.com"`. The server refuses requests to private, loopback and cloud metadata addresses. For HTTPS webhooks, check that `curl` is installed on the host.
 
+Scripts that talk to their own backend have two more tools. The callback form `PerformHttpRequest(url, function(status, body, headers, err) ... end, method, data, headers)` returns the status, body and headers. `WebSocketConnect` keeps a two-way link open. Both still need the resource in `allow_http_resources`. Public WebSocket hosts go in `websocket_allowed_hosts` (`sv_websocket_allowed_hosts`). An entry such as `api.example.com` allows ports 80 and 443, and an entry such as `api.example.com:8443` allows that one port. To reach a backend on this machine or your private network, list its exact `host:port` in `private_backend_hosts` (`sv_private_backend_hosts "127.0.0.1:3000"`). That is the only way to reach a private or loopback address. Cloud metadata and link-local addresses stay blocked. Both lists are empty by default, so nothing is reachable until you add it.
+
 ## 8. Upload a resource from the panel
 
 In the built-in panel, open Dashboard and choose **Upload Resource Pack**. Select the folder that contains `resource.toml` or `fxmanifest.lua` at its root. The panel uses the folder name as the resource name.

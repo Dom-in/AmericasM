@@ -1467,13 +1467,37 @@ declare function CancelEvent(): void;
 declare function WasEventCanceled(): boolean;
 
 /**
- * [server] Enqueues an off-tick SSRF-safe HTTP/HTTPS webhook request to an allowlisted host (max 16 KiB body, private/loopback/metadata IPs blocked post-DNS).
- * @param url Target http:// or https:// URL whose host is in webhook_allowed_hosts.
- * @param method HTTP method (default 'POST').
- * @param body Optional request payload (max 16 KiB).
- * @param headers Optional flat header map.
+ * [server] Two forms. With a callback (FiveM form `PerformHttpRequest(url, cb, method, data, headers)`) it sends one request off the tick and later calls `cb(status, body, headers, errorData)` with the status code, the response body (max 1 MiB) and the response headers; it returns a request id, or nil and an error. `status` is 0 and `errorData` says why when no answer arrived; `errorData` is `'HTTP <code>'` for 4xx/5xx. Without a callback (`PerformHttpRequest(url, method, body, headers)`) it queues a reliable webhook with retries and returns `ok, message`. Both need the http capability (`allow_http_resources`) and a host in `webhook_allowed_hosts` (ports 80/443, or a `host:port` entry); private, loopback and metadata addresses are blocked after DNS. The callback form may also reach an exact `host:port` in `private_backend_hosts` (e.g. `127.0.0.1:3000`); metadata and link-local addresses stay blocked. Max 16 KiB request body, 16 headers, 8 requests in flight per resource, 15 s timeout, no redirects.
+ * @param url Target http:// or https:// URL (allowlisted host, or a listed private backend for the callback form).
+ * @param callbackOrMethod A function selects the callback form; a string is the method of the queued form (default 'POST').
+ * @param methodOrBody Callback form: HTTP method (default 'GET'). Queued form: request body.
+ * @param bodyOrHeaders Callback form: request body (max 16 KiB; Content-Type defaults to application/json). Queued form: header map.
+ * @param headers Callback form: flat header map sent with the request (e.g. Authorization).
  */
-declare function PerformHttpRequest(url: string, method?: string, body?: string, headers?: Record<string, string>): [boolean, string];
+declare function PerformHttpRequest(url: string, callbackOrMethod?: any, methodOrBody?: string, bodyOrHeaders?: any, headers?: Record<string, string>): [any, string | null];
+
+/**
+ * [server] Opens a WebSocket client connection to a backend off the tick thread and returns its id at once (or nil and an error). Events go to this resource only: `onWebSocketOpen(id)`, `onWebSocketMessage(id, data, isBinary)`, `onWebSocketError(id, message)` and always a final `onWebSocketClose(id, code, reason)` (1006 when the link dropped). Needs the http capability (`allow_http_resources`) and the host in `websocket_allowed_hosts` (ports 80/443, or a `host:port` entry) or an exact `host:port` in `private_backend_hosts`. Private, loopback and metadata addresses are blocked after DNS unless the target is a listed private backend; metadata and link-local are always blocked. Prefer wss://. Max 4 sockets per resource, 64 KiB per message, 50 sends/s per socket; a backend that sends more than 200 messages/s is closed with 1008. Pings are answered and sent automatically. Reconnecting is up to the script. Stopping the resource closes its sockets (1001). These events cannot be raised with TriggerEvent.
+ * @param url wss:// (or ws://) URL.
+ * @param headers Extra handshake headers such as Authorization or Sec-WebSocket-Protocol (max 16).
+ */
+declare function WebSocketConnect(url: string, headers?: Record<string, string>): [number | null, string | null];
+
+/**
+ * [server] Queues one message on an open WebSocket (after onWebSocketOpen). Text by default (must be UTF-8); pass isBinary = true for raw bytes. Returns true, or false and an error (unknown id, not open yet, over 64 KiB, rate limit or full queue).
+ * @param id Id from WebSocketConnect.
+ * @param data Message payload (max 64 KiB).
+ * @param isBinary Send as a binary frame (default false).
+ */
+declare function WebSocketSend(id: number, data: string, isBinary?: boolean): [boolean, string | null];
+
+/**
+ * [server] Starts a clean close of a WebSocket; onWebSocketClose follows. Returns true, or false and an error.
+ * @param id Id from WebSocketConnect.
+ * @param code 1000 (default) or an application code 3000-4999.
+ * @param reason Short reason (max 123 bytes).
+ */
+declare function WebSocketClose(id: number, code?: number, reason?: string): [boolean, string | null];
 
 /**
  * [server] Reads a player's server-authoritative balance for `'cash'`, `'bank'`, or a custom `^[a-z0-9_]{1,24}$` account persisted in SQLite WAL.

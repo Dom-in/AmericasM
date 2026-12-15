@@ -689,6 +689,14 @@ impl ResourceManager {
         self.runtime.set_http_bridge(bridge);
     }
 
+    /// Attaches (or clears) the outbound WebSocket client behind server-side `WebSocketConnect`.
+    pub fn set_websocket_bridge(
+        &self,
+        bridge: Option<Arc<dyn americasm_scripting::WebSocketBridge>>,
+    ) {
+        self.runtime.set_websocket_bridge(bridge);
+    }
+
     /// Attaches (or clears) a server-authoritative [`EconomyBridge`] for server-side Lua economy natives.
     pub fn set_economy_bridge(&self, bridge: Option<Arc<dyn EconomyBridge>>) {
         self.host.set_economy_bridge(bridge.clone());

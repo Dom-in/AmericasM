@@ -29,7 +29,7 @@ mod dui_lua;
 mod settings_tab_lua;
 mod world_env_lua;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -64,7 +64,7 @@ use americasm_scripting::{
     MAX_WORLD_TEXTS_PER_RESOURCE, NoticeKind, OutboundEvent, PersistentTaskBridge,
     RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics, RoutingBucketOp, ScriptBlip,
     ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
-    PlaySoundOpts, SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts,
+    PlaySoundOpts, HttpResponse, WebSocketBridge, WebSocketEvent, SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts,
     TYPED_EVENT_ENVELOPE_FIELDS_KEY,
     TYPED_EVENT_ENVELOPE_VERSION_KEY, TypedEventRegistry, encode_typed_event_envelope,
     normalize_control_name, parse_schedule_job_request, resource_db_table_prefix,
@@ -87,6 +87,21 @@ pub use sandbox::{
 
 /// Maximum queued events/logs buffered inside a single VM execution turn.
 const MAX_PENDING_OPS: usize = 512;
+
+/// WebSocket events handed to resources per tick (the rest wait for the next tick).
+const MAX_WEBSOCKET_EVENTS_PER_TICK: usize = 256;
+
+/// Most custom handshake headers a script may pass to `WebSocketConnect`.
+const MAX_WEBSOCKET_HEADERS: usize = 16;
+
+/// Callback-form `PerformHttpRequest` calls one resource may have waiting for an answer.
+const MAX_PENDING_HTTP_CALLBACKS: usize = 32;
+
+/// Internal event that carries a finished HTTP answer to the resource that asked for it.
+const EVENT_HTTP_RESPONSE: &str = "__am:http_response";
+
+/// Lua registry table holding a resource's waiting `PerformHttpRequest` callbacks by id.
+const HTTP_CALLBACKS_REGISTRY: &str = "__am_http_callbacks";
 
 /// Maximum events queued in one VM execution turn while at least one of them is for clients.
 /// A resource that splits a large value into parts sends one event per part (a 1 MiB value is
@@ -385,6 +400,9 @@ struct BridgeState {
     next_entity_id: u32,
     db_bridge: Option<Arc<dyn DbBridge>>,
     http_bridge: Option<Arc<dyn HttpBridge>>,
+    websocket_bridge: Option<Arc<dyn WebSocketBridge>>,
+    /// Finished callback-form `PerformHttpRequest` answers, filled off the tick thread.
+    http_results: Arc<Mutex<VecDeque<(Arc<str>, u64, HttpResponse)>>>,
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
     persistent_task_bridge: Option<Arc<dyn PersistentTaskBridge>>,
     presentation_bridge: Option<Arc<dyn americasm_scripting::PresentationBridge>>,
@@ -479,6 +497,8 @@ impl Default for BridgeState {
             next_entity_id: 1,
             db_bridge: None,
             http_bridge: None,
+            websocket_bridge: None,
+            http_results: Arc::new(Mutex::new(VecDeque::new())),
             economy_bridge: None,
             persistent_task_bridge: None,
             presentation_bridge: None,
@@ -1543,6 +1563,93 @@ impl LuaScriptRuntime {
         self.bridge.lock_recover().economy_bridge = bridge;
     }
 
+    /// Attaches (or clears) the outbound [`WebSocketBridge`] behind server-side `WebSocketConnect`.
+    pub fn set_websocket_bridge(&self, bridge: Option<Arc<dyn WebSocketBridge>>) {
+        self.bridge.lock_recover().websocket_bridge = bridge;
+    }
+
+    /// Hands finished WebSocket events to their resources as local events (once per tick).
+    fn deliver_websocket_events(&mut self, host: &dyn ScriptHostApi) -> Option<ScriptError> {
+        let ws = self.bridge.lock_recover().websocket_bridge.clone()?;
+        let mut first_err = None;
+        for (resource, event) in ws.drain_events(MAX_WEBSOCKET_EVENTS_PER_TICK) {
+            if !self.vms.lock_recover().contains_key(&resource) {
+                continue;
+            }
+            let id = |id: u64| ScriptValue::Int(i64::try_from(id).unwrap_or(i64::MAX));
+            let (name, args) = match event {
+                WebSocketEvent::Open { id: i } => ("onWebSocketOpen", vec![id(i)]),
+                WebSocketEvent::Message { id: i, data, binary } => {
+                    ("onWebSocketMessage", vec![id(i), ScriptValue::Bytes(data), ScriptValue::Bool(binary)])
+                }
+                WebSocketEvent::Close { id: i, code, reason } => (
+                    "onWebSocketClose",
+                    vec![id(i), ScriptValue::Int(i64::from(code)), ScriptValue::Str(reason)],
+                ),
+                WebSocketEvent::Error { id: i, message } => {
+                    ("onWebSocketError", vec![id(i), ScriptValue::Str(message)])
+                }
+            };
+            let ev = ScriptEvent {
+                name: name.to_owned(),
+                source: None,
+                args,
+            };
+            if let Err(err) = self.dispatch_event_to_resource(&resource, &ev, host)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        first_err
+    }
+
+    /// Hands finished callback-form `PerformHttpRequest` answers to their callbacks.
+    fn deliver_http_responses(&mut self, host: &dyn ScriptHostApi) -> Option<ScriptError> {
+        let results: Vec<(Arc<str>, u64, HttpResponse)> = {
+            let queue = self.bridge.lock_recover().http_results.clone();
+            let mut q = queue.lock_recover();
+            let n = q.len().min(MAX_WEBSOCKET_EVENTS_PER_TICK);
+            q.drain(..n).collect()
+        };
+        let mut first_err = None;
+        for (resource, id, resp) in results {
+            if !self.vms.lock_recover().contains_key(resource.as_ref()) {
+                continue;
+            }
+            let headers: BTreeMap<String, ScriptValue> = resp
+                .headers
+                .into_iter()
+                .map(|(k, v)| (k, ScriptValue::Str(v)))
+                .collect();
+            let ev = ScriptEvent {
+                name: EVENT_HTTP_RESPONSE.to_owned(),
+                source: None,
+                args: vec![
+                    ScriptValue::Int(i64::try_from(id).unwrap_or(i64::MAX)),
+                    ScriptValue::Int(i64::from(resp.status)),
+                    ScriptValue::Bytes(resp.body),
+                    ScriptValue::Map(headers),
+                    resp.error.map_or(ScriptValue::Null, ScriptValue::Str),
+                ],
+            };
+            if let Err(err) = self.dispatch_event_to_resource(&resource, &ev, host)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        first_err
+    }
+
+    /// Closes every WebSocket a stopped or quarantined resource still holds.
+    fn close_resource_websockets(&self, name: &str) {
+        let ws = self.bridge.lock_recover().websocket_bridge.clone();
+        if let Some(ws) = ws {
+            ws.close_resource(name);
+        }
+    }
+
     /// Attaches (or clears) a restart-safe [`PersistentTaskBridge`] for server-side F13 tasks.
     pub fn set_persistent_task_bridge(&self, bridge: Option<Arc<dyn PersistentTaskBridge>>) {
         self.bridge.lock_recover().persistent_task_bridge = bridge;
@@ -1561,6 +1668,7 @@ impl LuaScriptRuntime {
         host: Option<&dyn ScriptHostApi>,
         strike_history: Option<&str>,
     ) {
+        self.close_resource_websockets(name);
         let removed = self.vms.lock_recover().remove(name);
         let final_metrics = removed
             .map(|arc| {
@@ -1646,6 +1754,7 @@ impl LuaScriptRuntime {
         host: &dyn ScriptHostApi,
     ) -> Result<DisposalReport, ScriptError> {
         self.typed_events.unregister_resource(name);
+        self.close_resource_websockets(name);
         let removed = self.vms.lock_recover().remove(name);
         if let Some(vm_arc) = removed {
             let mut vm = vm_arc.lock().expect("vm lock");
@@ -3343,6 +3452,12 @@ impl LuaScriptRuntime {
             globals.set(
                 "TriggerEvent",
                 lua.create_function(move |_, (name, args): (String, MultiValue)| {
+                    // Backend answers and socket events only ever come from the server itself.
+                    if name == EVENT_HTTP_RESPONSE || name.starts_with("onWebSocket") {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "cannot TriggerEvent '{name}': it is raised by the server only"
+                        )));
+                    }
                     let mut svs = Vec::with_capacity(args.len());
                     for a in args {
                         svs.push(lua_to_script_value(a, 0)?);
@@ -5143,53 +5258,258 @@ impl LuaScriptRuntime {
             {
                 let res = Arc::clone(&res_arc);
                 let bridge = self.bridge.clone();
+                let results = self.bridge.lock_recover().http_results.clone();
+                let next_cb_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+                // Internal handler that runs the waiting callback when its answer arrives.
+                {
+                    let handler = lua.create_function(
+                        |lua,
+                         (id, status, body, headers, err): (
+                            i64,
+                            i64,
+                            Value,
+                            Value,
+                            Value,
+                        )| {
+                            let Ok(cbs) = lua.named_registry_value::<Table>(HTTP_CALLBACKS_REGISTRY)
+                            else {
+                                return Ok(());
+                            };
+                            let Ok(cb) = cbs.raw_get::<Function>(id) else {
+                                return Ok(());
+                            };
+                            cbs.raw_set(id, Value::Nil)?;
+                            cb.call::<()>((status, body, headers, err))
+                        },
+                    )?;
+                    let key = lua.create_registry_value(handler)?;
+                    local_handlers
+                        .lock_recover()
+                        .event_handlers
+                        .entry(EVENT_HTTP_RESPONSE.to_owned())
+                        .or_default()
+                        .push(key);
+                }
                 globals.set(
                     "PerformHttpRequest",
                     lua.create_function(
-                        move |_,
-                              (url, method, body, headers): (
-                            String,
-                            Option<String>,
-                            Option<String>,
-                            Option<Table>,
-                        )| {
+                        move |lua,
+                              (url, a2, a3, a4, a5): (String, Value, Value, Value, Value)| {
                             let http = {
                                 let br = bridge.lock_recover();
                                 br.check_capability(&res, ResourceCapability::Http)?;
                                 br.http_bridge.clone()
                             };
-                            let Some(http) = http else {
-                                return Ok((
-                                    false,
-                                    "outbound webhooks are disabled on this server".to_owned(),
-                                ));
+                            let disabled = "outbound webhooks are disabled on this server";
+                            // FiveM form `PerformHttpRequest(url, cb, method, data, headers)`
+                            // when the second argument is a function, else the queued form
+                            // `PerformHttpRequest(url, method, body, headers)`.
+                            let (callback, method, body, headers) = match a2 {
+                                Value::Function(f) => (Some(f), a3, a4, a5),
+                                other => (None, other, a3, a4),
                             };
-                            let method_str = method.unwrap_or_else(|| "POST".to_owned());
-                            let body_str = body.unwrap_or_default();
+                            let opt_str = |v: Value, what: &str| -> mlua::Result<Option<String>> {
+                                match v {
+                                    Value::Nil => Ok(None),
+                                    Value::String(s) => Ok(Some(s.to_str()?.to_owned())),
+                                    Value::Integer(i) => Ok(Some(i.to_string())),
+                                    Value::Number(n) => Ok(Some(n.to_string())),
+                                    _ => Err(mlua::Error::RuntimeError(format!(
+                                        "PerformHttpRequest {what} must be a string"
+                                    ))),
+                                }
+                            };
+                            let method_arg = opt_str(method, "method")?;
+                            let body_str = opt_str(body, "body")?.unwrap_or_default();
                             let mut hdrs: Vec<(String, String)> = Vec::new();
-                            if let Some(tbl) = headers {
-                                for pair in tbl.pairs::<String, String>() {
-                                    if hdrs.len() >= 16 {
-                                        return Ok((
-                                            false,
-                                            "too many webhook headers (max 16)".to_owned(),
-                                        ));
-                                    }
-                                    match pair {
-                                        Ok((k, v)) => hdrs.push((k, v)),
-                                        Err(_) => {
-                                            return Ok((
-                                                false,
-                                                "webhook headers must be string key/value pairs"
-                                                    .to_owned(),
-                                            ));
+                            let header_err = match headers {
+                                Value::Nil => None,
+                                Value::Table(tbl) => {
+                                    let mut err = None;
+                                    for pair in tbl.pairs::<String, String>() {
+                                        if hdrs.len() >= 16 {
+                                            err = Some("too many webhook headers (max 16)");
+                                            break;
                                         }
+                                        match pair {
+                                            Ok(kv) => hdrs.push(kv),
+                                            Err(_) => {
+                                                err = Some(
+                                                    "webhook headers must be string key/value pairs",
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    err
+                                }
+                                _ => Some("webhook headers must be a table"),
+                            };
+                            let Some(cb) = callback else {
+                                let Some(http) = http else {
+                                    return Ok((Value::Boolean(false), Value::String(lua.create_string(disabled)?)));
+                                };
+                                if let Some(err) = header_err {
+                                    return Ok((Value::Boolean(false), Value::String(lua.create_string(err)?)));
+                                }
+                                let method_str = method_arg.unwrap_or_else(|| "POST".to_owned());
+                                return match http.perform_request(&res, &url, &method_str, &body_str, &hdrs) {
+                                    Ok(msg) => Ok((Value::Boolean(true), Value::String(lua.create_string(msg)?))),
+                                    Err(err) => Ok((Value::Boolean(false), Value::String(lua.create_string(err)?))),
+                                };
+                            };
+                            let fail = |msg: &str| -> mlua::Result<(Value, Value)> {
+                                Ok((Value::Nil, Value::String(lua.create_string(msg)?)))
+                            };
+                            let Some(http) = http else {
+                                return fail(disabled);
+                            };
+                            if let Some(err) = header_err {
+                                return fail(err);
+                            }
+                            let cbs: Table = match lua.named_registry_value::<Table>(HTTP_CALLBACKS_REGISTRY) {
+                                Ok(t) => t,
+                                Err(_) => {
+                                    let t = lua.create_table()?;
+                                    lua.set_named_registry_value(HTTP_CALLBACKS_REGISTRY, &t)?;
+                                    t
+                                }
+                            };
+                            let pending = cbs.pairs::<Value, Value>().count();
+                            if pending >= MAX_PENDING_HTTP_CALLBACKS {
+                                return fail("too many HTTP requests waiting for an answer (max 32)");
+                            }
+                            let id = next_cb_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Ok(lua_id) = i64::try_from(id) else {
+                                return fail("HTTP request id overflow");
+                            };
+                            let method_str = method_arg.unwrap_or_else(|| "GET".to_owned());
+                            let sink = Arc::clone(&results);
+                            let owner = Arc::clone(&res);
+                            let done = Box::new(move |resp: HttpResponse| {
+                                sink.lock_recover().push_back((owner, id, resp));
+                            });
+                            match http.request(&res, &url, &method_str, &body_str, &hdrs, done) {
+                                Ok(()) => {
+                                    cbs.raw_set(lua_id, cb)?;
+                                    Ok((Value::Integer(lua_id), Value::Nil))
+                                }
+                                Err(err) => fail(&err),
+                            }
+                        },
+                    )?,
+                )?;
+            }
+            // Server-only outbound WebSocket client: `WebSocketConnect(url, headers)`,
+            // `WebSocketSend(id, data, isBinary)` and `WebSocketClose(id, code, reason)`.
+            // Same opt-in as `PerformHttpRequest` (http capability) plus `websocket_allowed_hosts`.
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "WebSocketConnect",
+                    lua.create_function(move |lua, (url, headers): (String, Option<Table>)| {
+                        let ws = {
+                            let br = bridge.lock_recover();
+                            br.check_capability(&res, ResourceCapability::Http)?;
+                            br.websocket_bridge.clone()
+                        };
+                        let fail = |msg: &str| -> mlua::Result<(Value, Value)> {
+                            Ok((Value::Nil, Value::String(lua.create_string(msg)?)))
+                        };
+                        let Some(ws) = ws else {
+                            return fail("outbound WebSockets are disabled on this server");
+                        };
+                        let mut hdrs: Vec<(String, String)> = Vec::new();
+                        if let Some(tbl) = headers {
+                            for pair in tbl.pairs::<String, String>() {
+                                if hdrs.len() >= MAX_WEBSOCKET_HEADERS {
+                                    return fail("too many WebSocket headers (max 16)");
+                                }
+                                match pair {
+                                    Ok(kv) => hdrs.push(kv),
+                                    Err(_) => {
+                                        return fail(
+                                            "WebSocket headers must be string key/value pairs",
+                                        );
                                     }
                                 }
                             }
-                            match http.perform_request(&res, &url, &method_str, &body_str, &hdrs) {
-                                Ok(msg) => Ok((true, msg)),
-                                Err(err) => Ok((false, err)),
+                        }
+                        match ws.connect(&res, &url, &hdrs) {
+                            Ok(id) => Ok((
+                                Value::Integer(i64::try_from(id).unwrap_or(i64::MAX)),
+                                Value::Nil,
+                            )),
+                            Err(err) => fail(&err),
+                        }
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "WebSocketSend",
+                    lua.create_function(
+                        move |_, (id, data, binary): (i64, mlua::String, Option<bool>)| {
+                            let ws = bridge.lock_recover().websocket_bridge.clone();
+                            let Some(ws) = ws else {
+                                return Ok((
+                                    false,
+                                    Some("outbound WebSockets are disabled on this server".to_owned()),
+                                ));
+                            };
+                            let Ok(id) = u64::try_from(id) else {
+                                return Ok((false, Some("unknown WebSocket id".to_owned())));
+                            };
+                            let bytes = data.as_bytes();
+                            let binary = binary.unwrap_or(false);
+                            if !binary && std::str::from_utf8(&bytes).is_err() {
+                                return Ok((
+                                    false,
+                                    Some("text messages must be valid UTF-8 (pass isBinary = true)".to_owned()),
+                                ));
+                            }
+                            match ws.send(&res, id, &bytes, binary) {
+                                Ok(()) => Ok((true, None)),
+                                Err(err) => Ok((false, Some(err))),
+                            }
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "WebSocketClose",
+                    lua.create_function(
+                        move |_, (id, code, reason): (i64, Option<i64>, Option<String>)| {
+                            let ws = bridge.lock_recover().websocket_bridge.clone();
+                            let Some(ws) = ws else {
+                                return Ok((
+                                    false,
+                                    Some("outbound WebSockets are disabled on this server".to_owned()),
+                                ));
+                            };
+                            let Ok(id) = u64::try_from(id) else {
+                                return Ok((false, Some("unknown WebSocket id".to_owned())));
+                            };
+                            let code = code.unwrap_or(1000);
+                            let code = match u16::try_from(code) {
+                                Ok(c) if c == 1000 || (3000..=4999).contains(&c) => c,
+                                _ => {
+                                    return Ok((
+                                        false,
+                                        Some("close code must be 1000 or 3000-4999".to_owned()),
+                                    ));
+                                }
+                            };
+                            let reason = reason.unwrap_or_default();
+                            match ws.close(&res, id, code, &reason) {
+                                Ok(()) => Ok((true, None)),
+                                Err(err) => Ok((false, Some(err))),
                             }
                         },
                     )?,
@@ -8283,6 +8603,16 @@ impl ScriptRuntime for LuaScriptRuntime {
         self.bridge.lock_recover().sync_from_host(host);
         let mut first_err: Option<ScriptError> = None;
         if let Err(err) = self.dispatch_state_bag_changes(host) {
+            first_err = Some(err);
+        }
+        if let Some(err) = self.deliver_websocket_events(host)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+        if let Some(err) = self.deliver_http_responses(host)
+            && first_err.is_none()
+        {
             first_err = Some(err);
         }
         self.collect_vms_into_scratch();
