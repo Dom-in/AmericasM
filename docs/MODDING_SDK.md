@@ -137,7 +137,7 @@ allow_node_resources = ["my-node-mode"]
 node_path = ""          # empty = "node" on the PATH
 ```
 
-List `.js`, `.mjs` or `.cjs` files among the server (or shared) scripts. A resource can mix Lua and JavaScript. Both share one set of events, exports and natives:
+List `.js`, `.mjs` or `.cjs` files (or TypeScript, see below) among the server (or shared) scripts. A resource can mix Lua and JavaScript. Both share one set of events, exports and natives:
 
 ```toml
 [resource]
@@ -171,6 +171,7 @@ setTick(async () => { await Wait(1000); });
 - `on`/`AddEventHandler`, `onNet`/`RegisterNetEvent`, `emit`/`TriggerEvent`, `emitNet`/`TriggerClientEvent`, `exports`, `setTick`/`clearTick`, `Wait`/`Delay` and the global `source` work as in FiveM. Every other server function from the [Lua API](./AMERICASM_LUA_API.md) is a global with the same name (`GetPlayerName`, `DropPlayer`, `PerformHttpRequest`, ...). A Lua function with several results gives an array.
 - npm: put a `package.json` in the resource folder. On first start the server runs `npm ci` (or `npm install`) with `--omit=dev` if `node_modules` is missing. `require` resolves from the resource folder.
 - Each Node resource runs in its own `node` process, which stops when the resource stops. Files in one resource share one global scope, as in FiveM. `.mjs` files load as ES modules.
+- TypeScript: list `.ts`, `.mts` or `.cts` files as you would `.js`, `.mjs` and `.cjs`. Node strips the types when it loads them; nothing is compiled ahead and no type checking runs (run `tsc --noEmit` yourself for that). Only erasable syntax works: no `enum`, `namespace` or constructor parameter properties. `.ts` needs Node 22.13 or newer; `.mts`, `.cts` and `require`d `.ts` files need Node 22.18 or newer. `.d.ts` files in the list are skipped.
 - `console.log` writes to the server console with the resource name. Uncaught errors are logged and do not stop the server.
 - Calls into the server from a timer, an HTTP reply or a promise are answered on the resource's next tick, so a burst of calls costs one tick. Calls inside an event handler or export are answered at once.
 - To use `exports.oxmysql` from JavaScript, add `server = ["@americasm-mysql/lib/MySQL.lua"]` under `[imports]` and `db = true` under `[capabilities]`, then use the callback forms (`exports.oxmysql.query(sql, params, cb)`).

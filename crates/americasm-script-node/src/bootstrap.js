@@ -7,7 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const util = require('util');
 const vm = require('vm');
-const { createRequire } = require('module');
+const { createRequire, stripTypeScriptTypes } = require('module');
 const { pathToFileURL } = require('url');
 const { Worker, MessageChannel, receiveMessageOnPort } = require('worker_threads');
 
@@ -258,6 +258,12 @@ g.exports = new Proxy((name, fn) => invoke('exports', [name, fn]), {
   get: (target, resource) => (typeof resource === 'string' ? resourceExports(resource) : target[resource]),
 });
 
+function needTypeStripping(file) {
+  if (!process.features.typescript) {
+    throw new Error(`${file}: .mts and .cts files need Node.js with built-in TypeScript (22.18 or newer; this is ${process.version})`);
+  }
+}
+
 // ---- boot ----
 const boot = waitFor((m) => m.t === 'boot');
 defineApi(boot.api || []);
@@ -267,12 +273,24 @@ g.GetResourcePath = g.GetResourcePath || (() => boot.root);
 (async () => {
   try {
     for (const file of boot.scripts) {
-      if (/\.mjs$/i.test(file)) {
+      // TypeScript has its types stripped by Node itself: only erasable syntax (no enum,
+      // namespace or constructor parameter properties). `.mts` / `.cts` (and `.ts` files a
+      // script requires) need Node's built-in type stripping; a listed `.ts` file only needs
+      // `module.stripTypeScriptTypes` (Node 22.13+).
+      if (/\.m[jt]s$/i.test(file)) {
+        if (/\.mts$/i.test(file)) needTypeStripping(file);
         await import(pathToFileURL(file).href);
-      } else if (/\.cjs$/i.test(file)) {
+      } else if (/\.c[jt]s$/i.test(file)) {
+        if (/\.cts$/i.test(file)) needTypeStripping(file);
         g.require(file);
       } else {
-        const code = fs.readFileSync(file, 'utf8').replace(/^﻿/, '').replace(/^#!.*/, '');
+        let code = fs.readFileSync(file, 'utf8').replace(/^﻿/, '').replace(/^#!.*/, '');
+        if (/\.ts$/i.test(file)) {
+          if (typeof stripTypeScriptTypes !== 'function') {
+            throw new Error(`${file}: TypeScript needs Node.js 22.13 or newer (this is ${process.version})`);
+          }
+          code = stripTypeScriptTypes(code);
+        }
         vm.runInThisContext(code, { filename: file, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
       }
     }

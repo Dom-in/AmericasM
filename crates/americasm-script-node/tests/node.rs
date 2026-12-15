@@ -253,3 +253,71 @@ fn node_resources_load_from_a_relative_resources_dir() {
     loaded.unwrap_or_else(|e| panic!("load: {e}"));
     assert!(out.iter().any(|l| l.contains("rel up 7")), "{out:?}");
 }
+
+#[test]
+fn typescript_server_scripts_run_with_their_types_stripped() {
+    let node = americasm_script_node::node_command(
+        &std::env::var("AMERICASM_NODE").unwrap_or_default(),
+    );
+    if americasm_script_node::check_node(&node).is_err() {
+        assert!(
+            std::env::var_os("AMERICASM_NODE_TESTS").is_none(),
+            "Node.js 22+ is missing"
+        );
+        eprintln!("skipped: no Node.js 22+");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("americasm_node_ts_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ts = make_resource(
+        &root.join("ts"),
+        "ts",
+        &[
+            (
+                "server/main.ts",
+                "interface Pay { to: number; amount: number }\n\
+                 const { fee } = require('./lib/fee.cts') as { fee: (n: number) => number };\n\
+                 function pay(p: Pay): string { return `${p.to}:${p.amount - fee(p.amount)}`; }\n\
+                 on('ts:pay', (to: number, amount: number) => console.log(`paid ${pay({ to, amount })}`));\n\
+                 exports('typed', (n: number): number => n + 1);",
+            ),
+            (
+                "lib/fee.cts",
+                "exports.fee = (n: number): number => n / 10;",
+            ),
+            (
+                "server/late.mts",
+                "const when: string = 'module';\nconsole.log(`ts ${when} up`);",
+            ),
+            ("types/api.d.ts", "declare function on(name: string, cb: Function): void;"),
+        ],
+        &["server/main.ts", "server/late.mts", "types/api.d.ts"],
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.set_node_loader(Some(Arc::new(NodeLoader { node })));
+    let loaded = rt.load_resource(&ts, &host);
+    let mut out = Vec::new();
+    logs(&host, &mut out);
+    loaded.unwrap_or_else(|e| panic!("load: {e}\n{out:?}"));
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "ts:pay".to_owned(),
+            source: None,
+            args: vec![ScriptValue::Int(4), ScriptValue::Int(50)],
+        },
+        &host,
+    )
+    .unwrap();
+    logs(&host, &mut out);
+    assert_eq!(
+        rt.call_export("ts", "typed", vec![ScriptValue::Int(41)], &host).unwrap(),
+        ScriptValue::Int(42)
+    );
+    let all = out.join("\n");
+    for want in ["ts module up", "paid 4:45"] {
+        assert!(all.contains(want), "no {want:?} in:\n{all}");
+    }
+    rt.unload_resource_with_host("ts", &host).unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
