@@ -140,7 +140,7 @@ Before building a gap, check whether the game or a bundled `americasm-*` resourc
 | Owned cars in SQL (plate, model, mods, fuel, health, state) | Done | |
 | Public garages, impound with fee | Done | |
 | Lock, unlock and shared keys | Done | |
-| Fuel use and gas station refuel | Left to the game | The game has its own fuel and gas stations. The platform exposes no fuel getter or setter, so ASX does not read or restore fuel; `asx_vehicles.fuel` keeps its stored value. The Fuel Can sold at the hardware store is the game's own gas can (spec 0xA2FB1CAE); whether it refuels in MP needs an in-game check. |
+| Fuel use and gas station refuel | Left to the game | The game has its own fuel and gas stations. ASX does not read or restore fuel yet; `asx_vehicles.fuel` keeps its stored value. Client scripts can now do it with `GetVehicleFuelLevel` and `SetVehicleFuelLevel` (percent). The Fuel Can sold at the hardware store is the game's own gas can (spec 0xA2FB1CAE); whether it refuels in MP needs an in-game check. |
 | Apartments and buyable homes, storage, shared keys | Done | |
 | Instanced interiors (routing buckets) | Done, placeholder room | "Go inside" puts the player in a world of the home's own (one routing bucket per unit); key holders join the same one; `/leave`, logout or a drop take them out. No interior has been stood on yet, so players stay at the entrance (placeholder). housing.test.lua |
 | Wardrobe | Done | Inside a home: `/outfits`, `/outfit save|wear|delete <name>`, up to 10 per character. An outfit changes clothes only, never the model. housing.test.lua |
