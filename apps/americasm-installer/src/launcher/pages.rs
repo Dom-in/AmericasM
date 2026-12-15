@@ -902,7 +902,7 @@ fn hero(st: &mut State, g: &mut Gfx, r: R) {
     let installed = st.installed();
     let (servers, players) = st.online_counts();
     let chip_y = by - 44.0;
-    let tag = if installed { "AmericasM 2.0" } else { "NEW" };
+    let tag = if installed { "AmericasM 3.0" } else { "NEW" };
     let cw1 = ui::chip(g, tag, side, chip_y, GREEN_LIGHT, GREEN.a(0.22));
     let (ready_label, ready_c) = if !installed {
         ("Not installed", WARN)
