@@ -146,20 +146,81 @@ fn sanitize_f32(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
-/// One more script allowed under `JustNoScript` at run time (0 = none): a game script we start
-/// ourselves (`hud_script_probe`).
-static EXTRA_ALLOWED_SCRIPT: AtomicU32 = AtomicU32::new(0);
+/// Extra scripts allowed under `JustNoScript` at run time (0 = free slot): game scripts we start
+/// ourselves (`hud_script_probe`) and the test list in `AMERICASM_SCRIPT_ALLOW`.
+static EXTRA_ALLOWED_SCRIPTS: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
 
-/// Lets `prog_hash` run under `JustNoScript` from now on.
-pub fn allow_extra_script(prog_hash: u32) {
-    EXTRA_ALLOWED_SCRIPT.store(prog_hash, Ordering::Relaxed);
+/// Lets `prog_hash` run under `JustNoScript` from now on. Returns `false` when the list is full.
+pub fn allow_extra_script(prog_hash: u32) -> bool {
+    if prog_hash == 0 {
+        return false;
+    }
+    if EXTRA_ALLOWED_SCRIPTS
+        .iter()
+        .any(|s| s.load(Ordering::Relaxed) == prog_hash)
+    {
+        return true;
+    }
+    EXTRA_ALLOWED_SCRIPTS.iter().any(|s| {
+        s.compare_exchange(0, prog_hash, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    })
+}
+
+/// Takes `prog_hash` back off the run-time list; `JustNoScript` stops it on its next run.
+pub fn disallow_extra_script(prog_hash: u32) {
+    if prog_hash == 0 {
+        return;
+    }
+    for s in &EXTRA_ALLOWED_SCRIPTS {
+        let _ = s.compare_exchange(prog_hash, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// Reads a comma separated list of hex script hashes (`0x` optional). Bad entries are skipped.
+pub fn parse_script_hash_list(raw: &str) -> Vec<u32> {
+    raw.split(',')
+        .filter_map(|t| {
+            let t = t.trim();
+            let t = t
+                .strip_prefix("0x")
+                .or_else(|| t.strip_prefix("0X"))
+                .unwrap_or(t);
+            u32::from_str_radix(t, 16).ok().filter(|h| *h != 0)
+        })
+        .collect()
+}
+
+/// Every distinct program seen while `AMERICASM_JUST_NO_SCRIPT=log` (open addressing, 0 = free).
+static SEEN_SCRIPTS: [AtomicU32; 2048] = [const { AtomicU32::new(0) }; 2048];
+
+/// Records `prog_hash` as seen. Returns `true` only the first time, so each program is logged once.
+/// When the table is full every later program counts as seen.
+pub fn note_script_seen(prog_hash: u32) -> bool {
+    if prog_hash == 0 {
+        return false;
+    }
+    let n = SEEN_SCRIPTS.len();
+    let start = prog_hash.wrapping_mul(0x9E37_79B9) as usize % n;
+    for k in 0..n {
+        let slot = &SEEN_SCRIPTS[(start + k) % n];
+        match slot.compare_exchange(0, prog_hash, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(cur) if cur == prog_hash => return false,
+            Err(_) => {}
+        }
+    }
+    false
 }
 
 /// Returns `true` if `prog_hash` is explicitly allowlisted to execute under MP `JustNoScript`.
 #[inline]
 pub fn is_allowlisted_script(prog_hash: u32) -> bool {
     MP_SCRIPT_ALLOWLIST.contains(&prog_hash)
-        || (prog_hash != 0 && EXTRA_ALLOWED_SCRIPT.load(Ordering::Relaxed) == prog_hash)
+        || (prog_hash != 0
+            && EXTRA_ALLOWED_SCRIPTS
+                .iter()
+                .any(|s| s.load(Ordering::Relaxed) == prog_hash))
 }
 
 /// Total stock SP script executions suppressed by `JustNoScript` in this session.
@@ -366,6 +427,15 @@ impl JustNoScriptHooks {
             };
         }
         let observe_only = env_mode.eq_ignore_ascii_case("log");
+        // Test only: let the listed game scripts keep running, to find which one runs a mode.
+        let allow =
+            parse_script_hash_list(&std::env::var("AMERICASM_SCRIPT_ALLOW").unwrap_or_default());
+        for h in &allow {
+            allow_extra_script(*h);
+        }
+        if !allow.is_empty() {
+            crate::diag_log::log("just_no_script", &format!("test_allow={allow:08x?}"));
+        }
         JUST_NO_SCRIPT_OBSERVE_ONLY.store(observe_only, Ordering::Release);
         JUST_NO_SCRIPT_SUPPRESSED_COUNT.store(0, Ordering::Relaxed);
         STARTUP_SCRIPT_SKIPPED_COUNT.store(0, Ordering::Relaxed);
@@ -524,6 +594,13 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
                         ((thread + SCR_THREAD_PROG_HASH_OFF) as *const u32).read_unaligned()
                     };
                     let count = JUST_NO_SCRIPT_SUPPRESSED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                    // Each program once, so a test can see which ones start when a mode is used.
+                    if note_script_seen(prog_hash) {
+                        crate::diag_log::log(
+                            "just_no_script",
+                            &format!("seen prog_hash=0x{prog_hash:08x} total={count}"),
+                        );
+                    }
                     if count <= 32 || count.is_multiple_of(256) {
                         crate::diag_log::log(
                             "just_no_script",

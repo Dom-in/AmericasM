@@ -544,3 +544,36 @@ fn diag_log_rotates_prev_session_and_records_lockfree_crash_breadcrumbs() {
     assert!(text.contains("bc_marker_alpha"));
     assert!(text.contains("bc_marker_beta"));
 }
+
+#[test]
+fn script_allow_list_parses_and_survives_add_remove() {
+    use americasm::boot_spawn::{
+        allow_extra_script, disallow_extra_script, is_allowlisted_script, parse_script_hash_list,
+    };
+    assert_eq!(
+        parse_script_hash_list(" 0xE435BF6C, 48391b87,zz,,0x0 "),
+        vec![0xE435_BF6C, 0x4839_1B87]
+    );
+    assert!(parse_script_hash_list("").is_empty());
+
+    let h = 0x7A11_0001;
+    assert!(!is_allowlisted_script(h));
+    assert!(allow_extra_script(h));
+    assert!(allow_extra_script(h), "adding twice is fine");
+    assert!(is_allowlisted_script(h));
+    disallow_extra_script(h);
+    assert!(!is_allowlisted_script(h));
+    assert!(!allow_extra_script(0));
+    assert!(!is_allowlisted_script(0));
+    // The built-in render-init script stays allowed.
+    assert!(is_allowlisted_script(0xb407_af85));
+}
+
+#[test]
+fn observe_mode_logs_each_script_once() {
+    use americasm::boot_spawn::note_script_seen;
+    assert!(note_script_seen(0x5EE0_0001));
+    assert!(!note_script_seen(0x5EE0_0001));
+    assert!(note_script_seen(0x5EE0_0002));
+    assert!(!note_script_seen(0));
+}
