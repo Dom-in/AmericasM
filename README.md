@@ -76,33 +76,13 @@ The screenshot is the standalone staff panel, [`americasm-webpanel`](apps/americ
 
 ## What's new in AmericasM 3.0
 
-One city, the same for everyone. Full notes: [PATCH_NOTES_3.0.0.md](docs/PATCH_NOTES_3.0.0.md).
-
-| Area | What changed |
-| --- | --- |
-| **Synced cars** | Dents, torn-off doors, burst tyres, smashed windows, repairs, dirt and wrecks show on every screen, late joiners included. Parked cars are shared, and every car keeps the same paint, body and parts for everyone. |
-| **Seats and shots** | The driver keeps the wheel when someone climbs in from the passenger side. Gunfire, grenades and exploding cars show for everyone nearby, and server scripts can see and cancel explosions and hits. |
-| **Faster joining** | Missing server files download side by side (about 4x faster in tests), stalled downloads no longer fail the join, and the first start says when the game is building its graphics cache. |
-| **Character Creator** | Bigger, with a private world of its own. |
-| **Customizable UI** | A new dark look for the HUD, chat, scoreboard, server browser, shops and menus, sharp from 1080p to 4K and ultrawide. |
-| **Roleplay framework** | The new ASX framework: several characters per player, inventory and hotbar, jobs and duty, bank and ATMs, shops, owned cars and garages, apartments with storage, and delivery routes. Start with `americasm-cli init --template roleplay`. See [ASX_QUICKSTART.md](docs/ASX_QUICKSTART.md). |
-| **Story switches** | 24 switches for cutscenes, character switching, highlight mode and more, set once for every player from `server.toml` or the admin panel. |
-| **Named natives** | Client scripts can call about 2,100 of the game's functions by their FiveM-style names. |
-| **Fixes** | Respawn countdown and no more getting stuck after a respawn, camera fixes, walking from the first key press, and shops that sell again. |
-
-3.0 servers accept 2.0.x and 1.1.x clients, who join without the new features. See [CROSSPLAY.md](docs/CROSSPLAY.md).
-
-<details>
-<summary>What came in AmericasM 2.0</summary>
-
 | Area | How it works |
 | --- | --- |
-| **Direct2D Launcher** | Hardware-accelerated Inter UI (~5.3 MB), live server stats & patch notes, custom server icons/banners/descriptions, favorite availability alerts (`F05`), in-launcher whitelist applications (`F02`), and 74/74 host fork support with automatic DLSS/FSR/XeSS & picture settings carry-over. |
-| **Players & HUD** | Proximity voice + **12-language in-game Voice settings page** (devices, volumes, live mic meter, headset recovery), **Tab** Weapon Wheel + top-right Ammo HUD, **Q** Car Radio + **P** Comms Radio + **F5** Emotes, movable HUD Editor (`F12` / `/hudedit`), Command Palette (`F3` / `Ctrl+K`), Notification Inbox (`F1`), Persistent Player Blocking (`F06`), Streamer Privacy Mode (`Page Down`), and trimmed Map/Settings pause menu with full mouse support. |
-| **Hosts & Security** | Browser admin panel + LAN/Docker `/setup`, 29 bundled resources, interactive server rules gate (`F08`), visual resource settings (`F16`), two-person admin approvals (`F18`), durable SQLite webhooks (`F19`), temporary staff shifts (`F20`), Anti-Cheat v2, and encrypted ChaCha20-Poly1305 / Ed25519 connections with key-change warnings. |
-| **Scripting** | Sandboxed **Lua 5.4**, **C# (.NET 8)** (opt-in via `allow_csharp_resources`), **JavaScript**, and **WASM** runtimes. Includes per-bucket instance worlds (`F09`/`F10`), presentation cues (`F11`), typed events (`F12`), restartable scheduled tasks (`F13`), 361 control natives, blip natives, server `/time` & `/weather` natives, and privacy-first player identifiers (`script_player_ips = false`). |
-
-</details>
+| **Sync** | Car damage (doors, tyres, windows, body, engine), repairs, dirt and wrecks show for everyone, late joiners included. Parked cars are shared and keep the same paint, body and parts on every screen. Seats, shots and explosions are synced. |
+| **Joining** | Missing server files download in parallel (about 4x faster in tests), stalled downloads no longer fail the join, and the first start says when the game is building its graphics cache. |
+| **Players & HUD** | Bigger Character Creator in its own private world, customizable UI with a new dark look from 1080p to 4K and ultrawide, emote wheel (`F7`, `/e`), photo mode (`F6`), respawn countdown and camera fixes. |
+| **Hosts** | The ASX roleplay framework (characters, inventory, jobs, bank, shops, cars, apartments, deliveries) via `americasm-cli init --template roleplay`, 24 story switches in `[story]` or the admin panel, and 46 bundled resources. 3.0 servers accept 2.0.x and 1.1.x clients ([CROSSPLAY.md](docs/CROSSPLAY.md)). |
+| **Scripting** | About 2,100 named game natives for client scripts, `explosionEvent` and `weaponDamageEvent`, and pma-voice support. Full notes: [PATCH_NOTES_3.0.0.md](docs/PATCH_NOTES_3.0.0.md). |
 
 <details>
 <summary>Can I bring over a FiveM server?</summary>
