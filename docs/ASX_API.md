@@ -179,8 +179,11 @@ Depends on: `americasm-mysql`, `asx-core`, `americasm-lib`.
 | `ArmedWeapons` | `playerId: integer` | `integer[]` | Game weapon hashes the player holds because the item is in their pockets. |
 | `OpenPockets` | `src: integer`, `target: integer`, `reach?: number` | `table` | Opens a nearby player's pockets to `src` (a search). Closes when they move apart. The caller decides whether the search is allowed. |
 | `PlayerInventoryId` | `src: integer` | `string?` | The loaded character's pockets id. |
+| `GetPlaced` | `citizenid?: string` | `table` | Props set down from the pockets (all, or one character's): id, owner, item, position, heading, bucket and prop. |
 
-Food and drink (bread, sandwich, water, coffee) are usable from the hotbar; each use takes one. Car trunks are containers named `trunk:<plate>` with 20 slots and 50 kg, set in `ASXInventoryConfig.trunk`. Gloveboxes are `glovebox:<plate>` with 5 slots and 10 kg (`ASXInventoryConfig.glovebox`) and open only from a seat in that car.
+Food and drink (bread, sandwich, water, coffee, and the restaurant burger, hot dog, pizza slice, donut, ice cream and soda) are usable from the hotbar; each use takes one. Food with a `shelfLife` gets `metadata.expires` (unix seconds) when it is made, and the screen shows how long it keeps. Once it has gone off, using it throws it away instead. Stacks of the same food keep the soonest expiry.
+
+Props: an item with `place` (camping chair, floor lamp, tent, potted plant) is set down in front of the player when used. Its owner picks it up again with `G` next to it. A character may have 10 out and the server 500 (`ASXInventoryConfig.place`). They are kept in `asx_placed` and stand again after a restart. Car trunks are containers named `trunk:<plate>` with 20 slots and 50 kg, set in `ASXInventoryConfig.trunk`. Gloveboxes are `glovebox:<plate>` with 5 slots and 10 kg (`ASXInventoryConfig.glovebox`) and open only from a seat in that car.
 
 Weapons: an item with a `weapon` hash (the pistol and the flashlight in the default list) puts that game weapon in the player's weapon wheel while the item is in their pockets, and takes it away when the item leaves them (dropped, stored, searched off them, sold). Each weapon item gets a serial in its metadata when it is made. `ArmedWeapons(playerId)` lists the hashes a player holds this way.
 

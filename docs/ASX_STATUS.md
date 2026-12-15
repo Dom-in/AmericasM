@@ -87,6 +87,9 @@ Before building a gap, check whether the game or a bundled `americasm-*` resourc
 | Trunk | Done | K key |
 | Glovebox | Done | `K` from a seat. Not covered headless: the test harness cannot seat a player |
 | Ground drops with expiry | Done | inventory_drops.test.lua. The 15-minute expiry itself is not covered headless (the test cannot wait that long); removal of emptied drops is |
+| Food that goes off | Done | Food has a shelf life (`shelfLife` in `shared/items.lua`); the screen shows how long it keeps. Food that has gone off is thrown away instead of eaten. Stacks of the same food keep the soonest expiry. inventory_food_props.test.lua |
+| Restaurant food (burger, hot dog, pizza, donut, ice cream, soda) | Partial | Items, expiry and eating are done. Buying at the game's own restaurants does not put them in the pockets yet: that needs the engine to report the purchase |
+| Props set down from the pockets | Partial | Using a prop item stands it 1.2 m in front of the player; its owner picks it up with `G`. Kept in `asx_placed` across restarts. The prop model names are not confirmed in game yet |
 | Weapon as item: wheel sync, remove on drop | Done | The game weapon is given while the item is in the pockets and taken away when it leaves them; synced on character load. inventory_drops.test.lua |
 | Weapon ammo as items | Waiting on T-016 | Built: the gun is armed with the rounds in the pockets and each shot uses one; no rounds, no gun. Until shots are reported weapons get the platform's default ammo |
 | Atomic locks and SQL transactions | Done | Spam test in inventory.test.lua |

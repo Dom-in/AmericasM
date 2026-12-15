@@ -234,4 +234,25 @@ ASX_SCHEMA = {
             )]],
         },
     },
+    {
+        version = 6,
+        name = "items: props set down in the world",
+        statements = {
+            [[CREATE TABLE IF NOT EXISTS asx_placed (
+                id VARCHAR(32) NOT NULL,
+                citizenid VARCHAR(12) NOT NULL,
+                item VARCHAR(48) NOT NULL,
+                metadata LONGTEXT NULL,
+                x DOUBLE NOT NULL,
+                y DOUBLE NOT NULL,
+                z DOUBLE NOT NULL,
+                heading DOUBLE NOT NULL,
+                bucket INT NOT NULL DEFAULT 0,
+                created_at INT NOT NULL,
+                PRIMARY KEY (id),
+                UNIQUE (citizenid, id),
+                FOREIGN KEY (citizenid) REFERENCES asx_characters (citizenid) ON DELETE CASCADE
+            )]],
+        },
+    },
 }

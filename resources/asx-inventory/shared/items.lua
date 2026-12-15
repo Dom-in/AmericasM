@@ -3,11 +3,26 @@
 -- icon = SVG filename under ui/icons/ (fallback: package.svg).
 -- weapon = the game weapon a player holds while the item is in their pockets (the same hash the
 -- platform shop gives); each such item gets a serial number when it is made.
+-- shelfLife = seconds food stays good after it is made (metadata.expires). Spoiled food is thrown
+-- away instead of eaten. Stacks of the same food keep the soonest expiry.
+-- place = world prop model the item becomes when used; picking the prop up gives the item back.
 ASXItems = {
-    bread = { label = "Bread", weight = 150, stack = 20, consume = true, icon = "croissant.svg", description = "Fills you up." },
+    bread = { label = "Bread", weight = 150, stack = 20, consume = true, icon = "croissant.svg", description = "Fills you up.", shelfLife = 172800 },
     water = { label = "Water", weight = 500, stack = 10, consume = true, icon = "milk.svg", description = "A bottle of water." },
-    sandwich = { label = "Sandwich", weight = 250, stack = 10, consume = true, icon = "sandwich.svg" },
-    coffee = { label = "Coffee", weight = 300, stack = 10, consume = true, icon = "coffee.svg" },
+    sandwich = { label = "Sandwich", weight = 250, stack = 10, consume = true, icon = "sandwich.svg", shelfLife = 43200 },
+    coffee = { label = "Coffee", weight = 300, stack = 10, consume = true, icon = "coffee.svg", shelfLife = 7200 },
+    -- Restaurant food. Bought at the game's own restaurants and stands, it goes into the pockets.
+    burger = { label = "Burger", weight = 300, stack = 10, consume = true, icon = "hamburger.svg", shelfLife = 14400 },
+    hotdog = { label = "Hot Dog", weight = 200, stack = 10, consume = true, icon = "hamburger.svg", shelfLife = 14400 },
+    pizza_slice = { label = "Pizza Slice", weight = 200, stack = 10, consume = true, icon = "pizza.svg", shelfLife = 21600 },
+    donut = { label = "Donut", weight = 100, stack = 12, consume = true, icon = "donut.svg", shelfLife = 86400 },
+    ice_cream = { label = "Ice Cream", weight = 150, stack = 5, consume = true, icon = "ice-cream-cone.svg", shelfLife = 1800 },
+    soda = { label = "Soda", weight = 350, stack = 10, consume = true, icon = "cup-soda.svg", shelfLife = 21600 },
+    -- Props: using one sets it down in front of you; pick it up again with E next to it.
+    camp_chair = { label = "Camping Chair", weight = 3000, stack = 1, icon = "armchair.svg", place = "prop_skid_chair_01" },
+    floor_lamp = { label = "Floor Lamp", weight = 4000, stack = 1, icon = "lamp-floor.svg", place = "prop_floor_lamp_01" },
+    tent = { label = "Tent", weight = 6000, stack = 1, icon = "tent.svg", place = "prop_skid_tent_01" },
+    plant_pot = { label = "Potted Plant", weight = 2500, stack = 1, icon = "flower-2.svg", place = "prop_plant_int_01a" },
     bandage = { label = "Bandage", weight = 100, stack = 10, consume = true, icon = "bandage.svg" },
     medkit = { label = "First Aid Kit", weight = 1000, stack = 5, consume = true, icon = "briefcase-medical.svg" },
     phone = { label = "Phone", weight = 200, stack = 1, icon = "smartphone.svg" },
@@ -42,6 +57,9 @@ ASXInventoryConfig = {
     -- (engine task T-016); that switches on by itself at the first report. true = from the start.
     itemAmmo = false,
     maxMetadataBytes = 2048,
+    -- Props set down from the pockets: how far in front of the player, the reach to pick one up,
+    -- and how many one character and the whole server may have out. They stay after a restart.
+    place = { ahead = 1.2, reach = 2.0, perCharacter = 10, max = 500 },
     -- Car trunks: reach in metres from the player to the car, then size and weight in grams.
     trunk = { reach = 3.5, slots = 20, weight = 50000 },
     -- Gloveboxes open from a seat; reach is from the player to the middle of their car.

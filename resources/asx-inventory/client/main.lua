@@ -79,6 +79,23 @@ end
 
 lib.addKeybind({ name = "asx_trunk", description = "Open the trunk of the car next to you, or the glovebox from inside", defaultKey = "K", onPressed = trunk })
 
+--- Picks up the closest prop this player set down; the server checks reach and owner.
+local function pickup()
+    if isOpen or not ASX.IsPlayerLoaded() then
+        return
+    end
+    CreateThread(function()
+        local res = lib.callback.await("asx:inventory:pickup")
+        if type(res) == "table" and res.ok then
+            lib.notify(("Picked up the %s."):format(tostring(res.value):lower()))
+        elseif type(res) == "table" and res.error then
+            lib.notify(res.error)
+        end
+    end)
+end
+
+lib.addKeybind({ name = "asx_pickup", description = "Pick up something you set down", defaultKey = "G", onPressed = pickup })
+
 for i = 1, ASXInventoryConfig.hotbarSlots do
     lib.addKeybind({ name = "asx_hotbar_" .. i, description = "Use hotbar slot " .. i, defaultKey = tostring(i), onPressed = function()
         if not isOpen then
