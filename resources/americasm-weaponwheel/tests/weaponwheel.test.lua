@@ -3,6 +3,8 @@
 Test.connectPlayer(3, "Wheel Tester")
 Test.advanceTicks(2)
 
+Test.assert(Test.callClientExport("americasm-weaponwheel", "IsKeyWheelEnabled") == false, "Tab is left to the game unless the server hides its wheel")
+
 local entries = Test.callClientExport("americasm-weaponwheel", "GetEntries")
 Test.assert(type(entries) == "table", "entries are a list")
 Test.assert(#entries <= 12, "the wheel holds at most twelve entries")

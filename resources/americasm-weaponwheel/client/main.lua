@@ -248,14 +248,23 @@ local function selectById(id)
     return false
 end
 
+-- Tab and /weaponwheel open this wheel only when the server hides the game's own wheel with
+-- `disable_native_weapon_wheel = true` under [story]. Otherwise Tab stays with the game's wheel.
+local function keyWheelEnabled()
+    return type(GetStorySwitch) == "function" and GetStorySwitch("disable_native_weapon_wheel") == true
+end
+
 RegisterCommand("weaponwheel", function()
+    if not keyWheelEnabled() and not wheelOpen then
+        return
+    end
     setWheel(not wheelOpen)
 end)
 
 -- Press opens (or closes an open wheel). A release before ready/first-paint cancels the pending
 -- open immediately so no invisible wheel or stuck cursor can appear later.
 RegisterCommand("+weaponwheel", function()
-    if not wheelOpen and nowMs() - closedAt >= REOPEN_GUARD_MS then
+    if not wheelOpen and keyWheelEnabled() and nowMs() - closedAt >= REOPEN_GUARD_MS then
         setWheel(true)
     end
 end)
@@ -389,6 +398,9 @@ if type(AddEventHandler) == "function" then
     end)
 end
 
+exports("IsKeyWheelEnabled", function()
+    return keyWheelEnabled()
+end)
 exports("OpenWheel", function()
     return setWheel(true)
 end)
