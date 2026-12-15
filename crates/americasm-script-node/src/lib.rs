@@ -1,7 +1,8 @@
 //! Node.js resources on the server: one `node` process per resource, running the resource's
 //! JavaScript server scripts over its Lua script API.
 //!
-//! A resource lists `.js` / `.mjs` / `.cjs` files among its server (or shared) scripts. The
+//! A resource lists `.js` / `.mjs` / `.cjs` files (or TypeScript: `.ts` / `.mts` / `.cts`, whose
+//! types Node strips as it loads them) among its server (or shared) scripts. The
 //! server starts `node` with the bootstrap in `bootstrap.js` in the resource's folder, so
 //! `require` finds the resource's own `node_modules`. What the scripts call (`emitNet`,
 //! `exports.bank.pay`, `GetPlayerName`, ...) is the resource's Lua API, reached through one

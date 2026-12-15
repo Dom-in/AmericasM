@@ -209,3 +209,26 @@ fn checks_to_json_reports_failure_and_escapes() {
     assert!(js.contains("\"status\":\"fail\",\"name\":\"server-dir\""), "{js}");
     assert!(js.contains("missing\\\"dir"), "{js}");
 }
+
+#[test]
+fn reports_data_file_entries_and_that_they_are_not_applied() {
+    let r = tmp("datafile");
+    let d = r.join("cars");
+    fs::create_dir_all(d.join("data")).unwrap();
+    fs::write(
+        d.join("fxmanifest.lua"),
+        "fx_version 'cerulean'\nfiles { 'data/*.meta' }\ndata_file 'HANDLING_FILE' 'data/handling.meta'\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("data/handling.meta"),
+        "<CHandlingDataMgr><HandlingData><Item type=\"CHandlingData\"><handlingName>MYCAR</handlingName></Item></HandlingData></CHandlingDataMgr>",
+    )
+    .unwrap();
+    let all: Vec<String> = run_doctor(&r).iter().map(|f| f.to_string()).collect();
+    let all = all.join("\n");
+    assert!(
+        all.contains("1 handling entries parsed (MYCAR); applied: no, handling data is not loaded yet"),
+        "{all}"
+    );
+}

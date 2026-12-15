@@ -64,11 +64,22 @@ pub fn is_assembly(rel: &str) -> bool {
     rel.len() > 4 && rel[rel.len() - 4..].eq_ignore_ascii_case(".dll")
 }
 
-/// Whether a script path names a JavaScript file that a server runs with Node.js
-/// (`.js`, `.mjs`, `.cjs`).
+/// Whether a script path names a JavaScript or TypeScript file that a server runs with Node.js
+/// (`.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`). Type declarations (`.d.ts`) hold no code
+/// and are skipped.
 pub fn is_node_script(rel: &str) -> bool {
     let l = rel.to_ascii_lowercase();
-    l.ends_with(".js") || l.ends_with(".mjs") || l.ends_with(".cjs")
+    !is_type_declaration(rel)
+        && [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"]
+            .iter()
+            .any(|e| l.ends_with(e))
+}
+
+/// Whether a script path names a TypeScript declaration file (`.d.ts`, `.d.mts`, `.d.cts`),
+/// which editors read and no runtime runs.
+pub fn is_type_declaration(rel: &str) -> bool {
+    let l = rel.to_ascii_lowercase();
+    [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| l.ends_with(e))
 }
 
 /// Complete indexed resource bundle ready for Lua VM loading and BLAKE3 asset serving.
@@ -333,7 +344,7 @@ impl ResourceBundle {
             .shared
             .iter()
             .chain(self.manifest.scripts.server.iter())
-            .filter(|rel| !is_assembly(rel) && !is_node_script(rel))
+            .filter(|rel| !is_assembly(rel) && !is_node_script(rel) && !is_type_declaration(rel))
         {
             let bytes = self.read_verified_file(rel)?;
             let src = String::from_utf8(bytes).map_err(|_| {
@@ -358,7 +369,8 @@ impl ResourceBundle {
         Ok(out)
     }
 
-    /// The JavaScript files (`.js`, `.mjs`, `.cjs`) listed as shared or server scripts, in order:
+    /// The JavaScript and TypeScript files ([`is_node_script`]) listed as shared or server
+    /// scripts, in order:
     /// checked against their hashes, as their full paths for Node.js to run. Left out of
     /// [`Self::load_server_script_sources`].
     pub fn server_node_scripts(&self) -> Result<Vec<PathBuf>, ResourceError> {

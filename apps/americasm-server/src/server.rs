@@ -7977,6 +7977,54 @@ impl Server {
                         self.on_vehicle_deleted(net_id);
                     }
                 }
+                ServerWorldOp::SetVehicleDirt { net_id, level } => {
+                    // Stored in the car's extended state (late joiners get it on scope entry)
+                    // and pushed to everyone who already sees the car.
+                    if self.entity_authority.vehicle(net_id).is_some() {
+                        let bucket = self.entity_authority.bucket_of(net_id);
+                        let delta = VehicleExtendedDelta {
+                            net_id,
+                            dirty_mask: veh_ext_dirty::DIRT_LEVEL,
+                            dirt_level: level / 15.0,
+                            ..Default::default()
+                        };
+                        let entry = self
+                            .vehicle_extended
+                            .entry(net_id)
+                            .or_insert_with(|| VehicleExtendedState::new(net_id));
+                        let prev = entry.clone();
+                        if entry.apply_delta(&delta)
+                            && let Some(canonical) = prev.diff(entry)
+                        {
+                            let encoded = canonical.encode();
+                            let recipients: Vec<PlayerId> = self
+                                .clients
+                                .values()
+                                .filter(|c| {
+                                    c.routing_bucket == bucket
+                                        && c.uses_vehicle_extended()
+                                        && c.scoped_vehicles
+                                            .binary_search_by_key(&net_id.raw(), |&(eid, _)| eid)
+                                            .is_ok()
+                                })
+                                .map(|c| c.player_id)
+                                .collect();
+                            for peer_id in recipients {
+                                let _ = self.queue_client_reliable(
+                                    peer_id,
+                                    ReliableLane::Events,
+                                    ReliableMsg::NetEvent {
+                                        sender_id: PlayerId::NONE,
+                                        target: EventTarget::Player(peer_id),
+                                        name: EVENT_LMP3_VEHICLE_EXT.to_owned(),
+                                        payload: encoded.clone(),
+                                    },
+                                    now,
+                                );
+                            }
+                        }
+                    }
+                }
                 ServerWorldOp::SetDoorState {
                     door_hash,
                     locked,
@@ -21039,6 +21087,9 @@ fn post_signed_heartbeat_http(base_url: &str, hb: &SignedHeartbeat) -> io::Resul
     let name = rustls::pki_types::ServerName::try_from(target.host.clone())
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // rustls 0.23.49 marks the ring provider deprecated for lacking post-quantum key exchange; it is still
+    // supported and switching to aws-lc-rs would add a C build dependency.
+    #[allow(deprecated)]
     let config = rustls::ClientConfig::builder_with_provider(
         rustls::crypto::ring::default_provider().into(),
     )

@@ -124,6 +124,22 @@ local _, w = slotOf(inv("GetInventory", pIvy), "water")
 Test.assert(w.metadata == nil or w.metadata.expires == nil, "water has no expiry")
 inv("RemoveItem", pIvy, "water", inv("GetItemCount", pIvy, "water"))
 
+-- Eating refills hunger, drinking refills thirst, both capped at 100.
+core("SetMetadata", 1, "hunger", 50)
+core("SetMetadata", 1, "thirst", 90)
+Test.assert(inv("AddItem", pIvy, "burger", 1) == true, "burger given")
+Test.assert(inv("AddItem", pIvy, "soda", 1) == true, "soda given")
+t0 = os.clock()
+while os.clock() - t0 < 1.2 do end
+r = call(1, "asx:inventory:use", (slotOf(inv("GetInventory", pIvy), "burger")))
+Test.assert(r.ok == true, "burger eaten: " .. tostring(r.error))
+Test.assertEq(core("GetMetadata", 1, "hunger"), 90, "burger refills 40 hunger")
+t0 = os.clock()
+while os.clock() - t0 < 1.2 do end
+r = call(1, "asx:inventory:use", (slotOf(inv("GetInventory", pIvy), "soda")))
+Test.assert(r.ok == true, "soda drunk: " .. tostring(r.error))
+Test.assertEq(core("GetMetadata", 1, "thirst"), 100, "thirst capped at 100")
+
 -- A prop is set down in front of its owner and only the owner picks it up.
 local before = #inv("GetPlaced", cid(1))
 Test.assert(inv("AddItem", pIvy, "camp_chair", 1) == true, "chair given")

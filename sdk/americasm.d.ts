@@ -179,6 +179,8 @@ interface AmericasmExports_americasm_compat_fivem {
   SetGameType(name: string): boolean;
   /** Sets the server mapname ServerInfo ConVar. */
   SetMapName(name: string): boolean;
+  /** Sets a server vehicle's dirt (0.0-15.0, clamped) and syncs it to all clients, including late joiners. */
+  SetVehicleDirtLevel(netId: number, level: number): boolean;
   /** Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag. */
   SetVehicleNumberPlateText(netId: number, text: string): boolean;
 }
@@ -1793,6 +1795,13 @@ declare function SpawnServerVehicle(modelHash: number | string, x: number, y: nu
  * @param netId Authoritative vehicle NetEntityId (> 0).
  */
 declare function DeleteServerVehicle(netId: number): boolean;
+
+/**
+ * [server] Sets a server vehicle's dirt level (0 clean to 15 filthy, clamped) and syncs it to every client, including late joiners.
+ * @param netId Authoritative vehicle NetEntityId (> 0).
+ * @param level Dirt level, clamped to [0.0, 15.0].
+ */
+declare function SetVehicleDirt(netId: number, level: number): boolean;
 
 /**
  * [server] Sets a world door's authoritative lock state and open ratio (0..=1) and broadcasts it to all clients.

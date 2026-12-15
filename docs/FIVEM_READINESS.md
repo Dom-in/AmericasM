@@ -28,7 +28,7 @@ AmericasM implements the public FiveM resource API independently. Some functions
 | Natives used by scripts | Partial | The common player, entity, vehicle, blip, timer, KVP and hash natives exist, plus `SetPlayerModel`, `SetPedComponentVariation`, `SetPedHeadOverlay`, `SetPedHairColor`, `DrawMarker` and the blip setters (sprite, colour, scale, name, entity and radius blips). Player peds also answer `GetEntitySpeed`, `GetEntityVelocity` (measured from positions over the last second), `GetEntityForwardVector`, `GetOffsetFromEntityInWorldCoords`, `GetEntityRotation`, `IsPedOnFoot`, and the network ID natives (a player's ped is its own network ID). The weapon natives `GetSelectedPedWeapon`, `GetCurrentPedWeapon`, `IsPedArmed`, `HasPedGotWeapon` and `SetCurrentPedWeapon` work on the local player: the game's weapons are not GTA V's, so a `WEAPON_*` name matches an owned weapon of the same kind (`WEAPON_PISTOL` is any pistol), and the hash a script reads back is the game's own. Setting another entity's position, health or weapons from a client script is not available. See [Player looks](#player-looks), [Blips](#blips), [Vehicles in client scripts](#vehicles-in-client-scripts) and [Markers](#markers) for what they map to. |
 | OneSync-style entities | Works | Server-created vehicles, peds and objects, network IDs, entity state bags, orphan mode, routing per entity, `NetworkGetEntityOwner`. |
 | ESX / QBCore | Partial | Opt-in bridge for the core player API (money, job, items, metadata, notify). Add-ons that keep their own data in MySQL run through `americasm-mysql`. |
-| Custom content (`stream/`) | Partial | `stream/` folders are sent to players and registered with the game. RAGE9 formats load; GTA V formats (`.yft`, `.ydr`, `.ytd`, ...) need converting first. `vehicles.meta` names are read; other `data_file` types are not loaded yet. |
+| Custom content (`stream/`) | Partial | `stream/` folders are sent to players and registered with the game. RAGE9 formats load; GTA V formats (`.yft`, `.ydr`, `.ytd`, ...) need converting first. `vehicles.meta` names are read; handling, carcols, carvariations and weapons files are parsed and checked, but not applied to the game yet. |
 | MySQL (`oxmysql`, `mysql-async`, `ghmattimysql`) | Partial | `americasm-mysql` runs their APIs and MySQL-dialect SQL on the built-in database, and imports the `.sql` files resources ship. No stored procedures, triggers or views. See [MySQL](#mysql). |
 
 ---
@@ -198,7 +198,7 @@ Put files in the resource's `stream/` folder, as on FiveM. The server sends them
 - **Loads:** RAGE9 formats (`.zft` vehicles and fragments, `.zdr` drawables, `.ztd` texture dictionaries, and the other `.z*` types).
 - **Skipped with a warning:** GTA V formats (`.yft`, `.ydr`, `.ytd`, ...). They have to be converted to RAGE9 formats first; the converter is in development.
 - A file that replaces one already registered needs a game restart on the player's side.
-- `data_file` lines: vehicles named in a `VEHICLE_METADATA_FILE` (`vehicles.meta`) become known to the server. `/veh <model>` spawns them, `exports['americasm-compat-fivem']:GetDataVehicles()` lists them for menus, and `GetDisplayNameFromVehicleModel` returns their `gameName`. The other types (handling, carcols, carvariations, layouts, audio, weapons) are listed in the server log as not loaded yet: this RAGE9 build has no loader for them.
+- `data_file` lines: vehicles named in a `VEHICLE_METADATA_FILE` (`vehicles.meta`) become known to the server. `/veh <model>` spawns them, `exports['americasm-compat-fivem']:GetDataVehicles()` lists them for menus, and `GetDisplayNameFromVehicleModel` returns their `gameName`. `HANDLING_FILE`, `CARCOLS_FILE`, `VEHICLE_VARIATION_FILE` and `WEAPONINFO_FILE` files are parsed (entry names only) and reported by the converter and `americasm-cli doctor` (`1 handling entries parsed (MYCAR); applied: no, ...`), but none are applied in game: this repo has no handling, carcols or weapon-stat natives or loader. The other types (layouts, audio, ...) are listed in the server log as not loaded yet.
 - `AddTextEntry` and `GetLabelText` work for labels your scripts add (as in `vehicle_names.lua` files).
 
 Players can check that custom content loading works on their machine with F8 `streamproof`.
@@ -234,8 +234,8 @@ Client scripts read input the FiveM way: `IsControlJustPressed(0, 38)` is E (or 
 ## Not yet available
 
 - MySQL features beyond the [limits](#mysql) above: stored procedures, triggers, views.
-- `data_file` game data other than vehicle names (handling, carcols, carvariations, layouts, audio, weapons, map data).
+- Applying `data_file` game data to the game (handling, carcols, carvariations, weapons are parsed but not applied; layouts, audio and map data are not read).
 - GTA V model formats in `stream/` until the converter ships.
 - Remote ped animation from client scripts; clothing on other peds from client scripts.
-- Node.js and npm: JavaScript runs as a sandboxed subset on the server (`runtime = "js"`), one language per resource. C# server scripts run on .NET 8 when the server allows them: see [CSHARP.md](CSHARP.md).
-- GPS routes to blips (`SetBlipRoute`); blips for vehicles and objects (`AddBlipForEntity` takes player peds).
+- Node.js and npm for every resource: server JavaScript runs as a sandboxed subset (`runtime = "js"`) unless the resource is listed in `allow_node_resources` (opt-in Node.js 22+ with npm, see [PATCH_NOTES_3.1.0.md](PATCH_NOTES_3.1.0.md)). One language per resource. C# server scripts run on .NET 8 when the server allows them: see [CSHARP.md](CSHARP.md).
+- GPS routes to blips (`SetBlipRoute` is accepted but draws nothing: no route native is known for this game); blips on objects (`AddBlipForEntity` takes player peds and vehicles).

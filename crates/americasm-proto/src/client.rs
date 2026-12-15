@@ -1503,7 +1503,7 @@ impl ClientTransport {
     ) {
         if let Some(render_ms) = render_ms {
             for (&id, rp) in &self.remote_players {
-                let Some(st) = rp.sample_at_server_time(render_ms) else {
+                let Some(st) = rp.sample_rendered(render_ms) else {
                     continue;
                 };
                 let stats = &mut self.interp_stats;
@@ -2851,6 +2851,12 @@ impl ClientTransport {
                         }
                     }
                     peer.set_snapshot_interval_ms(snapshot_interval);
+                    peer.observe_arrival(
+                        now_ms,
+                        wire_server_ms,
+                        self.poll_gap_ms,
+                        self.render_clock.delay_ms(),
+                    );
                     peer.push_snapshot_at_tick(state, now_ms, wire_server_ms, Some(server_tick));
                 }
 

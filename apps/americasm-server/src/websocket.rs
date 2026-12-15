@@ -815,6 +815,9 @@ pub(crate) fn connect_pinned(
     let name = rustls::pki_types::ServerName::try_from(p.host.clone())
         .map_err(|e| format!("invalid TLS server name '{}': {e}", p.host))?;
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // rustls 0.23.49 marks the ring provider deprecated for lacking post-quantum key exchange; it is still
+    // supported and switching to aws-lc-rs would add a C build dependency.
+    #[allow(deprecated)]
     let config = rustls::ClientConfig::builder_with_provider(
         rustls::crypto::ring::default_provider().into(),
     )

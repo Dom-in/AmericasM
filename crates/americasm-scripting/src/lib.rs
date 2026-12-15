@@ -722,6 +722,16 @@ pub trait ScriptHostApi: Send + Sync {
         Ok(false)
     }
 
+    /// Queues a server vehicle dirt level (`0.0..=15.0`) for the server to store and broadcast.
+    fn set_vehicle_dirt(
+        &self,
+        _resource: &str,
+        _net_id: NetEntityId,
+        _level: f32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
     /// Sets authoritative world door lock and open ratio (`0.0..=1.0`) and broadcasts to clients.
     fn set_door_state(
         &self,

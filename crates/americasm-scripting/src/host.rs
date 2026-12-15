@@ -656,6 +656,11 @@ pub enum ServerWorldOp {
     DeleteServerVehicle {
         net_id: NetEntityId,
     },
+    /// Server-set car dirt on the game's `0..=15` scale (already clamped).
+    SetVehicleDirt {
+        net_id: NetEntityId,
+        level: f32,
+    },
     SetDoorState {
         door_hash: u32,
         locked: bool,
@@ -2650,6 +2655,25 @@ impl ScriptHostApi for InMemoryHostApi {
         if st.world_ops.len() < 512 {
             st.world_ops
                 .push(ServerWorldOp::DeleteServerVehicle { net_id });
+        }
+        Ok(true)
+    }
+
+    fn set_vehicle_dirt(
+        &self,
+        _resource: &str,
+        net_id: NetEntityId,
+        level: f32,
+    ) -> Result<bool, ScriptError> {
+        if !net_id.is_valid() || !level.is_finite() {
+            return Ok(false);
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::SetVehicleDirt {
+                net_id,
+                level: level.clamp(0.0, 15.0),
+            });
         }
         Ok(true)
     }

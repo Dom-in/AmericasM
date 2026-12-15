@@ -121,6 +121,7 @@ lib = {}
 ---@field SetEntityOrphanMode fun(netId: integer, mode: integer): boolean Sets the server-authoritative orphan mode (0/1/2) for a replicated entity.
 ---@field SetGameType fun(name: string): boolean Sets the server gametype ServerInfo ConVar.
 ---@field SetMapName fun(name: string): boolean Sets the server mapname ServerInfo ConVar.
+---@field SetVehicleDirtLevel fun(netId: integer, level: number): boolean Sets a server vehicle's dirt (0.0-15.0, clamped) and syncs it to all clients, including late joiners.
 ---@field SetVehicleNumberPlateText fun(netId: integer, text: string): boolean Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag.
 
 ---@class AmericasmExports_americasm_compat_framework
@@ -1265,6 +1266,12 @@ function SpawnServerVehicle(modelHash, x, y, z, heading, opts) end
 ---@param netId integer Authoritative vehicle NetEntityId (> 0).
 ---@return boolean
 function DeleteServerVehicle(netId) end
+
+--- [server] Sets a server vehicle's dirt level (0 clean to 15 filthy, clamped) and syncs it to every client, including late joiners.
+---@param netId integer Authoritative vehicle NetEntityId (> 0).
+---@param level number Dirt level, clamped to [0.0, 15.0].
+---@return boolean
+function SetVehicleDirt(netId, level) end
 
 --- [server] Sets a world door's authoritative lock state and open ratio (0..=1) and broadcasts it to all clients.
 ---@param doorHash integer|string World door hash.

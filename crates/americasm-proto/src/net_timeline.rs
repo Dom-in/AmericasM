@@ -231,6 +231,88 @@ pub fn resample_vehicle_state(state: &VehicleState, age_ms: u64) -> VehicleState
     out
 }
 
+/// Local frame hitches longer than this (ms) say nothing about a peer's network path.
+pub const PEER_HITCH_MS: u64 = 150;
+/// Slack added on top of the lateness percentile (ms).
+pub const PEER_DELAY_MARGIN_MS: f32 = 10.0;
+/// How fast a peer's delay may rise / fall (ms of delay per ms of elapsed time).
+pub const PEER_DELAY_RISE: f32 = 0.15;
+pub const PEER_DELAY_FALL: f32 = 0.03;
+
+/// Per-peer render delay: 90th percentile of how late that peer's updates arrive (above their
+/// fastest path), plus one send interval and 10 ms. Bounded window, never below
+/// [`RENDER_DELAY_MIN_MS`] nor above [`RENDER_DELAY_MAX_MS`].
+#[derive(Clone, Debug)]
+pub struct PeerDelay {
+    offsets: [i64; TIMELINE_WINDOW],
+    excess: [f32; TIMELINE_WINDOW],
+    len: usize,
+    head: usize,
+    last_recv_ms: Option<u64>,
+    delay_ms: f32,
+}
+
+impl Default for PeerDelay {
+    fn default() -> Self {
+        Self {
+            offsets: [0; TIMELINE_WINDOW],
+            excess: [0.0; TIMELINE_WINDOW],
+            len: 0,
+            head: 0,
+            last_recv_ms: None,
+            delay_ms: RENDER_DELAY_MIN_MS,
+        }
+    }
+}
+
+impl PeerDelay {
+    pub fn delay_ms(&self) -> f32 {
+        self.delay_ms
+    }
+
+    /// Records an update stamped `server_ms` read by a poll at `recv_ms`, `poll_gap_ms` after the
+    /// previous poll. A gap over [`PEER_HITCH_MS`] is our own hitch and is ignored.
+    pub fn observe(&mut self, recv_ms: u64, server_ms: u64, poll_gap_ms: u64, interval_ms: f32) {
+        if poll_gap_ms > PEER_HITCH_MS {
+            self.last_recv_ms = Some(recv_ms);
+            return;
+        }
+        let off = clamp_i64(recv_ms) - clamp_i64(server_ms);
+        let min_all = (0..self.len).map(|i| self.offsets[i]).min().unwrap_or(off);
+        if self.len > 0 && (off - min_all).abs() > TIMELINE_RESET_MS {
+            *self = Self::default();
+        }
+        let slot = if self.len < TIMELINE_WINDOW {
+            self.len += 1;
+            self.len - 1
+        } else {
+            let h = self.head;
+            self.head = (h + 1) % TIMELINE_WINDOW;
+            h
+        };
+        self.offsets[slot] = off;
+        let min = (0..self.len).map(|i| self.offsets[i]).min().unwrap_or(off);
+        self.excess[slot] = (off - min - clamp_i64(poll_gap_ms)).clamp(0, 1_000) as f32;
+
+        let mut sorted = self.excess;
+        let n = self.len;
+        sorted[..n].sort_by(|a, b| a.total_cmp(b));
+        let p90 = sorted[((n * 9).div_ceil(10)).saturating_sub(1).min(n - 1)];
+        let target = (p90 + interval_ms + PEER_DELAY_MARGIN_MS)
+            .clamp(RENDER_DELAY_MIN_MS, RENDER_DELAY_MAX_MS);
+
+        let dt = self
+            .last_recv_ms
+            .map_or(0.0, |p| recv_ms.saturating_sub(p).min(1_000) as f32);
+        self.last_recv_ms = Some(recv_ms);
+        self.delay_ms = if target > self.delay_ms {
+            (self.delay_ms + dt * PEER_DELAY_RISE).min(target)
+        } else {
+            (self.delay_ms - dt * PEER_DELAY_FALL).max(target)
+        };
+    }
+}
+
 /// Smooth, monotonic render clock on the server timeline with a jitter-sized buffer.
 #[derive(Clone, Debug)]
 pub struct RenderClock {
@@ -760,5 +842,60 @@ mod tests {
             clock.target_delay_ms(),
             RENDER_DELAY_MIN_MS
         );
+    }
+
+    fn feed(d: &mut PeerDelay, n: u64, jitter: impl Fn(u64) -> u64) {
+        for k in 0..n {
+            d.observe(1_000 + k * 40 + jitter(k), 1_000 + k * 40, 16, 40.0);
+        }
+    }
+
+    #[test]
+    fn peer_delay_steady_converges_to_floor() {
+        let mut d = PeerDelay::default();
+        feed(&mut d, 200, |_| 0);
+        assert_eq!(d.delay_ms(), RENDER_DELAY_MIN_MS);
+    }
+
+    #[test]
+    fn peer_delay_late_player_gets_larger_delay() {
+        let mut steady = PeerDelay::default();
+        let mut late = PeerDelay::default();
+        feed(&mut steady, 400, |_| 0);
+        // every 5th update 80 ms late: p90 excess is ~64 (80 minus 16 polling)
+        feed(&mut late, 400, |k| if k % 5 == 0 { 80 } else { 0 });
+        assert!(
+            late.delay_ms() > steady.delay_ms() + 5.0,
+            "{}",
+            late.delay_ms()
+        );
+    }
+
+    #[test]
+    fn peer_delay_rise_and_fall_rates() {
+        let mut d = PeerDelay::default();
+        d.observe(1_000, 1_000, 0, 40.0);
+        // 100 ms late, 140 ms after the last arrival: target 100+40+10=150, but rise is capped at 0.15/ms.
+        d.observe(1_140, 1_040, 0, 40.0);
+        assert!((d.delay_ms() - (100.0 + 140.0 * PEER_DELAY_RISE)).abs() < 1e-3);
+        // Fresh high delay with a clean window falls exactly 0.03 per ms.
+        let mut f = PeerDelay {
+            delay_ms: 180.0,
+            ..PeerDelay::default()
+        };
+        f.observe(1_000, 1_000, 0, 40.0);
+        f.observe(1_040, 1_040, 0, 40.0);
+        assert!((f.delay_ms() - (180.0 - 40.0 * PEER_DELAY_FALL)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn peer_delay_ignores_local_hitch() {
+        let mut d = PeerDelay::default();
+        feed(&mut d, 100, |_| 0);
+        for k in 0..30u64 {
+            let t = 10_000 + k * 400;
+            d.observe(t + 300, t, 400, 40.0); // 400 ms frame hitch
+        }
+        assert_eq!(d.delay_ms(), RENDER_DELAY_MIN_MS);
     }
 }

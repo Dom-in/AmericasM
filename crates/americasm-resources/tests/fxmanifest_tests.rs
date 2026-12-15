@@ -515,3 +515,53 @@ client_script 'vehicle_names.lua'
     assert!(!notes.contains("has no AmericasM equivalent"), "{notes}");
     let _ = fs::remove_dir_all(pack);
 }
+
+#[test]
+fn data_file_types_parse_entries_and_are_reported_not_applied() {
+    use americasm_resources::parse_data_file_summary as sum;
+    let names = |kind: &str, xml: &str| sum(kind, xml).unwrap().names;
+    assert_eq!(
+        names(
+            "HANDLING_FILE",
+            "<CHandlingDataMgr><HandlingData><Item type=\"CHandlingData\"><handlingName>MYCAR</handlingName><fMass value=\"1500.0\"/></Item><Item type=\"CHandlingData\"><handlingName>MYBIKE</handlingName></Item></HandlingData></CHandlingDataMgr>"
+        ),
+        ["MYCAR", "MYBIKE"]
+    );
+    assert_eq!(
+        names("CARCOLS_FILE", "<CVehicleModelInfoVarGlobal><Kits><Item><kitName>1000_mycar_modkit</kitName></Item></Kits></CVehicleModelInfoVarGlobal>"),
+        ["1000_mycar_modkit"]
+    );
+    assert_eq!(
+        names("VEHICLE_VARIATION_FILE", "<CVehicleModelInfoVariation><variationData><Item><modelName>mycar</modelName><colors/></Item></variationData></CVehicleModelInfoVariation>"),
+        ["mycar"]
+    );
+    // Ammo names are skipped; duplicates collapse.
+    assert_eq!(
+        names("WEAPONINFO_FILE", "<CWeaponInfoBlob><Infos><Item><Infos><Item type=\"CAmmoInfo\"><Name>AMMO_X</Name></Item></Infos><Infos><Item type=\"CWeaponInfo\"><Name>WEAPON_MYGUN</Name></Item><Item><Name>WEAPON_MYGUN</Name></Item></Infos></Item></Infos></CWeaponInfoBlob>"),
+        ["WEAPON_MYGUN"]
+    );
+    assert!(sum("HANDLING_FILE", "not xml").unwrap().names.is_empty());
+    assert!(sum("AUDIO_GAMEDATA", "<a/>").is_none());
+
+    let pack = unique_temp_dir("datatypes");
+    write(
+        &pack,
+        "fxmanifest.lua",
+        "fx_version 'cerulean'\nfiles { 'data/*.meta' }\ndata_file 'HANDLING_FILE' 'data/handling.meta'\ndata_file 'WEAPONINFO_FILE' 'data/weapons.meta'\ndata_file 'CARCOLS_FILE' 'data/carcols.meta'\ndata_file 'VEHICLE_VARIATION_FILE' 'data/carvariations.meta'\n",
+    );
+    write(&pack, "data/handling.meta", "<CHandlingDataMgr><handlingName>MYCAR</handlingName></CHandlingDataMgr>");
+    write(&pack, "data/weapons.meta", "<Item><Name>WEAPON_MYGUN</Name></Item>");
+    write(&pack, "data/carcols.meta", "<Kits><Item><kitName>k1</kitName></Item></Kits>");
+    write(&pack, "data/carvariations.meta", "<Item><modelName>mycar</modelName></Item>");
+    let conv = convert_fxmanifest_dir(&pack, "my-data").unwrap();
+    let notes = conv.notes.join("\n");
+    for needle in [
+        "1 handling entries parsed (MYCAR); applied: no",
+        "1 weapon entries parsed (WEAPON_MYGUN); applied: no",
+        "1 kit entries parsed (k1); applied: no",
+        "1 variation entries parsed (mycar); applied: no",
+    ] {
+        assert!(notes.contains(needle), "missing {needle} in {notes}");
+    }
+    let _ = fs::remove_dir_all(pack);
+}
