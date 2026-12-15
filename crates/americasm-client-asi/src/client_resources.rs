@@ -612,6 +612,16 @@ impl ClientResourceManager {
         self.active_bundles.len()
     }
 
+    /// The game-engine stream files in the server's resource list (what the player is asked
+    /// about before any of them is mounted).
+    pub fn stream_prompt(&self) -> crate::stream_consent::Prompt {
+        crate::stream_consent::summarize(
+            self.last_auth_manifest
+                .values()
+                .flat_map(|files| files.iter().map(|(path, (_, size))| (path.as_str(), *size))),
+        )
+    }
+
     /// Returns `(synced_resources, total_authenticated_resources)` for the loading progress screen.
     pub fn sync_progress(&self) -> (usize, usize) {
         (self.active_bundles.len(), self.last_auth_manifest.len())

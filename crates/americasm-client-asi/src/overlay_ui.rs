@@ -1071,6 +1071,10 @@ pub enum HitAction {
     ClickRetryResources,
     /// Loading screen failure panel: enter without the resources that did not load.
     ClickJoinAnyway,
+    /// Loading screen question: load the server's own game files.
+    ClickAllowStreamContent,
+    /// Loading screen question: play without the server's own game files.
+    ClickSkipStreamContent,
     ClickReconnectLast,
     ClickDismissDisconnectCard,
     ClickExportDiagnostics,
@@ -1106,6 +1110,8 @@ pub enum OverlayCommand {
     RetryResources,
     /// Enter the server without the resources that did not load (loading screen Join anyway).
     JoinWithoutResources,
+    /// The player's answer to "load this server's own game files?" (`true` = load them).
+    AnswerStreamContent(bool),
     Disconnect,
     Quit,
     SendChat(String),
@@ -3120,6 +3126,8 @@ pub struct StandaloneOverlayUi {
     pub loading_download: Option<crate::join_gate::LoadingDownload>,
     /// Resources that did not load, with why: shows the Retry / Join anyway panel.
     pub loading_failures: Vec<(String, String)>,
+    /// Set while the loading screen asks whether to load the server's own game files.
+    pub loading_stream_consent: Option<crate::stream_consent::Prompt>,
     /// When the current step began, for "taking longer than usual".
     pub loading_stage_since: Option<Instant>,
     pub loading_theme: Option<LoadingScreenTheme>,
@@ -3245,6 +3253,7 @@ impl StandaloneOverlayUi {
             loading_resource_total: 0,
             loading_download: None,
             loading_failures: Vec::new(),
+            loading_stream_consent: None,
             loading_stage_since: None,
             loading_theme: None,
             disconnect_card: None,
@@ -4296,6 +4305,7 @@ impl StandaloneOverlayUi {
             self.loading_resource_total = 0;
             self.loading_download = None;
             self.loading_failures.clear();
+            self.loading_stream_consent = None;
             self.loading_theme = None;
             self.anim.loading_pct_from = 0;
             self.anim.loading_pct_to = LoadingStage::Resolving.progress_pct();
@@ -4338,6 +4348,11 @@ impl StandaloneOverlayUi {
     /// The running resource download (`None` when none runs).
     pub fn set_loading_download(&mut self, download: Option<crate::join_gate::LoadingDownload>) {
         self.loading_download = download;
+    }
+
+    /// Shows (`Some`) or clears the question about the server's own game files.
+    pub fn set_loading_stream_consent(&mut self, prompt: Option<crate::stream_consent::Prompt>) {
+        self.loading_stream_consent = prompt;
     }
 
     /// Resources that did not load; a non-empty list shows Retry / Join anyway.
@@ -4702,6 +4717,14 @@ impl StandaloneOverlayUi {
             HitAction::ClickJoinAnyway => {
                 self.loading_failures.clear();
                 Some(OverlayCommand::JoinWithoutResources)
+            }
+            HitAction::ClickAllowStreamContent => {
+                self.loading_stream_consent = None;
+                Some(OverlayCommand::AnswerStreamContent(true))
+            }
+            HitAction::ClickSkipStreamContent => {
+                self.loading_stream_consent = None;
+                Some(OverlayCommand::AnswerStreamContent(false))
             }
             HitAction::ClickReconnectLast => {
                 let card = self.disconnect_card.take()?;
@@ -5931,6 +5954,10 @@ impl StandaloneOverlayUi {
                 for (name, why) in &self.loading_failures {
                     h.str(name);
                     h.str(why);
+                }
+                if let Some(p) = &self.loading_stream_consent {
+                    h.usize(p.files + 1);
+                    h.u64(p.bytes);
                 }
                 let elapsed_secs = self.loading_started_at.map_or(0, |t| t.elapsed().as_secs());
                 h.u64(elapsed_secs);
@@ -8707,6 +8734,8 @@ impl FnvHasher64 {
             }
             Some(HitAction::ClickRetryResources) => self.u8(27),
             Some(HitAction::ClickJoinAnyway) => self.u8(28),
+            Some(HitAction::ClickAllowStreamContent) => self.u8(101),
+            Some(HitAction::ClickSkipStreamContent) => self.u8(102),
             Some(HitAction::CreatorBrowseToggle) => self.u8(29),
             Some(HitAction::CreatorBrowseGroup(g)) => {
                 self.u8(30);

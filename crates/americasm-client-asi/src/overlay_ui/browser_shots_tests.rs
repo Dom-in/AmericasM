@@ -420,6 +420,23 @@ fn render_browser_shots() {
     )
     .expect("write loading_screen.png");
 
+    // 5. loading_stream_consent.png (the question about the server's own game files)
+    let plain = canvas.pixels.clone();
+    ui.set_loading_stream_consent(Some(crate::stream_consent::Prompt {
+        files: 42,
+        bytes: 180 * 1024 * 1024,
+    }));
+    ui.render(&mut canvas, &hud);
+    assert!(plain != canvas.pixels, "the question must be drawn");
+    write_rgba_png(
+        &out_dir.join("loading_stream_consent.png"),
+        1920,
+        1080,
+        &canvas.pixels,
+    )
+    .expect("write loading_stream_consent.png");
+    ui.set_loading_stream_consent(None);
+
     eprintln!(
         "OVERLAY_SHOTS rendered to {} (home_cold={home_cold_ms:.2}ms home_warm={home_ms:.2}ms servers={srv_ms:.2}ms direct={dc_ms:.2}ms load_cold={load_cold_ms:.2}ms load_warm={load_ms:.2}ms)",
         out_dir.display()

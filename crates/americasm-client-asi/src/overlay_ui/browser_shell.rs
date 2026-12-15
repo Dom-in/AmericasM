@@ -2715,6 +2715,10 @@ impl StandaloneOverlayUi {
 
         // ---- Bottom Cinematic 2-Column Panel ----
         let failing = !self.loading_failures.is_empty();
+        // The question about the server's own game files uses the failure panel's place.
+        let asking = (!failing)
+            .then(|| self.loading_stream_consent.clone())
+            .flatten();
         let split_two_col = panel_w >= 840;
         let col_gap = 24;
         let left_w = if split_two_col {
@@ -2743,7 +2747,7 @@ impl StandaloneOverlayUi {
                 text_box_height(canvas, FONT, &t.subtitle, left_w, 2 * sub_line, 14, 400)
             });
         let grow = (title_room - title_line) + (sub_room - sub_line).max(0);
-        let fail_room = if failing { 40 } else { 0 };
+        let fail_room = if failing || asking.is_some() { 40 } else { 0 };
         // The right column needs room for every rule at 12 px, the tip and the links.
         let right_need = if split_two_col {
             let rw = panel_w - 56 - left_w - col_gap;
@@ -2911,7 +2915,13 @@ impl StandaloneOverlayUi {
         }
 
         // Failure panel OR Horizontal 6-Step Milestone Bar.
-        let steps_y = (py + panel_h - if failing { 166 } else { 78 }).max(ly + 8);
+        let steps_y = (py + panel_h
+            - if failing || asking.is_some() {
+                166
+            } else {
+                78
+            })
+        .max(ly + 8);
         if failing {
             let fh = (py + panel_h - steps_y - 18).max(90);
             canvas.round_rect(
@@ -2980,6 +2990,64 @@ impl StandaloneOverlayUi {
                 12,
                 400,
                 COL_TEXT_MUTED,
+            );
+        } else if let Some(prompt) = asking {
+            let fh = (py + panel_h - steps_y - 18).max(90);
+            canvas.round_rect(
+                left_x,
+                steps_y,
+                left_w,
+                fh,
+                3,
+                Some(COL_BG_INSET),
+                Some(COL_BORDER),
+            );
+            canvas.draw_text_clipped(
+                left_x + 14,
+                steps_y + 10,
+                left_w - 28,
+                "Load this server's own game files?",
+                FONT,
+                14,
+                700,
+                COL_TEXT_PRIMARY,
+            );
+            let files = if prompt.files == 1 {
+                "1 file".to_owned()
+            } else {
+                format!("{} files", prompt.files)
+            };
+            let body = format!(
+                "This server adds its own cars, maps or models ({files}, {}). The game loads such files \
+                 directly, so only allow it on servers you trust. Your answer is remembered for this server.",
+                crate::join_gate::format_size(prompt.bytes)
+            );
+            let rows = ((fh - 78) / 17).max(1) as usize;
+            draw_wrapped_lines(
+                canvas,
+                left_x + 14,
+                steps_y + 32,
+                left_w - 28,
+                &body,
+                12,
+                400,
+                COL_TEXT_MUTED,
+                rows,
+            );
+            let act_y = steps_y + fh - 40;
+            self.action_button(
+                canvas,
+                HitRect::new(left_x + 14, act_y, 110, 32),
+                "Allow",
+                false,
+                HitAction::ClickAllowStreamContent,
+            );
+            self.action_button(
+                canvas,
+                HitRect::new(left_x + 134, act_y, 170, 32),
+                "Play without them",
+                false,
+                HitAction::ClickSkipStreamContent,
             );
         } else {
             // Horizontal 6-step pipeline strip evenly distributed across full `left_w`.
