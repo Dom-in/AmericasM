@@ -104,6 +104,51 @@ pub const GUARDED: &[Guarded] = &[
     skip("freeze_entity_position", 0x294E_68AB_8261_0485, false),
     skip("set_entity_visible", 0x37B2_7ED0_E86B_4B03, false),
     skip("set_everyone_ignore_player", 0x76DA_47AD_CB9C_F589, false),
+    // The cars and people around the player: the server's, and other players'. Seen live, the
+    // story's start deleted every car near the player at once.
+    skip("clear_area", 0x1588_2A4E_C477_D569, false),
+    skip(
+        "disable_ambient_road_population",
+        0x577D_A37A_3923_3D5C,
+        false,
+    ),
+    skip(
+        "set_all_vehicle_generators_active_in_area",
+        0x62AF_3F33_444E_CB04,
+        false,
+    ),
+    skip(
+        "set_all_vehicle_generators_disabled_for_volume",
+        0x0F2D_2B4A_BDB0_0346,
+        false,
+    ),
+    skip("delete_all_trains", 0x7A0E_8008_5CED_F5EC, false),
+    skip(
+        "set_vehicle_density_this_frame",
+        0x03D8_4ECC_9F9C_8B14,
+        false,
+    ),
+    skip(
+        "set_random_vehicle_density_this_frame",
+        0x6F1E_15F3_E06E_2BBB,
+        false,
+    ),
+    skip(
+        "set_parked_vehicle_density_this_frame",
+        0xC729_E2B5_0120_5689,
+        false,
+    ),
+    skip("set_ped_density_this_frame", 0x20E1_0293_D13A_DD21, false),
+    skip(
+        "set_ambient_ped_density_this_frame",
+        0x1DF5_91DA_54F2_AAC0,
+        false,
+    ),
+    skip(
+        "set_scenario_ped_density_this_frame",
+        0x5E3F_C767_85AA_9EBC,
+        false,
+    ),
     Guarded {
         name: "set_ability_kind",
         hash: crate::story_abilities::SET_ABILITY_KIND,
@@ -133,6 +178,11 @@ pub const GUARDED: &[Guarded] = &[
     watch("revive_perschar", 0x687E_ADEA_B657_3D32),
     watch("initiate_screen_fade_out", 0xF9D8_9F59_6FC8_A650),
     watch("revoke_screen_fade_out", 0x4CEE_DCC2_4AA1_0604),
+    watch("enable_ambient_road_population", 0x1ADD_715E_436F_420B),
+    watch("instantly_fill_vehicle_population", 0xCFD9_4ED0_E00F_F24B),
+    watch("instantly_fill_ped_population", 0xF06B_837E_B8A6_338C),
+    watch("set_all_vehicle_generators_active", 0x775F_D3DB_C2A6_9191),
+    watch("delete_vehicle", 0x73B5_8F07_1DF5_6F62),
 ];
 
 /// What a call of the client's own to a guarded native does to where the player is.
