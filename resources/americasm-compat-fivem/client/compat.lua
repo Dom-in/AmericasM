@@ -1688,32 +1688,6 @@ Compat._registerSideInstaller(function(installIfMissing)
             return math.deg(camPitch() or 0.0)
         end,
     }
-    -- Fuel is a percent (0..100) for scripts; the game keeps a level per tank and works in fractions.
-    local petrol = Compat.MakeNamedNative(0x9D3825FF88C2ACF0, "0", "eFF")
-    local setPetrol = Compat.MakeNamedNative(0x27AF2B2CB362AC7B, "0", "ef")
-    local setMinPetrol = Compat.MakeNamedNative(0x6B5AE56CDDA2D72A, "0", "ef")
-    local function fraction(percent)
-        local f = (tonumber(percent) or 0.0) / 100.0
-        if f ~= f or f < 0.0 then
-            return 0.0
-        end
-        return math.min(f, 1.0)
-    end
-    camShims.GetVehicleFuelLevel = function(vehicle)
-        local cap, level = petrol(vehicle)
-        cap, level = tonumber(cap) or 0.0, tonumber(level) or 0.0
-        if cap <= 0.0 then
-            return 0.0
-        end
-        return math.max(0.0, math.min(100.0, level / cap * 100.0))
-    end
-    camShims.SetVehicleFuelLevel = function(vehicle, level)
-        setPetrol(vehicle, fraction(level))
-    end
-    -- Keeps the tank from going below this percent: 100 is infinite fuel, 0 turns it off.
-    camShims.SetVehicleMinFuelLevel = function(vehicle, level)
-        setMinPetrol(vehicle, fraction(level))
-    end
     local count = 0
     local list = Compat._namedNatives or {}
     -- Each global is a small closure over its index; codes are parsed on first call.

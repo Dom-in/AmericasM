@@ -9,7 +9,7 @@ This project incorporates specifications, research notes, and catalog data deriv
 - **Repository:** https://github.com/ACDevkit/Kerosene (https://kerosene.gg)
 - **License:** MIT License
 - **Used for:** RAGE9 64-bit `MurmurHash3_x64_128` model key formula, vehicle/ped model catalog, MetaPed wardrobe item catalog and equip/remove/clear pipeline documentation, character looks pipeline, and body-shape/face-morph research notes (`docs/kerosene_rage9_spec.md`). The game-character list (`crates/americasm-proto/src/ped_catalog/table.rs`: model names and their groups) and the MetaPed clothing category names used to take a game character's own pieces off come from Kerosene's model list and category table; every listed model was then loaded as the player in game by AmericasM's own sweep.
-- **Fuel natives:** the names and parameters of the three unnamed fuel natives in `tools/gen_named_natives.py` (`KNOWN_NAMES`), and the in-game readings in Kerosene's `research/vehicles/NOTES.md` (tank capacity and level in game units, fraction setter refills the tank).
+- **Fuel natives:** the names and parameters of the three unnamed fuel natives behind the core `GetVehicleFuel`, `SetVehicleFuel` and `SetVehicleMinFuel` (`crates/americasm-script-lua/src/fuel_lua.rs`), also listed in `tools/gen_named_natives.py` (`KNOWN_NAMES`), and the in-game readings in Kerosene's `research/vehicles/NOTES.md` (tank capacity and level in game units, fraction setter refills the tank).
 - **Upstream Research Attribution (as noted in Kerosene's MIT-licensed source comments):** Kerosene's `bodyshape.cpp` notes that the underlying body-control store chain, setter, and bone lookup research originated with KLVS and Z-ROX, with Kerosene's implementation written independently under the MIT License with permission.
 
 ```text
@@ -42,7 +42,7 @@ SOFTWARE.
 
 - **Repository:** https://github.com/letilav0/VISE
 - **License:** MIT License
-- **Used for:** the fuel-tank layout and native behaviour described in VISE's `docs/re-deep/vehicle-physics-controls-1.0.2.1.md` (the getter sums every tank; the fraction setter rejects values outside 0..1; the minimum-fraction setter clamps and 1.0 keeps the tank full), which set the parameter types and the percent clamping of `GetVehicleFuelLevel`, `SetVehicleFuelLevel` and `SetVehicleMinFuelLevel`. No code from VISE is included.
+- **Used for:** the fuel-tank layout and native behaviour described in VISE's `docs/re-deep/vehicle-physics-controls-1.0.2.1.md` (the getter sums every tank; the fraction setter rejects values outside 0..1; the minimum-fraction setter clamps and 1.0 keeps the tank full), which set the parameter types and the percent clamping of `GetVehicleFuel`, `SetVehicleFuel` and `SetVehicleMinFuel`. No code from VISE is included.
 
 ```text
 MIT License

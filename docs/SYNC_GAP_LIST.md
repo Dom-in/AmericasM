@@ -32,7 +32,7 @@ Clock and weather, seat requests and jacking, cars handed to a new driver, parke
 
 ## Blocked
 
-Fuel level sync: client scripts can now read and set a car's fuel (`GetVehicleFuelLevel`, `SetVehicleFuelLevel`, `SetVehicleMinFuelLevel`, in percent), but the level is not synced between players. Each client's copy of a car keeps its own tank. A script that wants one shared value should keep it in an entity state bag and set it on every client.
+Fuel level sync: client scripts can now read and set a car's fuel (`GetVehicleFuel`, `SetVehicleFuel`, `SetVehicleMinFuel`, in percent), but the level is not synced between players. Each client's copy of a car keeps its own tank. A script that wants one shared value should keep it in an entity state bag and set it on every client.
 
 
 Siren sound, horn and indicators: no native for them is known in this game build. That needs reverse engineering first.
