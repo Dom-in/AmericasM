@@ -16,8 +16,6 @@ env:
 jobs:
   windows-workspace:
     name: Windows (x86_64 full workspace + resources)
-    # dev/** pushes already run CI; skip the duplicate PR run unless it comes from a fork
-    if: github.event_name == 'push' || !startsWith(github.head_ref, 'dev/') || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -70,8 +68,6 @@ jobs:
           - name: macOS arm64 (server / webpanel / cli / diag)
             os: macos-latest
             target: aarch64-apple-darwin
-    # dev/** pushes already run CI; skip the duplicate PR run unless it comes from a fork
-    if: github.event_name == 'push' || !startsWith(github.head_ref, 'dev/') || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
