@@ -665,6 +665,7 @@ fn a_parked_script_is_skipped_but_its_thread_is_left_alive() {
         suppress_vm_context_if_blocked(addr, true),
         Some(0xCAFE_F00D)
     );
+    assert_eq!(vm_ctx[SCR_VM_CTX_STATE_OFF], SCR_VM_STATE_SUPPRESSED);
     assert_eq!(thread[SCR_THREAD_STATE_OFF], SCR_THREAD_STATE_KILLED);
 }
 
