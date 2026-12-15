@@ -14805,6 +14805,10 @@ pub const REL_GROUP_PLAYER_HASH: u32 = 0x6F07_83F5;
 
 /// Pure decision helper preventing near-tier physics `Drive` from fighting an unconditional hard
 /// matrix write, and avoiding double-warp writes on `Warp`.
+///
+/// A car resting close to its target is not written either: a driver sitting in a still car
+/// sends a pose that wobbles with the engine and suspension, and writing each wobble over the
+/// local body made the car shake on everyone else's screen (#137).
 #[inline]
 pub const fn should_skip_hard_matrix_write(
     drive_cmd: Option<&NearVehicleDriveCmd>,
@@ -14813,7 +14817,10 @@ pub const fn should_skip_hard_matrix_write(
     if warp {
         return false;
     }
-    matches!(drive_cmd, Some(NearVehicleDriveCmd::Drive { .. }))
+    matches!(
+        drive_cmd,
+        Some(NearVehicleDriveCmd::Drive { .. } | NearVehicleDriveCmd::Rest { settled: true, .. })
+    )
 }
 
 /// Applies an authoritative [`RemotePedPvpPlan`] to a live remote player ped using `.pdata`-indexed
@@ -23244,6 +23251,21 @@ mod layout_tests {
         assert!(!should_skip_hard_matrix_write(Some(&drive), true));
         assert!(!should_skip_hard_matrix_write(
             Some(&NearVehicleDriveCmd::OutOfNearTier),
+            false
+        ));
+        // A car resting on its spot is held by its own physics; one resting farther off, or
+        // pushed off it (a warp), is still written.
+        let settled = NearVehicleDriveCmd::Rest {
+            blocked: false,
+            settled: true,
+        };
+        assert!(should_skip_hard_matrix_write(Some(&settled), false));
+        assert!(!should_skip_hard_matrix_write(Some(&settled), true));
+        assert!(!should_skip_hard_matrix_write(
+            Some(&NearVehicleDriveCmd::Rest {
+                blocked: false,
+                settled: false
+            }),
             false
         ));
         assert!(!should_skip_hard_matrix_write(
