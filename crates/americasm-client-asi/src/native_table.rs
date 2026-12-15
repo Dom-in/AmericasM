@@ -7,10 +7,10 @@
 //! `native_invoker::is_active()` is true.
 
 use std::cell::Cell;
-use std::ffi::CString;
 
 use americasm_script_lua::{NativeArg, NativeResult, pack_args};
 
+use crate::native_guard;
 use crate::native_invoker::NativeCallContext;
 use crate::process_mem::{MAX_USER_ADDR, MIN_USER_ADDR, ProcessMemory};
 
@@ -59,10 +59,6 @@ impl Drop for ScriptTickScope {
     }
 }
 
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Default)]
-struct Slot16([u64; 2]);
-
 /// 16-byte aligned argument slots buffer passed as `NativeCallContext::args` so SSE/AVX `movaps`
 /// reads inside RAGE9 native handlers can never `#GP` fault (P1-3).
 #[repr(C, align(16))]
@@ -74,7 +70,6 @@ impl Default for AlignedArgSlots {
     }
 }
 
-const _: () = assert!(std::mem::align_of::<Slot16>() == 16);
 const _: () = assert!(std::mem::align_of::<AlignedArgSlots>() == 16);
 const _: () = assert!(std::mem::align_of::<Slot16Ret>() == 16);
 
@@ -100,45 +95,64 @@ pub fn invoke(
     if packed.len() > ARG_SLOTS {
         return Err(format!("a native takes at most {ARG_SLOTS} argument slots"));
     }
-    let strings: Vec<CString> = args
-        .iter()
-        .filter_map(|a| match a {
-            NativeArg::Str(s) => Some(CString::new(s.as_str()).map_err(|_| "NUL in a string")),
-            _ => None,
-        })
-        .collect::<Result<_, _>>()?;
-    let out_count = args
-        .iter()
-        .filter(|a| {
-            matches!(
-                a,
-                NativeArg::OutInt | NativeArg::OutFloat | NativeArg::OutVector
-            )
-        })
-        .count();
-    let mut outs = vec![Slot16::default(); out_count];
+    // Script values must never reach a native as raw memory addresses (see `native_guard`).
+    let kinds = native_guard::slot_kinds(args);
+    if let Err(e) = native_guard::check_call(hash, &packed, &kinds, native_guard::probe_page) {
+        crate::diag_log::log("native_call_refused", &e);
+        return Err(e);
+    }
+    ARENA.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if cell.is_none() {
+            *cell = native_guard::GuardedArena::new();
+        }
+        let arena = cell
+            .as_mut()
+            .ok_or_else(|| "native argument buffers are unavailable".to_owned())?;
+        call_with_arena(handler, args, &packed, &ptr_slots, want_string, return_count, arena)
+    })
+}
+
+thread_local! {
+    /// This thread's guarded string and out-value buffers, made on its first native call.
+    static ARENA: std::cell::RefCell<Option<native_guard::GuardedArena>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Fills strings and out-values into `arena`'s guarded regions, one region per pointer slot, and
+/// calls the native.
+fn call_with_arena(
+    handler: usize,
+    args: &[NativeArg],
+    packed: &[u64],
+    ptr_slots: &[usize],
+    want_string: bool,
+    return_count: u32,
+    arena: &mut native_guard::GuardedArena,
+) -> Result<NativeResult, String> {
     let mut slots = AlignedArgSlots::default();
-    slots.0[..packed.len()].copy_from_slice(&packed);
+    slots.0[..packed.len()].copy_from_slice(packed);
     // Pointer slots in argument order: strings and out-buffers interleaved as the args are.
-    let (mut si, mut oi) = (0usize, 0usize);
+    let mut out_regions = Vec::new();
     let mut pi = ptr_slots.iter();
     for a in args {
-        let addr = match a {
-            NativeArg::Str(_) => {
-                let p = strings[si].as_ptr() as u64;
-                si += 1;
-                p
-            }
-            NativeArg::OutInt | NativeArg::OutFloat | NativeArg::OutVector => {
-                let p = outs[oi].0.as_mut_ptr() as u64;
-                oi += 1;
-                p
-            }
+        let is_out = match a {
+            NativeArg::Str(_) => false,
+            NativeArg::OutInt | NativeArg::OutFloat | NativeArg::OutVector => true,
             _ => continue,
         };
-        if let Some(&slot) = pi.next() {
-            slots.0[slot] = addr;
+        let Some(&slot) = pi.next() else { break };
+        let region = arena.region(slot);
+        if let NativeArg::Str(s) = a {
+            if s.len() >= region.len() || s.as_bytes().contains(&0) {
+                return Err("a native string argument is too long or holds NUL".to_owned());
+            }
+            region[..s.len()].copy_from_slice(s.as_bytes());
         }
+        if is_out {
+            out_regions.push(slot);
+        }
+        slots.0[slot] = region.as_mut_ptr() as u64;
     }
     let mut ret = Slot16Ret::default();
     let mut ctx = NativeCallContext {
@@ -167,7 +181,7 @@ pub fn invoke(
     };
     Ok(NativeResult {
         ret: ret.0,
-        outs: outs.iter().map(|o| o.0).collect(),
+        outs: out_regions.iter().map(|&r| arena.read_out(r)).collect(),
         string,
     })
 }
@@ -212,7 +226,6 @@ mod tests {
     #[test]
     fn p1_3_invoke_slot_buffers_are_16_byte_aligned() {
         assert_eq!(std::mem::align_of::<AlignedArgSlots>(), 16);
-        assert_eq!(std::mem::align_of::<Slot16>(), 16);
         assert_eq!(std::mem::align_of::<Slot16Ret>(), 16);
         let slots = AlignedArgSlots::default();
         assert_eq!((slots.0.as_ptr() as usize) % 16, 0);

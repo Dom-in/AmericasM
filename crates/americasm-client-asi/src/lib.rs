@@ -40,6 +40,8 @@ pub mod mouse_sens;
 pub mod native_hashes;
 pub mod native_invoker;
 pub mod native_table;
+pub mod native_guard;
+mod native_params;
 pub mod native_notify;
 pub mod net_feel;
 pub mod netdump;
