@@ -1042,6 +1042,7 @@ fn build_game_launch_spec_for_console(
     };
     let cache_dir = launch_cache_dir(target_dir, Some(host.name.as_str()), appdata_layout);
     check_launch_cache_dir(target_dir, &cache_dir)?;
+    adopt_old_host_cache(target_dir, &cache_dir);
 
     let data_mp_str = data_mp_dir.to_string_lossy().into_owned();
     let mut env = BTreeMap::new();
@@ -1140,6 +1141,45 @@ pub(crate) fn launch_cache_dir(
     }
 }
 
+/// Whether `dir` is missing or holds nothing.
+fn dir_is_empty(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or(true, |mut it| it.next().is_none())
+}
+
+/// Moves the graphics cache a host built in `<target>\cache\` into its new folder outside the
+/// target, once, when the new folder is still empty. Up to 3.1.1 VODKA kept its cache there;
+/// 3.1.2 moved it out (newer VODKA builds refuse it inside their folder), which left players
+/// with a fresh, empty cache: the next join rebuilt every pipeline (about 80,000, from minutes
+/// to hours, longer on a PC short of memory) and looked stuck at 94%. Each entry is renamed,
+/// which is instant on the same drive; an entry that cannot be renamed (another drive, a file
+/// in use) stays where it is and that part is built again.
+pub(crate) fn adopt_old_host_cache(target_dir: &Path, cache_dir: &Path) -> usize {
+    let old = target_dir.join("cache");
+    if cache_dir == old || cache_dir.starts_with(target_dir) || dir_is_empty(&old) {
+        return 0;
+    }
+    if !dir_is_empty(cache_dir) {
+        return 0;
+    }
+    if fs::create_dir_all(cache_dir).is_err() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(&old) else {
+        return 0;
+    };
+    let mut moved = 0;
+    for entry in entries.flatten() {
+        let to = cache_dir.join(entry.file_name());
+        if fs::rename(entry.path(), &to).is_ok() {
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        let _ = fs::remove_dir(&old);
+    }
+    moved
+}
+
 /// Runs the singleplayer-data guard for a cache folder inside the target, and the general
 /// write guard for one outside it.
 fn check_launch_cache_dir(target_dir: &Path, cache_dir: &Path) -> Result<(), InstallerError> {
@@ -1217,6 +1257,7 @@ pub fn prepare_isolated_launch_dirs_with_appdata(
         appdata_layout,
     );
     check_launch_cache_dir(target_dir, &cache_dir)?;
+    adopt_old_host_cache(target_dir, &cache_dir);
 
     let (data_mp, logs_dir, mp_settings) = if let Some(layout) = appdata_layout {
         let data_mp_probe = layout.data_mp_dir.join(".probe");
@@ -1319,6 +1360,31 @@ mod cache_dir_tests {
         assert!(!dir.starts_with(target));
         let dir = launch_cache_dir(target, Some("hyperport"), Some(&layout));
         assert!(!dir.starts_with(target));
+    }
+
+    #[test]
+    fn the_old_vodka_cache_moves_to_the_new_folder_once() {
+        let root = std::env::temp_dir().join(format!("am-cache-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let target = root.join("sources").join("vodka");
+        let new_dir = root.join("AmericasM").join("data-mp").join("host-cache").join("vodka");
+        std::fs::create_dir_all(target.join("cache").join("pipelines")).unwrap();
+        std::fs::write(target.join("cache").join("pipelines").join("p.bin"), b"x").unwrap();
+        std::fs::write(target.join("cache").join("manifest"), b"m").unwrap();
+
+        assert_eq!(super::adopt_old_host_cache(&target, &new_dir), 2);
+        assert!(new_dir.join("pipelines").join("p.bin").is_file());
+        assert!(new_dir.join("manifest").is_file());
+        assert!(!target.join("cache").exists());
+
+        // A new folder that already has a cache is left alone.
+        std::fs::create_dir_all(target.join("cache")).unwrap();
+        std::fs::write(target.join("cache").join("stale"), b"s").unwrap();
+        assert_eq!(super::adopt_old_host_cache(&target, &new_dir), 0);
+        assert!(target.join("cache").join("stale").is_file());
+        // A cache inside the target is never moved onto itself.
+        assert_eq!(super::adopt_old_host_cache(&target, &target.join("cache")), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
