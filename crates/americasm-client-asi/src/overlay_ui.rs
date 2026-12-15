@@ -2030,7 +2030,15 @@ impl OverlayCanvas {
         let phys_clip_right = self
             .to_phys(x.saturating_add(max_w))
             .min(self.phys_width as i32);
-        let phys_px = self.physical_font_size(px_size);
+        let mut phys_px = self.physical_font_size(px_size);
+        let mut phys_y = phys_y;
+        // Text that doesn't fit is drawn smaller (down to 65%, at least 8 px) instead of being cut;
+        // only text still too wide at that size is clipped.
+        let avail = phys_clip_right.saturating_sub(phys_x);
+        let full_w = Self::measure_text(text, font, phys_px, weight).0;
+        let fit = fit_font_px(phys_px, full_w, avail);
+        phys_y += i32::from(phys_px - fit) / 2;
+        phys_px = fit;
         let mut cache = glyph_cache_for_run();
         let mut cx = phys_x;
         for ch in text.chars() {
@@ -12708,6 +12716,38 @@ mod u20_accessibility_tests {
 pub(crate) fn apply_hud_opacity(mut col: [u8; 4], opacity: f32) -> [u8; 4] {
     col[3] = ((f32::from(col[3]) * opacity.clamp(0.0, 1.0)).round() as i32).clamp(0, 255) as u8;
     col
+}
+
+/// Font size that makes text `full_w` wide at `px` fit in `avail`, never below 65% of `px`
+/// (and never below 8 px): long names and labels shrink a little before anything is clipped.
+fn fit_font_px(px: u16, full_w: i32, avail: i32) -> u16 {
+    if full_w <= avail || avail <= 0 || full_w <= 0 {
+        return px;
+    }
+    let floor = ((f32::from(px) * 0.65).round() as u16).max(8).min(px);
+    ((f32::from(px) * avail as f32 / full_w as f32).floor() as u16).clamp(floor, px)
+}
+
+#[cfg(test)]
+mod fit_font_tests {
+    use super::fit_font_px;
+
+    #[test]
+    fn text_that_fits_keeps_its_size() {
+        assert_eq!(fit_font_px(14, 100, 120), 14);
+    }
+
+    #[test]
+    fn slightly_long_text_shrinks_to_fit() {
+        let px = fit_font_px(20, 200, 160);
+        assert_eq!(px, 16);
+    }
+
+    #[test]
+    fn very_long_text_stops_at_the_floor() {
+        assert_eq!(fit_font_px(20, 1000, 100), 13);
+        assert_eq!(fit_font_px(10, 1000, 10), 8);
+    }
 }
 
 /// Side view of a pistol, `size` px tall and 1.5x as wide, facing right, at (`x`, `y`).
