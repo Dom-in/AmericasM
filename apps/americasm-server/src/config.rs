@@ -367,6 +367,10 @@ bind = "0.0.0.0:30120"
 # TCP Resource Asset HTTP bind address (serves client Lua/NUI manifests; set "" or "off" to disable).
 asset_http_bind = "0.0.0.0:30122"
 
+# Web page with a Connect button for people who open http://<your server>:30120 in a browser
+# (TCP on the game port; also on the asset port above).
+connect_page = true
+
 # Hardware tier profile: "high" (64 default slots) or "standard" (32 default slots).
 profile = "high"
 
@@ -1396,6 +1400,8 @@ const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "bind",
     "asset_http_bind",
     "sv_asset_http_bind",
+    "connect_page",
+    "sv_connect_page",
     "asset_cdn_url",
     "sv_asset_cdn_url",
     "profile",
@@ -1751,6 +1757,8 @@ fn validate_typed_toml_value(
         | "ac_enabled"
         | "require_signed_resources"
         | "script_player_ips"
+        | "connect_page"
+        | "sv_connect_page"
         | "masterlist_v2_enabled"
         | "masterlist_v2" => {
             if parse_bool(unq).is_none() {
@@ -2549,6 +2557,9 @@ pub struct ServerConfig {
     pub rcon_allow_remote: bool,
     /// Optional TCP bind address for HTTP/1.1 BLAKE3 client asset server (disabled unless set).
     pub asset_http_bind: Option<String>,
+    /// Serve a web page with the server's card and a Connect button on the asset port and on TCP
+    /// at the game port (default `true`; needs `asset_http_bind`).
+    pub connect_page: bool,
     /// Optional external CDN base URL (`https://...` or `http://127.0.0.1[:port]` for local tests)
     /// advertised in `/manifest` and used for `302 Found` stream asset redirects while preserving
     /// authoritative BLAKE3 hashes on `/manifest`.
@@ -2813,6 +2824,7 @@ impl Default for ServerConfig {
             rcon_bind: DEFAULT_RCON_BIND.to_owned(),
             rcon_allow_remote: false,
             asset_http_bind: Some(DEFAULT_ASSET_HTTP_BIND.to_owned()),
+            connect_page: true,
             asset_cdn_url: None,
             admin_api_token: None,
             webpanel_delegation_token: None,
@@ -3254,6 +3266,11 @@ impl ServerConfig {
                         cfg.asset_http_bind = Some(trimmed.to_owned());
                     }
                 }
+                "connect_page" | "sv_connect_page" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.connect_page = b;
+                    }
+                }
                 "asset_cdn_url" | "sv_asset_cdn_url" => {
                     let trimmed = unquoted.trim();
                     if trimmed.is_empty()
@@ -3652,6 +3669,11 @@ impl ServerConfig {
                 }
                 "sv_asset_http_bind" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     cfg.asset_http_bind = Some(tokens[1].clone());
+                }
+                "sv_connect_page" if tokens.len() >= 2 => {
+                    if let Some(b) = parse_bool(&tokens[1]) {
+                        cfg.connect_page = b;
+                    }
                 }
                 "sv_asset_cdn_url" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     if let Ok(valid) = validate_asset_cdn_url(&tokens[1]) {
@@ -4482,6 +4504,14 @@ mod tests {
             vec!["1. Respect", "2. No RDM, VDM, or metagaming", "a, b"]
         );
         assert_eq!(parse_string_list("a, b"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn connect_page_is_on_unless_turned_off() {
+        assert!(ServerConfig::default().connect_page);
+        assert!(ServerConfig::parse_toml(DEFAULT_SERVER_TOML).connect_page);
+        assert!(!ServerConfig::parse_toml("connect_page = false\n").connect_page);
+        assert!(!ServerConfig::parse_cfg("sv_connect_page false\n").connect_page);
     }
 
     #[test]

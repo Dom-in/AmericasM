@@ -41,6 +41,7 @@ services:
       AMERICASM_ADMIN_TRUSTED_PROXIES: "${AMERICASM_ADMIN_TRUSTED_PROXIES:-}"
     ports:
       - "30120:30120/udp"
+      - "30120:30120/tcp"
       - "30122:30122/tcp"
     volumes:
       - server_data:/var/lib/americasm/data
