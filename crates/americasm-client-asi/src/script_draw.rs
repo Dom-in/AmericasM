@@ -258,7 +258,11 @@ fn draw_text(
         return;
     }
     let (cw, ch) = (canvas.width as f32, canvas.height as f32);
-    if !x.is_finite() || !y.is_finite() || x < -1.0 || x > 2.0 || y < -1.0 || y > 2.0 {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !(-1.0..=2.0).contains(&x)
+        || !(-1.0..=2.0).contains(&y)
+    {
         return;
     }
     let px = (style.em() * ch).round().clamp(6.0, 200.0) as u16;
