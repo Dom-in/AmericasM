@@ -10,19 +10,33 @@
 //! list of its own. Steps are separated by `;`:
 //!
 //! - `wait:MS` waits.
+//! - `waitveh:MS` waits until the player sits in a vehicle, that long at most.
 //! - `state` logs one reading.
 //! - `watch:MS` logs a reading each time it changes, for that long.
 //! - `pad:BUTTONS:MS` holds pad buttons down inside the game for that long without waiting for
 //!   it, so a `watch` after it sees the press. Buttons are joined by `+`: `ls`, `rs`, `a`, `b`,
 //!   `x`, `y`, `lb`, `rb`, `lt`, `rt`, `up`, `down`, `left`, `right`, `view`, `menu`, or a hex
 //!   mask.
+//! - `key:KEY:MS` reports a keyboard key down to the host's key polls for that long, also
+//!   without waiting: a letter, a digit or a `0x` virtual key code. What the host turns it into
+//!   shows as `pad=` in the readings.
 //! - `n:NATIVE:ARGS>RET` calls a native: a name from [`NATIVE_NAMES`] or a hex hash, arguments
-//!   separated by `,` (`p` the player's ped, `i5` an int, `f1.5` a float, `b1` a bool, `hABCD` a
-//!   hash), and what it returns (`i`, `f`, `b`; nothing when left out).
+//!   separated by `,` (`p` the player's ped, `v` the vehicle the player sits in, `i5` an int,
+//!   `f1.5` a float, `b1` a bool, `hABCD` a hash), and what it returns (`i`, `f`, `b`; nothing
+//!   when left out).
 //! - `mark:TEXT` logs the text, to line a screenshot up with the log.
 //! - `expect:FIELD=0|1` logs `PASS` or `FAIL`: whether `enabled0`, `enabled1`, `active0`,
 //!   `active1` or `focusing` had that value at any reading of the last `watch` (or at the last
 //!   `state`). This is what a scripted check of a server switch ends with.
+//!
+//! `AMERICASM_ABILITY_PROBE=car` runs [`CAR_STEPS`]: the headlight and radio wheel buttons, by
+//! pad and by key, then the lights set by a call. A reading in a vehicle ends with `lights=`,
+//! the raw flags of the car's lights. `all` runs [`DEFAULT_STEPS`] and then [`CAR_STEPS`].
+//!
+//! `AMERICASM_ABILITY_TRACE=1` (multiplayer, with the probe on): logs each different call the
+//! game's own scripts make to the natives in [`TRACED`], as the singleplayer probe does. In
+//! place of `1`, and in `AMERICASM_SP_TRACE`, a comma separated list adds natives: `car` for
+//! [`CAR_TRACED`], or hex hashes (see [`trace_list`]).
 //!
 //! `AMERICASM_SP_PROBE=<file>` (singleplayer, where the rest of the client stays off): writes to
 //! that file each game script the first time it runs, a reading each time it changes, and each
@@ -62,6 +76,8 @@ pub const NATIVE_NAMES: &[(&str, u64)] = &[
     ("type", SET_SPECIAL_ABILITY_TYPE),
     ("focusing", IS_PLAYER_FREE_FOCUSING),
     ("trail", MODIFY_INFINITE_TRAIL_VISION),
+    ("lights", SET_VEHICLE_LIGHTS),
+    ("fullbeam", SET_VEHICLE_FULLBEAM),
 ];
 
 /// The steps `AMERICASM_ABILITY_PROBE=1` runs: both sticks as the game stands, then again with
@@ -77,6 +93,26 @@ mark:activate 0;n:activate:p,i0;watch:5000;\
 mark:keys by hand now;watch:15000;\
 mark:done;state";
 
+pub const SET_VEHICLE_LIGHTS: u64 = 0x6AD3_5182_9D60_F5F1;
+pub const SET_VEHICLE_FULLBEAM: u64 = 0x9408_EC23_8C9C_66B2;
+
+/// The steps `AMERICASM_ABILITY_PROBE=car` runs once the player sits in a vehicle (two minutes
+/// to get in): the headlight button as a tap and as a hold, the radio wheel button held, the
+/// `H` and `Q` keys the same way, then the lights set by a call.
+pub const CAR_STEPS: &str = "waitveh:120000;wait:3000;state;\
+mark:pad right tap;pad:right:250;watch:3000;\
+mark:pad right tap again;pad:right:250;watch:3000;\
+mark:pad right hold;pad:right:1500;watch:4000;\
+mark:pad left hold;pad:left:3000;watch:4500;\
+mark:key H tap;key:H:250;watch:3000;\
+mark:key H hold;key:H:1500;watch:4000;\
+mark:key Q hold;key:Q:3000;watch:4500;\
+mark:lights on by call;n:lights:v,i2;watch:2500;\
+mark:full beam by call;n:fullbeam:v,b1;watch:2500;\
+mark:lights back by call;n:fullbeam:v,b0;n:lights:v,i0;watch:2500;\
+mark:keys by hand now;watch:20000;\
+mark:done;state";
+
 /// The two abilities a ped has.
 pub const ABILITY_COUNT: usize = 2;
 
@@ -85,6 +121,8 @@ pub const ABILITY_COUNT: usize = 2;
 pub enum Arg {
     /// The player's ped: two cells.
     Ped,
+    /// The vehicle the player sits in: two cells.
+    Veh,
     Int(i32),
     Float(f32),
     Bool(bool),
@@ -111,12 +149,23 @@ pub struct PadHold {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Wait(u64),
+    /// Waits until the player sits in a vehicle, this long at most.
+    WaitVeh(u64),
     State,
     Watch(u64),
     Pad(PadHold, u64),
-    Native { hash: u64, args: Vec<Arg>, ret: Ret },
+    /// A virtual key reported down to the host.
+    Key(i32, u64),
+    Native {
+        hash: u64,
+        args: Vec<Arg>,
+        ret: Ret,
+    },
     Mark(String),
-    Expect { field: usize, value: bool },
+    Expect {
+        field: usize,
+        value: bool,
+    },
 }
 
 /// The flags an `expect` step can name, in the order of [`Reading::flags`].
@@ -171,10 +220,27 @@ fn parse_pad(raw: &str) -> Option<PadHold> {
     Some(hold)
 }
 
+/// A key for a `key` step: a letter or a digit (its virtual key code), or `0x` and a code.
+fn parse_key(raw: &str) -> Option<i32> {
+    let raw = raw.trim();
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        return i32::from_str_radix(hex, 16)
+            .ok()
+            .filter(|vk| (1..256).contains(vk));
+    }
+    match raw.as_bytes() {
+        [c] if c.is_ascii_alphanumeric() => Some(i32::from(c.to_ascii_uppercase())),
+        _ => None,
+    }
+}
+
 fn parse_arg(raw: &str) -> Option<Arg> {
     let raw = raw.trim();
     if raw.eq_ignore_ascii_case("p") {
         return Some(Arg::Ped);
+    }
+    if raw.eq_ignore_ascii_case("v") {
+        return Some(Arg::Veh);
     }
     let (kind, value) = raw.split_at_checked(1)?;
     match kind {
@@ -222,10 +288,16 @@ fn parse_native(raw: &str) -> Option<Step> {
         .filter(|a| !a.trim().is_empty())
         .map(parse_arg)
         .collect::<Option<Vec<_>>>()?;
-    // A ped takes two cells; the invoker takes 24 cells at most.
+    // A ped or a vehicle takes two cells; the invoker takes 24 cells at most.
     let cells: usize = args
         .iter()
-        .map(|a| if *a == Arg::Ped { 2 } else { 1 })
+        .map(|a| {
+            if matches!(a, Arg::Ped | Arg::Veh) {
+                2
+            } else {
+                1
+            }
+        })
         .sum();
     (cells <= crate::native_invoker::MAX_SYNC_NATIVE_ARGS).then_some(Step::Native {
         hash,
@@ -246,6 +318,10 @@ pub fn parse_steps(raw: &str) -> Result<Vec<Step>, String> {
         let (kind, rest) = part.split_once(':').unwrap_or((part, ""));
         let step = match kind.trim().to_ascii_lowercase().as_str() {
             "wait" => rest.trim().parse().ok().map(Step::Wait),
+            "waitveh" => rest.trim().parse().ok().map(Step::WaitVeh),
+            "key" => rest
+                .split_once(':')
+                .and_then(|(key, ms)| Some(Step::Key(parse_key(key)?, ms.trim().parse().ok()?))),
             "state" if rest.is_empty() => Some(Step::State),
             "watch" => rest.trim().parse().ok().map(Step::Watch),
             "pad" => rest.split_once(':').and_then(|(buttons, ms)| {
@@ -270,6 +346,14 @@ pub fn steps_for(value: Option<&str>) -> Option<Result<Vec<Step>, String>> {
     match v {
         "" | "0" => None,
         "1" => Some(parse_steps(DEFAULT_STEPS)),
+        _ if v.eq_ignore_ascii_case("car") => Some(parse_steps(CAR_STEPS)),
+        _ if v.eq_ignore_ascii_case("all") => {
+            Some(parse_steps(DEFAULT_STEPS).and_then(|mut steps| {
+                steps.push(Step::Mark("get in a vehicle now".to_owned()));
+                steps.extend(parse_steps(CAR_STEPS)?);
+                Ok(steps)
+            }))
+        }
         _ => Some(parse_steps(v)),
     }
 }
@@ -283,6 +367,10 @@ pub struct Reading {
     pub focusing: Option<bool>,
     /// The pad buttons the game was given last.
     pub pad: u32,
+    /// Whether the player sits in a vehicle.
+    pub in_vehicle: bool,
+    /// The raw flags of that vehicle's lights, when they can be read.
+    pub lights: Option<u32>,
 }
 
 impl Reading {
@@ -297,12 +385,15 @@ impl Reading {
         ]
     }
 
-    /// Whether `other` differs enough to log: any flag, the pad, or an amount by a tenth.
+    /// Whether `other` differs enough to log: any flag, the pad, the vehicle or its lights, or
+    /// an amount by a tenth.
     pub fn differs(&self, other: &Self) -> bool {
         self.enabled != other.enabled
             || self.active != other.active
             || self.focusing != other.focusing
             || self.pad != other.pad
+            || self.in_vehicle != other.in_vehicle
+            || self.lights != other.lights
             || self
                 .amount
                 .iter()
@@ -337,7 +428,12 @@ impl fmt::Display for Reading {
             amount(self.amount[1]),
             flag(self.focusing),
             self.pad
-        )
+        )?;
+        match (self.in_vehicle, self.lights) {
+            (false, _) => Ok(()),
+            (true, Some(lights)) => write!(f, " lights={lights:#010x}"),
+            (true, None) => write!(f, " lights=?"),
+        }
     }
 }
 
@@ -346,8 +442,12 @@ pub trait Game {
     /// Calls a native; `None` when it is not there or the player's ped is not known.
     fn call(&mut self, hash: u64, args: &[Arg], ret: Ret) -> Option<u64>;
     fn hold_pad(&mut self, hold: PadHold, ms: u64);
+    /// Reports a virtual key down to the host for `ms`.
+    fn hold_key(&mut self, vk: i32, ms: u64);
     /// The pad buttons the game was given last.
     fn pad(&mut self) -> u32;
+    /// Whether the player sits in a vehicle, and the raw flags of its lights when readable.
+    fn vehicle(&mut self) -> (bool, Option<u32>);
     fn log(&mut self, line: &str);
 }
 
@@ -370,6 +470,7 @@ pub fn read(game: &mut dyn Game) -> Reading {
         .call(IS_PLAYER_FREE_FOCUSING, &[Arg::Int(0)], Ret::Bool)
         .map(|v| v & 0xFF != 0);
     r.pad = game.pad();
+    (r.in_vehicle, r.lights) = game.vehicle();
     r
 }
 
@@ -384,6 +485,8 @@ pub struct Runner {
     /// When the running `wait` or `watch` ends.
     until: Option<u64>,
     watching: bool,
+    /// The running wait ends early once the player sits in a vehicle.
+    waiting_vehicle: bool,
     watch_lines: u32,
     last: Option<Reading>,
     /// Which flags read true, and which false, since the last `watch` or `state` began: one
@@ -399,6 +502,7 @@ impl Runner {
             next: 0,
             until: None,
             watching: false,
+            waiting_vehicle: false,
             watch_lines: 0,
             last: None,
             seen_true: 0,
@@ -442,11 +546,22 @@ impl Runner {
                     self.last = Some(r);
                 }
             }
-            if now_ms < until {
+            if self.waiting_vehicle {
+                let seated = game.vehicle().0;
+                if !seated && now_ms < until {
+                    return;
+                }
+                game.log(if seated {
+                    "in a vehicle"
+                } else {
+                    "no vehicle in time, the steps run on foot"
+                });
+            } else if now_ms < until {
                 return;
             }
             self.until = None;
             self.watching = false;
+            self.waiting_vehicle = false;
         }
         while let Some(step) = self.steps.get(self.next).cloned() {
             self.next += 1;
@@ -454,6 +569,15 @@ impl Runner {
                 Step::Wait(ms) => {
                     self.until = Some(now_ms + ms);
                     return;
+                }
+                Step::WaitVeh(ms) => {
+                    self.until = Some(now_ms + ms);
+                    self.waiting_vehicle = true;
+                    return;
+                }
+                Step::Key(vk, ms) => {
+                    game.hold_key(vk, ms);
+                    game.log(&format!("key hold vk={vk:#04x} ms={ms}"));
                 }
                 Step::Watch(ms) => {
                     self.log_reading(game, "watch");
@@ -510,13 +634,22 @@ impl Runner {
     }
 }
 
-/// Lays `args` out as the game's script runtime does, with `ped` for [`Arg::Ped`].
-pub fn build_args(args: &[Arg], ret: Ret, ped: Option<NativeGuid>) -> Option<NativeCallArgs> {
+/// Lays `args` out as the game's script runtime does, with `ped` for [`Arg::Ped`] and `veh` for
+/// [`Arg::Veh`].
+pub fn build_args(
+    args: &[Arg],
+    ret: Ret,
+    ped: Option<NativeGuid>,
+    veh: Option<NativeGuid>,
+) -> Option<NativeCallArgs> {
     let mut out = NativeCallArgs::with_returns(u32::from(ret != Ret::Nothing));
     for a in args {
         match *a {
             Arg::Ped => {
                 out.push_guid(ped?);
+            }
+            Arg::Veh => {
+                out.push_guid(veh?);
             }
             Arg::Int(v) => {
                 out.push_i32(v);
@@ -537,43 +670,42 @@ pub fn build_args(args: &[Arg], ret: Ret, ped: Option<NativeGuid>) -> Option<Nat
 
 // ---- Multiplayer: the step list ----
 
+/// What the runtime hands the probe each tick: the player's ped, and the vehicle the player
+/// sits in with the raw flags of its lights.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TickInput {
+    pub ped: Option<NativeGuid>,
+    pub veh: Option<NativeGuid>,
+    pub in_vehicle: bool,
+    pub lights: Option<u32>,
+}
+
 struct MpProbe {
     runner: Runner,
-    started: Instant,
+    started: Option<Instant>,
+    /// Natives to trace, hooked on the first tick.
+    trace: Option<String>,
 }
 
 static MP: Mutex<Option<MpProbe>> = Mutex::new(None);
 static MP_INIT: std::sync::Once = std::sync::Once::new();
+static MP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set once the multiplayer trace is hooked: the script run hook then names the running script.
+static MP_TRACE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-struct MpGame {
-    ped: Option<NativeGuid>,
-}
-
-impl Game for MpGame {
-    fn call(&mut self, hash: u64, args: &[Arg], ret: Ret) -> Option<u64> {
-        let mut a = build_args(args, ret, self.ped)?;
-        // SAFETY: called from `tick`, on the main script thread.
-        unsafe { crate::native_invoker::invoke_sync_optional(hash, &mut a) }.map(|r| r.as_u64())
-    }
-
-    fn hold_pad(&mut self, hold: PadHold, ms: u64) {
-        crate::pad_input::hold_for_test(hold.buttons, hold.lt, hold.rt, ms);
-    }
-
-    fn pad(&mut self) -> u32 {
-        crate::pad_input::last_buttons()
-    }
-
-    fn log(&mut self, line: &str) {
-        crate::diag_log::log("ability_probe", line);
+/// The extra natives for a value of `AMERICASM_ABILITY_TRACE`: `None` when the trace is off.
+pub fn trace_request(value: Option<&str>) -> Option<String> {
+    let v = value?.trim();
+    match v {
+        "" | "0" => None,
+        "1" => Some(String::new()),
+        _ => Some(v.to_owned()),
     }
 }
 
-/// Once per script tick in the world. Does nothing unless `AMERICASM_ABILITY_PROBE` is set.
-///
-/// # Safety
-/// Main thread only, inside the script tick. `ped` is the local player's ped handle.
-pub unsafe fn tick(ped: Option<NativeGuid>, now: Instant) {
+/// Whether the multiplayer probe has steps left to run. The first call reads
+/// `AMERICASM_ABILITY_PROBE`; without it this stays `false` and the runtime does nothing more.
+pub fn active() -> bool {
     MP_INIT.call_once(|| {
         let raw = std::env::var("AMERICASM_ABILITY_PROBE").ok();
         match steps_for(raw.as_deref()) {
@@ -589,22 +721,130 @@ pub unsafe fn tick(ped: Option<NativeGuid>, now: Instant) {
                 if let Ok(mut g) = MP.lock() {
                     *g = Some(MpProbe {
                         runner: Runner::new(steps),
-                        started: now,
+                        started: None,
+                        trace: trace_request(
+                            std::env::var("AMERICASM_ABILITY_TRACE").ok().as_deref(),
+                        ),
                     });
+                    MP_ON.store(true, Ordering::Release);
                 }
             }
             Some(Err(e)) => crate::diag_log::log("ability_probe", &format!("not started: {e}")),
             None => {}
         }
     });
+    MP_ON.load(Ordering::Acquire)
+}
+
+/// Whether the script run hook should name the running script for the multiplayer trace.
+pub fn mp_trace_on() -> bool {
+    MP_TRACE_ON.load(Ordering::Relaxed)
+}
+
+/// The script run hook, on a game script thread: the script about to run there.
+pub fn note_running_script(prog_hash: u32) {
+    CURRENT_PROG.with(|c| c.set(prog_hash));
+}
+
+/// Offset of the `u32` entity id in a vehicle, and of the flags in its lights component (the
+/// ones `world_sync::apply_vehicle_lights_comp` writes).
+const VEH_ENTITY_ID_OFF: usize = 0x9c;
+const LIGHTS_FLAGS_OFF: usize = 0x10;
+
+/// The raw flags of a vehicle's lights component, for the readings.
+///
+/// # Safety
+/// Main script thread, with a live `veh_ptr`.
+pub unsafe fn read_vehicle_lights(
+    base: usize,
+    cv: &crate::discovery::ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+) -> Option<u32> {
+    let rva = cv.veh_comp_lights_get?;
+    if base == 0
+        || veh_ptr < 0x1_0000
+        || veh_ptr & 0x07 != 0
+        || !crate::discovery::is_readable_range(veh_ptr + VEH_ENTITY_ID_OFF, 4)
+    {
+        return None;
+    }
+    // SAFETY: four readable bytes checked above.
+    let id = unsafe { ((veh_ptr + VEH_ENTITY_ID_OFF) as *const u32).read_unaligned() };
+    if id == 0 {
+        return None;
+    }
+    type GetLightsFn = unsafe extern "C" fn(u32) -> *mut u8;
+    // SAFETY: the function was resolved from a unique signature in this image.
+    let get: GetLightsFn = unsafe { std::mem::transmute(base + rva) };
+    // SAFETY: on the main script thread, with the id of a live vehicle.
+    let comp = crate::runtime::untag_ptr(unsafe { get(id) } as u64);
+    if comp < 0x1_0000 || !crate::discovery::is_readable_range(comp + LIGHTS_FLAGS_OFF, 4) {
+        return None;
+    }
+    // SAFETY: four readable bytes checked above.
+    Some(unsafe { ((comp + LIGHTS_FLAGS_OFF) as *const u32).read_unaligned() })
+}
+
+struct MpGame {
+    input: TickInput,
+}
+
+impl Game for MpGame {
+    fn call(&mut self, hash: u64, args: &[Arg], ret: Ret) -> Option<u64> {
+        let mut a = build_args(args, ret, self.input.ped, self.input.veh)?;
+        // The probe's own calls are not the game's: keep them out of the trace.
+        IN_PROBE.with(|f| f.set(true));
+        let _reset = ProbeCalls;
+        // SAFETY: called from `tick`, on the main script thread.
+        unsafe { crate::native_invoker::invoke_sync_optional(hash, &mut a) }.map(|r| r.as_u64())
+    }
+
+    fn hold_pad(&mut self, hold: PadHold, ms: u64) {
+        crate::pad_input::hold_for_test(hold.buttons, hold.lt, hold.rt, ms);
+    }
+
+    fn hold_key(&mut self, vk: i32, ms: u64) {
+        crate::input_gate::hold_key_for_test(vk, ms);
+    }
+
+    fn pad(&mut self) -> u32 {
+        crate::pad_input::last_buttons()
+    }
+
+    fn vehicle(&mut self) -> (bool, Option<u32>) {
+        (self.input.in_vehicle, self.input.lights)
+    }
+
+    fn log(&mut self, line: &str) {
+        crate::diag_log::log("ability_probe", line);
+    }
+}
+
+/// Once per script tick in the world, while [`active`].
+///
+/// # Safety
+/// Main thread only, inside the script tick. The handles in `input` are the local player's.
+pub unsafe fn tick(input: TickInput, now: Instant) {
+    if !active() {
+        return;
+    }
     let Ok(mut g) = MP.lock() else { return };
     let Some(p) = g.as_mut() else { return };
     if p.runner.done() {
         *g = None;
+        MP_ON.store(false, Ordering::Release);
         return;
     }
-    let now_ms = now.saturating_duration_since(p.started).as_millis() as u64;
-    p.runner.step(now_ms, &mut MpGame { ped });
+    if let Some(extra) = p.trace.take() {
+        TRACE_TO_DIAG.store(true, Ordering::Release);
+        // SAFETY: in the script tick, after the client indexed this game's natives.
+        let traces = unsafe { install_traces(&extra) };
+        MP_TRACE_ON.store(traces > 0, Ordering::Release);
+        crate::diag_log::log("ability_probe", &format!("trace ready traces={traces}"));
+    }
+    let started = *p.started.get_or_insert(now);
+    let now_ms = now.saturating_duration_since(started).as_millis() as u64;
+    p.runner.step(now_ms, &mut MpGame { input });
 }
 
 // ---- Singleplayer: watch only ----
@@ -694,7 +934,9 @@ pub fn sp_start() -> bool {
                         crate::boot_spawn::install_script_watch(title.base, &title.save_free_boot)
                     };
                     // SAFETY: the natives were indexed from this image just above.
-                    let traces = unsafe { install_traces() };
+                    let traces = unsafe {
+                        install_traces(&std::env::var("AMERICASM_SP_TRACE").unwrap_or_default())
+                    };
                     sp_log(&format!(
                         "probe ready natives={natives} script_watch={} traces={traces}",
                         hook.is_some()
@@ -749,6 +991,16 @@ struct Traced {
 }
 
 static TRACE_TABLE: std::sync::OnceLock<Vec<Traced>> = std::sync::OnceLock::new();
+/// Where trace lines go: the client log in multiplayer, the singleplayer file otherwise.
+static TRACE_TO_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn trace_out(line: &str) {
+    if TRACE_TO_DIAG.load(Ordering::Relaxed) {
+        crate::diag_log::log("ability_probe", line);
+    } else {
+        sp_log(line);
+    }
+}
 static TRACE_SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
 
 /// A key for "this script made this call": the native, the script, and the cells after a
@@ -767,15 +1019,48 @@ pub fn trace_key(native: usize, prog: u32, cells: &[u64], lead_entity: bool) -> 
     h
 }
 
-/// The natives to trace: [`TRACED`] plus the hashes in `extra` (comma separated hex).
+/// More natives to trace for the car checks, asked for with the word `car`: what sets a car's
+/// lights, and how the game's scripts read and switch off controls (the cells of those calls
+/// are the control's name hash).
+pub const CAR_TRACED: &[(&str, u64, bool)] = &[
+    ("lights", SET_VEHICLE_LIGHTS, true),
+    ("fullbeam", SET_VEHICLE_FULLBEAM, true),
+    ("indicator", 0x1561_A233_A564_614A, true),
+    ("control_pressed", 0x6A8D_A5B5_0C5D_E432, false),
+    ("control_just_pressed", 0xE224_B6D0_A7FB_E8EF, false),
+    ("control_just_released", 0x62C7_BE19_AF06_BFDA, false),
+    ("control_disable", 0xF863_0943_0166_4992, false),
+    ("control_enable", 0xA29B_3EAA_CAED_DFDA, false),
+    ("input_dd84", 0xDD84_67BE_F785_51EA, false),
+    ("input_a160", 0xA160_7A44_6D5B_2865, false),
+    ("ui_89ed", 0x89ED_4E3C_EB6A_DDBD, false),
+];
+
+/// The natives to trace: [`TRACED`] plus what `extra` names, separated by commas: `car` for
+/// [`CAR_TRACED`], or a hex hash, with a `+` in front when its first two cells are an entity.
 pub fn trace_list(extra: &str) -> Vec<(String, u64, bool)> {
     let mut out: Vec<(String, u64, bool)> = TRACED
         .iter()
         .map(|(n, h, e)| ((*n).to_owned(), *h, *e))
         .collect();
-    for h in extra.split(',').filter_map(parse_hex_u64) {
-        if h != 0 && !out.iter().any(|(_, x, _)| *x == h) {
-            out.push((format!("{h:#018x}"), h, false));
+    for part in extra.split(',').map(str::trim) {
+        if part.eq_ignore_ascii_case("car") {
+            for (n, h, e) in CAR_TRACED {
+                if !out.iter().any(|(_, x, _)| x == h) {
+                    out.push(((*n).to_owned(), *h, *e));
+                }
+            }
+            continue;
+        }
+        let (lead_entity, hex) = match part.strip_prefix('+') {
+            Some(hex) => (true, hex),
+            None => (false, part),
+        };
+        if let Some(h) = parse_hex_u64(hex)
+            && h != 0
+            && !out.iter().any(|(_, x, _)| *x == h)
+        {
+            out.push((format!("{h:#018x}"), h, lead_entity));
         }
     }
     out
@@ -826,19 +1111,20 @@ fn on_traced_native(regs: &mut americasm_hook::HookRegs, index: usize) {
         return;
     }
     let shown: Vec<String> = cells[..n].iter().map(|c| format!("{c:#x}")).collect();
-    sp_log(&format!(
+    trace_out(&format!(
         "call {} by prog_hash=0x{prog:08x} argc={argc} cells=[{}]",
         t.name,
         shown.join(",")
     ));
 }
 
-/// Hooks the entry of each native to trace. Returns how many were hooked.
+/// Hooks the entry of each native to trace: [`TRACED`] and the hashes in `extra`. Returns how
+/// many were hooked.
 ///
 /// # Safety
 /// The native index must be the running game's.
-unsafe fn install_traces() -> usize {
-    let list = trace_list(&std::env::var("AMERICASM_SP_TRACE").unwrap_or_default());
+unsafe fn install_traces(extra: &str) -> usize {
+    let list = trace_list(extra);
     let table = TRACE_TABLE.get_or_init(|| {
         list.iter()
             .map(|(name, _, lead_entity)| Traced {
@@ -851,7 +1137,7 @@ unsafe fn install_traces() -> usize {
     let mut hooked = 0;
     for (index, (name, hash, _)) in list.iter().enumerate().take(table.len()) {
         let Some(handler) = crate::native_invoker::resolve_native_handler(*hash) else {
-            sp_log(&format!("trace {name}: native not found"));
+            trace_out(&format!("trace {name}: native not found"));
             continue;
         };
         // SAFETY: the handler is a function entry from the scan of the game's native stubs.
@@ -868,7 +1154,7 @@ unsafe fn install_traces() -> usize {
                 // Kept for the whole session: never unhooked.
                 std::mem::forget(detour);
             }
-            Err(e) => sp_log(&format!("trace {name}: not hooked: {e}")),
+            Err(e) => trace_out(&format!("trace {name}: not hooked: {e}")),
         }
     }
     hooked
@@ -907,15 +1193,21 @@ unsafe fn call_direct(hash: u64, args: &mut NativeCallArgs) -> Option<[u64; 3]> 
 
 impl Game for SpGame {
     fn call(&mut self, hash: u64, args: &[Arg], ret: Ret) -> Option<u64> {
-        let mut a = build_args(args, ret, self.ped)?;
+        let mut a = build_args(args, ret, self.ped, None)?;
         // SAFETY: called from `sp_on_script_run`, on a game script thread.
         unsafe { call_direct(hash, &mut a) }.map(|r| r[0])
     }
 
     fn hold_pad(&mut self, _hold: PadHold, _ms: u64) {}
 
+    fn hold_key(&mut self, _vk: i32, _ms: u64) {}
+
     fn pad(&mut self) -> u32 {
         0
+    }
+
+    fn vehicle(&mut self) -> (bool, Option<u32>) {
+        (false, None)
     }
 
     fn log(&mut self, line: &str) {
@@ -985,7 +1277,10 @@ mod tests {
         active: [bool; 2],
         amount: [f32; 2],
         pad: u32,
+        seated: bool,
+        lights: Option<u32>,
         holds: Vec<(PadHold, u64)>,
+        keys: Vec<(i32, u64)>,
         calls: Vec<(u64, Vec<Arg>)>,
         lines: Vec<String>,
     }
@@ -1018,13 +1313,135 @@ mod tests {
             self.holds.push((hold, ms));
         }
 
+        fn hold_key(&mut self, vk: i32, ms: u64) {
+            self.keys.push((vk, ms));
+        }
+
         fn pad(&mut self) -> u32 {
             self.pad
+        }
+
+        fn vehicle(&mut self) -> (bool, Option<u32>) {
+            (self.seated, self.lights)
         }
 
         fn log(&mut self, line: &str) {
             self.lines.push(line.to_owned());
         }
+    }
+
+    #[test]
+    fn car_steps_wait_for_a_vehicle_then_press_buttons_keys_and_call_the_lights() {
+        let steps = parse_steps(CAR_STEPS).expect("car steps");
+        assert_eq!(steps[0], Step::WaitVeh(120_000));
+        let pad = |buttons, ms| {
+            Step::Pad(
+                PadHold {
+                    buttons,
+                    lt: false,
+                    rt: false,
+                },
+                ms,
+            )
+        };
+        assert_eq!(steps.iter().filter(|s| **s == pad(0x0200, 250)).count(), 2);
+        assert!(steps.contains(&pad(0x0200, 1500)));
+        assert!(steps.contains(&pad(0x0100, 3000)));
+        assert!(steps.contains(&Step::Key(0x48, 250)));
+        assert!(steps.contains(&Step::Key(0x51, 3000)));
+        assert!(steps.contains(&Step::Native {
+            hash: SET_VEHICLE_LIGHTS,
+            args: vec![Arg::Veh, Arg::Int(2)],
+            ret: Ret::Nothing,
+        }));
+        assert!(steps.contains(&Step::Native {
+            hash: SET_VEHICLE_FULLBEAM,
+            args: vec![Arg::Veh, Arg::Bool(true)],
+            ret: Ret::Nothing,
+        }));
+        assert_eq!(steps_for(Some(" CAR ")), Some(Ok(steps.clone())));
+        let all = steps_for(Some("all")).unwrap().unwrap();
+        let foot = parse_steps(DEFAULT_STEPS).unwrap();
+        assert_eq!(all.len(), foot.len() + 1 + steps.len());
+        assert_eq!(all[..foot.len()], foot[..]);
+        assert_eq!(
+            all[foot.len()],
+            Step::Mark("get in a vehicle now".to_owned())
+        );
+        assert_eq!(all[foot.len() + 1..], steps[..]);
+    }
+
+    #[test]
+    fn keys_are_letters_digits_or_codes() {
+        assert_eq!(parse_key("h"), Some(0x48));
+        assert_eq!(parse_key(" Q "), Some(0x51));
+        assert_eq!(parse_key("7"), Some(0x37));
+        assert_eq!(parse_key("0x14"), Some(0x14));
+        assert_eq!(parse_key("0x0"), None);
+        assert_eq!(parse_key("0x100"), None);
+        assert_eq!(parse_key("caps"), None);
+        assert_eq!(parse_key("-"), None);
+        assert!(parse_steps("key:H").is_err());
+        assert!(parse_steps("key:HH:100").is_err());
+        assert_eq!(parse_steps("key:h:100"), Ok(vec![Step::Key(0x48, 100)]));
+    }
+
+    #[test]
+    fn a_vehicle_wait_ends_when_seated_or_in_time() {
+        let mut game = Fake::default();
+        let mut runner = Runner::new(parse_steps("waitveh:5000;key:h:200;state").unwrap());
+        runner.step(0, &mut game);
+        runner.step(1000, &mut game);
+        assert!(game.lines.is_empty() && game.keys.is_empty());
+        game.seated = true;
+        game.lights = Some(0x100);
+        runner.step(1200, &mut game);
+        assert_eq!(game.lines[0], "in a vehicle");
+        assert_eq!(game.keys, vec![(0x48, 200)]);
+        assert!(game.lines.last().unwrap().ends_with("steps done"));
+        assert!(game.lines.iter().any(|l| l.ends_with(" lights=0x00000100")));
+
+        let mut game = Fake::default();
+        let mut runner = Runner::new(parse_steps("waitveh:5000;state").unwrap());
+        runner.step(0, &mut game);
+        runner.step(4999, &mut game);
+        assert!(game.lines.is_empty());
+        runner.step(5000, &mut game);
+        assert_eq!(game.lines[0], "no vehicle in time, the steps run on foot");
+        assert!(!game.lines[1].contains("lights="));
+    }
+
+    #[test]
+    fn a_watch_logs_the_lights_when_they_change() {
+        let mut game = Fake {
+            seated: true,
+            lights: Some(0),
+            ..Fake::default()
+        };
+        let mut runner = Runner::new(parse_steps("watch:1000").unwrap());
+        runner.step(0, &mut game);
+        runner.step(100, &mut game);
+        assert_eq!(game.lines.len(), 1);
+        game.lights = Some(0x900);
+        runner.step(200, &mut game);
+        assert!(
+            game.lines[1].starts_with("change ") && game.lines[1].ends_with("lights=0x00000900")
+        );
+        game.lights = None;
+        runner.step(300, &mut game);
+        assert!(game.lines[2].ends_with("lights=?"));
+    }
+
+    #[test]
+    fn the_trace_variable_turns_it_on_and_adds_natives() {
+        assert_eq!(trace_request(None), None);
+        assert_eq!(trace_request(Some(" ")), None);
+        assert_eq!(trace_request(Some("0")), None);
+        assert_eq!(trace_request(Some("1")), Some(String::new()));
+        assert_eq!(
+            trace_request(Some(" 0x6AD351829D60F5F1,9408EC238C9C66B2 ")),
+            Some("0x6AD351829D60F5F1,9408EC238C9C66B2".to_owned())
+        );
     }
 
     #[test]
@@ -1130,6 +1547,7 @@ mod tests {
             amount: [Some(10.0), None],
             focusing: Some(false),
             pad: 0x3000,
+            ..Reading::default()
         };
         assert_eq!(
             r.to_string(),
@@ -1276,20 +1694,29 @@ mod tests {
         assert_eq!(last.1, 0x924B_1FEF_0B26_A913);
         assert!(!last.2);
         assert_eq!(last.0, "0x924b1fef0b26a913");
+        // A `+` marks a leading entity, and `car` adds the car list once.
+        let car = trace_list(" car, +0x1234, CAR, 6AD351829D60F5F1");
+        assert_eq!(car.len(), TRACED.len() + CAR_TRACED.len() + 1);
+        assert_eq!(
+            car.last().unwrap(),
+            &("0x0000000000001234".to_owned(), 0x1234, true)
+        );
+        assert!(car.contains(&("lights".to_owned(), SET_VEHICLE_LIGHTS, true)));
+        assert!(car.contains(&("control_pressed".to_owned(), 0x6A8D_A5B5_0C5D_E432, false)));
     }
 
     #[test]
     fn a_ped_argument_takes_two_cells_and_needs_a_ped() {
         let args = [Arg::Ped, Arg::Int(1), Arg::Bool(true), Arg::Float(1.0)];
-        assert!(build_args(&args, Ret::Nothing, None).is_none());
-        let built = build_args(&args, Ret::Bool, Some(NativeGuid([0x11, 0x22]))).unwrap();
+        assert!(build_args(&args, Ret::Nothing, None, None).is_none());
+        let built = build_args(&args, Ret::Bool, Some(NativeGuid([0x11, 0x22])), None).unwrap();
         assert_eq!(
             built.as_slice(),
             &[0x11, 0x22, 1, 1, u64::from(1.0f32.to_bits())]
         );
         assert_eq!(built.expected_returns(), 1);
         assert_eq!(
-            build_args(&[Arg::Int(0)], Ret::Nothing, None)
+            build_args(&[Arg::Int(0)], Ret::Nothing, None, None)
                 .unwrap()
                 .expected_returns(),
             0

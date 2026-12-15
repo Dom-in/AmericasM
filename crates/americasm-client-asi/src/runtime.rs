@@ -7091,15 +7091,6 @@ fn run_script_tick_inner(paused: bool) {
         unsafe {
             crate::story_abilities::tick(title.base, &title.combat_veh_sync, &switches, now)
         };
-        // SAFETY: main thread, inside the script tick; off unless AMERICASM_ABILITY_PROBE is set.
-        unsafe {
-            let ped = crate::world_sync::entity_ptr_to_native_guid(
-                title.base,
-                &title.combat_veh_sync,
-                local_ped,
-            );
-            crate::ability_probe::tick(ped, now);
-        }
     }
 
     // Custom content: mount each resource's stream folder and register its files with the
@@ -7264,6 +7255,24 @@ fn run_script_tick_inner(paused: bool) {
     } else {
         (None, None)
     };
+    // Test only: off unless AMERICASM_ABILITY_PROBE is set.
+    if rt.world_ready && in_play && crate::ability_probe::active() {
+        let cv = &title.combat_veh_sync;
+        // SAFETY: main thread, inside the script tick, with the live local ped and vehicle.
+        unsafe {
+            let input = crate::ability_probe::TickInput {
+                ped: crate::world_sync::entity_ptr_to_native_guid(title.base, cv, local_ped),
+                veh: local_veh_ptr.and_then(|veh| {
+                    crate::world_sync::entity_ptr_to_native_guid(title.base, cv, veh)
+                }),
+                in_vehicle: local_veh_ptr.is_some(),
+                lights: local_veh_ptr.and_then(|veh| {
+                    crate::ability_probe::read_vehicle_lights(title.base, cv, veh)
+                }),
+            };
+            crate::ability_probe::tick(input, now);
+        }
+    }
     // L9 Streamer Mode Car-Radio Suppression: cleanly suppress/mute in-car radio while Streamer
     // Mode (`Page Down`) is active and restore radio state when turned off, leaving game SFX and
     // `americasm-voice` 100% live (NEVER touching `process_audio` WASAPI session mute!).

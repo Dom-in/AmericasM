@@ -581,6 +581,12 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
         }
         // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame; `rcx = scrVMContext*`.
         let r = unsafe { &mut *regs };
+        // Test only: the probe's trace names the script each traced call comes from.
+        if crate::ability_probe::mp_trace_on()
+            && let Some(prog_hash) = running_prog_hash(r.rcx as usize)
+        {
+            crate::ability_probe::note_running_script(prog_hash);
+        }
         if JUST_NO_SCRIPT_OBSERVE_ONLY.load(Ordering::Relaxed) {
             let vm_ctx = r.rcx as usize;
             if is_plausible_user_ptr(vm_ctx) && is_readable_range(vm_ctx, 0x18) {
@@ -647,21 +653,27 @@ extern "C" fn on_scr_thread_run_watch(regs: *mut HookRegs, _user: usize) {
         }
         // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame; `rcx = scrVMContext*`.
         let vm_ctx = unsafe { (*regs).rcx } as usize;
-        if !is_plausible_user_ptr(vm_ctx) || !is_readable_range(vm_ctx, 0x18) {
-            return;
+        if let Some(prog_hash) = running_prog_hash(vm_ctx) {
+            // SAFETY: on a game script thread, just before it runs a script.
+            unsafe { crate::ability_probe::sp_on_script_run(prog_hash) };
         }
-        // SAFETY: 0x18 readable bytes checked above.
-        let thread =
-            unsafe { ((vm_ctx + SCR_VM_CTX_OWNER_THREAD_OFF) as *const usize).read_unaligned() };
-        if !is_plausible_user_ptr(thread) || !is_readable_range(thread, SCR_THREAD_STATE_OFF + 4) {
-            return;
-        }
-        // SAFETY: the thread object is readable up to its state byte, checked above.
-        let prog_hash =
-            unsafe { ((thread + SCR_THREAD_PROG_HASH_OFF) as *const u32).read_unaligned() };
-        // SAFETY: on a game script thread, just before it runs a script.
-        unsafe { crate::ability_probe::sp_on_script_run(prog_hash) };
     });
+}
+
+/// The program hash of the script thread `vm_ctx` (`scrVMContext*`) is about to run, when its
+/// thread object can be read.
+fn running_prog_hash(vm_ctx: usize) -> Option<u32> {
+    if !is_plausible_user_ptr(vm_ctx) || !is_readable_range(vm_ctx, 0x18) {
+        return None;
+    }
+    // SAFETY: 0x18 readable bytes checked above.
+    let thread =
+        unsafe { ((vm_ctx + SCR_VM_CTX_OWNER_THREAD_OFF) as *const usize).read_unaligned() };
+    if !is_plausible_user_ptr(thread) || !is_readable_range(thread, SCR_THREAD_STATE_OFF + 4) {
+        return None;
+    }
+    // SAFETY: the thread object is readable up to its state byte, checked above.
+    Some(unsafe { ((thread + SCR_THREAD_PROG_HASH_OFF) as *const u32).read_unaligned() })
 }
 
 #[allow(dead_code)]

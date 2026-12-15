@@ -108,6 +108,24 @@ fn script_blocks(vk: i32) -> bool {
         && SCRIPT_BLOCKED[vk / 64].load(Ordering::Relaxed) & (1 << (vk % 64)) != 0
 }
 
+/// Test only (`ability_probe` `key` steps): one key reported down to the host until a time on
+/// [`now_ms`]'s clock, `0` for none.
+static TEST_KEY_VK: AtomicI32 = AtomicI32::new(0);
+static TEST_KEY_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// Longest a test key is held.
+const TEST_KEY_MAX_MS: u64 = 10_000;
+
+/// Test only: reports `vk` down to the host's key polls for `ms`, as if held on the keyboard.
+pub fn hold_key_for_test(vk: i32, ms: u64) {
+    TEST_KEY_VK.store(vk, Ordering::Relaxed);
+    TEST_KEY_UNTIL_MS.store(now_ms() + ms.min(TEST_KEY_MAX_MS), Ordering::Release);
+}
+
+/// Whether a poll of `vk` at `now_ms` falls inside a test hold of `held_vk` ending at `until_ms`.
+pub fn test_key_held(vk: i32, held_vk: i32, until_ms: u64, now_ms: u64) -> bool {
+    until_ms != 0 && vk == held_vk && now_ms < until_ms
+}
+
 unsafe extern "system" fn get_async_key_state_hook(vk: i32) -> i16 {
     let orig = ORIG_GET_ASYNC_KEY_STATE.load(Ordering::Acquire);
     if orig == 0 {
@@ -130,7 +148,14 @@ unsafe extern "system" fn get_async_key_state_hook(vk: i32) -> i16 {
     // SAFETY: `orig` is the import-table target this hook replaced, same signature.
     let f: GetAsyncKeyStateFn = unsafe { std::mem::transmute::<usize, GetAsyncKeyStateFn>(orig) };
     // SAFETY: plain Win32 call.
-    let state = unsafe { f(vk) };
+    let mut state = unsafe { f(vk) };
+    let test_until = TEST_KEY_UNTIL_MS.load(Ordering::Acquire);
+    if test_until != 0
+        && test_key_held(vk, TEST_KEY_VK.load(Ordering::Relaxed), test_until, now_ms())
+    {
+        // The high bit is "down now".
+        state |= i16::MIN;
+    }
     let alias = VIEW_ALIAS_VK.load(Ordering::Relaxed);
     if should_apply_view_alias(
         vk,
@@ -334,6 +359,14 @@ mod tests {
         assert!(!script_blocks(0x45) && !script_blocks(-1) && !script_blocks(300));
         set_script_blocked([0; 4]);
         assert!(!script_blocks(0x51));
+    }
+
+    #[test]
+    fn a_test_key_is_down_only_for_its_key_and_its_time() {
+        assert!(test_key_held(0x48, 0x48, 500, 499));
+        assert!(!test_key_held(0x48, 0x48, 500, 500));
+        assert!(!test_key_held(0x51, 0x48, 500, 100));
+        assert!(!test_key_held(0x48, 0x48, 0, 0));
     }
 
     #[test]
