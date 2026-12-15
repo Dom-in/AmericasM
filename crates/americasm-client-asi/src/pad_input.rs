@@ -639,7 +639,18 @@ fn on_reading(state: &mut PadState) {
     let settings = crate::settings_mouse::current();
     // Never let script `DisableControlAction` / `DisableAllControlActions` block pad navigation
     // inside the pause menu, map, or settings screens.
+    // A test's held buttons go in first, so scripts and their blocks see them as a real press.
+    if now < TEST_HOLD_UNTIL.load(Ordering::Acquire) {
+        apply_test_hold(
+            state,
+            TEST_HOLD_BUTTONS.load(Ordering::Relaxed),
+            TEST_HOLD_LT.load(Ordering::Relaxed),
+            TEST_HOLD_RT.load(Ordering::Relaxed),
+        );
+    }
     script_reading(state, now, !(pause_up || map_open || settings.is_some()));
+    // What the game gets when nothing below adds to it (the mouse only adds on its own screens).
+    LAST_BUTTONS.store(state.buttons, Ordering::Relaxed);
     let Ok(mut taps) = TAPS.lock() else { return };
     if !pause_up && !map_open && settings.is_none() {
         taps.clear();
@@ -1352,6 +1363,38 @@ fn script_reading(state: &mut PadState, now: u64, apply_blocks: bool) {
     }
 }
 
+/// Buttons and triggers a test holds down for the game until `TEST_HOLD_UNTIL`
+/// ([`crate::ability_probe`]).
+static TEST_HOLD_BUTTONS: AtomicU32 = AtomicU32::new(0);
+static TEST_HOLD_LT: AtomicBool = AtomicBool::new(false);
+static TEST_HOLD_RT: AtomicBool = AtomicBool::new(false);
+static TEST_HOLD_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Test only: holds pad buttons and triggers down for the game for `ms`, as if pressed on the
+/// pad. Needs a pad reading to add to, so it does nothing while the game reads no pad at all.
+pub fn hold_for_test(buttons: u32, lt: bool, rt: bool, ms: u64) {
+    TEST_HOLD_BUTTONS.store(buttons, Ordering::Relaxed);
+    TEST_HOLD_LT.store(lt, Ordering::Relaxed);
+    TEST_HOLD_RT.store(rt, Ordering::Relaxed);
+    TEST_HOLD_UNTIL.store(now_ms() + ms, Ordering::Release);
+}
+
+/// Adds held buttons and fully pressed triggers to a reading.
+pub fn apply_test_hold(state: &mut PadState, buttons: u32, lt: bool, rt: bool) {
+    state.buttons |= buttons;
+    if lt {
+        state.axes[AXIS_LT] = 1.0;
+    }
+    if rt {
+        state.axes[AXIS_RT] = 1.0;
+    }
+}
+
+/// The pad buttons the game was given at the last reading.
+pub fn last_buttons() -> u32 {
+    LAST_BUTTONS.load(Ordering::Relaxed)
+}
+
 /// Clears the blocked buttons and zeroes the blocked triggers of a reading.
 pub fn apply_script_block(state: &mut PadState, buttons: u32, lt: bool, rt: bool) {
     state.buttons &= !buttons;
@@ -1405,6 +1448,22 @@ pub fn set_script_block(buttons: u32, lt: bool, rt: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_hold_presses_buttons_and_triggers_and_a_script_block_still_hides_them() {
+        let mut state = PadState {
+            buttons: BTN_A,
+            axes: [0.0, 0.2, 0.5, 0.0, 0.0, 0.0],
+        };
+        apply_test_hold(&mut state, 0x3000, true, false);
+        assert_eq!(state.buttons, BTN_A | 0x3000);
+        assert_eq!(state.axes[AXIS_LT], 1.0);
+        assert_eq!(state.axes[AXIS_RT], 0.2);
+        assert_eq!(state.axes[AXIS_LX], 0.5);
+        // A script that disabled the right stick click hides the held one too.
+        apply_script_block(&mut state, 0x2000, false, false);
+        assert_eq!(state.buttons, BTN_A | BTN_LS);
+    }
 
     #[test]
     fn larp_mouse_and_keyboard_mode_is_read_from_either_variable() {

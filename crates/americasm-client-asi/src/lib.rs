@@ -4,6 +4,7 @@
 //! Stays 100% dormant in singleplayer unless `AMERICASM_MP=1`, `CTA_MP=1`, `LARP_MP=1`,
 //! or an `americasm-mp.enabled` / `cta-mp.enabled` marker file is present beside the DLL.
 
+pub mod ability_probe;
 pub mod boot_engage;
 pub mod boot_guard;
 pub mod boot_spawn;
@@ -300,6 +301,17 @@ unsafe extern "system" fn deferred_autostart_work_cb(
     });
 }
 
+/// Deferred start of the singleplayer test probe (`AMERICASM_SP_PROBE`), outside the loader lock.
+#[cfg(all(windows, target_arch = "x86_64", not(test)))]
+unsafe extern "system" fn deferred_sp_probe_cb(
+    _instance: windows_sys::Win32::System::Threading::PTP_CALLBACK_INSTANCE,
+    _context: *mut core::ffi::c_void,
+) {
+    americasm_hook::ffi_guard("asi::deferred_sp_probe", (), || {
+        let _ = ability_probe::sp_start();
+    });
+}
+
 /// Claims the one AmericasM slot of this process. Returns `false` when another copy of the mod
 /// already holds it, so that copy stays dormant. Uses a named mutex scoped to the process id
 /// (kernel32 only, safe under the loader lock); the handle is kept until the process exits.
@@ -377,6 +389,19 @@ pub unsafe extern "system" fn DllMain(
                     ) != 0
                 }
             });
+            // Test only: with multiplayer off and `AMERICASM_SP_PROBE` set, start the watch-only
+            // singleplayer probe. Everything else stays dormant.
+            if !mp_enabled && std::env::var_os("AMERICASM_SP_PROBE").is_some_and(|p| !p.is_empty())
+            {
+                // SAFETY: as above, safe under the loader lock; the work runs later.
+                unsafe {
+                    let _ = TrySubmitThreadpoolCallback(
+                        Some(deferred_sp_probe_cb),
+                        ptr::null_mut(),
+                        ptr::null(),
+                    );
+                }
+            }
         }
         DLL_PROCESS_DETACH => {
             // Always signal lock-free teardown first; skip blocking waits when `reserved != null`

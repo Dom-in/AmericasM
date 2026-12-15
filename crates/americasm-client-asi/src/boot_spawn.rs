@@ -624,6 +624,46 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
     });
 }
 
+/// Test only: hooks the script run call so the singleplayer probe ([`crate::ability_probe`]) sees
+/// each game script run. Nothing is stopped or changed.
+///
+/// # Safety
+/// `title_base` and `sfb` must come from a verified mapped title module.
+pub unsafe fn install_script_watch(
+    title_base: usize,
+    sfb: &ResolvedSaveFreeBoot,
+) -> Option<CallSiteHook> {
+    let site = title_base.wrapping_add(sfb.scr_thread_run_call_site?);
+    // SAFETY: the call site was resolved from a unique signature in this image.
+    unsafe { CallSiteHook::install_before_skippable(site, on_scr_thread_run_watch, 0) }.ok()
+}
+
+/// Singleplayer probe: reads which program is about to run and hands it to
+/// [`crate::ability_probe`]. The call itself always goes ahead.
+extern "C" fn on_scr_thread_run_watch(regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::scr_thread_run_watch", (), || {
+        if regs.is_null() {
+            return;
+        }
+        // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame; `rcx = scrVMContext*`.
+        let vm_ctx = unsafe { (*regs).rcx } as usize;
+        if !is_plausible_user_ptr(vm_ctx) || !is_readable_range(vm_ctx, 0x18) {
+            return;
+        }
+        // SAFETY: 0x18 readable bytes checked above.
+        let thread =
+            unsafe { ((vm_ctx + SCR_VM_CTX_OWNER_THREAD_OFF) as *const usize).read_unaligned() };
+        if !is_plausible_user_ptr(thread) || !is_readable_range(thread, SCR_THREAD_STATE_OFF + 4) {
+            return;
+        }
+        // SAFETY: the thread object is readable up to its state byte, checked above.
+        let prog_hash =
+            unsafe { ((thread + SCR_THREAD_PROG_HASH_OFF) as *const u32).read_unaligned() };
+        // SAFETY: on a game script thread, just before it runs a script.
+        unsafe { crate::ability_probe::sp_on_script_run(prog_hash) };
+    });
+}
+
 #[allow(dead_code)]
 extern "C" fn on_start_startup_script_before(regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::just_no_script_startup", (), || {

@@ -7091,6 +7091,15 @@ fn run_script_tick_inner(paused: bool) {
         unsafe {
             crate::story_abilities::tick(title.base, &title.combat_veh_sync, &switches, now)
         };
+        // SAFETY: main thread, inside the script tick; off unless AMERICASM_ABILITY_PROBE is set.
+        unsafe {
+            let ped = crate::world_sync::entity_ptr_to_native_guid(
+                title.base,
+                &title.combat_veh_sync,
+                local_ped,
+            );
+            crate::ability_probe::tick(ped, now);
+        }
     }
 
     // Custom content: mount each resource's stream folder and register its files with the
