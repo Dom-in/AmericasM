@@ -24,6 +24,8 @@
 //!   separated by `,` (`p` the player's ped, `v` the vehicle the player sits in, `i5` an int,
 //!   `f1.5` a float, `b1` a bool, `hABCD` a hash), and what it returns (`i`, `f`, `b`; nothing
 //!   when left out).
+//! - `hud:PARTS` changes which of the game's HUD parts the client keeps hidden, as the F8
+//!   `hudhide` command does: `off` for none, `wheel` for the usual ones, or part ids.
 //! - `mark:TEXT` logs the text, to line a screenshot up with the log.
 //! - `expect:FIELD=0|1` logs `PASS` or `FAIL`: whether `enabled0`, `enabled1`, `active0`,
 //!   `active1` or `focusing` had that value at any reading of the last `watch` (or at the last
@@ -98,7 +100,9 @@ pub const SET_VEHICLE_FULLBEAM: u64 = 0x9408_EC23_8C9C_66B2;
 
 /// The steps `AMERICASM_ABILITY_PROBE=car` runs once the player sits in a vehicle (two minutes
 /// to get in): the headlight button as a tap and as a hold, the radio wheel button held, the
-/// `H` and `Q` keys the same way, then the lights set by a call.
+/// `H` and `Q` keys the same way, then the lights set by a call, then the radio wheel again
+/// with none of the game's HUD parts kept hidden (the client hides a few by default, see
+/// [`crate::hud_parts`]).
 pub const CAR_STEPS: &str = "waitveh:120000;wait:3000;state;\
 mark:pad right tap;pad:right:250;watch:3000;\
 mark:pad right tap again;pad:right:250;watch:3000;\
@@ -110,8 +114,11 @@ mark:key Q hold;key:Q:3000;watch:4500;\
 mark:lights on by call;n:lights:v,i2;watch:2500;\
 mark:full beam by call;n:fullbeam:v,b1;watch:2500;\
 mark:lights back by call;n:fullbeam:v,b0;n:lights:v,i0;watch:2500;\
+hud:off;wait:2500;\
+mark:pad left hold with hud parts shown;pad:left:3000;watch:4500;\
+mark:key Q hold with hud parts shown;key:Q:3000;watch:4500;\
 mark:keys by hand now;watch:20000;\
-mark:done;state";
+hud:wheel;mark:done;state";
 
 /// The two abilities a ped has.
 pub const ABILITY_COUNT: usize = 2;
@@ -156,6 +163,8 @@ pub enum Step {
     Pad(PadHold, u64),
     /// A virtual key reported down to the host.
     Key(i32, u64),
+    /// The HUD parts the client keeps hidden: one bit per part id.
+    Hud(u64),
     Native {
         hash: u64,
         args: Vec<Arg>,
@@ -328,6 +337,7 @@ pub fn parse_steps(raw: &str) -> Result<Vec<Step>, String> {
                 Some(Step::Pad(parse_pad(buttons)?, ms.trim().parse().ok()?))
             }),
             "n" => parse_native(rest),
+            "hud" => crate::hud_parts::parse_mask(rest).map(Step::Hud),
             "mark" if !rest.trim().is_empty() => Some(Step::Mark(rest.trim().to_owned())),
             "expect" => parse_expect(rest),
             _ => None,
@@ -444,6 +454,8 @@ pub trait Game {
     fn hold_pad(&mut self, hold: PadHold, ms: u64);
     /// Reports a virtual key down to the host for `ms`.
     fn hold_key(&mut self, vk: i32, ms: u64);
+    /// Sets which HUD parts the client keeps hidden.
+    fn hud_mask(&mut self, mask: u64);
     /// The pad buttons the game was given last.
     fn pad(&mut self) -> u32;
     /// Whether the player sits in a vehicle, and the raw flags of its lights when readable.
@@ -578,6 +590,10 @@ impl Runner {
                 Step::Key(vk, ms) => {
                     game.hold_key(vk, ms);
                     game.log(&format!("key hold vk={vk:#04x} ms={ms}"));
+                }
+                Step::Hud(mask) => {
+                    game.hud_mask(mask);
+                    game.log(&format!("hud parts hidden mask={mask:#018x}"));
                 }
                 Step::Watch(ms) => {
                     self.log_reading(game, "watch");
@@ -805,6 +821,10 @@ impl Game for MpGame {
 
     fn hold_key(&mut self, vk: i32, ms: u64) {
         crate::input_gate::hold_key_for_test(vk, ms);
+    }
+
+    fn hud_mask(&mut self, mask: u64) {
+        crate::hud_parts::set_mask(mask);
     }
 
     fn pad(&mut self) -> u32 {
@@ -1202,6 +1222,8 @@ impl Game for SpGame {
 
     fn hold_key(&mut self, _vk: i32, _ms: u64) {}
 
+    fn hud_mask(&mut self, _mask: u64) {}
+
     fn pad(&mut self) -> u32 {
         0
     }
@@ -1281,6 +1303,7 @@ mod tests {
         lights: Option<u32>,
         holds: Vec<(PadHold, u64)>,
         keys: Vec<(i32, u64)>,
+        hud: Vec<u64>,
         calls: Vec<(u64, Vec<Arg>)>,
         lines: Vec<String>,
     }
@@ -1315,6 +1338,10 @@ mod tests {
 
         fn hold_key(&mut self, vk: i32, ms: u64) {
             self.keys.push((vk, ms));
+        }
+
+        fn hud_mask(&mut self, mask: u64) {
+            self.hud.push(mask);
         }
 
         fn pad(&mut self) -> u32 {
@@ -1359,6 +1386,27 @@ mod tests {
             args: vec![Arg::Veh, Arg::Bool(true)],
             ret: Ret::Nothing,
         }));
+        // The radio wheel is tried again with no HUD part hidden, and the usual ones come back.
+        let shown = steps.iter().position(|s| *s == Step::Hud(0)).unwrap();
+        let back = steps
+            .iter()
+            .position(|s| *s == Step::Hud(crate::hud_parts::WHEEL_REVEAL_PARTS))
+            .unwrap();
+        assert!(shown < back);
+        assert_eq!(
+            steps[shown..back]
+                .iter()
+                .filter(|s| **s == pad(0x0100, 3000))
+                .count(),
+            1
+        );
+        let mut game = Fake::default();
+        Runner::new(parse_steps("hud:off;hud:1,2;hud:wheel").unwrap()).step(0, &mut game);
+        assert_eq!(
+            game.hud,
+            vec![0, 0b110, crate::hud_parts::WHEEL_REVEAL_PARTS]
+        );
+        assert!(parse_steps("hud:x").is_err());
         assert_eq!(steps_for(Some(" CAR ")), Some(Ok(steps.clone())));
         let all = steps_for(Some("all")).unwrap().unwrap();
         let foot = parse_steps(DEFAULT_STEPS).unwrap();
