@@ -108,7 +108,9 @@ const DEFAULT_W: f32 = 1280.0;
 const DEFAULT_H: f32 = 800.0;
 const MIN_W: f32 = 940.0;
 const MIN_H: f32 = 600.0;
-pub const HEADER_H: f32 = 76.0;
+pub const HEADER_H: f32 = 56.0;
+pub const RAIL_W_FULL: f32 = 216.0;
+pub const RAIL_W_COMPACT: f32 = 72.0;
 
 const HERO_JPG: &[u8] = include_bytes!("../../assets/launcher/hero.jpg");
 
@@ -123,12 +125,40 @@ pub enum Page {
     Settings,
 }
 
-/// Server list filter chips.
-pub const FILTERS: [(&str, HubTab); 4] = [
-    ("All", HubTab::All),
-    ("Favorites", HubTab::Favorites),
-    ("Recent", HubTab::Recents),
-    ("LAN", HubTab::Lan),
+/// Category / mode filter chips on the Servers page.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ServerFilterKind {
+    All,
+    Roleplay,
+    Freeroam,
+    Drift,
+    Favorites,
+    Lan,
+}
+
+/// Server list filter pills.
+pub const FILTERS: [(&str, ServerFilterKind); 6] = [
+    ("All", ServerFilterKind::All),
+    ("Roleplay", ServerFilterKind::Roleplay),
+    ("Freeroam", ServerFilterKind::Freeroam),
+    ("Drift", ServerFilterKind::Drift),
+    ("Favorites", ServerFilterKind::Favorites),
+    ("LAN", ServerFilterKind::Lan),
+];
+
+/// Active sort column on the Servers page.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum ServerSort {
+    #[default]
+    Players,
+    Ping,
+    Name,
+}
+
+pub const SORTS: [(&str, ServerSort); 3] = [
+    ("Players", ServerSort::Players),
+    ("Ping", ServerSort::Ping),
+    ("Name", ServerSort::Name),
 ];
 
 /// Owner-authored showcase metadata for one server, as the directory last reported it.
@@ -415,7 +445,14 @@ pub struct State {
     pub page: Page,
     pub page_t: f32,
     pub detail: Option<String>,
+    pub inspector: Option<String>,
+    pub inspector_last: Option<String>,
+    pub inspector_t: f32,
     pub filter: usize,
+    pub hide_empty: bool,
+    pub hide_full: bool,
+    pub sort: ServerSort,
+    pub sort_asc: bool,
     pub search: TextBox,
     pub direct: TextBox,
     pub focus: Option<Id>,
@@ -583,7 +620,14 @@ impl State {
             page: Page::Home,
             page_t: 0.0,
             detail: None,
+            inspector: None,
+            inspector_last: None,
+            inspector_t: 0.0,
             filter: 0,
+            hide_empty: false,
+            hide_full: false,
+            sort: ServerSort::Players,
+            sort_asc: false,
             search: TextBox::default(),
             direct: TextBox::new(&direct_initial),
             focus: None,
@@ -873,8 +917,126 @@ impl State {
 
     // ---------------------------------------------------------------- derived data
 
+    pub fn matches_filter_kind(e: &HubServerEntry, kind: ServerFilterKind) -> bool {
+        let has_any = |needles: &[&str]| {
+            let gm = e.gamemode.to_ascii_lowercase();
+            needles.iter().any(|n| gm.contains(n))
+                || e.tags.iter().any(|t| {
+                    let tl = t.to_ascii_lowercase();
+                    needles.iter().any(|n| tl.contains(n))
+                })
+                || e.name.to_ascii_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| {
+                    needles.contains(&w)
+                })
+        };
+        match kind {
+            ServerFilterKind::All => true,
+            ServerFilterKind::Roleplay => has_any(&["roleplay", "rp"]),
+            ServerFilterKind::Freeroam => has_any(&["freeroam", "sandbox", "cruising", "stunts"]),
+            ServerFilterKind::Drift => has_any(&["drift", "racing", "race"]),
+            ServerFilterKind::Favorites => e.favorite,
+            ServerFilterKind::Lan => e.lan,
+        }
+    }
+
+    pub fn filter_count(&self, kind: ServerFilterKind) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| Self::matches_filter_kind(e, kind))
+            .count()
+    }
+
     pub fn filtered(&self) -> Vec<HubServerEntry> {
-        filter_hub_servers(&self.entries, &self.search.text, FILTERS[self.filter].1)
+        let kind = FILTERS[self.filter.min(FILTERS.len() - 1)].1;
+        let base_tab = match kind {
+            ServerFilterKind::Favorites => HubTab::Favorites,
+            ServerFilterKind::Lan => HubTab::Lan,
+            _ => HubTab::All,
+        };
+        let mut out: Vec<HubServerEntry> =
+            filter_hub_servers(&self.entries, &self.search.text, base_tab)
+                .into_iter()
+                .filter(|e| Self::matches_filter_kind(e, kind))
+                .filter(|e| {
+                    if self.hide_empty {
+                        let online_players = e.players.map_or(0, |p| p.0);
+                        if online_players == 0 {
+                            return false;
+                        }
+                    }
+                    if self.hide_full
+                        && let Some((p, m)) = e.players
+                        && m > 0
+                        && p >= m
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+        let asc = self.sort_asc;
+        match self.sort {
+            ServerSort::Players => out.sort_by(|a, b| {
+                let ap = a.players.map_or(0, |p| p.0);
+                let bp = b.players.map_or(0, |p| p.0);
+                let ord = if asc { ap.cmp(&bp) } else { bp.cmp(&ap) };
+                ord.then_with(|| b.favorite.cmp(&a.favorite)).then_with(|| {
+                    a.display_name()
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name().to_ascii_lowercase())
+                })
+            }),
+            ServerSort::Ping => out.sort_by(|a, b| {
+                let ap = a.ping_ms.unwrap_or(u32::MAX);
+                let bp = b.ping_ms.unwrap_or(u32::MAX);
+                let ord = if asc { ap.cmp(&bp) } else { bp.cmp(&ap) };
+                ord.then_with(|| {
+                    b.players
+                        .map_or(0, |p| p.0)
+                        .cmp(&a.players.map_or(0, |p| p.0))
+                })
+            }),
+            ServerSort::Name => out.sort_by(|a, b| {
+                let an = a.display_name().to_ascii_lowercase();
+                let bn = b.display_name().to_ascii_lowercase();
+                if asc { an.cmp(&bn) } else { bn.cmp(&an) }
+            }),
+        }
+        out
+    }
+
+    pub fn popular_servers(&self, limit: usize) -> Vec<HubServerEntry> {
+        let mut out: Vec<HubServerEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.online != Some(false))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            let ap = a.players.map_or(0, |p| p.0);
+            let bp = b.players.map_or(0, |p| p.0);
+            bp.cmp(&ap)
+                .then_with(|| b.favorite.cmp(&a.favorite))
+                .then_with(|| a.ping_ms.unwrap_or(9999).cmp(&b.ping_ms.unwrap_or(9999)))
+        });
+        out.truncate(limit);
+        out
+    }
+
+    pub fn open_inspector(&mut self, endpoint: &str) {
+        self.inspector = Some(endpoint.to_owned());
+        self.inspector_last = Some(endpoint.to_owned());
+        self.start_local_resource_cache_scan();
+        self.invalidate();
+    }
+
+    pub fn close_inspector(&mut self) {
+        self.inspector = None;
+        self.invalidate();
+    }
+
+    pub fn inspected_endpoint(&self) -> Option<&str> {
+        self.inspector.as_deref().or(self.inspector_last.as_deref())
     }
 
     pub fn showcase_for(&self, endpoint: &str) -> Showcase {
@@ -2239,10 +2401,36 @@ impl State {
                     self.connect(&e);
                 }
             }
+            Id::HomeServer(i) => {
+                if let Some(e) = self.popular_servers(3).get(i).map(|e| e.endpoint.clone()) {
+                    self.go(Page::Servers);
+                    self.open_inspector(&e);
+                }
+            }
             Id::NewsTab(i) => self.news_tab = i,
             Id::Filter(i) => {
                 self.filter = usize::from(i).min(FILTERS.len() - 1);
                 self.scroll.insert(Page::Servers, (0.0, 0.0));
+                self.anim.forget_rows();
+            }
+            Id::ToggleHideEmpty => {
+                self.hide_empty = !self.hide_empty;
+                self.scroll.insert(Page::Servers, (0.0, 0.0));
+                self.anim.forget_rows();
+            }
+            Id::ToggleHideFull => {
+                self.hide_full = !self.hide_full;
+                self.scroll.insert(Page::Servers, (0.0, 0.0));
+                self.anim.forget_rows();
+            }
+            Id::Sort(i) => {
+                let picked = SORTS[usize::from(i).min(SORTS.len() - 1)].1;
+                if self.sort == picked {
+                    self.sort_asc = !self.sort_asc;
+                } else {
+                    self.sort = picked;
+                    self.sort_asc = matches!(picked, ServerSort::Ping | ServerSort::Name);
+                }
                 self.anim.forget_rows();
             }
             Id::Search => {
@@ -2252,12 +2440,56 @@ impl State {
             Id::Refresh => self.refresh_servers(),
             Id::Row(i) => {
                 if let Some(e) = self.filtered().get(i).map(|e| e.endpoint.clone()) {
-                    self.open_detail(&e);
+                    self.open_inspector(&e);
                 }
             }
             Id::RowStar(i) => {
                 if let Some(e) = self.filtered().get(i).map(|e| e.endpoint.clone()) {
                     self.toggle_favorite(&e);
+                }
+            }
+            Id::InspectorBackdrop | Id::InspectorClose => self.close_inspector(),
+            Id::InspectorFullDetail => {
+                if let Some(ep) = self.inspector.clone() {
+                    self.open_detail(&ep);
+                }
+            }
+            Id::InspectorJoin => {
+                if let Some(ep) = self.inspector.clone() {
+                    self.connect(&ep);
+                }
+            }
+            Id::InspectorFavorite => {
+                if let Some(ep) = self.inspector.clone() {
+                    self.toggle_favorite(&ep);
+                }
+            }
+            Id::InspectorCopyAddr => {
+                if let Some(ep) = self.inspector.clone() {
+                    self.copy(&ep, "Server address");
+                }
+            }
+            Id::InspectorPreDownload => {
+                if let Some(ep) = self.inspector.clone() {
+                    self.start_explicit_prefetch(&ep);
+                }
+            }
+            Id::InspectorWebsite | Id::InspectorDiscord => {
+                if let Some(ep) = self.inspector.clone() {
+                    let sc = self.showcase_for(&ep);
+                    let url = if id == Id::InspectorWebsite {
+                        sc.website.as_deref().and_then(validate_website_url)
+                    } else {
+                        sc.discord.as_deref().and_then(validate_discord_invite_url)
+                    };
+                    match url {
+                        Some(u) => {
+                            if !self.shell_open("open", &u) {
+                                self.toast("Couldn't open your web browser.", ToastKind::Error);
+                            }
+                        }
+                        None => self.toast("That link isn't safe to open.", ToastKind::Error),
+                    }
                 }
             }
             Id::Back => self.go(Page::Servers),
@@ -3029,6 +3261,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     VK_ESCAPE => {
                         if st.focus.as_ref().is_some_and(Id::is_input) {
                             st.focus = None;
+                        } else if st.page == Page::Servers && st.inspector.is_some() {
+                            st.close_inspector();
                         } else if st.page == Page::Detail {
                             st.go(Page::Servers);
                         } else if st.page == Page::Servers && !st.search.text.is_empty() {
@@ -3088,9 +3322,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 /// Renders one page offscreen at `w`×`h` DIPs and `dpi` into a PNG (tests and screenshots).
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn render_offscreen_png(
     page: Page,
     detail: Option<&str>,
+    entries: Vec<HubServerEntry>,
+    showcase: Vec<(String, Showcase)>,
+    size: (f32, f32),
+    dpi: f32,
+    out: &std::path::Path,
+) -> Result<()> {
+    render_offscreen_png_with_inspector(page, detail, None, entries, showcase, size, dpi, out)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn render_offscreen_png_with_inspector(
+    page: Page,
+    detail: Option<&str>,
+    inspector: Option<&str>,
     entries: Vec<HubServerEntry>,
     showcase: Vec<(String, Showcase)>,
     size: (f32, f32),
@@ -3101,6 +3351,19 @@ pub fn render_offscreen_png(
     let mut st = State::new(None);
     st.target_dir = Some(PathBuf::from("K:\\Larp Game"));
     st.game_dir = Some(PathBuf::from("K:\\Games\\Americas"));
+    st.preflight.is_checking = false;
+    st.preflight.host_name = Some("VODKA".to_owned());
+    st.preflight.installed_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    for c in &mut st.preflight.checks {
+        c.tone = PreflightTone::Ready;
+        c.value = match c.kind {
+            PreflightKind::HostRuntime => "VODKA".to_owned(),
+            PreflightKind::InstallFiles => format!("v{}", env!("CARGO_PKG_VERSION")),
+            PreflightKind::PipelineCache => "Warmed".to_owned(),
+            PreflightKind::Updates => "Up to date".to_owned(),
+        };
+    }
+    st.onboarding_dismissed = true;
     st.entries = entries;
     st.refreshed_once = true;
     st.showcase = showcase
@@ -3109,6 +3372,13 @@ pub fn render_offscreen_png(
         .collect();
     st.page = page;
     st.detail = detail.map(str::to_owned);
+    if let Some(ep) = inspector {
+        st.inspector = Some(ep.to_owned());
+        st.inspector_last = Some(ep.to_owned());
+    }
+    if page == Page::Direct {
+        st.direct = TextBox::new("harbor.example.net:30120");
+    }
     let mut g = Gfx::new().map_err(|e| anyhow::anyhow!("{e}"))?;
     let s = dpi / 96.0;
     let bmp = g
@@ -3200,15 +3470,33 @@ mod render_tests {
         let out = std::env::var("LAUNCHER_SHOTS")
             .unwrap_or_else(|_| std::env::temp_dir().display().to_string());
         let _ = std::fs::create_dir_all(&out);
-        let showcase = vec![(
-            "harbor.example.net:30120".to_owned(),
-            Showcase {
-                description: Some("A grounded roleplay city with active departments, player-run businesses and weekly events across the bay. Built-in proximity voice and crew radio.".to_owned()),
-                website: Some("https://harbor.example.net".to_owned()),
-                discord: Some("https://discord.gg/example".to_owned()),
-                ..Default::default()
-            },
-        )];
+        let showcase = vec![
+            (
+                "harbor.example.net:30120".to_owned(),
+                Showcase {
+                    description: Some("A grounded roleplay city with active departments, player-run businesses and weekly events across the bay. Built-in proximity voice and crew radio.".to_owned()),
+                    website: Some("https://harbor.example.net".to_owned()),
+                    discord: Some("https://discord.gg/example".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "drift.example.net:30120".to_owned(),
+                Showcase {
+                    description: Some("Tandem causeway drifting, custom handling presets, and open freeroam meets with zero griefing.".to_owned()),
+                    website: Some("https://drift.example.net".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "cruise.example.net:30120".to_owned(),
+                Showcase {
+                    description: Some("Evening highway cruises, coastal car shows, and clean freeroam sessions across the map.".to_owned()),
+                    discord: Some("https://discord.gg/cruisers".to_owned()),
+                    ..Default::default()
+                },
+            ),
+        ];
         for (dpi, sz, tag) in [
             (96.0, (1280.0, 800.0), "1x"),
             (144.0, (1280.0, 800.0), "15x"),
@@ -3234,6 +3522,18 @@ mod render_tests {
                 )
                 .unwrap();
             }
+            let insp_path = std::path::Path::new(&out).join(format!("servers_inspector_{tag}.png"));
+            render_offscreen_png_with_inspector(
+                Page::Servers,
+                None,
+                Some("harbor.example.net:30120"),
+                sample(),
+                showcase.clone(),
+                sz,
+                dpi,
+                &insp_path,
+            )
+            .unwrap();
         }
         // Also capture the 3-step onboarding card in 1/3 wide, 3/3 All-set wide, and 1/3 stacked narrow views.
         let _com = crate::gui::ComGuard::init();
@@ -4095,5 +4395,70 @@ mod render_tests {
             st.hits.iter().any(|h| h.id == Id::PreDownload),
             "Pre-download button must render once server publishes prefetch_specs"
         );
+    }
+
+    #[test]
+    fn servers_filter_sort_and_slide_over_inspector_preserve_scroll() {
+        let mut st = State::new(None);
+        let mut rows = sample();
+        let mut empty_srv = entry("Empty Dev Box", "empty.example.net:30120", (0, 32), 18, &["freeroam"]);
+        empty_srv.online = Some(true);
+        let full_srv = entry("Full RP Peak", "full.example.net:30120", (64, 64), 31, &["roleplay"]);
+        rows.push(empty_srv);
+        rows.push(full_srv);
+        st.entries = rows;
+        st.refreshed_once = true;
+        st.page = Page::Servers;
+
+        // Default sort is Players descending.
+        let all = st.filtered();
+        assert_eq!(all[0].name, "Full RP Peak");
+
+        // Roleplay filter narrows to RP servers only.
+        st.click(Id::Filter(1));
+        let rp = st.filtered();
+        assert!(rp.iter().all(|e| State::matches_filter_kind(e, ServerFilterKind::Roleplay)));
+        assert_eq!(rp.len(), 2);
+
+        // Hide Full excludes 64/64 server.
+        st.click(Id::ToggleHideFull);
+        assert_eq!(st.filtered().len(), 1);
+        assert_eq!(st.filtered()[0].name, "Harbor City RP");
+
+        // Switch back to All + Hide Empty excludes 0/32 server.
+        st.click(Id::Filter(0));
+        st.click(Id::ToggleHideFull);
+        st.click(Id::ToggleHideEmpty);
+        assert!(!st.filtered().iter().any(|e| e.name == "Empty Dev Box"));
+
+        // Sort by Ping ascending puts 4 ms LAN lobby first.
+        st.click(Id::Sort(1));
+        assert_eq!(st.filtered()[0].name, "Local Dev Lobby");
+
+        // Clicking a server row opens the slide-over inspector WITHOUT leaving Page::Servers or resetting scroll!
+        st.scroll.insert(Page::Servers, (120.0, 120.0));
+        st.click(Id::Row(0));
+        assert_eq!(st.page, Page::Servers);
+        assert_eq!(st.inspector.as_deref(), Some("192.168.1.20:30120"));
+        assert_eq!(st.scroll.get(&Page::Servers), Some(&(120.0, 120.0)));
+
+        // Paint offscreen with Inspector open -> Inspector action hit targets present.
+        let _com = crate::gui::ComGuard::init();
+        let mut g = Gfx::new().unwrap();
+        let _bmp = g.offscreen_target(1280, 800, 96.0).unwrap();
+        st.size = (1280.0, 800.0);
+        for _ in 0..30 {
+            st.last_frame = Some(Instant::now() - Duration::from_millis(20));
+            st.paint_frame(&mut g);
+            g.end().unwrap();
+        }
+        assert!(st.hits.iter().any(|h| h.id == Id::InspectorJoin));
+        assert!(st.hits.iter().any(|h| h.id == Id::InspectorClose));
+        assert!(st.hits.iter().any(|h| h.id == Id::InspectorFullDetail));
+
+        // Expanding to full detail transitions cleanly to Page::Detail.
+        st.click(Id::InspectorFullDetail);
+        assert_eq!(st.page, Page::Detail);
+        assert_eq!(st.detail.as_deref(), Some("192.168.1.20:30120"));
     }
 }

@@ -85,31 +85,34 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 // -----------------------------------------------------------------------------
-// Color tokens (flat fills only: no gradients, no glow)
+// Color tokens (unified AmericasM Logo Palette derived from americasm-logo.svg)
 // -----------------------------------------------------------------------------
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-const COL_BG_TOPBAR: COLORREF = rgb(16, 24, 33);
-const COL_BG_CANVAS: COLORREF = rgb(22, 34, 48);
-const COL_BG_SURFACE: COLORREF = rgb(32, 48, 66);
-const COL_BG_SURFACE_HOVER: COLORREF = rgb(43, 64, 85);
-const COL_BG_INSET: COLORREF = rgb(13, 22, 32);
-const COL_BORDER: COLORREF = rgb(59, 80, 100);
-const COL_BORDER_SUBTLE: COLORREF = rgb(38, 57, 76);
-const COL_TEXT_PRIMARY: COLORREF = rgb(244, 247, 251);
-const COL_TEXT_SECONDARY: COLORREF = rgb(196, 210, 223);
-const COL_TEXT_MUTED: COLORREF = rgb(165, 185, 203);
-const COL_ACCENT_PLAY: COLORREF = rgb(173, 226, 100);
-const COL_ACCENT_PLAY_HOVER: COLORREF = rgb(193, 238, 133);
-const COL_ACCENT_PLAY_PRESS: COLORREF = rgb(154, 207, 83);
-const COL_ACCENT_BLUE: COLORREF = rgb(149, 198, 240);
-const COL_STATUS_OK: COLORREF = rgb(138, 220, 171);
-const COL_STATUS_WARN: COLORREF = rgb(255, 202, 114);
-const COL_STATUS_DANGER: COLORREF = rgb(255, 149, 135);
-const COL_STATUS_DANGER_HOVER: COLORREF = rgb(255, 173, 158);
+const COL_BG_TOPBAR: COLORREF = rgb(23, 26, 33);
+const COL_BG_CANVAS: COLORREF = rgb(27, 34, 44);
+const COL_BG_SURFACE: COLORREF = rgb(35, 44, 57);
+const COL_BG_SURFACE_HOVER: COLORREF = rgb(42, 53, 69);
+const COL_BG_INSET: COLORREF = rgb(14, 19, 25);
+const COL_BORDER: COLORREF = rgb(46, 58, 75);
+const COL_BORDER_SUBTLE: COLORREF = rgb(35, 44, 58);
+const COL_WHITE: COLORREF = rgb(255, 255, 255);
+const COL_TEXT_PRIMARY: COLORREF = rgb(240, 244, 248);
+const COL_TEXT_SECONDARY: COLORREF = rgb(206, 218, 230);
+const COL_TEXT_MUTED: COLORREF = rgb(154, 176, 196);
+const COL_BRAND_GREEN: COLORREF = rgb(91, 142, 28);
+const COL_BRAND_GREEN_HI: COLORREF = rgb(115, 179, 36);
+const COL_ACCENT_PLAY: COLORREF = rgb(76, 122, 23);
+const COL_ACCENT_PLAY_HOVER: COLORREF = rgb(91, 142, 28);
+const COL_ACCENT_PLAY_PRESS: COLORREF = rgb(62, 102, 18);
+const COL_ACCENT_BLUE: COLORREF = rgb(112, 184, 240);
+const COL_STATUS_OK: COLORREF = rgb(88, 206, 130);
+const COL_STATUS_WARN: COLORREF = rgb(236, 180, 62);
+const COL_STATUS_DANGER: COLORREF = rgb(245, 134, 128);
+const COL_STATUS_DANGER_HOVER: COLORREF = rgb(252, 158, 152);
 
 #[path = "cover.rs"]
 mod cover;
@@ -1045,7 +1048,7 @@ unsafe fn draw_brand_mark(hdc: *mut core::ffi::c_void, icon: HICON, x: i32, y: i
     for (color, points) in [
         (rgb(67, 108, 18), &[(148, 44), (126, 96), (138, 122)][..]),
         (
-            COL_ACCENT_PLAY,
+            COL_BRAND_GREEN,
             &[(148, 44), (182, 122), (138, 122), (126, 96)],
         ),
         (
@@ -1128,14 +1131,14 @@ unsafe fn paint_button(
     } else {
         match kind {
             BtnKind::Primary => {
-                let f = if st.pressed {
-                    COL_ACCENT_PLAY_PRESS
+                let (f, b) = if st.pressed {
+                    (COL_ACCENT_PLAY_PRESS, COL_ACCENT_PLAY_PRESS)
                 } else if st.hovered {
-                    COL_ACCENT_PLAY_HOVER
+                    (COL_ACCENT_PLAY_HOVER, COL_BRAND_GREEN_HI)
                 } else {
-                    COL_ACCENT_PLAY
+                    (COL_ACCENT_PLAY, COL_BRAND_GREEN)
                 };
-                (Some(f), f, COL_BG_INSET)
+                (Some(f), b, COL_WHITE)
             }
             BtnKind::Danger => {
                 let f = if st.hovered || st.pressed {
@@ -2003,6 +2006,7 @@ impl WizardWindowState {
 
             // Header: brand, version, steps
             fill_solid(hdc, &mk_rect(0, 0, w, header_h), COL_BG_TOPBAR);
+            fill_solid(hdc, &mk_rect(0, 0, w, self.s(2)), COL_BRAND_GREEN);
             draw_hline(hdc, 0, w, header_h - 1, COL_BORDER);
             let pad = self.s(WIZARD_PAD);
             draw_brand_mark(hdc, self.icon_small, pad, self.s(18), self.s(28));
@@ -3938,7 +3942,7 @@ impl SplashState {
                 if failed {
                     COL_STATUS_DANGER
                 } else {
-                    COL_ACCENT_PLAY
+                    COL_BRAND_GREEN
                 },
             );
             // Keep the full width for recovery actions and multi-line notices.
@@ -4042,7 +4046,7 @@ impl SplashState {
                     fill_solid(
                         hdc,
                         &mk_rect(bar.left + 1, bar.top + 1, fill_w, bar.bottom - bar.top - 2),
-                        COL_ACCENT_PLAY,
+                        COL_BRAND_GREEN,
                     );
                 }
                 // While the game starts, Close leaves it running and closes this window.
