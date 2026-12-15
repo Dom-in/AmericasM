@@ -87,6 +87,12 @@ pub const SCOPE_HARD_EVICT_RADIUS_M: f32 = 640.0;
 /// Minimum dwell time an entity remains in an observer's scope before boundary/cap eviction.
 pub const SCOPE_MIN_DWELL: Duration = Duration::from_secs(10);
 
+/// At the scope caps, an entity already in scope ranks as if this much closer (squared distance
+/// factor; 0.72 is 15% closer). In a crowd where many peers are about as near as each other, pure
+/// distance ranking swaps the last ones in and out of scope on every small step; a newcomer now
+/// has to be clearly nearer to take a slot.
+pub const SCOPE_CAP_KEEP_FACTOR_SQ: f32 = 0.72;
+
 /// Duration after transmitting a voice frame during which a speaker receives `voice_active` priority.
 pub const VOICE_ACTIVE_WINDOW: Duration = Duration::from_secs(2);
 
@@ -551,6 +557,12 @@ impl SpatialHashGrid {
                 continue;
             }
             let prio = priority_for(&ent, tier, false);
+            // Ranking distance for the caps (the entry keeps the real one).
+            let rank_sq = if prev_entered.is_some() {
+                dist_sq * SCOPE_CAP_KEEP_FACTOR_SQ
+            } else {
+                dist_sq
+            };
             let entry = ScopeEntry {
                 entity_id: ent.entity_id,
                 kind: ent.kind,
@@ -559,13 +571,13 @@ impl SpatialHashGrid {
             };
             match ent.kind {
                 ScopedEntityKind::Player | ScopedEntityKind::Ped => {
-                    self.ped_candidates.push((prio, dist_sq, entry));
+                    self.ped_candidates.push((prio, rank_sq, entry));
                 }
                 ScopedEntityKind::Vehicle => {
-                    self.veh_candidates.push((prio, dist_sq, entry));
+                    self.veh_candidates.push((prio, rank_sq, entry));
                 }
                 ScopedEntityKind::Prop => {
-                    self.prop_candidates.push((prio, dist_sq, entry));
+                    self.prop_candidates.push((prio, rank_sq, entry));
                 }
             }
         }
@@ -599,6 +611,7 @@ impl SpatialHashGrid {
                 continue;
             }
             let prio = priority_for(&ent, LodTier::Far, true);
+            let rank_sq = dist_sq * SCOPE_CAP_KEEP_FACTOR_SQ;
             let entry = ScopeEntry {
                 entity_id: ent.entity_id,
                 kind: ent.kind,
@@ -607,13 +620,13 @@ impl SpatialHashGrid {
             };
             match ent.kind {
                 ScopedEntityKind::Player | ScopedEntityKind::Ped => {
-                    self.ped_candidates.push((prio, dist_sq, entry));
+                    self.ped_candidates.push((prio, rank_sq, entry));
                 }
                 ScopedEntityKind::Vehicle => {
-                    self.veh_candidates.push((prio, dist_sq, entry));
+                    self.veh_candidates.push((prio, rank_sq, entry));
                 }
                 ScopedEntityKind::Prop => {
-                    self.prop_candidates.push((prio, dist_sq, entry));
+                    self.prop_candidates.push((prio, rank_sq, entry));
                 }
             }
         }
@@ -1371,5 +1384,71 @@ mod tests {
         grid.query_untracked_scope(PlayerId(1), [0.0, 0.0, 0.0], 0, caps, &mut scratch, &mut vis);
         let ids: Vec<u32> = vis.iter().map(|e| e.entity_id).collect();
         assert_eq!(ids, vec![3, 4], "untracked scope must pick the 2 closest entities");
+    }
+
+    /// Scope changes over 200 steps of a 128-player crowd within 5-25 m of the observer, every
+    /// player moving up to 0.5 m a step (deterministic). Returns entered + left.
+    fn crowd_churn() -> usize {
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f32 / (1u64 << 53) as f32
+        };
+        let mut pos: Vec<[f32; 2]> = (0..128)
+            .map(|_| {
+                let a = rnd() * std::f32::consts::TAU;
+                let r = 5.0 + rnd() * 20.0;
+                [a.cos() * r, a.sin() * r]
+            })
+            .collect();
+        let mut grid = SpatialHashGrid::new();
+        let mut visible = Vec::new();
+        let t0 = Instant::now();
+        let mut churn = 0;
+        for step in 0..200u64 {
+            for p in &mut pos {
+                p[0] += (rnd() - 0.5) * 1.0;
+                p[1] += (rnd() - 0.5) * 1.0;
+            }
+            let entities: Vec<ScopedEntity> = pos
+                .iter()
+                .enumerate()
+                .map(|(i, p)| ScopedEntity {
+                    entity_id: 1000 + i as u32,
+                    kind: ScopedEntityKind::Player,
+                    pos: [p[0], p[1], 0.0],
+                    routing_bucket: DEFAULT_ROUTING_BUCKET,
+                    voice_active: false,
+                    combat_relevant: false,
+                    vehicle_id: 0,
+                    owner_player: None,
+                })
+                .collect();
+            grid.rebuild(&entities);
+            let delta = grid.compute_observer_scope_at(
+                PlayerId(1),
+                [0.0, 0.0, 0.0],
+                DEFAULT_ROUTING_BUCKET,
+                0,
+                ScopeCaps::default(),
+                t0 + Duration::from_millis(40 * step),
+                &mut visible,
+            );
+            if step > 0 {
+                churn += delta.entered.len() + delta.left.len();
+            }
+        }
+        churn
+    }
+
+    #[test]
+    fn a_crowd_does_not_swap_peers_in_and_out_at_the_cap() {
+        let churn = crowd_churn();
+        println!("scope churn over 199 steps: {churn}");
+        // Pure distance ranking swapped peers on most steps (see the PR); held members only
+        // change when a newcomer is clearly nearer.
+        assert!(churn < 200, "scope churn {churn}");
     }
 }
