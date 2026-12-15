@@ -1846,6 +1846,28 @@ const STALL_WATCH_COOLDOWN_MS: u64 = 15_000;
 /// Maximum stall snapshots recorded per attach session.
 const STALL_WATCH_MAX_SAMPLES: u32 = 8;
 
+/// Lowest threshold the test setting may ask for: a normal frame must never count as a stall.
+const STALL_WATCH_MIN_THRESHOLD_MS: u64 = 200;
+/// Cooldown between snapshots when the test setting lowers the threshold.
+const STALL_WATCH_TEST_COOLDOWN_MS: u64 = 2_000;
+
+/// Threshold and cooldown of the stall watcher. Test setting `AMERICASM_STALL_WATCH_MS=<ms>`
+/// lowers the threshold (not below [`STALL_WATCH_MIN_THRESHOLD_MS`]) so that a one-second frame
+/// gets a snapshot of what the game was doing; unset or unreadable: the defaults.
+fn stall_watch_timing(env: Option<&str>) -> (u64, u64) {
+    match env.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(ms) => (
+            ms.clamp(STALL_WATCH_MIN_THRESHOLD_MS, STALL_WATCH_THRESHOLD_MS),
+            STALL_WATCH_TEST_COOLDOWN_MS,
+        ),
+        None => (STALL_WATCH_THRESHOLD_MS, STALL_WATCH_COOLDOWN_MS),
+    }
+}
+
+fn stall_watch_timing_from_env() -> (u64, u64) {
+    stall_watch_timing(std::env::var("AMERICASM_STALL_WATCH_MS").ok().as_deref())
+}
+
 static STALL_WATCH_ENABLED: AtomicBool = AtomicBool::new(false);
 static STALL_WATCH_LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 static STALL_WATCH_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -1869,12 +1891,15 @@ fn init_stall_watch(mp_enabled: bool) -> bool {
         .is_some_and(|v| matches!(v.trim(), "0" | "false" | "off" | "no"));
     let armed = mp_enabled && !opted_out;
     STALL_WATCH_ENABLED.store(armed, Ordering::Release);
+    let (threshold_ms, cooldown_ms) = stall_watch_timing_from_env();
     crate::diag_log::log(
         "stall_watch",
-        if armed {
-            "armed threshold_ms=10000 cooldown_ms=15000 max_samples=8"
+        &if armed {
+            format!(
+                "armed threshold_ms={threshold_ms} cooldown_ms={cooldown_ms} max_samples={STALL_WATCH_MAX_SAMPLES}"
+            )
         } else {
-            "off"
+            "off".to_owned()
         },
     );
     armed
@@ -1953,11 +1978,9 @@ pub fn spawn_transport_poll_thread() -> bool {
     let spawned = std::thread::Builder::new()
         .name("cta-mp-net-poll".to_owned())
         .spawn(|| {
-            let mut stall_gate = StallWatchGate::new(
-                STALL_WATCH_THRESHOLD_MS,
-                STALL_WATCH_COOLDOWN_MS,
-                STALL_WATCH_MAX_SAMPLES,
-            );
+            let (threshold_ms, cooldown_ms) = stall_watch_timing_from_env();
+            let mut stall_gate =
+                StallWatchGate::new(threshold_ms, cooldown_ms, STALL_WATCH_MAX_SAMPLES);
             while !is_detaching() {
                 std::thread::sleep(Duration::from_millis(20));
                 if is_detaching() {
@@ -15335,6 +15358,18 @@ mod f06_production_wiring_tests {
         );
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn the_stall_watch_test_setting_lowers_the_threshold_within_bounds() {
+        // Unset or unreadable: ten seconds, as before.
+        assert_eq!(stall_watch_timing(None), (10_000, 15_000));
+        assert_eq!(stall_watch_timing(Some("soon")), (10_000, 15_000));
+        // A one-second frame can be caught, with a short cooldown.
+        assert_eq!(stall_watch_timing(Some(" 400 ")), (400, 2_000));
+        // Never so low that a normal frame counts, never above the default.
+        assert_eq!(stall_watch_timing(Some("5")), (200, 2_000));
+        assert_eq!(stall_watch_timing(Some("90000")), (10_000, 2_000));
     }
 
     #[test]
