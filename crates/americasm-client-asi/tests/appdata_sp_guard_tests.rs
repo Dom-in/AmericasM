@@ -8,20 +8,20 @@ use americasm::sp_isolation::guard_mp_write_path;
 #[test]
 fn guard_mp_write_path_allows_appdata_kvp_logs_app_and_rejects_sp_and_leonardo() {
     let allowed = [
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\known_servers.json",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\keybinds.json",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\identity.key",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\kvp\player_stats.json",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\stream-cache\obj.bin",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\nui-cache\index.html",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\resource-cache\res.pak",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\netdumps\cap.ampcap",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\7952987A\settings.ini",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\logs\americasm.log",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\logs\americasm-play.log",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\logs\asi-crash.log",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\AmericasM.app\AmericasM.exe",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\AmericasM.app\launcher-config.json",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\known_servers.json",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\keybinds.json",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\identity.key",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\kvp\player_stats.json",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\stream-cache\obj.bin",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\nui-cache\index.html",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\resource-cache\res.pak",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\netdumps\cap.ampcap",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\7952987A\settings.ini",
+        r"C:\Users\Player\AppData\Local\AmericasM\logs\americasm.log",
+        r"C:\Users\Player\AppData\Local\AmericasM\logs\americasm-play.log",
+        r"C:\Users\Player\AppData\Local\AmericasM\logs\asi-crash.log",
+        r"C:\Users\Player\AppData\Local\AmericasM\AmericasM.app\AmericasM.exe",
+        r"C:\Users\Player\AppData\Local\AmericasM\AmericasM.app\launcher-config.json",
         r"D:\Data\CustomAppData\AmericasM\AmericasM.app\launcher-config.json",
     ];
     for raw in allowed {
@@ -39,11 +39,11 @@ fn guard_mp_write_path_allows_appdata_kvp_logs_app_and_rejects_sp_and_leonardo()
         r"K:\Leonardo\game\data-mp\known_servers.json",
         r"K:\Leonardo\game\logs\americasm.log",
         r"\\?\K:\Leonardo\game\kvp\x.json",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\options.ini",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\controls.ini",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\logs\options.ini.",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\AmericasM.app\controls.ini ",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\..\data\bad.json",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\options.ini",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\controls.ini",
+        r"C:\Users\Player\AppData\Local\AmericasM\logs\options.ini.",
+        r"C:\Users\Player\AppData\Local\AmericasM\AmericasM.app\controls.ini ",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\..\data\bad.json",
     ];
     for raw in forbidden {
         assert!(

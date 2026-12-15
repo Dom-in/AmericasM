@@ -1,46 +1,47 @@
 {
-    "_comment": "AmericasM V3 Dedicated Server Egg for Pterodactyl Panel (PTDL_v2)",
+    "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PTERODACTYL PANEL - PTERODACTYL.IO",
     "meta": {
         "version": "PTDL_v2",
         "update_url": null
     },
-    "exported_at": "2026-12-09T00:00:00+00:00",
-    "name": "AmericasM Dedicated Server (V3)",
+    "exported_at": "2026-12-15T00:00:00+00:00",
+    "name": "AmericasM Dedicated Server",
     "author": "ops@americasm.tech",
-    "description": "Dedicated N-player UDP multiplayer server for AmericasM with Lua 5.4 resource runtime, SQLite WAL persistence, BLAKE3 asset delivery, and built-in Web Admin Panel.",
+    "description": "AmericasM 3.0 dedicated server. Installs the Linux server build from the GitHub releases. The game (UDP) and the resource downloads (TCP) share the primary allocation port.",
     "features": [],
     "docker_images": {
-        "AmericasM V3 (Debian Bookworm)": "ghcr.io/americasm/server:v3"
+        "Ubuntu 24.04": "ghcr.io/parkervcp/yolks:ubuntu",
+        "Debian 13": "ghcr.io/parkervcp/yolks:debian"
     },
     "file_denylist": [],
-    "startup": "/usr/local/bin/americasm-server --config /home/container/server.toml --bind 0.0.0.0:{{SERVER_PORT}} --name \"{{SERVER_NAME}}\" --max-players {{MAX_PLAYERS}} --tick-rate {{TICK_RATE}} --asset-http-bind 0.0.0.0:{{ASSET_PORT}} --web-panel-bind {{WEBPANEL_BIND}}:{{WEBPANEL_PORT}} --resources-dir /home/container/resources --non-interactive",
+    "startup": "./americasm-server --config server.toml --bind 0.0.0.0:{{SERVER_PORT}} --asset-http-bind 0.0.0.0:{{SERVER_PORT}} --web-panel-bind {{WEB_PANEL_BIND}} --name \"{{SERVER_NAME}}\" --max-players {{MAX_PLAYERS}} --tick-rate {{TICK_RATE}} --resources-dir resources --non-interactive",
     "config": {
-        "files": "{\r\n    \"server.toml\": {\r\n        \"parser\": \"file\",\r\n        \"find\": {\r\n            \"name =\": \"name = \\\"{{server.build.env.SERVER_NAME}}\\\"\",\r\n            \"max_players =\": \"max_players = {{server.build.env.MAX_PLAYERS}}\",\r\n            \"tick_rate_hz =\": \"tick_rate_hz = {{server.build.env.TICK_RATE}}\"\r\n        }\r\n    }\r\n}",
-        "startup": "{\r\n    \"done\": \"listening\"\r\n}",
+        "files": "{\n    \"server.toml\": {\n        \"parser\": \"file\",\n        \"find\": {\n            \"onesync_population_mode\": \"onesync_population_mode = \\\"{{server.build.env.POPULATION_MODE}}\\\"\",\n            \"visibility =\": \"visibility = \\\"{{server.build.env.VISIBILITY}}\\\"\"\n        }\n    }\n}",
+        "startup": "{\n    \"done\": \"americasm-server listening\"\n}",
         "logs": "{}",
         "stop": "^C"
     },
     "scripts": {
         "installation": {
-            "script": "#!/bin/bash\nset -euo pipefail\nmkdir -p /mnt/server/resources /mnt/server/data\nif [ -d /opt/americasm/resources ] && [ -z \"$(ls -A /mnt/server/resources)\" ]; then\n    cp -r /opt/americasm/resources/. /mnt/server/resources/\nfi\nif [ ! -f /mnt/server/server.toml ] && [ -f /opt/americasm/server.example.toml ]; then\n    cp /opt/americasm/server.example.toml /mnt/server/server.toml\nfi\necho \"AmericasM V3 server files initialized.\"\n",
-            "container": "ghcr.io/americasm/server:v3",
+            "script": "#!/bin/bash\n# AmericasM dedicated server install/update for Pterodactyl.\n# Runs in the installer container with the server's files mounted at /mnt/server.\nset -euo pipefail\n\nREPO=\"Vonsek/AmericasM\"\nVERSION=\"${AMERICASM_VERSION:-latest}\"\n\ncase \"$(uname -m)\" in\n    x86_64|amd64) ARCH=\"x86_64\" ;;\n    aarch64|arm64) ARCH=\"aarch64\" ;;\n    *) echo \"Unsupported CPU architecture: $(uname -m)\" >&2; exit 1 ;;\nesac\n\nASSET=\"americasm-linux-${ARCH}.tar.gz\"\nif [ -z \"${VERSION}\" ] || [ \"${VERSION}\" = \"latest\" ]; then\n    BASE_URL=\"https://github.com/${REPO}/releases/latest/download\"\nelse\n    BASE_URL=\"https://github.com/${REPO}/releases/download/${VERSION}\"\nfi\n\nmkdir -p /mnt/server\ncd /mnt/server\nWORK=\"$(mktemp -d)\"\ntrap 'rm -rf \"${WORK}\"' EXIT\n\necho \"Downloading ${ASSET} (${VERSION})...\"\ncurl -fsSL --retry 3 -o \"${WORK}/${ASSET}\" \"${BASE_URL}/${ASSET}\"\ncurl -fsSL --retry 3 -o \"${WORK}/SHA256SUMS-servers.txt\" \"${BASE_URL}/SHA256SUMS-servers.txt\"\nEXPECTED=\"$(tr -d '\\r' < \"${WORK}/SHA256SUMS-servers.txt\" | awk -v f=\"${ASSET}\" '$2 == f || $2 == \"*\" f { print $1 }')\"\nif [ -z \"${EXPECTED}\" ]; then\n    echo \"No checksum for ${ASSET} in SHA256SUMS-servers.txt\" >&2\n    exit 1\nfi\necho \"${EXPECTED}  ${WORK}/${ASSET}\" | sha256sum -c -\n\ntar -xzf \"${WORK}/${ASSET}\" -C \"${WORK}\"\nPKG=\"${WORK}/americasm-linux-${ARCH}\"\n\nfor bin in americasm-server americasm-webpanel americasm-cli americasm-diag; do\n    if [ -f \"${PKG}/${bin}\" ]; then\n        install -m 0755 \"${PKG}/${bin}\" \"/mnt/server/${bin}\"\n    fi\ndone\nif [ -d \"${PKG}/dotnet\" ]; then\n    rm -rf /mnt/server/dotnet\n    cp -r \"${PKG}/dotnet\" /mnt/server/dotnet\nfi\n\n# Refresh the bundled resources. Resources with other names are left alone.\nmkdir -p /mnt/server/resources\nfor res in \"${PKG}\"/resources/*/; do\n    name=\"$(basename \"${res}\")\"\n    rm -rf \"/mnt/server/resources/${name}\"\n    cp -r \"${res}\" \"/mnt/server/resources/${name}\"\ndone\n\ncp \"${PKG}/server.example.toml\" /mnt/server/server.example.toml\nif [ ! -f /mnt/server/server.toml ]; then\n    cp \"${PKG}/server.example.toml\" /mnt/server/server.toml\nfi\n\necho \"${VERSION}\" > /mnt/server/.americasm-version\necho \"AmericasM server installed (${VERSION}, ${ARCH}).\"\n",
+            "container": "ghcr.io/parkervcp/installers:debian",
             "entrypoint": "bash"
         }
     },
     "variables": [
         {
             "name": "Server Name",
-            "description": "Display name advertised in the AmericasM server browser and welcome banner.",
+            "description": "Name shown in the server browser and the welcome banner.",
             "env_variable": "SERVER_NAME",
             "default_value": "AmericasM Dedicated Server",
             "user_viewable": true,
             "user_editable": true,
-            "rules": "required|string|max:80",
+            "rules": "required|string|max:80|regex:/^[^\"$`\\\\]*$/",
             "field_type": "text"
         },
         {
             "name": "Max Players",
-            "description": "Maximum concurrent players allowed on this server (1-1024).",
+            "description": "Most players allowed at once (1 to 1024).",
             "env_variable": "MAX_PLAYERS",
             "default_value": "64",
             "user_viewable": true,
@@ -49,8 +50,8 @@
             "field_type": "text"
         },
         {
-            "name": "Tick Rate (Hz)",
-            "description": "Authoritative snapshot simulation broadcast tick rate in Hz (5-120; 25-30 recommended).",
+            "name": "Tick Rate",
+            "description": "Server updates per second (5 to 120, 25 to 30 recommended).",
             "env_variable": "TICK_RATE",
             "default_value": "25",
             "user_viewable": true,
@@ -59,33 +60,43 @@
             "field_type": "text"
         },
         {
-            "name": "Asset HTTP Port",
-            "description": "TCP port for BLAKE3 client Lua/NUI resource asset delivery.",
-            "env_variable": "ASSET_PORT",
-            "default_value": "30122",
+            "name": "Population Mode",
+            "description": "Ambient traffic and pedestrians synced for everyone: off, vehicles (cars only) or full (cars and pedestrians).",
+            "env_variable": "POPULATION_MODE",
+            "default_value": "vehicles",
             "user_viewable": true,
             "user_editable": true,
-            "rules": "required|integer|between:1024,65535",
+            "rules": "required|string|in:off,vehicles,full",
             "field_type": "text"
         },
         {
-            "name": "Web Admin Panel Port",
-            "description": "TCP port for the built-in AmericasM Web Admin Panel and setup wizard.",
-            "env_variable": "WEBPANEL_PORT",
-            "default_value": "40120",
+            "name": "Visibility",
+            "description": "private (direct connect only), public (listed on americasm.tech) or public-whitelisted (listed, whitelist required).",
+            "env_variable": "VISIBILITY",
+            "default_value": "private",
             "user_viewable": true,
             "user_editable": true,
-            "rules": "required|integer|between:1024,65535",
+            "rules": "required|string|in:private,public,public-whitelisted",
             "field_type": "text"
         },
         {
-            "name": "Web Admin Panel Bind Address",
-            "description": "Interface for the built-in Web Admin Panel. 127.0.0.1 keeps it off the network (default); 0.0.0.0 exposes it on the allocation.",
-            "env_variable": "WEBPANEL_BIND",
-            "default_value": "127.0.0.1",
+            "name": "Web Panel Bind",
+            "description": "Address for the built-in web admin panel. The default keeps it inside the container. To reach it, add a second allocation and set 0.0.0.0:<that port>, or set off.",
+            "env_variable": "WEB_PANEL_BIND",
+            "default_value": "127.0.0.1:40120",
             "user_viewable": true,
             "user_editable": true,
-            "rules": "required|string|in:127.0.0.1,0.0.0.0",
+            "rules": "required|string|regex:/^(off)?([0-9.]+:[0-9]+)?$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Version",
+            "description": "Release tag to install, for example v3.0.0, or latest. Reinstall the server to apply.",
+            "env_variable": "AMERICASM_VERSION",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|regex:/^[A-Za-z0-9.\\-]+$/",
             "field_type": "text"
         }
     ]

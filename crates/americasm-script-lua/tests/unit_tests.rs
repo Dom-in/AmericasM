@@ -32,7 +32,6 @@ fn make_resource(label: &str, name: &str, server_lua: &str) -> (PathBuf, Resourc
     (dir, bundle)
 }
 
-
 /// The sandbox defaults with a roomy watchdog, for tests that check behaviour rather than
 /// timing: the 2 ms default trips on a busy shared CI machine. Tests of the watchdog itself
 /// keep the real budget.
@@ -676,38 +675,47 @@ end)
         source: Some(PlayerId(1)),
         args: vec![],
     };
-    let err = rt
-        .dispatch_event(&ev, &host)
-        .expect_err("coroutine infinite loop inside pcall must trip watchdog");
-    assert!(
-        matches!(err, ScriptError::WatchdogTimeout { .. }),
-        "err={err:?}"
-    );
+    // 3 strikes within 60 s quarantine both offending VMs; on EVERY strike the watchdog abort
+    // is uncatchable by `pcall`/`xpcall` AND the healthy sibling still receives the event!
+    for strike in 1..=3 {
+        let err = rt
+            .dispatch_event(&ev, &host)
+            .expect_err("coroutine infinite loop inside pcall must trip watchdog");
+        assert!(
+            matches!(err, ScriptError::WatchdogTimeout { .. }),
+            "strike {strike}: err={err:?}"
+        );
 
-    // Neither `pcall` nor `xpcall` could catch/swallow the watchdog abort!
-    assert_eq!(host.get_state_bag(BagTarget::Global, "escaped_pcall"), None);
-    assert_eq!(
-        host.get_state_bag(BagTarget::Global, "escaped_xpcall"),
-        None
-    );
+        // Neither `pcall` nor `xpcall` could catch/swallow the watchdog abort!
+        assert_eq!(host.get_state_bag(BagTarget::Global, "escaped_pcall"), None);
+        assert_eq!(
+            host.get_state_bag(BagTarget::Global, "escaped_xpcall"),
+            None
+        );
 
-    // BOTH offending resources are stopped & quarantined!
+        // Healthy resource sorted AFTER both rogue VMs STILL received the event!
+        assert_eq!(
+            host.get_state_bag(BagTarget::Global, "healthy_event_count"),
+            Some(BagValue::Int(strike))
+        );
+
+        if strike < 3 {
+            assert!(!rt.is_quarantined("aaa-coro-pcall"));
+            assert!(!rt.is_quarantined("aab-coro-wrap"));
+        }
+    }
+
+    // After 3 strikes within 60 s, BOTH offending resources are stopped & quarantined!
     assert!(rt.is_quarantined("aaa-coro-pcall"));
     assert!(rt.is_quarantined("aab-coro-wrap"));
     assert!(!rt.is_quarantined("zzz-healthy-vm"));
-
-    // Healthy resource sorted AFTER both rogue VMs STILL received the event!
-    assert_eq!(
-        host.get_state_bag(BagTarget::Global, "healthy_event_count"),
-        Some(BagValue::Int(1))
-    );
 
     // Subsequent dispatch succeeds cleanly with ZERO CPU wasted on quarantined rogue VMs!
     rt.dispatch_event(&ev, &host)
         .expect("quarantined VMs no longer run");
     assert_eq!(
         host.get_state_bag(BagTarget::Global, "healthy_event_count"),
-        Some(BagValue::Int(2))
+        Some(BagValue::Int(4))
     );
 
     let _ = fs::remove_dir_all(&dir_bad1);
@@ -876,8 +884,105 @@ end)
     // The good and the failing list each reached the bridge once, whole; the bad one never did.
     assert_eq!(txs.len(), 2);
     assert_eq!(txs[0].len(), 2);
-    assert!(txs[0].iter().all(|(sql, _, query)| sql.contains("res_mysql__users") && !query));
+    assert!(
+        txs[0]
+            .iter()
+            .all(|(sql, _, query)| sql.contains("res_mysql__users") && !query)
+    );
     assert_eq!(*db.single_calls.lock().unwrap(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mysql_modify_and_change_column_reach_the_bridge_as_column_changes() {
+    use americasm_scripting::{ColumnChange, DbBridge, DbRow, DbValue};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct ColDb {
+        changes: Mutex<Vec<(String, ColumnChange)>>,
+        other_calls: Mutex<usize>,
+    }
+
+    impl DbBridge for ColDb {
+        fn query(&self, _: &str, _: &str, _: &[DbValue]) -> Result<Vec<DbRow>, String> {
+            *self.other_calls.lock().unwrap() += 1;
+            Ok(Vec::new())
+        }
+
+        fn execute(&self, _: &str, _: &str, _: &[DbValue]) -> Result<u64, String> {
+            *self.other_calls.lock().unwrap() += 1;
+            Ok(1)
+        }
+
+        fn change_column(&self, resource: &str, change: &ColumnChange) -> Result<(), String> {
+            self.changes
+                .lock()
+                .unwrap()
+                .push((resource.to_owned(), change.clone()));
+            if change.column == "broken" {
+                return Err("NOT NULL constraint failed, nothing changed".to_owned());
+            }
+            Ok(())
+        }
+    }
+
+    let db = Arc::new(ColDb::default());
+    let (dir, bundle) = make_resource(
+        "lua_mysql_modify_test",
+        "garage-mod",
+        r#"
+RegisterNetEvent("col:run", function()
+    local res = MySqlExecute("ALTER TABLE `users` CHANGE `note` `memo` TEXT NOT NULL DEFAULT ''")
+    GlobalState.col_changed = type(res) == "table" and res.affectedRows == 0
+    local ok_fail = pcall(MySqlExecute, "ALTER TABLE users MODIFY broken INT NOT NULL")
+    GlobalState.col_fail_raised = not ok_fail
+    -- Inside a transaction the change is refused before anything runs.
+    local ok_tx = pcall(MySqlTransaction, { { "ALTER TABLE users MODIFY money BIGINT", nil } })
+    GlobalState.col_tx_refused = not ok_tx
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    host.set_db_bridge(Some(db.clone()));
+    let mut rt = LuaScriptRuntime::new(
+        ScriptSide::Server,
+        LuaSandboxConfig {
+            hard_budget_us: 200_000,
+            ..LuaSandboxConfig::default()
+        },
+    );
+    rt.load_resource(&bundle, &host).unwrap();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "col:run".to_owned(),
+            source: Some(PlayerId(1)),
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    for key in ["col_changed", "col_fail_raised", "col_tx_refused"] {
+        assert_eq!(
+            host.get_state_bag(BagTarget::Global, key),
+            Some(BagValue::Bool(true)),
+            "{key}"
+        );
+    }
+    let changes = db.changes.lock().unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].0, "mysql");
+    assert_eq!(
+        changes[0].1,
+        ColumnChange {
+            table: "res_mysql__users".to_owned(),
+            column: "note".to_owned(),
+            new_name: "memo".to_owned(),
+            column_type: "TEXT".to_owned(),
+            constraints: "NOT NULL DEFAULT ''".to_owned(),
+        }
+    );
+    assert_eq!(*db.other_calls.lock().unwrap(), 0);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2157,7 +2262,7 @@ fn sec04_shared_tick_budget_caps_64_threads_and_handler_registration_caps() {
 for i = 1, 32 do
     CreateThread(function()
         local acc = 0
-        for j = 1, 80000 do
+        for j = 1, 2000000 do
             acc = acc + j
         end
         GlobalState["t_" .. tostring(i)] = acc
@@ -3028,10 +3133,15 @@ end, false)
     assert!(host.owned_handle_count("v2-perms") >= 6);
     assert_eq!(host.nui_focus_owner().as_deref(), Some("v2-perms"));
 
-    let spin_err = rt
-        .dispatch_command_checked(PlayerId(5), false, "spin", &[], "/spin", &host)
-        .expect_err("runaway loop must trip watchdog");
-    assert!(matches!(spin_err, ScriptError::WatchdogTimeout { .. }));
+    for strike in 1..=3 {
+        let spin_err = rt
+            .dispatch_command_checked(PlayerId(5), false, "spin", &[], "/spin", &host)
+            .expect_err("runaway loop must trip watchdog");
+        assert!(matches!(spin_err, ScriptError::WatchdogTimeout { .. }));
+        if strike < 3 {
+            assert!(!rt.is_quarantined("v2-perms"));
+        }
+    }
     assert!(rt.is_quarantined("v2-perms"));
     assert_eq!(host.owned_handle_count("v2-perms"), 0);
     assert_eq!(host.nui_focus_owner(), None);
@@ -3170,12 +3280,18 @@ end)
         Some(BagValue::Str("hello".to_owned()))
     );
 
-    // Runaway NUI callback MUST abort inside 480 us client watchdog, quarantine VM, and auto-release focus!
-    let (spin_ok, spin_reply) = rt
-        .dispatch_nui_callback(Some("nui-ok"), "ui:spin", r#"{}"#, &host)
-        .unwrap();
-    assert!(!spin_ok);
-    assert!(spin_reply.contains("watchdog_timeout"));
+    // Runaway NUI callback MUST abort inside 480 us client watchdog on every call, survive
+    // strikes 1-2, then quarantine VM and auto-release focus on strike 3 within 60 s!
+    for strike in 1..=3 {
+        let (spin_ok, spin_reply) = rt
+            .dispatch_nui_callback(Some("nui-ok"), "ui:spin", r#"{}"#, &host)
+            .unwrap();
+        assert!(!spin_ok);
+        assert!(spin_reply.contains("watchdog_timeout"));
+        if strike < 3 {
+            assert!(!rt.is_quarantined("nui-ok"));
+        }
+    }
     assert!(rt.is_quarantined("nui-ok"));
     assert_eq!(host.owned_handle_count("nui-ok"), 0);
     assert_eq!(host.nui_focus_owner(), None);
@@ -5568,8 +5684,9 @@ fn death_ems_cpr_completion_revives_only_the_patient_without_public_chat() {
     assert_eq!(requests.len(), 1);
     let (mut rt, host) = ems_session();
     // Place medic #64 next to patient #1 (within the 8 m CPR proximity guard).
-    let mut positions: std::collections::HashMap<PlayerId, [f32; 3]> =
-        (1..=64).map(|p| (PlayerId(p), [10., f32::from(p), 2.])).collect();
+    let mut positions: std::collections::HashMap<PlayerId, [f32; 3]> = (1..=64)
+        .map(|p| (PlayerId(p), [10., f32::from(p), 2.]))
+        .collect();
     positions.insert(PlayerId(64), [10., 2., 2.]);
     host.set_player_snapshot(positions.iter().map(|(&k, &v)| (k, v)).collect());
     rt.sync_host_cache(positions, []);
@@ -5672,7 +5789,11 @@ fn death_ems_cpr_requires_a_real_medic_and_integer_patient_in_the_same_bucket() 
     // Once `medic` is in the same bucket and within 8 m of the patient, `/revive 1` succeeds once.
     rt.sync_routing_buckets([(medic, 3), (PlayerId(1), 3)].into());
     rt.sync_host_cache(
-        [(medic, [10.0, 10.0, 20.0]), (PlayerId(1), [12.0, 10.0, 20.0])].into(),
+        [
+            (medic, [10.0, 10.0, 20.0]),
+            (PlayerId(1), [12.0, 10.0, 20.0]),
+        ]
+        .into(),
         Vec::new(),
     );
     for (sender, expected) in [(PlayerId(2), 0), (medic, 1), (medic, 0)] {
@@ -6196,5 +6317,1685 @@ end)
             "{k}"
         );
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_thread_step_over_budget_is_a_strike_not_a_stop() {
+    // Every step finishes cleanly (far below the 10k-instruction hook) but takes longer than a
+    // 1 us budget: before, the first one stopped the resource. Now it takes strikes as OnTick
+    // handlers do, and other threads still due wait for the next tick.
+    let (dir, bundle) = make_resource(
+        "thread_strikes",
+        "thread-strikes",
+        r#"
+GlobalState.steps = 0
+for _ = 1, 2 do
+    CreateThread(function()
+        while true do
+            GlobalState.steps = GlobalState.steps + 1
+            Wait(0)
+        end
+    end)
+end
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let config = LuaSandboxConfig {
+        hard_budget_us: 1,
+        ..LuaSandboxConfig::default()
+    };
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config);
+    rt.load_resource(&bundle, &host).unwrap();
+    let steps = || match host.get_state_bag(BagTarget::Global, "steps") {
+        Some(BagValue::Int(n)) => n,
+        other => panic!("steps: {other:?}"),
+    };
+    let mut stopped_at = None;
+    for tick in 1..=6 {
+        let res = rt.tick(16, &host);
+        if rt.is_quarantined("thread-strikes") {
+            assert!(
+                matches!(res, Err(ScriptError::WatchdogTimeout { .. })),
+                "{res:?}"
+            );
+            stopped_at = Some(tick);
+            break;
+        }
+        assert!(res.is_ok(), "tick {tick}: {res:?}");
+        // One thread ran; the other waited for the next tick.
+        assert_eq!(steps(), tick, "tick {tick}");
+    }
+    // P2-2: healthy-tick strike decay runs once AFTER OnTick and coroutines finish under budget,
+    // so a coroutine-only resource accumulates 4 -> 8 -> 12 and stops on tick 3 (not tick 4).
+    assert_eq!(stopped_at, Some(3));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn backtick_hash_literals_load_as_their_hash() {
+    let (dir, bundle) = make_resource(
+        "lua_backtick_hash",
+        "hash-literals",
+        r#"
+local adder = `adder`
+assert(adder == -1216765807, "`adder` is GetHashKey('adder'), got " .. tostring(adder))
+assert(math.type(`WEAPON_PISTOL`) == "integer", "a hash literal is an integer")
+assert(10-`adder` == 10 + 1216765807, "a negative literal stays one operand")
+assert('`adder`' == "`" .. "adder" .. "`", "backticks inside strings are text")
+-- `adder` in a comment is not touched
+print("hashes ok")
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host)
+        .expect("a script with backtick hashes loads");
+    assert_eq!(
+        host.drain_logs(),
+        vec![("hash-literals".to_owned(), "hashes ok".to_owned())]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn client_vehicle_natives_follow_the_vehicles_players_sit_in() {
+    use americasm_scripting::{LocalPlayerSnapshot, ScriptVehicle};
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let compat_dir = repo_root.join("resources/americasm-compat-fivem");
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_vehicles_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"veh-probe\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/a.lua\", \"client/b.lua\", \"client/c.lua\", \"client/main.lua\"]\n",
+    )
+    .unwrap();
+    for (from, to) in [
+        ("shared/compat.lua", "client/a.lua"),
+        ("client/compat.lua", "client/b.lua"),
+        ("client/install.lua", "client/c.lua"),
+    ] {
+        fs::copy(compat_dir.join(from), dir.join(to)).unwrap();
+    }
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+exports("probe", function()
+    local me = PlayerPedId()
+    local veh = GetVehiclePedIsIn(me, false)
+    local c = GetEntityCoords(veh)
+    local pool = GetGamePool("CVehicle")
+    return {
+        veh = veh,
+        net = NetworkGetNetworkIdFromEntity(veh),
+        back = NetToVeh(NetworkGetNetworkIdFromEntity(veh)),
+        inThis = IsPedInVehicle(me, veh, false),
+        driver = GetPedInVehicleSeat(veh, -1),
+        passenger = GetPedInVehicleSeat(veh, 0),
+        freeSeat = IsVehicleSeatFree(veh, 1),
+        speed = GetEntitySpeed(veh),
+        pedSpeed = GetEntitySpeed(me),
+        model = GetEntityModel(veh),
+        x = c.x,
+        heading = GetEntityHeading(veh),
+        isVeh = IsEntityAVehicle(veh),
+        pedIsVeh = IsEntityAVehicle(me),
+        exists = DoesEntityExist(veh),
+        gone = DoesEntityExist(veh + 1),
+        pool = #pool,
+        last = GetVehiclePedIsIn(me, true),
+    }
+end)
+"#,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    let snap = |in_car: bool| LocalPlayerSnapshot {
+        player_id: PlayerId(4),
+        in_vehicle: in_car,
+        vehicles: if in_car {
+            vec![ScriptVehicle {
+                net_id: 77,
+                model: 0x1234,
+                pos: [10.0, 20.0, 30.0],
+                heading: std::f32::consts::FRAC_PI_2,
+                speed: 12.5,
+                occupants: vec![(1, PlayerId(4)), (0, PlayerId(9))],
+            }]
+        } else {
+            Vec::new()
+        },
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(snap(true));
+    rt.sync_local_player_snapshot(snap(true));
+    rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    let probe = |rt: &mut LuaScriptRuntime| match rt
+        .call_export("veh-probe", "probe", vec![], &host)
+        .unwrap()
+    {
+        ScriptValue::Map(m) => m,
+        other => panic!("probe: {other:?}"),
+    };
+    let m = probe(&mut rt);
+    let int = |k: &str| match m.get(k) {
+        Some(ScriptValue::Int(n)) => *n,
+        Some(ScriptValue::Float(f)) => *f as i64,
+        other => panic!("{k}: {other:?}"),
+    };
+    let float = |k: &str| match m.get(k) {
+        Some(ScriptValue::Float(f)) => *f,
+        Some(ScriptValue::Int(n)) => *n as f64,
+        other => panic!("{k}: {other:?}"),
+    };
+    let flag = |k: &str| m.get(k) == Some(&ScriptValue::Bool(true));
+    assert_eq!(int("veh"), 0x100000 + 77);
+    assert_eq!((int("net"), int("back")), (77, 0x100000 + 77));
+    assert!(flag("inThis") && flag("isVeh") && flag("exists"));
+    assert!(!flag("pedIsVeh") && !flag("gone"));
+    // Seat -1 is the driver (player 9); the local player sits in the first passenger seat.
+    assert_eq!((int("driver"), int("passenger")), (9, 4));
+    assert!(flag("freeSeat"));
+    assert_eq!((float("speed"), float("pedSpeed")), (12.5, 12.5));
+    assert_eq!((int("model"), float("x")), (0x1234, 10.0));
+    assert!((float("heading") - 90.0).abs() < 1e-3);
+    assert_eq!(int("pool"), 1);
+
+    // Out of the car: no vehicle, but the last one is remembered.
+    host.set_local_player_snapshot(snap(false));
+    rt.sync_local_player_snapshot(snap(false));
+    let m = probe(&mut rt);
+    assert_eq!(m.get("veh"), Some(&ScriptValue::Int(0)));
+    assert_eq!(m.get("last"), Some(&ScriptValue::Int(0x100000 + 77)));
+    assert_eq!(m.get("pool"), Some(&ScriptValue::Int(0)));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn compat_fivem_network_and_ped_predicates_handle_both_players_and_vehicles() {
+    use americasm_scripting::{LocalPlayerSnapshot, ScriptVehicle};
+    let compat_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../resources/americasm-compat-fivem");
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_compat_p12_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"compat-p12\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/a.lua\", \"client/b.lua\", \"client/c.lua\", \"client/main.lua\"]\n",
+    )
+    .unwrap();
+    for (from, to) in [
+        ("shared/compat.lua", "client/a.lua"),
+        ("client/compat.lua", "client/b.lua"),
+        ("client/install.lua", "client/c.lua"),
+    ] {
+        fs::copy(compat_dir.join(from), dir.join(to)).unwrap();
+    }
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+exports("probe", function()
+    local ped = PlayerPedId()
+    local veh = GetVehiclePedIsIn(ped, false)
+    local vehNet = veh ~= 0 and NetworkGetNetworkIdFromEntity(veh) or 0
+    return {
+        ped = ped,
+        pedNet = NetworkGetNetworkIdFromEntity(ped),
+        pedBack = NetworkGetEntityFromNetworkId(ped),
+        pedExists = NetworkDoesNetworkIdExist(ped),
+        pedEntExists = NetworkDoesEntityExistWithNetworkId(ped),
+        pedToNet = PedToNet(ped),
+        netToPed = NetToPed(ped),
+        pedIsPlayer = IsPedAPlayer(ped),
+        pedOnFoot = IsPedOnFoot(ped),
+        veh = veh,
+        vehNet = vehNet,
+        vehBack = vehNet ~= 0 and NetworkGetEntityFromNetworkId(vehNet) or 0,
+        vehExists = vehNet ~= 0 and NetworkDoesNetworkIdExist(vehNet) or false,
+        vehEntExists = vehNet ~= 0 and NetworkDoesEntityExistWithNetworkId(vehNet) or false,
+        vehToNet = veh ~= 0 and VehToNet(veh) or 0,
+        netToVeh = vehNet ~= 0 and NetToVeh(vehNet) or 0,
+        vehAsPedToNet = veh ~= 0 and PedToNet(veh) or -1,
+        vehIsPlayer = veh ~= 0 and IsPedAPlayer(veh) or false,
+        vehOnFoot = veh ~= 0 and IsPedOnFoot(veh) or false,
+        pedVehToNet = VehToNet(ped),
+        pedNetToVeh = NetToVeh(ped),
+    }
+end)
+"#,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    let snap = |in_car: bool| LocalPlayerSnapshot {
+        player_id: PlayerId(4),
+        in_vehicle: in_car,
+        vehicles: if in_car {
+            vec![ScriptVehicle {
+                net_id: 77,
+                model: 0x1234,
+                pos: [10.0, 20.0, 30.0],
+                occupants: vec![(0, PlayerId(4))],
+                ..Default::default()
+            }]
+        } else {
+            Vec::new()
+        },
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(snap(true));
+    rt.sync_local_player_snapshot(snap(true));
+    rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+
+    let probe = |rt: &mut LuaScriptRuntime| match rt
+        .call_export("compat-p12", "probe", vec![], &host)
+        .unwrap()
+    {
+        ScriptValue::Map(m) => m,
+        other => panic!("probe: {other:?}"),
+    };
+
+    // In vehicle: both player ped AND vehicle Network* work; vehicle is NEVER a player or on foot!
+    let m = probe(&mut rt);
+    assert_eq!(m.get("ped"), Some(&ScriptValue::Int(4)));
+    assert_eq!(m.get("pedNet"), Some(&ScriptValue::Int(4)));
+    assert_eq!(m.get("pedBack"), Some(&ScriptValue::Int(4)));
+    assert_eq!(m.get("pedExists"), Some(&ScriptValue::Bool(true)));
+    assert_eq!(m.get("pedEntExists"), Some(&ScriptValue::Bool(true)));
+    assert_eq!(m.get("pedToNet"), Some(&ScriptValue::Int(4)));
+    assert_eq!(m.get("netToPed"), Some(&ScriptValue::Int(4)));
+    assert_eq!(m.get("pedIsPlayer"), Some(&ScriptValue::Bool(true)));
+    assert_eq!(m.get("pedOnFoot"), Some(&ScriptValue::Bool(false)));
+
+    assert_eq!(m.get("veh"), Some(&ScriptValue::Int(0x100000 + 77)));
+    assert_eq!(m.get("vehNet"), Some(&ScriptValue::Int(77)));
+    assert_eq!(m.get("vehBack"), Some(&ScriptValue::Int(0x100000 + 77)));
+    assert_eq!(m.get("vehExists"), Some(&ScriptValue::Bool(true)));
+    assert_eq!(m.get("vehEntExists"), Some(&ScriptValue::Bool(true)));
+    assert_eq!(m.get("vehToNet"), Some(&ScriptValue::Int(77)));
+    assert_eq!(m.get("netToVeh"), Some(&ScriptValue::Int(0x100000 + 77)));
+    assert_eq!(m.get("vehAsPedToNet"), Some(&ScriptValue::Int(0)));
+    assert_eq!(m.get("vehIsPlayer"), Some(&ScriptValue::Bool(false)));
+    assert_eq!(m.get("vehOnFoot"), Some(&ScriptValue::Bool(false)));
+    assert_eq!(m.get("pedVehToNet"), Some(&ScriptValue::Int(0)));
+    assert_eq!(m.get("pedNetToVeh"), Some(&ScriptValue::Int(0)));
+
+    // On foot: ped is on foot and player Network* still works.
+    host.set_local_player_snapshot(snap(false));
+    rt.sync_local_player_snapshot(snap(false));
+    let m = probe(&mut rt);
+    assert_eq!(m.get("pedNet"), Some(&ScriptValue::Int(4)));
+    assert_eq!(m.get("pedOnFoot"), Some(&ScriptValue::Bool(true)));
+    assert_eq!(m.get("pedIsPlayer"), Some(&ScriptValue::Bool(true)));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn lib_timer_pause_releases_strong_reference_and_play_rearms() {
+    let lib_init = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../resources/americasm-lib/init.lua");
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_timer_pause_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("server")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"timer-pause\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/init.lua\", \"server/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::copy(&lib_init, dir.join("server/init.lua")).unwrap();
+    fs::write(
+        dir.join("server/main.lua"),
+        r#"
+local weak = setmetatable({}, { __mode = "k" })
+local fired = 0
+do
+    local abandoned = lib.timer(1000, function() fired = fired + 1 end, true)
+    weak[abandoned] = true
+    abandoned:pause(100)
+end
+exports("churn", function()
+    local junk = {}
+    for i = 1, 256 do
+        junk[i] = string.rep("x", 64) .. tostring(i)
+    end
+    return next(weak) == nil
+end)
+
+local resumed = lib.timer(500, function() fired = fired + 1 end, false)
+resumed:play(1000)
+resumed:pause(1200)
+GlobalState.left_after_pause = resumed:getTimeLeft(nil, 1500)
+GlobalState.ended_while_paused = lib.timers.step(5000)
+resumed:play(2000)
+GlobalState.ended_before_due = lib.timers.step(2299)
+GlobalState.ended_at_due = lib.timers.step(2300)
+GlobalState.fired = fired
+"#,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    let mut collected = false;
+    for _ in 0..40 {
+        if rt.call_export("timer-pause", "churn", vec![], &host).unwrap()
+            == ScriptValue::Bool(true)
+        {
+            collected = true;
+            break;
+        }
+        rt.tick(50, &host).unwrap();
+    }
+    assert!(
+        collected,
+        "paused and abandoned lib.timer must be garbage-collectible (no strong-ref leak)"
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "left_after_pause"),
+        Some(BagValue::Int(300))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "ended_while_paused"),
+        Some(BagValue::Int(0))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "ended_before_due"),
+        Some(BagValue::Int(0))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "ended_at_due"),
+        Some(BagValue::Int(1))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "fired"),
+        Some(BagValue::Int(1))
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mysql_execute_and_transaction_reject_oversized_sql_before_lex() {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    let (dir, bundle) = make_resource(
+        "lua_mysql_cap_test",
+        "db-cap",
+        r#"
+local huge = "SELECT " .. string.rep("a", 20000)
+local ok1, err1 = pcall(MySqlExecute, huge)
+local ok2, err2 = pcall(MySqlTransaction, { { huge, nil } })
+GlobalState.ok1 = ok1
+GlobalState.err1 = tostring(err1)
+GlobalState.ok2 = ok2
+GlobalState.err2 = tostring(err2)
+"#,
+    );
+    rt.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "ok1"),
+        Some(BagValue::Bool(false))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "ok2"),
+        Some(BagValue::Bool(false))
+    );
+    let Some(BagValue::Str(e1)) = host.get_state_bag(BagTarget::Global, "err1") else {
+        panic!("expected err1 string");
+    };
+    let Some(BagValue::Str(e2)) = host.get_state_bag(BagTarget::Global, "err2") else {
+        panic!("expected err2 string");
+    };
+    assert!(e1.contains("exceeds limit"), "{e1}");
+    assert!(e2.contains("exceeds limit"), "{e2}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn coroutine_only_resource_quarantines_on_third_consecutive_overrun() {
+    // P2-2 regression: a resource with only CreateThread (no OnTick) must NOT decay -1
+    // before its coroutine runs; 3 consecutive overrunning ticks (not 4) must quarantine it.
+    let host = InMemoryHostApi::new();
+    let cfg = LuaSandboxConfig {
+        hard_budget_us: 1,
+        ..LuaSandboxConfig::default()
+    };
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, cfg);
+    let (dir, bundle) = make_resource(
+        "lua_coro_strikes_test",
+        "coro-strikes",
+        r#"
+CreateThread(function()
+    while true do
+        GlobalState.steps = (GlobalState.steps or 0) + 1
+        Wait(0)
+    end
+end)
+"#,
+    );
+    rt.load_resource(&bundle, &host).unwrap();
+    let mut quarantined_on_tick = None;
+    for tick_num in 1..=6 {
+        match rt.tick(50, &host) {
+            Err(ScriptError::WatchdogTimeout { .. }) => {
+                quarantined_on_tick = Some(tick_num);
+                break;
+            }
+            Ok(()) => {}
+            Err(other) => panic!("unexpected error on tick {tick_num}: {other}"),
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+    assert_eq!(
+        quarantined_on_tick,
+        Some(3),
+        "expected quarantine on exact tick 3 (4 -> 8 -> 12; pre-coroutine decay would delay to tick 4)"
+    );
+}
+
+#[test]
+fn compat_fivem_pr107_additive_vehicle_helpers_work_on_pr101_handles() {
+    use americasm_scripting::{LocalPlayerSnapshot, ScriptVehicle};
+    let compat_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../resources/americasm-compat-fivem");
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_compat_pr107_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"compat-pr107\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/a.lua\", \"client/b.lua\", \"client/c.lua\", \"client/main.lua\"]\n",
+    )
+    .unwrap();
+    for (from, to) in [
+        ("shared/compat.lua", "client/a.lua"),
+        ("client/compat.lua", "client/b.lua"),
+        ("client/install.lua", "client/c.lua"),
+    ] {
+        fs::copy(compat_dir.join(from), dir.join(to)).unwrap();
+    }
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+exports("probe", function()
+    local closest = GetClosestVehicle(12.0, 20.0, 3.0, 50.0, 0, 0)
+    return {
+        closest = closest,
+        closestByVector = GetClosestVehicle(vector3(12.0, 20.0, 3.0), 50.0, 0, 70),
+        nearByVector = IsAnyVehicleNearPoint(vector3(12.0, 20.0, 3.0), 5.0),
+        nearYes = IsAnyVehicleNearPoint(12.0, 20.0, 3.0, 5.0),
+        nearNo = IsAnyVehicleNearPoint(500.0, 500.0, 3.0, 5.0),
+        isModel = IsVehicleModel(closest, 0x11223344),
+        passengers = GetVehicleNumberOfPassengers(closest),
+        typVeh = GetEntityType(closest),
+        typPed = GetEntityType(7),
+        poolPedLen = #GetGamePool("CPed"),
+        ctrlVeh = NetworkHasControlOfEntity(closest),
+        keyNonZero = (GetModelKey("mp_m_freemode_01") ~= 0),
+        sitting = IsPedSittingInVehicle(7, closest),
+        sittingAny = IsPedSittingInAnyVehicle(7),
+    }
+end)
+"#,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let positions = std::collections::BTreeMap::from([
+        (PlayerId(7), [10.0, 20.0, 3.0]),
+        (PlayerId(8), [11.0, 20.0, 3.0]),
+    ]);
+    host.set_player_snapshot(positions.clone());
+    let snap = LocalPlayerSnapshot {
+        player_id: PlayerId(7),
+        pos: [10.0, 20.0, 3.0],
+        in_vehicle: true,
+        vehicles: vec![ScriptVehicle {
+            net_id: 42,
+            model: 0x1122_3344,
+            pos: [10.0, 20.0, 3.0],
+            heading: 0.0,
+            speed: 5.0,
+            occupants: vec![(0, PlayerId(7)), (1, PlayerId(8))],
+        }],
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(snap.clone());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    rt.sync_host_cache(positions.into_iter().collect(), []);
+    rt.sync_local_player_snapshot(snap);
+    rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    let res = match rt
+        .call_export("compat-pr107", "probe", vec![], &host)
+        .unwrap()
+    {
+        ScriptValue::Map(m) => m,
+        other => panic!("probe: {other:?}"),
+    };
+    let _ = fs::remove_dir_all(dir);
+
+    assert_eq!(res.get("closest"), Some(&ScriptValue::Int(0x10_0000 + 42)));
+    // FiveM scripts pass the coordinates as one vector.
+    assert_eq!(
+        res.get("closestByVector"),
+        Some(&ScriptValue::Int(0x10_0000 + 42))
+    );
+    assert_eq!(res.get("nearByVector"), Some(&ScriptValue::Bool(true)));
+    assert_eq!(res.get("nearYes"), Some(&ScriptValue::Bool(true)));
+    assert_eq!(res.get("nearNo"), Some(&ScriptValue::Bool(false)));
+    assert_eq!(res.get("isModel"), Some(&ScriptValue::Bool(true)));
+    assert_eq!(res.get("passengers"), Some(&ScriptValue::Int(1)));
+    assert_eq!(res.get("typVeh"), Some(&ScriptValue::Int(2)));
+    assert_eq!(res.get("typPed"), Some(&ScriptValue::Int(1)));
+    assert_eq!(res.get("poolPedLen"), Some(&ScriptValue::Int(2)));
+    assert_eq!(res.get("ctrlVeh"), Some(&ScriptValue::Bool(true)));
+    assert_eq!(res.get("keyNonZero"), Some(&ScriptValue::Bool(true)));
+    assert_eq!(res.get("sitting"), Some(&ScriptValue::Bool(true)));
+    assert_eq!(res.get("sittingAny"), Some(&ScriptValue::Bool(true)));
+}
+
+#[test]
+fn p0_r3_1_host_metatables_are_protected_on_server_and_client() {
+    for side in [ScriptSide::Server, ScriptSide::Client] {
+        let host = InMemoryHostApi::new();
+        let mut rt = LuaScriptRuntime::new(side, roomy_config());
+        let dir = std::env::temp_dir().join(format!(
+            "cta_p0_r3_1_{:?}_{}_{}",
+            side,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let key = match side {
+            ScriptSide::Server => "server",
+            ScriptSide::Client => "client",
+        };
+        fs::write(
+            dir.join("resource.toml"),
+            format!("[resource]\nname = \"p0-r3-1\"\nversion = \"1.0.0\"\n[scripts]\n{key} = [\"main.lua\"]\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("main.lua"),
+            r#"
+assert(getmetatable(GlobalState) == "protected", "GlobalState metatable must be protected")
+assert(getmetatable(exports) == "protected", "exports metatable must be protected")
+assert(getmetatable(exports.anything) == "protected", "exports.<res> metatable must be protected")
+assert(not pcall(setmetatable, GlobalState, {}), "GlobalState metatable must be immutable")
+assert(not pcall(setmetatable, exports, {}), "exports metatable must be immutable")
+assert(not pcall(setmetatable, exports.anything, {}), "exports.<res> metatable must be immutable")
+assert(not pcall(function() getmetatable(GlobalState).__close = function() end end))
+GlobalState.host_mts_sealed = true
+"#,
+        )
+        .unwrap();
+        let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+        rt.load_resource(&bundle, &host).unwrap();
+        let _ = fs::remove_dir_all(dir);
+        assert_eq!(
+            host.get_state_bag(BagTarget::Global, "host_mts_sealed"),
+            Some(BagValue::Bool(true))
+        );
+    }
+}
+
+#[test]
+fn compat_fivem_named_natives_call_the_game_with_fivem_style_arguments() {
+    use americasm_script_lua::{NativeArg, NativeResult};
+    use americasm_scripting::{LocalPlayerSnapshot, ScriptVehicle};
+    use std::sync::{Arc, Mutex};
+    const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
+    const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
+    const GET_GROUND_Z_AND_NORMAL: u64 = 0x9CE6_1954_D5D6_3565;
+    const GET_FORCED_WEATHER: u64 = 0x0A2C_87B3_22A9_F541;
+    const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
+    const SMASH_VEHICLE_WINDOW: u64 = 0x6E20_D1C3_6CF3_23AE;
+    const CUT_GAMEPLAY_CAM_TO_RELATIVE: u64 = 0x19A2_2EB7_9460_2C16;
+    const GET_GAMEPLAY_CAM_RELATIVE_PITCH: u64 = 0x57FC_07D8_6655_2144;
+    const IS_VEHICLE_TYRE_BURST: u64 = 0x0522_993D_5719_2214;
+    const ADD_EXPLOSION: u64 = 0x6256_DACF_8290_A709;
+    const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
+
+    let compat_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../resources/americasm-compat-fivem");
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_named_natives_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"named-natives\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/a.lua\", \"client/b.lua\", \"client/c.lua\", \"client/d.lua\", \"client/main.lua\"]\n",
+    )
+    .unwrap();
+    for (from, to) in [
+        ("shared/compat.lua", "client/a.lua"),
+        ("client/compat.lua", "client/b.lua"),
+        ("client/natives_named.lua", "client/c.lua"),
+        ("client/install.lua", "client/d.lua"),
+    ] {
+        fs::copy(compat_dir.join(from), dir.join(to)).unwrap();
+    }
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+exports("probe", function()
+    local found, ground, normal = GetGroundZAndNormalFor_3dCoord(1.0, 2, 3.5)
+    local w, h = GetForcedWeather()
+    local sw, sh = GetActualScreenResolution()
+    local aw, ah = GetActiveScreenResolution()
+    local parked = Compat.VEHICLE_HANDLE_BASE + 88
+    SetPedIntoVehicle(PlayerPedId(), parked, -1)
+    SetPedIntoVehicle(9, parked, 0)
+    SmashVehicleWindow(parked, 2)
+    SetGameplayCamRelativeHeading(30)
+    local camPitchDeg = GetGameplayCamRelativePitch()
+    local burst = IsVehicleTyreBurst(GetVehiclePedIsIn(PlayerPedId(), false), 1, false)
+    local strangerBurst = IsVehicleTyreBurst(999, 2, false)
+    local nothing = AddExplosion(vector3(4.0, 5.0, 6.0), 2, 1, true, false, 0)
+    local cam = GetGameplayCamCoord()
+    return {
+        windowSize = sw == aw and sh == ah and sw > 0,
+        camPitchDeg = camPitchDeg,
+        found = found, groundZ = ground.z, normalZ = normal.z, w = w, h = h, burst = burst, strangerBurst = strangerBurst,
+        nothingIsNil = nothing == nil, camZ = cam.z, camIsVector = type(cam) ~= "number",
+        installed = Compat.NamedNativesInstalled,
+        shimKept = GetEntityCoords == Compat.GetEntityCoordsVec,
+    }
+end)
+"#,
+    )
+    .unwrap();
+
+    let calls: Arc<Mutex<Vec<(u64, Vec<NativeArg>)>>> = Arc::default();
+    let seen = Arc::clone(&calls);
+    let rt_host: americasm_script_lua::NativeHost =
+        Arc::new(move |hash, args: &[NativeArg], _want_str, _n| {
+            seen.lock().unwrap().push((hash, args.to_vec()));
+            let mut res = NativeResult::default();
+            match hash {
+                PLAYER_PED_ID => res.ret[..2].copy_from_slice(&[0x11, 0x22]),
+                GET_VEHICLE_PED_IS_USING => res.ret[..2].copy_from_slice(&[0x33, 0x44]),
+                GET_GROUND_Z_AND_NORMAL => {
+                    res.ret[0] = 1;
+                    res.outs = vec![
+                        [0, u64::from(0.25f32.to_bits())],
+                        [0, u64::from(0.75f32.to_bits())],
+                    ];
+                }
+                GET_FORCED_WEATHER => res.outs = vec![[1920, 0], [1080, 0]],
+                GET_GAMEPLAY_CAM_RELATIVE_PITCH => {
+                    res.ret[0] = u64::from((-5.0f32).to_radians().to_bits());
+                }
+                IS_VEHICLE_TYRE_BURST => res.ret[0] = 1,
+                GET_GAMEPLAY_CAM_COORD => {
+                    res.ret[0] = u64::from(1.0f32.to_bits()) | (u64::from(2.0f32.to_bits()) << 32);
+                    res.ret[1] = u64::from(9.5f32.to_bits());
+                }
+                _ => {}
+            }
+            Ok(res)
+        });
+
+    let host = InMemoryHostApi::new();
+    let snap = LocalPlayerSnapshot {
+        player_id: PlayerId(4),
+        in_vehicle: true,
+        vehicles: vec![ScriptVehicle {
+            net_id: 77,
+            model: 0x1234,
+            pos: [0.0; 3],
+            heading: 0.0,
+            speed: 0.0,
+            occupants: vec![(-1, PlayerId(4))],
+        }],
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(snap.clone());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    rt.set_native_host(Some(rt_host), None, 1);
+    rt.sync_local_player_snapshot(snap);
+    // A parked car and another player's character the client shows.
+    let mut handles = americasm_script_lua::EntityHandles::default();
+    handles.vehicles.insert(88, [0x55, 0x66]);
+    handles.peds.insert(9, [0x77, 0x88]);
+    rt.set_entity_handles(handles);
+    rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    rt.reset_native_tick_budget();
+    let m = match rt
+        .call_export("named-natives", "probe", vec![], &host)
+        .unwrap()
+    {
+        ScriptValue::Map(m) => m,
+        other => panic!("probe: {other:?}"),
+    };
+    let float = |k: &str| match m.get(k) {
+        Some(ScriptValue::Float(f)) => *f,
+        Some(ScriptValue::Int(n)) => *n as f64,
+        other => panic!("{k}: {other:?}"),
+    };
+    let flag = |k: &str| m.get(k) == Some(&ScriptValue::Bool(true));
+    // Out-parameters come back after the result, as FiveM returns them.
+    assert!(flag("found"));
+    assert_eq!((float("groundZ"), float("normalZ")), (0.25, 0.75));
+    assert_eq!(
+        (float("w"), float("h")),
+        (1920.0, 1080.0),
+        "a void native returns its outs"
+    );
+    assert!(flag("burst") && flag("strangerBurst"));
+    assert!(
+        flag("windowSize"),
+        "the screen resolution is the game window's"
+    );
+    assert!(flag("nothingIsNil"), "a void native returns nothing");
+    assert!(flag("camIsVector"));
+    assert_eq!(float("camZ"), 9.5);
+    assert!(
+        float("installed") > 1500.0,
+        "most named natives are installed"
+    );
+    assert!(flag("shimKept"), "hand-written shims keep their names");
+
+    let calls = calls.lock().unwrap();
+    let args_of = |hash: u64| -> Vec<Vec<NativeArg>> {
+        calls
+            .iter()
+            .filter(|(h, _)| *h == hash)
+            .map(|(_, a)| a.clone())
+            .collect()
+    };
+    // Three numbers become one vector; out-parameters are added by the wrapper.
+    assert_eq!(
+        args_of(GET_GROUND_Z_AND_NORMAL),
+        vec![vec![
+            NativeArg::Vector([1.0, 2.0, 3.5]),
+            NativeArg::OutVector,
+            NativeArg::OutVector
+        ]]
+    );
+    assert_eq!(
+        args_of(GET_FORCED_WEATHER),
+        vec![vec![NativeArg::OutInt, NativeArg::OutInt]]
+    );
+    // Cars and characters the client shows become their game handles.
+    assert_eq!(
+        args_of(SET_PED_INTO_VEHICLE),
+        vec![
+            vec![
+                NativeArg::Handle([0x11, 0x22]),
+                NativeArg::Handle([0x55, 0x66]),
+                NativeArg::Int(-1)
+            ],
+            vec![
+                NativeArg::Handle([0x77, 0x88]),
+                NativeArg::Handle([0x55, 0x66]),
+                NativeArg::Int(0)
+            ],
+        ]
+    );
+    assert_eq!(
+        args_of(SMASH_VEHICLE_WINDOW),
+        vec![vec![NativeArg::Handle([0x55, 0x66]), NativeArg::Int(2)]]
+    );
+    // The relative heading setter keeps the current pitch; the game takes radians.
+    let cut = args_of(CUT_GAMEPLAY_CAM_TO_RELATIVE);
+    let [NativeArg::Float(heading), NativeArg::Float(pitch)] = cut[0][..] else {
+        panic!("cut args: {cut:?}");
+    };
+    assert!((heading - 30f32.to_radians()).abs() < 1e-5);
+    assert!((pitch - (-5f32).to_radians()).abs() < 1e-5);
+    // The getters answer in degrees, as scripts expect.
+    assert!((float("camPitchDeg") + 5.0).abs() < 1e-3);
+    // The local player's car number becomes the game's handle for it; a stranger's number is
+    // passed as no entity.
+    let tyre = args_of(IS_VEHICLE_TYRE_BURST);
+    assert_eq!(
+        tyre[0],
+        vec![
+            NativeArg::Handle([0x33, 0x44]),
+            NativeArg::Int(1),
+            NativeArg::Int(0)
+        ]
+    );
+    assert_eq!(tyre[1][0], NativeArg::Handle([0, 0]));
+    assert_eq!(
+        args_of(GET_VEHICLE_PED_IS_USING)[0],
+        vec![NativeArg::Handle([0x11, 0x22]), NativeArg::Int(0)]
+    );
+    // Integers given for float parameters are sent as floats.
+    assert_eq!(
+        args_of(ADD_EXPLOSION),
+        vec![vec![
+            NativeArg::Vector([4.0, 5.0, 6.0]),
+            NativeArg::Int(2),
+            NativeArg::Float(1.0),
+            NativeArg::Int(1),
+            NativeArg::Int(0),
+            NativeArg::Float(0.0),
+        ]]
+    );
+    drop(calls);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn compat_fivem_mumble_voice_targets_listening_and_talking() {
+    use americasm_scripting::LocalPlayerSnapshot;
+    let compat_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../resources/americasm-compat-fivem");
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_mumble_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"voice-probe\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/a.lua\", \"client/b.lua\", \"client/c.lua\", \"client/d.lua\", \"client/main.lua\"]\n",
+    )
+    .unwrap();
+    for (from, to) in [
+        ("shared/compat.lua", "client/a.lua"),
+        ("client/compat.lua", "client/b.lua"),
+        ("client/natives_named.lua", "client/c.lua"),
+        ("client/install.lua", "client/d.lua"),
+    ] {
+        fs::copy(compat_dir.join(from), dir.join(to)).unwrap();
+    }
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+local radio = CreateAudioSubmix("Radio")
+SetAudioSubmixEffectRadioFx(radio, 0)
+local call = CreateAudioSubmix("Call")
+exports("radioOn", function()
+    MumbleSetVoiceTarget(1)
+    MumbleClearVoiceTargetPlayers(1)
+    MumbleAddVoiceTargetPlayerByServerId(1, 9)
+    MumbleAddVoiceTargetPlayerByServerId(1, 12)
+    MumbleAddVoiceTargetPlayerByServerId(1, 4) -- ourselves: ignored
+    MumbleAddVoiceTargetChannel(1, 9)
+    return true
+end)
+exports("radioOff", function()
+    MumbleClearVoiceTargetPlayers(1)
+    return true
+end)
+exports("listen", function()
+    MumbleSetVolumeOverrideByServerId(9, 0.3)
+    MumbleSetSubmixForServerId(9, radio)
+    MumbleSetVolumeOverrideByServerId(12, 0.6)
+    MumbleSetSubmixForServerId(12, call)
+    MumbleSetVolumeOverrideByServerId(12, -1.0)
+    return true
+end)
+exports("state", function()
+    MumbleSetTalkerProximity(15.0)
+    MumbleSetVoiceChannel(4)
+    return {
+        connected = MumbleIsConnected(),
+        prox = MumbleGetTalkerProximity(),
+        ownChannel = MumbleGetVoiceChannelFromServerId(4),
+        meTalkingIsOne = MumbleIsPlayerTalking(4) == 1,
+        meTalking = NetworkIsPlayerTalking(4),
+        nineTalking = NetworkIsPlayerTalking(9),
+        twelveTalking = MumbleIsPlayerTalking(12) and true or false,
+        game = GetGameName(),
+    }
+end)
+"#,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let snap = LocalPlayerSnapshot {
+        player_id: PlayerId(4),
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(snap.clone());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    rt.sync_local_player_snapshot(snap);
+    rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    let _ = host.drain_outbound_events();
+    let call = |rt: &mut LuaScriptRuntime, name: &str| {
+        rt.call_export("voice-probe", name, vec![], &host).unwrap()
+    };
+    let targets_sent = |host: &InMemoryHostApi| -> Vec<Vec<ScriptValue>> {
+        host.drain_outbound_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                OutboundEvent::Server { name, args, .. } if name == "__americasm:voice:targets" => {
+                    Some(args)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // A radio press: one list after the script finishes, without ourselves; sent only on change.
+    call(&mut rt, "radioOn");
+    rt.tick(16, &host).unwrap();
+    assert_eq!(
+        targets_sent(&host),
+        vec![vec![ScriptValue::Array(vec![
+            ScriptValue::Int(9),
+            ScriptValue::Int(12)
+        ])]]
+    );
+    call(&mut rt, "radioOn");
+    rt.tick(16, &host).unwrap();
+    assert!(
+        targets_sent(&host).is_empty(),
+        "same list is not sent again"
+    );
+    call(&mut rt, "radioOff");
+    rt.tick(16, &host).unwrap();
+    let off = targets_sent(&host);
+    assert_eq!(off.len(), 1);
+    assert!(
+        matches!(&off[0][..], [ScriptValue::Array(a)] if a.is_empty())
+            || matches!(&off[0][..], [ScriptValue::Map(m)] if m.is_empty()),
+        "{off:?}"
+    );
+
+    // Volume overrides become direct listening; the radio submix adds the radio filter.
+    call(&mut rt, "listen");
+    let listens: Vec<Vec<ScriptValue>> = host
+        .drain_outbound_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            OutboundEvent::Local { name, args, .. } if name == "__americasm:voice:listen" => {
+                Some(args)
+            }
+            _ => None,
+        })
+        .collect();
+    let f = |v: f64| ScriptValue::Float(v);
+    assert_eq!(
+        listens,
+        vec![
+            vec![ScriptValue::Int(9), f(0.3), ScriptValue::Bool(false)],
+            vec![ScriptValue::Int(9), f(0.3), ScriptValue::Bool(true)],
+            vec![ScriptValue::Int(12), f(0.6), ScriptValue::Bool(false)],
+            vec![ScriptValue::Int(12), f(0.6), ScriptValue::Bool(false)],
+            vec![ScriptValue::Int(12), f(-1.0), ScriptValue::Bool(false)],
+        ]
+    );
+
+    // Talking comes from the client's events.
+    for (name, args) in [
+        (
+            "__americasm:voice:talking",
+            vec![ScriptValue::Array(vec![ScriptValue::Int(9)])],
+        ),
+        ("cta:voice:txState", vec![ScriptValue::Bool(true)]),
+    ] {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: name.to_owned(),
+                source: None,
+                args,
+            },
+            &host,
+        )
+        .unwrap();
+    }
+    let m = match call(&mut rt, "state") {
+        ScriptValue::Map(m) => m,
+        other => panic!("{other:?}"),
+    };
+    let flag = |k: &str| m.get(k) == Some(&ScriptValue::Bool(true));
+    assert!(flag("connected"));
+    assert_eq!(m.get("prox"), Some(&ScriptValue::Float(15.0)));
+    assert_eq!(m.get("ownChannel"), Some(&ScriptValue::Int(4)));
+    assert!(flag("meTalkingIsOne") && flag("meTalking") && flag("nineTalking"));
+    assert!(!flag("twelveTalking"));
+    assert_eq!(m.get("game"), Some(&ScriptValue::Str("gta6".into())));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn server_scripts_see_who_sits_in_which_car() {
+    use americasm_scripting::ScriptVehicle;
+
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_server_seats_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("server")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"seats\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server/main.lua"),
+        r#"
+exports("probe", function()
+    local car, seat = GetPlayerVehicle(3)
+    local walkerCar = GetPlayerVehicle(5)
+    local st = GetVehicleState(7)
+    return {
+        driving = IsPlayerInVehicle(3), walking = IsPlayerInVehicle(5),
+        drivingById = IsPlayerInVehicle("3"), carById = (GetPlayerVehicle("3")),
+        car = car, seat = seat, walkerCar = walkerCar,
+        driver = st and st.occupants[0], known = #GetKnownVehicles(),
+    }
+end)
+"#,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.sync_world_vehicles(vec![
+        ScriptVehicle {
+            net_id: 7,
+            model: 0x1234,
+            occupants: vec![(0, PlayerId(3))],
+            ..ScriptVehicle::default()
+        },
+        ScriptVehicle {
+            net_id: 8,
+            ..ScriptVehicle::default()
+        },
+    ]);
+    rt.load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    let m = match rt.call_export("seats", "probe", vec![], &host).unwrap() {
+        ScriptValue::Map(m) => m,
+        other => panic!("probe: {other:?}"),
+    };
+    let get = |k: &str| m.get(k).cloned().unwrap_or(ScriptValue::Null);
+    assert_eq!(get("driving"), ScriptValue::Bool(true));
+    assert_eq!(get("walking"), ScriptValue::Bool(false));
+    // FiveM-style scripts pass the ids GetPlayers gives them, which are strings.
+    assert_eq!(get("drivingById"), ScriptValue::Bool(true));
+    assert_eq!(get("carById"), ScriptValue::Int(7));
+    assert_eq!((get("car"), get("seat")), (ScriptValue::Int(7), ScriptValue::Int(0)));
+    assert_eq!(get("walkerCar"), ScriptValue::Int(0));
+    assert_eq!(get("driver"), ScriptValue::Int(3));
+    assert_eq!(get("known"), ScriptValue::Int(2));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn get_story_switch_reads_the_servers_switches_by_name() {
+    let (dir, bundle) = make_resource(
+        "story_switch_read",
+        "story-switch",
+        r#"
+AddEventHandler("story:check", function()
+    GlobalState.wheel_off = GetStorySwitch("disable_native_weapon_wheel")
+    GlobalState.phone_off = GetStorySwitch("disable_native_phone")
+    GlobalState.unknown_nil = (GetStorySwitch("no_such_switch") == nil)
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+
+    let switches = americasm_proto::SpDisableSwitches {
+        disable_native_weapon_wheel: true,
+        ..americasm_proto::SpDisableSwitches::default()
+    };
+    rt.sync_host_cache(
+        std::collections::HashMap::new(),
+        [(
+            BagTarget::Global,
+            americasm_proto::STORY_SWITCHES_BAG_KEY.to_owned(),
+            BagValue::Str(switches.to_bits()),
+        )],
+    );
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "story:check".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "wheel_off"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "phone_off"),
+        Some(BagValue::Bool(false))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "unknown_nil"),
+        Some(BagValue::Bool(true))
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slow_300ms_db_write_and_cross_resource_export_complete_within_watchdog() {
+    use americasm_scripting::{DbBridge, DbRow, DbValue, KvpBridge, KvpValue};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    struct SlowDb {
+        delay: Duration,
+        tx_count: AtomicUsize,
+        exec_count: AtomicUsize,
+    }
+
+    impl DbBridge for SlowDb {
+        fn query(&self, _: &str, _: &str, _: &[DbValue]) -> Result<Vec<DbRow>, String> {
+            Ok(Vec::new())
+        }
+
+        fn execute(&self, _: &str, _: &str, _: &[DbValue]) -> Result<u64, String> {
+            std::thread::sleep(self.delay);
+            self.exec_count.fetch_add(1, Ordering::Relaxed);
+            Ok(1)
+        }
+
+        fn execute_transaction(
+            &self,
+            _: &str,
+            steps: Vec<(String, Vec<DbValue>, bool)>,
+        ) -> Result<Vec<(u64, i64)>, String> {
+            std::thread::sleep(self.delay);
+            self.tx_count.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![(1, 0); steps.len()])
+        }
+    }
+
+    struct SlowKvp {
+        delay: Duration,
+        writes: AtomicUsize,
+    }
+
+    impl KvpBridge for SlowKvp {
+        fn get_kvp(&self, _: &str, _: &str) -> Result<Option<KvpValue>, ScriptError> {
+            Ok(None)
+        }
+
+        fn set_kvp(&self, _: &str, _: &str, _: KvpValue) -> Result<(), ScriptError> {
+            std::thread::sleep(self.delay);
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn delete_kvp(&self, _: &str, _: &str) -> Result<bool, ScriptError> {
+            Ok(true)
+        }
+
+        fn list_kvp_keys(&self, _: &str, _: &str) -> Result<Vec<String>, ScriptError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let db = Arc::new(SlowDb {
+        delay: Duration::from_millis(300),
+        tx_count: AtomicUsize::new(0),
+        exec_count: AtomicUsize::new(0),
+    });
+    let kvp = Arc::new(SlowKvp {
+        delay: Duration::from_millis(150),
+        writes: AtomicUsize::new(0),
+    });
+
+    let (core_dir, core_bundle) = make_resource(
+        "slow_db_watchdog_core",
+        "asx-core-sim",
+        r#"
+exports("MoveMoney", function()
+    local ok = MySqlTransaction({
+        { "UPDATE asx_characters SET cash = cash - ? WHERE id = ?", { 50, 1 } },
+        { "UPDATE asx_characters SET bank = bank + ? WHERE id = ?", { 50, 1 } },
+    })
+    if not ok then
+        return "tx_failed"
+    end
+    return "committed"
+end)
+"#,
+    );
+    let (bank_dir, bank_bundle) = make_resource(
+        "slow_db_watchdog_bank",
+        "asx-bank-sim",
+        r#"
+RegisterServerCallback("bank:deposit", function(_src)
+    local res = exports["asx-core-sim"]:MoveMoney()
+    SetResourceKvp("last_tx", res)
+    return res
+end)
+
+RegisterServerCallback("bank:write_then_spin", function(_src)
+    MySqlExecute("UPDATE asx_characters SET bank = bank + ? WHERE id = ?", { 1, 1 })
+    while true do end
+end)
+"#,
+    );
+
+    let host = InMemoryHostApi::new();
+    host.set_db_bridge(Some(db.clone()));
+    host.set_kvp_bridge(Some(kvp.clone()));
+
+    let mut rt = LuaScriptRuntime::new(
+        ScriptSide::Server,
+        LuaSandboxConfig {
+            warn_budget_us: 2_000,
+            hard_budget_us: 20_000,
+            ..Default::default()
+        },
+    );
+    rt.set_db_bridge(Some(db.clone()));
+    rt.set_kvp_bridge(Some(kvp.clone()));
+    rt.load_resource(&core_bundle, &host).unwrap();
+    rt.load_resource(&bank_bundle, &host).unwrap();
+
+    // 1. Slow 300 ms MySQL transaction across a cross-resource export + 150 ms KVP write
+    //    must complete cleanly without tripping either VM's 20 ms CPU watchdog.
+    let (ok, val) = rt
+        .dispatch_server_callback(PlayerId(1), 1, "bank:deposit", vec![], &host)
+        .unwrap();
+    assert!(ok, "slow DB + export callback failed: {val:?}");
+    assert_eq!(val, ScriptValue::Str("committed".to_owned()));
+    assert_eq!(db.tx_count.load(Ordering::Relaxed), 1);
+    assert_eq!(kvp.writes.load(Ordering::Relaxed), 1);
+    assert!(!rt.is_quarantined("asx-core-sim"));
+    assert!(!rt.is_quarantined("asx-bank-sim"));
+
+    // 2. A busy loop right after a 300 ms slow DB write must STILL be caught promptly
+    //    (no leftover I/O credit leaking into Lua CPU).
+    let started = std::time::Instant::now();
+    let (ok_spin, val_spin) = rt
+        .dispatch_server_callback(PlayerId(1), 2, "bank:write_then_spin", vec![], &host)
+        .unwrap();
+    let total_ms = started.elapsed().as_millis();
+    assert!(!ok_spin, "busy loop after slow DB write must be aborted");
+    assert_eq!(
+        val_spin,
+        ScriptValue::Str("server callback watchdog timeout".to_owned())
+    );
+    assert_eq!(db.exec_count.load(Ordering::Relaxed), 1);
+    // 300 ms DB write + 20 ms CPU watchdog: must not spin for seconds.
+    assert!(
+        total_ms < 550,
+        "busy loop after slow DB write ran too long ({total_ms} ms)"
+    );
+
+    let _ = fs::remove_dir_all(&core_dir);
+    let _ = fs::remove_dir_all(&bank_dir);
+}
+
+#[test]
+fn pure_busy_loop_still_trips_watchdog_after_io_credit_fix() {
+    let (dir, bundle) = make_resource(
+        "pure_busy_loop_watchdog",
+        "spin-mod",
+        r#"
+RegisterServerCallback("spin:now", function(_src)
+    local x = 0
+    while true do
+        x = x + 1
+    end
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(
+        ScriptSide::Server,
+        LuaSandboxConfig {
+            warn_budget_us: 500,
+            hard_budget_us: 10_000,
+            ..Default::default()
+        },
+    );
+    rt.load_resource(&bundle, &host).unwrap();
+
+    let started = std::time::Instant::now();
+    let (ok, val) = rt
+        .dispatch_server_callback(PlayerId(1), 1, "spin:now", vec![], &host)
+        .unwrap();
+    let elapsed_ms = started.elapsed().as_millis();
+    assert!(!ok, "pure busy loop must be aborted by watchdog");
+    assert_eq!(
+        val,
+        ScriptValue::Str("server callback watchdog timeout".to_owned())
+    );
+    assert!(
+        elapsed_ms < 250,
+        "pure busy loop took too long to abort ({elapsed_ms} ms)"
+    );
+
+    // Tight cross-resource loop calling a callee that burns a little CPU per call must still trip
+    // the caller's watchdog once the per-arm export credit cap is exhausted. The callee stays far
+    // below its own 2 ms budget so a loaded machine cannot trip the callee instead.
+    let (callee_dir, callee_bundle) = make_resource(
+        "slow_export_callee_wd",
+        "slow-callee",
+        r#"
+exports("burn", function()
+    local s = 0
+    for i = 1, 2000 do
+        s = s + i
+    end
+    return s
+end)
+"#,
+    );
+    let (caller_dir, caller_bundle) = make_resource(
+        "slow_export_caller_wd",
+        "loop-caller",
+        r#"
+RegisterServerCallback("loop:exports", function(_src)
+    while true do
+        exports["slow-callee"]:burn()
+    end
+end)
+"#,
+    );
+    let mut rt2 = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt2.load_resource(&callee_bundle, &host).unwrap();
+    rt2.load_resource(&caller_bundle, &host).unwrap();
+
+    let started2 = std::time::Instant::now();
+    let (ok2, val2) = rt2
+        .dispatch_server_callback(PlayerId(1), 2, "loop:exports", vec![], &host)
+        .unwrap();
+    let elapsed2_ms = started2.elapsed().as_millis();
+    assert!(!ok2, "infinite export loop must be aborted by watchdog");
+    assert_eq!(
+        val2,
+        ScriptValue::Str("server callback watchdog timeout".to_owned())
+    );
+    assert!(
+        elapsed2_ms < 250,
+        "infinite export loop took too long to abort ({elapsed2_ms} ms)"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&callee_dir);
+    let _ = fs::remove_dir_all(&caller_dir);
+}
+
+#[test]
+fn perform_http_request_callback_form_gets_status_body_and_headers() {
+    use americasm_scripting::{HttpBridge, HttpResponse};
+    use std::sync::{Arc, Mutex};
+
+    type Done = Box<dyn FnOnce(HttpResponse) + Send>;
+    #[derive(Default)]
+    struct MockFetch {
+        pending: Mutex<Vec<(String, String, Vec<(String, String)>, Done)>>,
+    }
+    impl HttpBridge for MockFetch {
+        fn perform_request(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &[(String, String)],
+        ) -> Result<String, String> {
+            Ok("queued".to_owned())
+        }
+        fn request(
+            &self,
+            _resource: &str,
+            url: &str,
+            method: &str,
+            _body: &str,
+            headers: &[(String, String)],
+            done: Done,
+        ) -> Result<(), String> {
+            if url.contains("blocked") {
+                return Err("SSRF blocked".to_owned());
+            }
+            self.pending.lock().unwrap().push((
+                url.to_owned(),
+                method.to_owned(),
+                headers.to_vec(),
+                done,
+            ));
+            Ok(())
+        }
+    }
+
+    let mock = Arc::new(MockFetch::default());
+    let (dir, bundle) = make_resource(
+        "http_cb",
+        "core-link",
+        r#"
+AddEventHandler("test:fetch", function()
+    local id, err = PerformHttpRequest("http://127.0.0.1:3000/api", function(status, body, headers, errorData)
+        GlobalState.cb_status = status
+        GlobalState.cb_body = body
+        GlobalState.cb_header = headers["X-Core"]
+        GlobalState.cb_err = errorData or "none"
+    end, "POST", '{"a":1}', { Authorization = "Bearer t" })
+    GlobalState.req_id = id
+    local id2, err2 = PerformHttpRequest("http://blocked/", function() end)
+    GlobalState.blocked = (id2 == nil and err2 == "SSRF blocked")
+    -- The old queued form still works and returns (ok, message).
+    local ok, msg = PerformHttpRequest("https://hooks.example.com/x", "POST", "{}")
+    GlobalState.legacy = ok and msg == "queued"
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    host.set_http_bridge(Some(mock.clone()));
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    rt.tick(25, &host).unwrap();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "test:fetch".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    assert_eq!(host.get_state_bag(BagTarget::Global, "blocked"), Some(BagValue::Bool(true)));
+    assert_eq!(host.get_state_bag(BagTarget::Global, "legacy"), Some(BagValue::Bool(true)));
+    let (url, method, headers, done) = mock.pending.lock().unwrap().pop().unwrap();
+    assert_eq!((url.as_str(), method.as_str()), ("http://127.0.0.1:3000/api", "POST"));
+    assert_eq!(headers, vec![("Authorization".to_owned(), "Bearer t".to_owned())]);
+    // Nothing runs until the answer arrives and the next tick delivers it.
+    rt.tick(25, &host).unwrap();
+    assert_eq!(host.get_state_bag(BagTarget::Global, "cb_status"), None);
+    done(HttpResponse {
+        status: 200,
+        body: b"{\"ok\":true}".to_vec(),
+        headers: vec![("X-Core".to_owned(), "1".to_owned())],
+        error: None,
+    });
+    rt.tick(25, &host).unwrap();
+    assert_eq!(host.get_state_bag(BagTarget::Global, "cb_status"), Some(BagValue::Int(200)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "cb_body"),
+        Some(BagValue::Str("{\"ok\":true}".to_owned()))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "cb_header"),
+        Some(BagValue::Str("1".to_owned()))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "cb_err"),
+        Some(BagValue::Str("none".to_owned()))
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn websocket_bindings_deliver_events_and_close_on_stop() {
+    use americasm_scripting::{WebSocketBridge, WebSocketEvent};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct MockWs {
+        log: Mutex<Vec<String>>,
+        events: Mutex<Vec<(String, WebSocketEvent)>>,
+    }
+    impl WebSocketBridge for MockWs {
+        fn connect(&self, resource: &str, url: &str, h: &[(String, String)]) -> Result<u64, String> {
+            self.log.lock().unwrap().push(format!("connect {resource} {url} {}", h.len()));
+            Ok(7)
+        }
+        fn send(&self, _: &str, id: u64, data: &[u8], binary: bool) -> Result<(), String> {
+            self.log.lock().unwrap().push(format!(
+                "send {id} {} {binary}",
+                String::from_utf8_lossy(data)
+            ));
+            Ok(())
+        }
+        fn close(&self, _: &str, id: u64, code: u16, reason: &str) -> Result<(), String> {
+            self.log.lock().unwrap().push(format!("close {id} {code} {reason}"));
+            Ok(())
+        }
+        fn close_resource(&self, resource: &str) {
+            self.log.lock().unwrap().push(format!("close_resource {resource}"));
+        }
+        fn drain_events(&self, max: usize) -> Vec<(String, WebSocketEvent)> {
+            let mut e = self.events.lock().unwrap();
+            let n = e.len().min(max);
+            e.drain(..n).collect()
+        }
+    }
+
+    let mock = Arc::new(MockWs::default());
+    let (dir, bundle) = make_resource(
+        "ws",
+        "core-ws",
+        r#"
+local sock = WebSocketConnect("wss://core.example.com/live", { Authorization = "Bearer t" })
+GlobalState.ws_id = sock
+AddEventHandler("onWebSocketOpen", function(id)
+    GlobalState.opened = id
+    WebSocketSend(id, "hello")
+end)
+AddEventHandler("onWebSocketMessage", function(id, data, isBinary)
+    GlobalState.msg = data
+    GlobalState.bin = isBinary
+    local ok, err = WebSocketSend(id, "\255\254", false)
+    GlobalState.bad_text = (not ok) and err ~= nil
+    WebSocketClose(id, 1000, "done")
+end)
+AddEventHandler("onWebSocketClose", function(id, code, reason)
+    GlobalState.closed = code
+    GlobalState.reason = reason
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.set_websocket_bridge(Some(mock.clone()));
+    rt.load_resource(&bundle, &host).unwrap();
+    assert_eq!(host.get_state_bag(BagTarget::Global, "ws_id"), Some(BagValue::Int(7)));
+    mock.events.lock().unwrap().extend([
+        ("core-ws".to_owned(), WebSocketEvent::Open { id: 7 }),
+        (
+            "core-ws".to_owned(),
+            WebSocketEvent::Message { id: 7, data: b"{\"x\":1}".to_vec(), binary: false },
+        ),
+        ("core-ws".to_owned(), WebSocketEvent::Close { id: 7, code: 1000, reason: "bye".to_owned() }),
+        ("gone-resource".to_owned(), WebSocketEvent::Open { id: 9 }),
+    ]);
+    rt.tick(25, &host).unwrap();
+    assert_eq!(host.get_state_bag(BagTarget::Global, "opened"), Some(BagValue::Int(7)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "msg"),
+        Some(BagValue::Str("{\"x\":1}".to_owned()))
+    );
+    assert_eq!(host.get_state_bag(BagTarget::Global, "bin"), Some(BagValue::Bool(false)));
+    assert_eq!(host.get_state_bag(BagTarget::Global, "bad_text"), Some(BagValue::Bool(true)));
+    assert_eq!(host.get_state_bag(BagTarget::Global, "closed"), Some(BagValue::Int(1000)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "reason"),
+        Some(BagValue::Str("bye".to_owned()))
+    );
+    rt.unload_resource_with_host("core-ws", &host).unwrap();
+    let log = mock.log.lock().unwrap().clone();
+    assert_eq!(
+        log,
+        vec![
+            "connect core-ws wss://core.example.com/live 1",
+            "send 7 hello false",
+            "close 7 1000 done",
+            "close_resource core-ws",
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn websocket_connect_is_refused_without_a_bridge() {
+    let (dir, bundle) = make_resource(
+        "ws_off",
+        "core-ws-off",
+        r#"
+local id, err = WebSocketConnect("wss://core.example.com/")
+GlobalState.ws_off = (id == nil and string.find(err, "disabled") ~= nil)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    assert_eq!(host.get_state_bag(BagTarget::Global, "ws_off"), Some(BagValue::Bool(true)));
     let _ = fs::remove_dir_all(&dir);
 }

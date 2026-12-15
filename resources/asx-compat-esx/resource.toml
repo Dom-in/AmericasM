@@ -1,0 +1,22 @@
+[resource]
+api_version = 2
+name = "asx-compat-esx"
+version = "0.1.0"
+author = "AmericasM"
+description = "es_extended API surface (getSharedObject, xPlayer, callbacks, commands, usable items, events) mapped onto asx-core, for community scripts written against it."
+dependencies = ["asx-core", "americasm-lib"]
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/imports.lua"]
+
+[scripts]
+shared = ["shared/esx.lua"]
+server = ["server/main.lua"]
+
+[exports]
+server = [
+    { name = "Call", params = ["name: string", "...: any"], returns = "any", description = "Forwards one ESX-surface call to asx-core on behalf of the importing resource." },
+    { name = "Inv", params = ["name: string", "...: any"], returns = "any", description = "Forwards one ESX-surface item call to asx-inventory on behalf of the importing resource." },
+    { name = "SelfTest", params = ["src: integer"], returns = "table", description = "Exercises the ESX object for a loaded player: { ok, checks, failures }." },
+    { name = "ParityTest", params = ["src: integer", "mode: string"], returns = "table", description = "Exercises extended ESX parity and edge cases for a player: { ok, checks, failures }." },
+]

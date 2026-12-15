@@ -273,12 +273,79 @@ pub enum ResolveKind {
     CallRel32 { call_offset: usize },
 }
 
+/// Criticality tier of an AOB signature.
+///
+/// Allows tiered resolution where missing `Cosmetic` / `Optional` (or non-boot `Sync`)
+/// signatures degrade cleanly with a single diagnostic entry instead of aborting boot.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum SignatureTier {
+    /// Required for client boot; resolution failure aborts startup.
+    #[default]
+    Critical,
+    /// Required for multiplayer world/entity sync; degraded cleanly in tiered resolution.
+    Sync,
+    /// Cosmetic / UI polish (e.g. pause header branding); missing logs once and degrades cleanly.
+    Cosmetic,
+    /// Optional / opportunistic hook; missing degrades cleanly without failing boot.
+    Optional,
+}
+
+impl SignatureTier {
+    /// Parses a case-insensitive TOML tier name (`critical`, `sync`, `cosmetic`, `optional`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "critical" => Some(Self::Critical),
+            "sync" => Some(Self::Sync),
+            "cosmetic" => Some(Self::Cosmetic),
+            "optional" => Some(Self::Optional),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase name of this tier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::Sync => "sync",
+            Self::Cosmetic => "cosmetic",
+            Self::Optional => "optional",
+        }
+    }
+
+    /// Compact numeric tag (`0..=3`) for binary serialization.
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Critical => 0,
+            Self::Sync => 1,
+            Self::Cosmetic => 2,
+            Self::Optional => 3,
+        }
+    }
+
+    /// Decodes a compact numeric tag (`0..=3`).
+    pub const fn from_u8(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Critical),
+            1 => Some(Self::Sync),
+            2 => Some(Self::Cosmetic),
+            3 => Some(Self::Optional),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if failing to resolve this signature must abort client boot.
+    pub const fn is_boot_fatal(self) -> bool {
+        matches!(self, Self::Critical)
+    }
+}
+
 /// Declarative runtime AOB signature descriptor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Signature {
     pub name: String,
     pub pattern: String,
     pub resolve: ResolveKind,
+    pub tier: SignatureTier,
 }
 
 impl Signature {
@@ -287,8 +354,60 @@ impl Signature {
             name: name.into(),
             pattern: pattern.into(),
             resolve,
+            tier: SignatureTier::Critical,
         }
     }
+
+    /// Attaches an explicit [`SignatureTier`] to this signature descriptor.
+    #[must_use]
+    pub fn with_tier(mut self, tier: SignatureTier) -> Self {
+        self.tier = tier;
+        self
+    }
+}
+
+/// Non-fatal signature resolution miss recorded during [`resolve_tiered`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MissingSignature {
+    pub name: String,
+    pub tier: SignatureTier,
+    pub reason: String,
+}
+
+/// Result of [`resolve_tiered`]: all resolved RVAs, their `.text` match RVAs, plus any non-critical misses.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TieredResolution {
+    pub resolved: BTreeMap<String, usize>,
+    /// Immutable `.text` match-site RVA for each resolved signature (for warm-boot cache verification).
+    pub match_rvas: BTreeMap<String, usize>,
+    pub degraded: Vec<MissingSignature>,
+}
+
+impl TieredResolution {
+    /// Returns a concise single-line diagnostic summary of all degraded non-critical signatures,
+    /// or `None` if every signature resolved cleanly.
+    pub fn diagnostic_summary(&self) -> Option<String> {
+        if self.degraded.is_empty() {
+            return None;
+        }
+        let items: Vec<String> = self
+            .degraded
+            .iter()
+            .map(|m| format!("{}[{}]:{}", m.name, m.tier.as_str(), m.reason))
+            .collect();
+        Some(format!(
+            "degraded_signatures={} ({})",
+            self.degraded.len(),
+            items.join(", ")
+        ))
+    }
+}
+
+/// Stable PE header identity (`TimeDateStamp`, `SizeOfImage`) used to key validated RVA caches.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct PeImageIdentity {
+    pub time_date_stamp: u32,
+    pub size_of_image: u32,
 }
 
 /// User-supplied runtime signature profile loaded from a TOML file.
@@ -329,6 +448,7 @@ impl SignatureProfile {
             name: Option<String>,
             pattern: Option<String>,
             resolve: Option<String>,
+            tier: Option<SignatureTier>,
             offset: Option<isize>,
             disp_offset: Option<usize>,
             instr_end_offset: Option<usize>,
@@ -388,6 +508,7 @@ impl SignatureProfile {
                 name,
                 pattern,
                 resolve,
+                tier: raw.tier.unwrap_or_default(),
             });
             Ok(())
         };
@@ -456,6 +577,16 @@ impl SignatureProfile {
                             sig.instr_end_offset = Some(parse_usize(val, line_idx + 1)?);
                         }
                         "call_offset" => sig.call_offset = Some(parse_usize(val, line_idx + 1)?),
+                        "tier" => {
+                            let s = parse_toml_string(val, line_idx + 1)?;
+                            let parsed = SignatureTier::parse(&s).ok_or_else(|| {
+                                AobError::InvalidProfile(format!(
+                                    "line {}: unknown signature tier '{s}' (expected critical|sync|cosmetic|optional)",
+                                    line_idx + 1
+                                ))
+                            })?;
+                            sig.tier = Some(parsed);
+                        }
                         other => {
                             return Err(AobError::InvalidProfile(format!(
                                 "line {}: unknown [[signatures]] key '{other}'",
@@ -491,6 +622,23 @@ impl SignatureProfile {
     pub fn resolve_in_pe(&self, pe: &[u8]) -> Result<BTreeMap<String, usize>, AobError> {
         let (text, text_rva) = find_pe_text_section(pe)?;
         self.resolve_all(text, text_rva)
+    }
+
+    /// Resolves every signature in this profile with tier-aware degradation: missing `Critical`
+    /// signatures return `Err(AobError)`, while missing `Sync` / `Cosmetic` / `Optional`
+    /// signatures are recorded in [`TieredResolution::degraded`].
+    pub fn resolve_tiered(
+        &self,
+        section: &[u8],
+        section_rva: usize,
+    ) -> Result<TieredResolution, AobError> {
+        resolve_tiered(section, section_rva, &self.signatures)
+    }
+
+    /// Locates the `.text` section of `pe` and performs tier-aware signature resolution.
+    pub fn resolve_tiered_in_pe(&self, pe: &[u8]) -> Result<TieredResolution, AobError> {
+        let (text, text_rva) = find_pe_text_section(pe)?;
+        self.resolve_tiered(text, text_rva)
     }
 }
 
@@ -802,6 +950,184 @@ pub fn resolve_all(
         out.push((sig.name.clone(), rva));
     }
     Ok(out)
+}
+
+/// Resolves every [`Signature`] in `sigs` using tier-aware error handling.
+///
+/// - Any [`SignatureTier::Critical`] miss, ambiguity, or bounds error returns `Err(AobError)`
+///   immediately.
+/// - Non-critical tiers (`Sync`, `Cosmetic`, `Optional`) degrade cleanly into
+///   [`TieredResolution::degraded`] so the caller can log one diagnostic line and proceed.
+/// - Reuses the parallel L2-tiled SIMD scanner for sections `>= 1 MiB`.
+pub fn resolve_tiered(
+    section: &[u8],
+    section_rva: usize,
+    sigs: &[Signature],
+) -> Result<TieredResolution, AobError> {
+    if sigs.is_empty() {
+        return Ok(TieredResolution::default());
+    }
+    let mut res = TieredResolution::default();
+    if sigs.len() == 1 || section.len() < 1024 * 1024 {
+        for sig in sigs {
+            let outcome = Pattern::parse_tls_safe(&sig.pattern).and_then(|pat| {
+                let match_off = pat.find_unique(section, &sig.name)?;
+                let match_rva =
+                    section_rva
+                        .checked_add(match_off)
+                        .ok_or_else(|| AobError::OutOfBounds {
+                            name: sig.name.clone(),
+                        })?;
+                let rva = resolve_matched_offset(section, section_rva, sig, match_off)?;
+                Ok((match_rva, rva))
+            });
+            match outcome {
+                Ok((match_rva, rva)) => {
+                    res.resolved.insert(sig.name.clone(), rva);
+                    res.match_rvas.insert(sig.name.clone(), match_rva);
+                }
+                Err(err) if sig.tier.is_boot_fatal() => return Err(err),
+                Err(err) => res.degraded.push(MissingSignature {
+                    name: sig.name.clone(),
+                    tier: sig.tier,
+                    reason: err.to_string(),
+                }),
+            }
+        }
+        return Ok(res);
+    }
+
+    let patterns: Vec<Pattern> = sigs
+        .iter()
+        .map(|s| Pattern::parse_tls_safe(&s.pattern))
+        .collect::<Result<_, _>>()?;
+    let max_pat_len = patterns.iter().map(Pattern::len).max().unwrap_or(1);
+
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(16);
+    let stripe_len = section.len().div_ceil(workers);
+    const L2_TILE_BYTES: usize = 512 * 1024;
+
+    let per_worker: Vec<Vec<(usize, usize)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
+            let stripe_start = w * stripe_len;
+            if stripe_start >= section.len() {
+                break;
+            }
+            let stripe_end = (stripe_start + stripe_len).min(section.len());
+            let pats = &patterns;
+            handles.push(scope.spawn(move || {
+                let finders: Vec<memmem::Finder<'_>> = pats
+                    .iter()
+                    .map(|p| memmem::Finder::new(p.anchor()))
+                    .collect();
+                let mut local = vec![(0usize, 0usize); pats.len()];
+                let mut tile_start = stripe_start;
+                while tile_start < stripe_end {
+                    let tile_end = (tile_start + L2_TILE_BYTES).min(stripe_end);
+                    let tile_len = tile_end - tile_start;
+                    let win_end = (tile_end + max_pat_len - 1).min(section.len());
+                    let window = &section[tile_start..win_end];
+                    for (idx, (pat, finder)) in pats.iter().zip(finders.iter()).enumerate() {
+                        pat.scan_window_with_finder(finder, window, tile_len, |rel_cand| {
+                            let entry = &mut local[idx];
+                            if entry.0 == 0 {
+                                entry.1 = tile_start + rel_cand;
+                            }
+                            entry.0 += 1;
+                        });
+                    }
+                    tile_start = tile_end;
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("AOB scan worker panicked"))
+            .collect()
+    });
+
+    for (idx, sig) in sigs.iter().enumerate() {
+        let mut total_count = 0usize;
+        let mut first_off = 0usize;
+        for worker_res in &per_worker {
+            let (c, off) = worker_res[idx];
+            if c > 0 {
+                if total_count == 0 {
+                    first_off = off;
+                }
+                total_count += c;
+            }
+        }
+        let outcome = match total_count {
+            0 => Err(AobError::NotFound {
+                name: sig.name.clone(),
+            }),
+            1 => section_rva
+                .checked_add(first_off)
+                .ok_or_else(|| AobError::OutOfBounds {
+                    name: sig.name.clone(),
+                })
+                .and_then(|match_rva| {
+                    resolve_matched_offset(section, section_rva, sig, first_off)
+                        .map(|rva| (match_rva, rva))
+                }),
+            count => Err(AobError::Ambiguous {
+                name: sig.name.clone(),
+                count,
+            }),
+        };
+        match outcome {
+            Ok((match_rva, rva)) => {
+                res.resolved.insert(sig.name.clone(), rva);
+                res.match_rvas.insert(sig.name.clone(), match_rva);
+            }
+            Err(err) if sig.tier.is_boot_fatal() => return Err(err),
+            Err(err) => res.degraded.push(MissingSignature {
+                name: sig.name.clone(),
+                tier: sig.tier,
+                reason: err.to_string(),
+            }),
+        }
+    }
+    Ok(res)
+}
+
+/// Reads the PE64 `(TimeDateStamp, SizeOfImage)` identity tuple from a raw PE header slice.
+pub fn read_pe_identity(pe: &[u8]) -> Result<PeImageIdentity, AobError> {
+    if pe.len() < 0x40 || &pe[0..2] != b"MZ" {
+        return Err(AobError::InvalidPe("missing MZ header"));
+    }
+    let lfanew = u32::from_le_bytes([pe[0x3c], pe[0x3d], pe[0x3e], pe[0x3f]]) as usize;
+    if lfanew + 24 > pe.len() || &pe[lfanew..lfanew + 4] != b"PE\0\0" {
+        return Err(AobError::InvalidPe("missing PE signature"));
+    }
+    let time_date_stamp = u32::from_le_bytes([
+        pe[lfanew + 8],
+        pe[lfanew + 9],
+        pe[lfanew + 10],
+        pe[lfanew + 11],
+    ]);
+    let opt_size = u16::from_le_bytes([pe[lfanew + 20], pe[lfanew + 21]]) as usize;
+    let opt_off = lfanew + 24;
+    // `SizeOfImage` lives at offset +0x38 of the PE32/PE32+ optional header.
+    if opt_size < 0x3C || opt_off + 0x3C > pe.len() {
+        return Err(AobError::InvalidPe("optional header missing SizeOfImage"));
+    }
+    let size_of_image = u32::from_le_bytes([
+        pe[opt_off + 0x38],
+        pe[opt_off + 0x39],
+        pe[opt_off + 0x3A],
+        pe[opt_off + 0x3B],
+    ]);
+    Ok(PeImageIdentity {
+        time_date_stamp,
+        size_of_image,
+    })
 }
 
 /// Extracts the raw `.text` section bytes and its virtual RVA from a PE64 binary file.

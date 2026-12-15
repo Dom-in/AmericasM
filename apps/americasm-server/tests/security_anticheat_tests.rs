@@ -858,6 +858,27 @@ fn exploit_payload_envelope_and_state_bag_policy_validators_block_all_forgery_ve
         )
         .is_ok()
     );
+    // The car's owner shares its look (issue #112); nobody else may change it.
+    assert!(
+        validate_state_bag_write_policy(
+            p1,
+            false,
+            BagTarget::Entity(NetEntityId(5)),
+            "entity:look",
+            Some(p1)
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        validate_state_bag_write_policy(
+            p1,
+            false,
+            BagTarget::Entity(NetEntityId(5)),
+            "entity:look",
+            Some(p2)
+        ),
+        Err(StateBagViolation::UnownedEntityWrite { sender: p1 })
+    );
     assert!(validate_state_bag_write_policy(p1, true, BagTarget::Global, "world_weather", None).is_ok());
 }
 
@@ -1041,14 +1062,16 @@ fn regression_respawn_and_heal_in_flight_stale_hp_and_natural_regen_zero_fp() {
         "in-flight low-HP packet after authorized heal must NOT trigger godmode"
     );
 
-    // (c) Repeated environmental car-crash damage + GTA V natural regeneration to 150 HP -> 0% FP!
+    // (c) Repeated environmental car-crash damage + legacy 200-HP natural regeneration to 150 HP
+    //     (server-authorized 200 HP scale via `record_authorized_heal`) -> 0% FP!
     let driver = PlayerId(52);
+    ac.record_authorized_heal(driver, 200);
     assert!(ac.report_observed_health(driver, 200).is_ok());
     for _ in 0..10 {
         assert!(ac.report_observed_health(driver, 80).is_ok());
         assert!(
             ac.report_observed_health(driver, 150).is_ok(),
-            "GTA V natural regeneration <= 150 HP without unaccounted combat damage must never flag"
+            "legacy 200-HP natural regeneration <= 150 HP without unaccounted combat damage must never flag"
         );
     }
 }
@@ -1126,7 +1149,7 @@ fn sec_crit_02_untracked_vehicle_claim_cannot_bypass_on_foot_speed_or_fly() {
             pos,
             vel: [80.0, 0.0, 0.0],
             seat_idx: 0,
-            veh_model: 0xC703_DB5F,
+            veh_model: americasm_server::RAGE9_TRANSIT_TAXI_KEY,
             veh_net_id: NetEntityId::NONE,
             veh_pos: pos,
             ..PlayerState::default()
@@ -1157,7 +1180,7 @@ fn sec_crit_02_untracked_vehicle_claim_cannot_bypass_on_foot_speed_or_fly() {
             pos: fpos,
             vel: [0.0, 0.0, 0.0], // spoofed zero vertical velocity
             seat_idx: 1,
-            veh_model: 0xC703_DB5F,
+            veh_model: americasm_server::RAGE9_TRANSIT_TAXI_KEY,
             veh_net_id: NetEntityId::NONE,
             veh_pos: fpos,
             ..PlayerState::default()
@@ -1189,7 +1212,7 @@ fn sec_crit_02_untracked_vehicle_claim_cannot_bypass_on_foot_speed_or_fly() {
             pos: vpos,
             vel: [0.0, 0.0, 0.0],
             seat_idx: 2,
-            veh_model: 0xC703_DB5F,
+            veh_model: americasm_server::RAGE9_TRANSIT_TAXI_KEY,
             veh_net_id: NetEntityId::NONE,
             veh_pos: vpos,
             ..PlayerState::default()
@@ -1562,10 +1585,11 @@ fn sec_high_04_natural_regen_to_150_then_pvp_damage_does_not_false_flag_godmode(
         ..Default::default()
     });
     let pid = PlayerId(64);
-    // Player starts at 200 HP, drops to 10 HP from environmental fall.
+    // Server authorizes legacy 200 HP scale on spawn; player drops to 10 HP from environmental fall.
+    ac.record_authorized_heal(pid, 200);
     assert!(ac.report_observed_health(pid, 200).is_ok());
     assert!(ac.report_observed_health(pid, 10).is_ok());
-    // Naturally regenerates to 150 HP (GTA V half-health regen).
+    // Naturally regenerates to 150 HP (legacy half-health regen).
     assert!(ac.report_observed_health(pid, 80).is_ok());
     assert!(ac.report_observed_health(pid, 150).is_ok());
     // Now takes 150 PvP damage (150 -> 0 HP) -> MUST be credited cleanly without false kick!
@@ -1576,6 +1600,7 @@ fn sec_high_04_natural_regen_to_150_then_pvp_damage_does_not_false_flag_godmode(
     );
     // Even taking 150 damage (150 -> 10 HP, still alive!) MUST NOT false-flag!
     let pid2 = PlayerId(65);
+    ac.record_authorized_heal(pid2, 200);
     assert!(ac.report_observed_health(pid2, 200).is_ok());
     assert!(ac.report_observed_health(pid2, 10).is_ok());
     assert!(ac.report_observed_health(pid2, 150).is_ok());
@@ -1754,7 +1779,7 @@ fn sec_crit_02_r2_zigzag_helical_flyhack_and_spoofed_model_speedhack_are_caught(
     });
 
     // (a) Bypass A1: In-place zig-zag +9.8 m/s flyhack (`dx = ±1.15 m, dz = +0.49 m` per 50 ms)
-    //     even while spoofing the real GTA V taxi model hash (`0xC703_DB5F`) & matching vel!
+    //     even while spoofing the real RAGE9 taxi archetype key (`RAGE9_TRANSIT_TAXI_KEY`) & matching vel!
     let zig = sim.join("ZigZagFlyer");
     let zig_pid = sim.id(zig);
     let mut zpos = [100.0f32, 100.0, 25.0];
@@ -1773,7 +1798,7 @@ fn sec_crit_02_r2_zigzag_helical_flyhack_and_spoofed_model_speedhack_are_caught(
             pos: zpos,
             vel: [dir * 23.0, 0.0, 9.8],
             seat_idx: 1,
-            veh_model: 0xC703_DB5F,
+            veh_model: americasm_server::RAGE9_TRANSIT_TAXI_KEY,
             veh_net_id: NetEntityId::NONE,
             veh_pos: zpos,
             ..PlayerState::default()
@@ -1815,7 +1840,7 @@ fn sec_crit_02_r2_zigzag_helical_flyhack_and_spoofed_model_speedhack_are_caught(
             pos: hpos,
             vel,
             seat_idx: 1,
-            veh_model: 0xC703_DB5F,
+            veh_model: americasm_server::RAGE9_TRANSIT_TAXI_KEY,
             veh_net_id: NetEntityId::NONE,
             veh_pos: hpos,
             ..PlayerState::default()
@@ -1875,7 +1900,7 @@ fn sec_crit_02_r2_zigzag_helical_flyhack_and_spoofed_model_speedhack_are_caught(
             pos: svpos,
             vel: [0.0, 0.0, 0.0],
             seat_idx: 1,
-            veh_model: 0xC703_DB5F,
+            veh_model: americasm_server::RAGE9_TRANSIT_TAXI_KEY,
             veh_net_id: NetEntityId::NONE,
             veh_pos: svpos,
             ..PlayerState::default()
@@ -1908,7 +1933,7 @@ fn sec_crit_02_r2_zigzag_helical_flyhack_and_spoofed_model_speedhack_are_caught(
             pos: tpos,
             vel: tvel,
             seat_idx: 2,
-            veh_model: 0xC703_DB5F,
+            veh_model: americasm_server::RAGE9_TRANSIT_TAXI_KEY,
             veh_net_id: NetEntityId::NONE,
             veh_pos: tpos,
             ..PlayerState::default()

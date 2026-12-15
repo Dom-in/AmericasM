@@ -302,6 +302,10 @@ pub struct ClientGuard {
     session_packet_bucket: TokenBucket,
     /// OneSync ambient promotions (a legit population owner sends at most 6 per second).
     ambient_promote_bucket: TokenBucket,
+    /// Per-client ground weapon drop request budget (burst 4, 2/sec).
+    weapon_drop_bucket: TokenBucket,
+    /// Per-client ground weapon pickup request budget (burst 6, 3/sec).
+    weapon_pickup_bucket: TokenBucket,
     /// Messages dropped for going over a rate limit in the current [`FLOOD_WINDOW`].
     flood_drops: u32,
     flood_window_start: Instant,
@@ -309,6 +313,9 @@ pub struct ClientGuard {
     snap_noncompliant: bool,
     /// Snap-back windows in a row that ended with the client still reporting elsewhere.
     snaps_ignored: u32,
+    /// How long the packet being judged may have waited unread on the server (see
+    /// [`ClientGuard::set_receive_lag`]).
+    receive_lag: Duration,
 }
 
 /// Window over which rate-limit drops are counted for [`FLOOD_KICK_DROPS`].
@@ -350,10 +357,13 @@ impl ClientGuard {
                 now,
             ),
             ambient_promote_bucket: TokenBucket::new(12.0, 6.0, now),
+            weapon_drop_bucket: TokenBucket::new(4.0, 2.0, now),
+            weapon_pickup_bucket: TokenBucket::new(6.0, 3.0, now),
             flood_drops: 0,
             flood_window_start: now,
             snap_noncompliant: false,
             snaps_ignored: 0,
+            receive_lag: Duration::ZERO,
         }
     }
 
@@ -396,6 +406,16 @@ impl ClientGuard {
     /// Per-client OneSync ambient vehicle promotion budget (burst 12, 6/sec).
     pub fn allow_ambient_promote(&mut self, now: Instant) -> bool {
         self.ambient_promote_bucket.allow(1.0, now)
+    }
+
+    /// Per-client ground weapon drop request budget (burst 4, 2/sec).
+    pub fn allow_weapon_drop(&mut self, now: Instant) -> bool {
+        self.weapon_drop_bucket.allow(1.0, now)
+    }
+
+    /// Per-client ground weapon pickup request budget (burst 6, 3/sec).
+    pub fn allow_weapon_pickup(&mut self, now: Instant) -> bool {
+        self.weapon_pickup_bucket.allow(1.0, now)
     }
 
     /// Per-client `ReliableMsg::Ping` token bucket (burst 4, 2/sec) preventing Pong amplification.
@@ -478,6 +498,14 @@ impl ClientGuard {
     }
 
     /// Resets the anticheat anchor to an authoritative server-assigned position (e.g. `Tp`/`Respawn`).
+    /// Sets how long the next packets may have waited in the socket before the server read
+    /// them. A late server reads a burst of states that left the client seconds apart; judged
+    /// at the read time they look like teleports. Each accepted state is stamped at the earliest
+    /// time it can have arrived instead, and snap-back windows are judged at that time too.
+    pub fn set_receive_lag(&mut self, lag: Duration) {
+        self.receive_lag = lag;
+    }
+
     pub fn reset_accepted_pos(&mut self, pos: [f32; 3], now: Instant) {
         self.last_pos = Some(pos);
         self.last_state_at = Some(now);
@@ -555,6 +583,12 @@ impl ClientGuard {
     ) -> Result<(), AnticheatViolation> {
         const PASSENGER_VEHICLE_ATTACH_RADIUS_M: f32 = 25.0;
         const SNAP_BACK_ACCEPT_RADIUS_M: f32 = 12.0;
+        // Earliest time this packet can have arrived (see `set_receive_lag`), never before the
+        // state accepted ahead of it.
+        let mut sample_at = now.checked_sub(self.receive_lag).unwrap_or(now);
+        if let Some(prev_at) = self.last_state_at {
+            sample_at = sample_at.max(prev_at.min(now));
+        }
 
         // 1. Finite float sanity check.
         let floats = [
@@ -619,7 +653,7 @@ impl ClientGuard {
         let in_admin_grace = self.teleport_grace_until.is_some_and(|u| now <= u);
         if in_admin_grace || near_tracked_vehicle {
             self.last_pos = Some(state.pos);
-            self.last_state_at = Some(now);
+            self.last_state_at = Some(sample_at);
             return Ok(());
         }
 
@@ -635,11 +669,11 @@ impl ClientGuard {
                 self.snap_noncompliant = false;
                 self.snaps_ignored = 0;
                 self.last_pos = Some(state.pos);
-                self.last_state_at = Some(now);
+                self.last_state_at = Some(sample_at);
                 self.sustained_speed_strikes = 0;
                 return Ok(());
             }
-            if now <= until {
+            if sample_at <= until {
                 // Still inside the window: packets sent before the client saw the snap-back
                 // (lag, resends, a hitch flushing queued states) are dropped, never counted.
                 self.snap_noncompliant = true;
@@ -661,13 +695,13 @@ impl ClientGuard {
             !in_veh && state.veh_model == 0,
             now,
         ) {
-            self.reset_accepted_pos(state.pos, now);
+            self.reset_accepted_pos(state.pos, sample_at);
             return Ok(());
         }
 
         let Some((prev_pos, prev_at)) = self.last_pos.zip(self.last_state_at) else {
             self.last_pos = Some(state.pos);
-            self.last_state_at = Some(now);
+            self.last_state_at = Some(sample_at);
             return Ok(());
         };
 
@@ -705,7 +739,7 @@ impl ClientGuard {
         if dist_sq <= safe_dist * safe_dist {
             self.sustained_speed_strikes = self.sustained_speed_strikes.saturating_sub(1);
             self.last_pos = Some(state.pos);
-            self.last_state_at = Some(now);
+            self.last_state_at = Some(sample_at);
             return Ok(());
         }
 
@@ -832,7 +866,7 @@ pub enum StateBagViolation {
 ///
 /// Non-admin clients may NEVER write `Global`, another player's bag, an entity they do not own,
 /// or any key outside the strict server allowlist (`player:anim`, `player:voice_mode`,
-/// `player:custom:<suffix>`, `entity:anim`, `entity:lights`, `entity:custom:<suffix>`).
+/// `player:custom:<suffix>`, `entity:anim`, `entity:lights`, `entity:look`, `entity:custom:<suffix>`).
 pub fn validate_state_bag_write_policy(
     sender: PlayerId,
     is_admin: bool,
@@ -883,6 +917,26 @@ pub fn validate_state_bag_write_policy(
 
 /// A player moving up or down slower than this on foot is standing on something.
 const GROUNDED_MAX_VERTICAL_SPEED_MPS: f32 = 1.0;
+
+/// A snap-back target this far below the last spot the player stood on is a point on a fall.
+pub const SNAP_FALL_DROP_M: f32 = 20.0;
+/// How far sideways from that spot a fall may have drifted and still be put back on it.
+pub const SNAP_FALL_SIDE_M: f32 = 60.0;
+
+/// Where a snap-back of a player on foot should land. `target` is the last accepted position
+/// and `grounded` the last spot the player stood on. A target well below that spot and close
+/// to it sideways is a point on a fall, often through ground that was not streamed in: a
+/// player put back there keeps falling and is snapped again, deeper each time. Such a player
+/// goes back to the spot stood on instead.
+pub fn snap_back_landing(target: [f32; 3], grounded: Option<[f32; 3]>) -> [f32; 3] {
+    let Some(g) = grounded else {
+        return target;
+    };
+    let (dx, dy) = (target[0] - g[0], target[1] - g[1]);
+    let on_a_fall = g[2] - target[2] > SNAP_FALL_DROP_M
+        && dx * dx + dy * dy <= SNAP_FALL_SIDE_M * SNAP_FALL_SIDE_M;
+    if on_a_fall { g } else { target }
+}
 
 /// Under the world inside its area: the player fell through it (ground not streamed in yet),
 /// which is no cheat; a cheater gains nothing down there.
@@ -974,6 +1028,39 @@ mod tests {
         );
     }
 
+    /// After a server stall two states that left the client 1.45 s apart are read 1 ms apart.
+    /// Without the receive lag the second one reads as a blink; with it the walk is honest.
+    #[test]
+    fn states_read_in_one_late_burst_are_judged_by_arrival_time() {
+        let run = |lag: Duration| {
+            let policy = RateLimitPolicy::default();
+            let t0 = Instant::now();
+            let mut guard = ClientGuard::new(&policy, t0);
+            let at = |x: f32| PlayerState {
+                player_id: PlayerId(1),
+                pos: [x, 20.0, 5.0],
+                ..PlayerState::default()
+            };
+            guard
+                .validate_state_authoritative(PlayerId(1), &at(10.0), false, None, t0)
+                .expect("first state");
+            guard.set_receive_lag(lag);
+            let read = t0 + Duration::from_millis(1_600);
+            guard
+                .validate_state_authoritative(PlayerId(1), &at(10.4), false, None, read)
+                .expect("state sent 50 ms after the first");
+            guard.validate_state_authoritative(
+                PlayerId(1),
+                &at(10.4 + 1.45 * (MAX_FOOT_SPEED_MPS - 1.0)),
+                false,
+                None,
+                read + Duration::from_millis(1),
+            )
+        };
+        assert!(run(Duration::ZERO).is_err(), "without the lag the burst reads as a blink");
+        run(Duration::from_millis(1_500)).expect("judged by arrival time the walk is honest");
+    }
+
     #[test]
     fn a_fall_out_of_the_world_goes_back_to_the_last_ground() {
         let policy = RateLimitPolicy::default();
@@ -1006,9 +1093,34 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(guard.last_grounded_pos(), Some(standing.pos));
+        // A snap-back never lands on that fall: 26 m under the spot stood on, it goes back up.
+        assert_eq!(
+            snap_back_landing(falling.pos, guard.last_grounded_pos()),
+            standing.pos
+        );
         assert!(fell_out_of_world([-5329.2, 3435.8, -520.0]));
         assert!(!fell_out_of_world([-5329.2, 3435.8, 20.0]));
         assert!(!fell_out_of_world([MAX_WORLD_XY + 10.0, 0.0, -520.0]));
+    }
+
+    #[test]
+    fn a_snap_back_lands_where_the_player_stood_not_on_a_fall() {
+        let stood = [-5285.8, 3394.2, 65.0];
+        // Seen live: the last accepted position 383 m straight down, snapped to 37 times.
+        assert_eq!(
+            snap_back_landing([-5285.1, 3394.5, -318.3], Some(stood)),
+            stood
+        );
+        // A step down, a jump or a slope is no fall: the last accepted position stands.
+        let lower = [-5290.0, 3400.0, 65.0 - SNAP_FALL_DROP_M + 1.0];
+        assert_eq!(snap_back_landing(lower, Some(stood)), lower);
+        // Far below but far away too (a skydive, a long run downhill): not put back there.
+        let away = [-5285.8 + SNAP_FALL_SIDE_M + 5.0, 3394.2, -100.0];
+        assert_eq!(snap_back_landing(away, Some(stood)), away);
+        // Above the spot, or nowhere stood on yet: unchanged.
+        let above = [-5285.8, 3394.2, 120.0];
+        assert_eq!(snap_back_landing(above, Some(stood)), above);
+        assert_eq!(snap_back_landing(lower, None), lower);
     }
 
     #[test]
@@ -1074,5 +1186,76 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "20k new-source packets on a full table took {elapsed:?}"
         );
+    }
+}
+
+/// How often one player may fire `OnSuspiciousAction` for one category. A flood (chat spam,
+/// spoofed writes) is reported, not once per offending packet: each report runs every resource's
+/// handlers and a script flush on the main thread.
+pub const SUSPICIOUS_HOOK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+/// Player and category pairs remembered before old ones are forgotten.
+const SUSPICIOUS_HOOK_MAX_TRACKED: usize = 4096;
+
+/// Lets an `OnSuspiciousAction` report through at most once per [`SUSPICIOUS_HOOK_INTERVAL`] per
+/// player and category, and counts the ones held back.
+#[derive(Debug, Default)]
+pub struct SuspiciousHookGate {
+    last: std::collections::HashMap<(americasm_proto::PlayerId, String), std::time::Instant>,
+    /// Reports held back since start (diagnostics).
+    pub held_back: u64,
+}
+
+impl SuspiciousHookGate {
+    pub fn admit(
+        &mut self,
+        player: americasm_proto::PlayerId,
+        category: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        let key = (player, category.to_owned());
+        if let Some(at) = self.last.get(&key)
+            && now.saturating_duration_since(*at) < SUSPICIOUS_HOOK_INTERVAL
+        {
+            self.held_back = self.held_back.saturating_add(1);
+            return false;
+        }
+        if self.last.len() >= SUSPICIOUS_HOOK_MAX_TRACKED {
+            self.last
+                .retain(|_, at| now.saturating_duration_since(*at) < SUSPICIOUS_HOOK_INTERVAL);
+        }
+        self.last.insert(key, now);
+        true
+    }
+}
+
+#[cfg(test)]
+mod suspicious_hook_gate_tests {
+    use super::*;
+    use americasm_proto::PlayerId;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn one_report_per_player_and_category_per_interval() {
+        let mut g = SuspiciousHookGate::default();
+        let t0 = Instant::now();
+        assert!(g.admit(PlayerId(1), "flood", t0));
+        for ms in [1, 50, 249] {
+            assert!(!g.admit(PlayerId(1), "flood", t0 + Duration::from_millis(ms)));
+        }
+        // Another category, another player: their own interval.
+        assert!(g.admit(PlayerId(1), "movement", t0));
+        assert!(g.admit(PlayerId(2), "flood", t0));
+        assert!(g.admit(PlayerId(1), "flood", t0 + SUSPICIOUS_HOOK_INTERVAL));
+        assert_eq!(g.held_back, 3);
+    }
+
+    #[test]
+    fn the_table_stays_bounded() {
+        let mut g = SuspiciousHookGate::default();
+        let t0 = Instant::now();
+        for id in 0..10_000u16 {
+            assert!(g.admit(PlayerId(id), "flood", t0 + Duration::from_secs(u64::from(id))));
+        }
+        assert!(g.last.len() <= SUSPICIOUS_HOOK_MAX_TRACKED);
     }
 }

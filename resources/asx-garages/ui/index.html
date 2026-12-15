@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Garage</title>
+  <link rel="stylesheet" href="https://americasm-nui.local/asx-garages/ui/style.css">
+</head>
+<body>
+  <main id="screen" class="screen hidden">
+    <div class="app garage" role="dialog" aria-labelledby="title">
+      <section class="main">
+        <header class="main-head">
+          <div>
+            <h1 id="title" class="view-title"></h1>
+            <div id="subtitle" class="bill-sub"></div>
+          </div>
+          <button id="close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+        </header>
+        <div class="view">
+          <div id="park" class="park hidden">
+            <div>
+              <div class="bill-title">Park the vehicle next to you<span id="park-plate" class="plate"></span></div>
+              <div class="bill-sub">It will wait here until you take it out again.</div>
+            </div>
+            <button id="park-btn" class="btn" type="button">Park</button>
+          </div>
+          <div id="list" class="list"></div>
+        </div>
+      </section>
+    </div>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </main>
+  <script src="https://americasm-nui.local/americasm-lib/ui/theme.js"></script>
+  <script src="https://americasm-nui.local/asx-garages/ui/app.js"></script>
+</body>
+</html>

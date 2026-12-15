@@ -401,6 +401,10 @@ pub struct ResolvedCombatVehicleSync {
     pub health_pool_set_multiplier: Option<usize>,
     /// `fn(flag_index: i32, on: u8)`: one audio flag counter; index 7 is `PoliceScannerDisabled`.
     pub audio_set_flag: Option<usize>,
+    /// Optional `fn(vehicle: usize, enabled: u8)`: enables/disables in-vehicle radio (`L9`).
+    pub veh_set_radio_enabled: Option<usize>,
+    /// Optional `fn(enabled: u8)`: enables/disables user radio control/wheel (`L9`).
+    pub set_user_radio_control_enabled: Option<usize>,
     /// `fn(level: i32)`: the most wanted stars a player can get. The engine sets 6 on each start.
     pub set_max_wanted_level: Option<usize>,
     /// `fn(ped, level: i32, u8, u8, u8)`: a ped's wanted level; level 0 clears it.
@@ -483,6 +487,24 @@ pub struct ResolvedCombatVehicleSync {
     /// Global holding the world entity manager pointer; its new-vehicle table sits at `+0x3290`
     /// (v10.16, read only).
     pub world_entity_mgr: Option<usize>,
+    /// `fn(world_entity_mgr: usize, veh: usize)`: removes `veh` from the 100-slot pending vehicle
+    /// creation set (`[mgr + 0x3290]`, lock `[mgr + 0x3458]`) to prevent pending-set overflow.
+    pub veh_pending_drop: Option<usize>,
+    /// `fn(veh_handle: u32) -> *const u8`: looks up vehicle ECS component `0x1E` (Appearance:
+    /// preset hash at `+0x2E4`, fitted item count/list at `+0x304`/`+0x308`).
+    pub veh_comp_appearance_get: Option<usize>,
+    /// Optional `fn(veh_ptr: usize, on: u8, instant: u8, disable_auto_start: u8)`.
+    pub veh_set_engine_on: Option<usize>,
+    /// Optional `fn(veh_ptr: usize, on: u8)`: releases/applies vehicle handbrake during physics drive.
+    pub veh_set_handbrake: Option<usize>,
+    /// Optional `fn(ped_ptr: usize, can_ragdoll: u8)`: toggles ped ragdoll permission for PvP sync.
+    pub ped_set_can_ragdoll: Option<usize>,
+    /// Optional `fn(entity_ptr: usize, can_be_damaged: u8)`: toggles entity damage reception for PvP.
+    pub entity_set_can_be_damaged: Option<usize>,
+    /// Optional `fn(ped_ptr: usize, rel_group_hash: u32)`: sets ped relationship group hash.
+    pub ped_set_relationship_group: Option<usize>,
+    /// Optional `fn(ped_ptr: usize, hide: u8)`: hides/shows holstered weapons when unarmed.
+    pub ped_hide_weapons: Option<usize>,
     pub veh_set_heading: Option<usize>,
     pub veh_comp_stride: Option<usize>,
     pub veh_comp_map: Option<usize>,
@@ -496,6 +518,11 @@ pub struct ResolvedCombatVehicleSync {
     pub veh_set_window_state: Option<usize>,
     pub veh_comp_lights_get: Option<usize>,
     pub veh_comp_siren_get: Option<usize>,
+    /// `fn(store, out: *mut {f32, u32}, key: u64)` and `fn(store, key: u64, value: *const {f32, u32},
+    /// flags: u32, owner: u32)`: one driver input in a vehicle's control store, the component
+    /// `veh_comp_siren_get` returns (`vehicle_inputs`; optional, not in [`Self::resolved_count`]).
+    pub veh_control_read: Option<usize>,
+    pub veh_control_write: Option<usize>,
     pub veh_set_light_flags_by_handle: Option<usize>,
     pub veh_set_siren_active: Option<usize>,
     pub veh_comp_damage_get: Option<usize>,
@@ -551,6 +578,8 @@ impl ResolvedCombatVehicleSync {
             ped_inventory_setup: get(&["ped_inventory_setup"]),
             health_pool_set_multiplier: get(&["health_pool_set_multiplier"]),
             audio_set_flag: get(&["audio_set_flag"]),
+            veh_set_radio_enabled: get(&["veh_set_radio_enabled"]),
+            set_user_radio_control_enabled: get(&["set_user_radio_control_enabled"]),
             set_max_wanted_level: get(&["set_max_wanted_level"]),
             ped_set_wanted_level: get(&["ped_set_wanted_level"]),
             g_gameplay_camera_director: get(&["g_gameplay_camera_director"]),
@@ -599,6 +628,14 @@ impl ResolvedCombatVehicleSync {
             ped_set_out_of_vehicle: get(&["ped_set_out_of_vehicle"]),
             entity_set_pop_type: get(&["entity_set_pop_type"]),
             world_entity_mgr: get(&["world_entity_mgr"]),
+            veh_pending_drop: get(&["veh_pending_drop"]),
+            veh_comp_appearance_get: get(&["veh_comp_appearance_get"]),
+            veh_set_engine_on: get(&["veh_set_engine_on"]),
+            veh_set_handbrake: get(&["veh_set_handbrake"]),
+            ped_set_can_ragdoll: get(&["ped_set_can_ragdoll"]),
+            entity_set_can_be_damaged: get(&["entity_set_can_be_damaged"]),
+            ped_set_relationship_group: get(&["ped_set_relationship_group"]),
+            ped_hide_weapons: get(&["ped_hide_weapons"]),
             veh_set_heading: get(&["veh_set_heading"]),
             veh_comp_stride: get(&["veh_comp_stride"]),
             veh_comp_map: get(&["veh_comp_map"]),
@@ -612,6 +649,8 @@ impl ResolvedCombatVehicleSync {
             veh_set_window_state: get(&["veh_set_window_state"]),
             veh_comp_lights_get: get(&["veh_comp_lights_get"]),
             veh_comp_siren_get: get(&["veh_comp_siren_get"]),
+            veh_control_read: get(&["veh_control_read"]),
+            veh_control_write: get(&["veh_control_write"]),
             veh_set_light_flags_by_handle: get(&["veh_set_light_flags_by_handle"]),
             veh_set_siren_active: get(&["veh_set_siren_active"]),
             veh_comp_damage_get: get(&["veh_comp_damage_get"]),
@@ -1721,6 +1760,56 @@ impl ResolvedStreamContent {
     }
 }
 
+static LAST_RESOLVED_SYMBOL_MAP: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, usize>>,
+> = std::sync::OnceLock::new();
+
+/// Returns the full `name -> rva` map resolved from `americasm-signatures.toml` during the most
+/// recent title discovery pass (empty if discovery has not run yet).
+pub fn last_resolved_symbol_map() -> HashMap<String, usize> {
+    LAST_RESOLVED_SYMBOL_MAP
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+impl DiscoveredTitle {
+    /// Returns a `name -> rva` symbol map combining any cached full TOML resolution map with this
+    /// title's structured core/UI RVAs for crash-bundle symbolization (`RvaSymbolIndex`).
+    pub fn resolved_symbol_map(&self) -> HashMap<String, usize> {
+        let mut map = last_resolved_symbol_map();
+        let mut insert_nz = |name: &str, rva: usize| {
+            if rva > 0 {
+                map.entry(name.to_owned()).or_insert(rva);
+            }
+        };
+        insert_nz("script_tick_call_site", self.resolved.script_tick_call_site);
+        insert_nz("create_thread", self.resolved.scr_create_thread);
+        insert_nz("ped_factory_create", self.resolved.create_ped);
+        insert_nz("ped_creation_params_ctor", self.resolved.ped_creation_params_ctor);
+        insert_nz("world_create_player", self.resolved.create_player);
+        insert_nz("vehicle_factory_create", self.resolved.create_vehicle);
+        insert_nz(
+            "vehicle_creation_params_ctor",
+            self.resolved.veh_creation_params_ctor,
+        );
+        insert_nz("ped_teleport", self.resolved.ped_teleport);
+        insert_nz("blip_pool", self.resolved.g_blip_pool);
+        insert_nz("local_player", self.resolved.local_player);
+        insert_nz("ped_pool", self.resolved.ped_pool);
+        insert_nz("vehicle_pool", self.resolved.veh_pool);
+        insert_nz("script_threads", self.resolved.sm_threads);
+        if let Some(pui) = self.pause_ui {
+            insert_nz("pause_dispatch_transition", pui.dispatch_app_transition);
+            insert_nz("pause_update_flags_site", pui.pause_update_flags_site);
+            insert_nz("fwui_set_visible", pui.fwui_set_visible);
+            insert_nz("fwui_set_enabled", pui.fwui_set_enabled);
+        }
+        map
+    }
+}
+
 /// Confirmed host title module located in the current process.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct DiscoveredTitle {
@@ -1841,14 +1930,44 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
+/// Resolves a `americasm-signatures.toml` profile using [`americasm_aob::SignatureProfile::resolve_tiered`],
+/// returning the full [`americasm_aob::TieredResolution`] (resolved RVAs, `.text` match RVAs, and
+/// non-critical degraded misses).
+pub fn resolve_tiered_from_toml(
+    toml_text: &str,
+    text: &[u8],
+    text_rva: usize,
+) -> Result<americasm_aob::TieredResolution, americasm_aob::AobError> {
+    let profile = americasm_aob::SignatureProfile::from_toml_str(toml_text)?;
+    let tiered = profile.resolve_tiered(text, text_rva)?;
+    if let Some(summary) = tiered.diagnostic_summary() {
+        crate::diag_log::log("aob_tiered_degraded", &summary);
+    }
+    Ok(tiered)
+}
+
 /// Parses a `americasm-signatures.toml` profile and resolves every unique AOB match against `text`
-/// (starting at virtual RVA `text_rva`). Ambiguous or unmatched entries are skipped cleanly.
+/// (starting at virtual RVA `text_rva`) via tiered resolution when valid, degrading non-critical
+/// misses cleanly and falling back to best-effort matching for partial/test profiles.
 pub fn resolve_symbol_map_from_toml(
     toml_text: &str,
     text: &[u8],
     text_rva: usize,
 ) -> HashMap<String, usize> {
+    if let Ok(tiered) = resolve_tiered_from_toml(toml_text, text, text_rva) {
+        return tiered.resolved.into_iter().collect();
+    }
+    let (map, _) = resolve_symbol_map_and_matches_best_effort(toml_text, text, text_rva);
+    map
+}
+
+fn resolve_symbol_map_and_matches_best_effort(
+    toml_text: &str,
+    text: &[u8],
+    text_rva: usize,
+) -> (HashMap<String, usize>, HashMap<String, usize>) {
     let mut resolved = HashMap::new();
+    let mut match_rvas = HashMap::new();
     for sig in parse_toml_signatures(toml_text) {
         let Ok(pat) = Pattern::parse_tls_safe(&sig.pattern) else {
             continue;
@@ -1873,10 +1992,110 @@ pub fn resolve_symbol_map_from_toml(
             _ => None,
         };
         if let Some(addr) = rva {
+            match_rvas.insert(sig.name.clone(), match_rva);
             resolved.insert(sig.name, addr);
         }
     }
-    resolved
+    (resolved, match_rvas)
+}
+
+static SIG_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns how many warm-boot signature cache hits occurred in the current session.
+pub fn sig_cache_hit_count() -> u64 {
+    SIG_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Resets transient signature-cache session telemetry during clean detach.
+pub fn reset_sig_cache_runtime_state() {
+    SIG_CACHE_HITS.store(0, std::sync::atomic::Ordering::Release);
+}
+
+/// Resolves `americasm-signatures.toml` using the validated `<data-mp>/sig-cache-<pe-hash>.bin`
+/// startup cache when `(pe_identity, data_mp)` are supplied, re-verifying every cached 16-byte
+/// prologue BLAKE3 hash before trusting any RVA.
+///
+/// On any cache miss, stale PE identity, changed signatures TOML, or tampered prologue, falls back
+/// cleanly to [`resolve_symbol_map_from_toml`] and saves a fresh validated cache atomically.
+/// Returns `(symbol_map, was_cache_hit)`.
+pub fn resolve_symbol_map_with_cache<F>(
+    toml_text: &str,
+    text: &[u8],
+    text_rva: usize,
+    pe_identity: Option<americasm_aob::PeImageIdentity>,
+    data_mp: Option<&std::path::Path>,
+    mut read_prologue: F,
+) -> (HashMap<String, usize>, bool)
+where
+    F: FnMut(usize, usize) -> Option<Vec<u8>>,
+{
+    if let (Some(ident), Some(mp_dir)) = (pe_identity, data_mp) {
+        let key = crate::sig_cache::SigCacheKey::from_pe_and_toml(ident, toml_text.as_bytes());
+        match crate::sig_cache::SigCache::load_and_verify(mp_dir, &key, &mut read_prologue) {
+            crate::sig_cache::CacheValidationOutcome::Hit {
+                symbols,
+                verified_count,
+                elapsed_us,
+            } => {
+                SIG_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::diag_log::log(
+                    "sig_cache_hit",
+                    &format!("verified={verified_count} elapsed_us={elapsed_us}"),
+                );
+                return (symbols.into_iter().collect(), true);
+            }
+            crate::sig_cache::CacheValidationOutcome::Miss(reason) => {
+                crate::diag_log::log("sig_cache_miss", &format!("reason={reason:?}"));
+                let (map, match_rvas) = match resolve_tiered_from_toml(toml_text, text, text_rva) {
+                    Ok(tiered) => (
+                        tiered.resolved.into_iter().collect::<HashMap<_, _>>(),
+                        tiered.match_rvas.into_iter().collect::<HashMap<_, _>>(),
+                    ),
+                    Err(err) => {
+                        crate::diag_log::log("aob_tiered_miss", &format!("error={err}"));
+                        resolve_symbol_map_and_matches_best_effort(toml_text, text, text_rva)
+                    }
+                };
+                let tier_by_name: HashMap<String, americasm_aob::SignatureTier> =
+                    americasm_aob::SignatureProfile::from_toml_str(toml_text)
+                        .map(|p| {
+                            p.signatures
+                                .into_iter()
+                                .map(|s| (s.name, s.tier))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                let text_end_rva = text_rva.saturating_add(text.len());
+                let entries: Vec<(String, americasm_aob::SignatureTier, usize, usize)> = map
+                    .iter()
+                    .filter_map(|(name, &resolved_rva)| {
+                        let match_rva = match_rvas.get(name).copied()?;
+                        // Only cache entries whose match site lies inside immutable `.text`.
+                        if match_rva < text_rva || match_rva >= text_end_rva {
+                            return None;
+                        }
+                        let tier = tier_by_name
+                            .get(name)
+                            .copied()
+                            .unwrap_or(americasm_aob::SignatureTier::Critical);
+                        Some((name.clone(), tier, match_rva, resolved_rva))
+                    })
+                    .collect();
+                let cache = crate::sig_cache::SigCache::build_from_image(
+                    key,
+                    &entries,
+                    &mut read_prologue,
+                );
+                if !cache.entries.is_empty()
+                    && let Err(err) = cache.save_atomic(mp_dir)
+                {
+                    crate::diag_log::log("sig_cache_save_skipped", &err.to_string());
+                }
+                return (map, false);
+            }
+        }
+    }
+    (resolve_symbol_map_from_toml(toml_text, text, text_rva), false)
 }
 
 /// Drops resolved symbols whose RVA falls outside the mapped image. A unique pattern match in
@@ -2053,6 +2272,59 @@ pub fn load_external_signatures_toml(dll_dir: Option<&Path>) -> Option<String> {
     None
 }
 
+/// The signature file this build was made with.
+const BUILT_WITH_SIGNATURES: &str = include_str!("../../../americasm-signatures.toml");
+
+/// Names of the `[[signatures]]` entries of a profile.
+fn signature_names(toml: &str) -> impl Iterator<Item = &str> {
+    let mut in_signature = false;
+    toml.lines().filter_map(move |line| {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_signature = line == "[[signatures]]";
+            return None;
+        }
+        let value = line.strip_prefix("name")?.trim_start().strip_prefix('=')?;
+        in_signature.then(|| value.trim().trim_matches('"'))
+    })
+}
+
+/// Entries this build knows that `loaded` does not have. What needs them stays off.
+pub fn missing_signatures(loaded: &str) -> Vec<&'static str> {
+    let have: std::collections::HashSet<&str> = signature_names(loaded).collect();
+    signature_names(BUILT_WITH_SIGNATURES)
+        .filter(|name| !have.contains(name))
+        .collect()
+}
+
+/// Says so when the signature file beside the client is older than the client.
+fn report_missing_signatures(loaded: &str) {
+    // Discovery can run again until the title is ready; perform logging strictly inside
+    // `TOLD.call_once` so concurrent threads can never emit duplicate warnings (P3-3 / #89).
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    let missing = missing_signatures(loaded);
+    if missing.is_empty() {
+        return;
+    }
+    TOLD.call_once(|| {
+        crate::diag_log::log(
+            "signatures_old",
+            &format!(
+                "{} entries this build uses are not in the file, their features stay off; use the {} \
+                 that came with this build: {}",
+                missing.len(),
+                SIGNATURES_TOML_FILENAME,
+                missing.join(",")
+            ),
+        );
+        crate::overlay_d3d12::push_console_log(format!(
+            "{SIGNATURES_TOML_FILENAME} IS OLDER THAN THIS CLIENT: {} FEATURES MAY STAY OFF. REPLACE IT WITH \
+             THE ONE FROM THE SAME BUILD.",
+            missing.len()
+        ));
+    });
+}
+
 /// Parses an in-memory PE64 header slice (e.g. first 4096 bytes of a mapped module)
 /// and locates its virtual `.text` section (`VirtualAddress`, `VirtualSize`, `SizeOfImage`).
 pub fn parse_mapped_pe_info(header: &[u8]) -> Option<MappedPeInfo> {
@@ -2152,7 +2424,17 @@ pub unsafe fn validate_mapped_candidate(
         unsafe { std::slice::from_raw_parts(text_addr as *const u8, pe.text_virtual_size) };
     let dll_dir = current_asi_dll_dir();
     let toml_text = load_external_signatures_toml(dll_dir.as_deref())?;
-    let mut toml_map = resolve_symbol_map_from_toml(&toml_text, text_slice, pe.text_rva);
+    report_missing_signatures(&toml_text);
+    let pe_identity = americasm_aob::read_pe_identity(header).ok();
+    let cache_data_mp = crate::isolation::resolve_data_dir(dll_dir.as_deref());
+    let (mut toml_map, _sig_cache_hit) = resolve_symbol_map_with_cache(
+        &toml_text,
+        text_slice,
+        pe.text_rva,
+        pe_identity,
+        Some(cache_data_mp.as_path()),
+        |rva, len| crate::sig_cache::read_live_prologue(base, image_size, rva, len),
+    );
     let dropped = retain_symbols_in_image(&mut toml_map, image_size);
     if !dropped.is_empty() {
         crate::diag_log::log("discovery_symbols_outside_image", &dropped.join(","));
@@ -2192,6 +2474,12 @@ pub unsafe fn validate_mapped_candidate(
             .filter(|n| !toml_map.contains_key(*n))
             .collect();
         crate::diag_log::log("native_notify_unresolved", &missing.join(","));
+    }
+    if let Ok(mut slot) = LAST_RESOLVED_SYMBOL_MAP
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+    {
+        *slot = toml_map.clone();
     }
     Some(DiscoveredTitle {
         base,
@@ -2771,4 +3059,201 @@ pub fn is_writable_range(addr: usize, len: usize) -> bool {
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 pub fn is_writable_range(_addr: usize, _len: usize) -> bool {
     false
+}
+
+#[cfg(test)]
+mod sig_cache_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_symbol_map_with_cache_saves_hits_and_falls_back_on_tampered_prologue() {
+        let dir = std::env::temp_dir().join(format!(
+            "am_disc_sig_cache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_mp = dir.join("data-mp");
+        std::fs::create_dir_all(&data_mp).unwrap();
+
+        let text_rva = 0x1000usize;
+        let mut image = vec![0xCCu8; 0x3000];
+        let pat: [u8; 16] = [
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0x33,
+            0xC0, 0xC3,
+        ];
+        image[0x1200..0x1210].copy_from_slice(&pat);
+        let toml = r#"
+[[signatures]]
+name = "script_tick_call_site"
+pattern = "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 33 C0 C3"
+resolve = "direct"
+"#;
+        let ident = americasm_aob::PeImageIdentity {
+            time_date_stamp: 0x675B_2000,
+            size_of_image: 0x3000,
+        };
+
+        // 1. Cold boot: misses cache, runs AOB scan, persists validated cache.
+        let (cold_map, cold_hit) = resolve_symbol_map_with_cache(
+            toml,
+            &image[text_rva..],
+            text_rva,
+            Some(ident),
+            Some(&data_mp),
+            |rva, len| image.get(rva..rva.checked_add(len)?).map(<[u8]>::to_vec),
+        );
+        assert!(!cold_hit);
+        assert_eq!(cold_map.get("script_tick_call_site"), Some(&0x1200));
+
+        // 2. Warm boot: hits cache via prologue BLAKE3 verification without rescanning `.text`!
+        let (warm_map, warm_hit) = resolve_symbol_map_with_cache(
+            toml,
+            &[],
+            text_rva,
+            Some(ident),
+            Some(&data_mp),
+            |rva, len| image.get(rva..rva.checked_add(len)?).map(<[u8]>::to_vec),
+        );
+        assert!(warm_hit);
+        assert_eq!(warm_map.get("script_tick_call_site"), Some(&0x1200));
+
+        // 3. Tamper 1 byte in live prologue -> cache rejects and falls back cleanly to AOB scan!
+        image[0x120F] ^= 0xFF;
+        let (fallback_map, fallback_hit) = resolve_symbol_map_with_cache(
+            toml,
+            &image[text_rva..],
+            text_rva,
+            Some(ident),
+            Some(&data_mp),
+            |rva, len| image.get(rva..rva.checked_add(len)?).map(<[u8]>::to_vec),
+        );
+        assert!(!fallback_hit);
+        assert!(fallback_map.is_empty());
+
+        reset_sig_cache_runtime_state();
+        assert_eq!(sig_cache_hit_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_symbol_map_with_cache_hits_when_rip_rel32_data_changes_and_misses_on_text_tamper() {
+        let dir = std::env::temp_dir().join(format!(
+            "am_disc_sig_cache_rip32_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_mp = dir.join("data-mp");
+        std::fs::create_dir_all(&data_mp).unwrap();
+
+        let text_rva = 0x1000usize;
+        let text_len = 0x1000usize;
+        let mut image = vec![0x90u8; 0x6000];
+        // `.text` at 0x1200: `48 8B 05 <disp=0x2DF9> 48 85 C0 74 05 90 90 90 90`
+        // `instr_end` = 0x1207; target `.data` global = 0x1207 + 0x2DF9 = 0x4000!
+        image[0x1200..0x1203].copy_from_slice(&[0x48, 0x8B, 0x05]);
+        image[0x1203..0x1207].copy_from_slice(&0x2DF9i32.to_le_bytes());
+        image[0x1207..0x1210].copy_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0x05, 0x90, 0x90, 0x90, 0x90]);
+        // Initial ASLR heap pointer in `.data` at 0x4000.
+        image[0x4000..0x4010].copy_from_slice(&[0x11; 16]);
+
+        let toml = r#"
+[profile]
+name = "rip-rel32-cache-test"
+
+[[signatures]]
+name = "local_player"
+pattern = "48 8B 05 ?? ?? ?? ?? 48 85 C0 74 05"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "critical"
+
+[[signatures]]
+name = "missing_optional_hook"
+pattern = "DE AD BE EF CA FE BA BE 13 37"
+resolve = "direct"
+offset = 0
+tier = "optional"
+"#;
+        let ident = americasm_aob::PeImageIdentity {
+            time_date_stamp: 0x675B_3000,
+            size_of_image: 0x6000,
+        };
+
+        // Cold boot: resolves `local_player` -> 0x4000 while optional signature degrades cleanly.
+        let (cold_map, cold_hit) = resolve_symbol_map_with_cache(
+            toml,
+            &image[text_rva..text_rva + text_len],
+            text_rva,
+            Some(ident),
+            Some(&data_mp),
+            |rva, len| image.get(rva..rva.checked_add(len)?).map(<[u8]>::to_vec),
+        );
+        assert!(!cold_hit);
+        assert_eq!(cold_map.get("local_player"), Some(&0x4000));
+        assert_eq!(cold_map.get("missing_optional_hook"), None);
+
+        // Mutate `.data` at 0x4000 (simulating fresh ASLR heap pointers on next game launch).
+        image[0x4000..0x4010].copy_from_slice(&[0xFE; 16]);
+
+        // Warm boot MUST STILL HIT CACHE even with empty `.text` slice passed!
+        let (warm_map, warm_hit) = resolve_symbol_map_with_cache(
+            toml,
+            &[],
+            text_rva,
+            Some(ident),
+            Some(&data_mp),
+            |rva, len| image.get(rva..rva.checked_add(len)?).map(<[u8]>::to_vec),
+        );
+        assert!(warm_hit, ".data mutation must NOT invalidate .text match_rva cache");
+        assert_eq!(warm_map.get("local_player"), Some(&0x4000));
+
+        // Tamper 1 byte in `.text` at match site -> MUST MISS CACHE!
+        image[0x1208] ^= 0xFF;
+        let (_tampered_map, tampered_hit) = resolve_symbol_map_with_cache(
+            toml,
+            &image[text_rva..text_rva + text_len],
+            text_rva,
+            Some(ident),
+            Some(&data_mp),
+            |rva, len| image.get(rva..rva.checked_add(len)?).map(<[u8]>::to_vec),
+        );
+        assert!(!tampered_hit, ".text code tamper MUST invalidate cache");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod signature_file_tests {
+    use super::*;
+
+    #[test]
+    fn the_file_of_the_same_build_misses_nothing() {
+        assert!(signature_names(BUILT_WITH_SIGNATURES).count() > 400);
+        assert_eq!(
+            missing_signatures(BUILT_WITH_SIGNATURES),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn an_older_file_is_told_by_the_entries_it_lacks() {
+        // The profile's own name is not a signature; a comment is not an entry.
+        let older = BUILT_WITH_SIGNATURES
+            .replace("\r\n", "\n")
+            .replace("name = \"create_thread\"", "# name = \"create_thread\"")
+            .replace("name = \"ped_factory_create\"", "name = \"renamed\"");
+        assert_eq!(
+            missing_signatures(&older),
+            ["create_thread", "ped_factory_create"]
+        );
+        assert!(!missing_signatures("").contains(&"default-x64-host"));
+    }
 }

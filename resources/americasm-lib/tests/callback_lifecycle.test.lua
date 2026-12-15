@@ -59,10 +59,11 @@ Test.assert(
   "late reply after expiry must not resolve"
 )
 
--- 5. Resource stop releases both pending and unconsumed completed entries immediately.
+-- 5. Resource stop releases both pending/completed entries and any held NUI focus immediately.
 local pStop = Test.callClientExport("americasm-lib", "TriggerCallback", "cta:lib:stopPending")
 local cStop = Test.callClientExport("americasm-lib", "TriggerCallback", "cta:lib:stopDone")
 Test.triggerClientEvent("cta:lib:callbackResponse", cStop, true, "done")
+Test.triggerClientEvent("americasm:lib:nui:focus", true, true, false)
 Test.triggerClientEvent("onResourceStop", "americasm-lib")
 local statsStopped = Test.callClientExport("americasm-lib", "GetCallbackStats")
 Test.assertEq(statsStopped.pending, 0, "onResourceStop must clear pending callbacks")

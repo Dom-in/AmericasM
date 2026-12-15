@@ -1666,37 +1666,154 @@ pub fn top_layering_with(
     (under, removals)
 }
 
+/// Accessory categories only: what comes off a game character before its chosen hat, glasses
+/// or accessory goes on. Never a clothing layer, so the character keeps its outfit (seen on
+/// 2026-12-14: glasses on Andrea took her tank top off with the wider player-body list).
+pub fn accessory_strip_categories() -> Vec<u32> {
+    ACCESSORY_STRIP_NAMES.into_iter().map(joaat).collect()
+}
+
+const ACCESSORY_STRIP_NAMES: [&str; 15] = [
+    "hats",
+    "headwear",
+    "shades",
+    "bandanas",
+    "glasses",
+    "eyewear",
+    "neckwear",
+    "necklaces",
+    "masks",
+    "gloves",
+    "earrings",
+    "watches",
+    "wristwear",
+    "bags",
+    "piercings",
+];
+
 /// Random accessory categories stripped on Creator open when no accessory is selected so every
 /// player starts from the exact same clean plain character (no random hats/sunglasses/gloves/chains).
 pub fn plain_starter_strip_categories() -> Vec<u32> {
-    [
-        "hats",
-        "headwear",
-        "shades",
-        "bandanas",
-        "glasses",
-        "eyewear",
-        "neckwear",
-        "necklaces",
-        "masks",
-        "gloves",
-        "earrings",
-        "watches",
-        "wristwear",
-        "bags",
-        "piercings",
-        "tanktops",
-        // Starter pieces of the other player bodies, seen live on 2026-12-11: Male 2
-        // (`ag_beu_player03_m_00`) wears a camo jacket over every top, and Male 3
-        // (`ag_tss_player01_m_00`) a moustache that stayed under every Facial Hair pick. A chosen
-        // jacket or moustache is put back on after this pass.
-        "jackets",
-        "mustache",
-    ]
-    .into_iter()
-    .map(joaat)
-    .chain(BASE_OUTFIT_LAYER_CATEGORIES.iter().copied())
-    .collect()
+    ACCESSORY_STRIP_NAMES
+        .into_iter()
+        .chain([
+            "tanktops",
+            // Starter pieces of the other player bodies, seen live on 2026-12-11: Male 2
+            // (`ag_beu_player03_m_00`) wears a camo jacket over every top, and Male 3
+            // (`ag_tss_player01_m_00`) a moustache that stayed under every Facial Hair pick. A chosen
+            // jacket or moustache is put back on after this pass.
+            "jackets",
+            "mustache",
+        ])
+        .map(joaat)
+        .chain(BASE_OUTFIT_LAYER_CATEGORIES.iter().copied())
+        .collect()
+}
+
+/// Overlay gear category names (bags, backpacks, holsters, pouches, etc.) that layer on top of
+/// worn clothing and must be applied with `keep_existing = true` so the ped's underlying outfit
+/// is preserved instead of replaced.
+pub const OVERLAY_GEAR_CATEGORIES: &[&str] = &[
+    "bags",
+    "backpacks",
+    "dufflebags",
+    "parachutes",
+    "holsters",
+    "holstersshoulder",
+    "satchels",
+    "pouches",
+    "gear",
+];
+
+/// Returns `true` if `category` is an overlay bag/gear category that must keep existing worn
+/// clothing when equipped.
+pub fn is_overlay_gear_category(category: &str) -> bool {
+    let lower = category.trim().to_ascii_lowercase();
+    OVERLAY_GEAR_CATEGORIES
+        .iter()
+        .any(|&cat| cat == lower || format!("alt{cat}") == lower || format!("proxy{cat}") == lower)
+}
+
+/// Flags controlling how an outfit asset or extra wearable piece is applied to a ped.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct OutfitApplyFlags {
+    /// Preserve existing dressed clothing while layering this piece on top. Must be `true` for
+    /// overlay bags/gear so adding a stash bag does not strip the ped's clothes.
+    pub keep_existing: bool,
+    /// Rebuild head-piece attachment through the outfit collection (beards/head-bound items).
+    pub rebuild_head_binding: bool,
+}
+
+impl OutfitApplyFlags {
+    /// Standard single-item replacement flags.
+    pub const REPLACE_SLOT: Self = Self {
+        keep_existing: false,
+        rebuild_head_binding: false,
+    };
+
+    /// Overlay bag/gear flags (`keep_existing = true`) that layer on top of existing clothing.
+    pub const OVERLAY_KEEP_EXISTING: Self = Self {
+        keep_existing: true,
+        rebuild_head_binding: false,
+    };
+}
+
+/// Computes safe apply flags for a MetaPed category name.
+pub fn outfit_apply_flags_for_category(category: &str) -> OutfitApplyFlags {
+    if is_overlay_gear_category(category) {
+        OutfitApplyFlags::OVERLAY_KEEP_EXISTING
+    } else {
+        OutfitApplyFlags::REPLACE_SLOT
+    }
+}
+
+/// Computes safe apply flags for a catalog item hash.
+pub fn outfit_apply_flags_for_item(item_hash: u32) -> OutfitApplyFlags {
+    if item_hash == 0 {
+        return OutfitApplyFlags::REPLACE_SLOT;
+    }
+    if let Some(item) = find_item_by_hash(item_hash) {
+        if item.slot == WardrobeSlot::FacialHair {
+            return OutfitApplyFlags {
+                keep_existing: true,
+                rebuild_head_binding: true,
+            };
+        }
+        let lower = item.display_name.to_ascii_lowercase();
+        let sub_lower = item.sub_category.to_ascii_lowercase();
+        let is_bag_or_gear = is_overlay_gear_category(&sub_lower)
+            || lower.contains("bag")
+            || lower.contains("backpack")
+            || lower.contains("duffle")
+            || lower.contains("duffel")
+            || lower.contains("satchel")
+            || lower.contains("holster")
+            || lower.contains("pouch")
+            || lower.contains("parachute");
+        if is_bag_or_gear {
+            return OutfitApplyFlags::OVERLAY_KEEP_EXISTING;
+        }
+    }
+    OutfitApplyFlags::REPLACE_SLOT
+}
+
+/// Starter strip categories with overlay bag protection: when `preserve_overlay_gear` is `true`,
+/// `"bags"` is omitted so an equipped overlay bag/gear item is not stripped off.
+pub fn strip_categories_preserving_overlay_gear(preserve_overlay_gear: bool) -> Vec<u32> {
+    strip_list_preserving_overlay_gear(plain_starter_strip_categories(), preserve_overlay_gear)
+}
+
+/// [`accessory_strip_categories`] with the same overlay-bag protection, for game characters.
+pub fn accessory_strip_preserving_overlay_gear(preserve_overlay_gear: bool) -> Vec<u32> {
+    strip_list_preserving_overlay_gear(accessory_strip_categories(), preserve_overlay_gear)
+}
+
+fn strip_list_preserving_overlay_gear(mut cats: Vec<u32>, preserve_overlay_gear: bool) -> Vec<u32> {
+    if preserve_overlay_gear {
+        let bags_hash = joaat("bags");
+        cats.retain(|&c| c != bags_hash);
+    }
+    cats
 }
 
 /// Category hashes for `names` with the `alt` and `proxy` variant of each (the game keeps all
@@ -1985,9 +2102,105 @@ const PED_ECS_HANDLE_OFF: usize = 0x9C;
 const MODEL_INFO_GENDER_HASH_OFF: usize = 0x264;
 const GENDER_MALE_HASH: u32 = 0xF6A7_0676;
 
+const METAPED_BODY_ENTRY_COUNT_OFF: usize = 0x154;
+const METAPED_BODY_LIST_PTR_OFF: usize = 0x158;
+const METAPED_BODY_ENTRY_KIND_OFF: usize = 0x184;
 const METAPED_COMP_COUNT_OFF: usize = 0x160;
 const METAPED_COMP_BLOCKS_OFF: usize = 0x168;
 const METAPED_MAX_COMPONENTS: usize = 512;
+
+/// Default RAGE9 ped outfit body-kind value used when a ped's clothing component (`0x07`) has
+/// zero body entries or an uninitialized/sentinel (`0xFF`) first-entry kind byte.
+pub const DEFAULT_OUTFIT_BODY_KIND: u8 = 2;
+
+/// Safe body-key metadata extracted from a ped's clothing component (`0x07`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct OutfitBodyKey {
+    /// Resolved body kind byte (always valid; falls back to [`DEFAULT_OUTFIT_BODY_KIND`] = 2).
+    pub body_kind: u8,
+    /// Ped gender derived from `CBaseModelInfo`.
+    pub gender: WardrobeGender,
+    /// Raw body entry count at `CMetaPed + 0x154`.
+    pub body_entries: u32,
+    /// Raw equipped item count at `CMetaPed + 0x160`.
+    pub equipped_items: u32,
+}
+
+/// Resolves a safe [`OutfitBodyKey`] from raw component fields, guaranteeing a valid fallback
+/// body kind (`2`) whenever the ped has no body entries, unreadable list storage, or a sentinel
+/// `0xFF` entry kind.
+pub const fn resolve_safe_outfit_body_key(
+    body_entries: u32,
+    first_entry_kind: Option<u8>,
+    equipped_items: u32,
+    gender: WardrobeGender,
+) -> OutfitBodyKey {
+    let body_kind = if body_entries == 0 {
+        DEFAULT_OUTFIT_BODY_KIND
+    } else {
+        match first_entry_kind {
+            Some(kind) if kind != 0xFF => kind,
+            _ => DEFAULT_OUTFIT_BODY_KIND,
+        }
+    };
+    OutfitBodyKey {
+        body_kind,
+        gender,
+        body_entries,
+        equipped_items,
+    }
+}
+
+/// Safely reads a ped's clothing body key from `CMetaPed` (component `0x07`) via
+/// `resolved.ped_comp_variation_get`. Every pointer dereference is guarded by
+/// [`is_plausible_user_ptr`] and [`is_readable_range`]; missing body entries safely fall back
+/// to [`DEFAULT_OUTFIT_BODY_KIND`] (`2`).
+pub fn read_ped_clothing_body_key(
+    base: usize,
+    resolved: &ResolvedMetaPedWardrobe,
+    ped_ptr: usize,
+) -> Option<OutfitBodyKey> {
+    let (ecs_handle, gender_bit) = read_ped_ecs_and_gender(ped_ptr)?;
+    let gender = if gender_bit == 0 {
+        WardrobeGender::Male
+    } else {
+        WardrobeGender::Female
+    };
+    let get_meta_addr = resolve_fn_addr(base, resolved.ped_comp_variation_get)?;
+    type GetMetaPedFn = unsafe extern "C" fn(u32) -> usize;
+    // SAFETY: `get_meta_addr` resolved from verified AOB and verified readable.
+    let get_meta: GetMetaPedFn = unsafe { std::mem::transmute(get_meta_addr) };
+    // SAFETY: `ecs_handle` read from validated `CPed*`.
+    let meta = unsafe { get_meta(ecs_handle) };
+    if !is_plausible_user_ptr(meta) || !is_readable_range(meta, METAPED_COMP_COUNT_OFF + 4) {
+        return None;
+    }
+    // SAFETY: `meta + 0x154..0x164` verified readable.
+    let (body_entries, body_list_ptr, equipped_items) = unsafe {
+        (
+            ptr::read_unaligned((meta + METAPED_BODY_ENTRY_COUNT_OFF) as *const u32),
+            ptr::read_unaligned((meta + METAPED_BODY_LIST_PTR_OFF) as *const usize),
+            ptr::read_unaligned((meta + METAPED_COMP_COUNT_OFF) as *const u32),
+        )
+    };
+    let first_entry_kind = if body_entries > 0
+        && is_plausible_user_ptr(body_list_ptr)
+        && is_readable_range(body_list_ptr, METAPED_BODY_ENTRY_KIND_OFF + 1)
+    {
+        // SAFETY: `body_list_ptr + 0x184` verified readable.
+        Some(unsafe {
+            ptr::read_unaligned((body_list_ptr + METAPED_BODY_ENTRY_KIND_OFF) as *const u8)
+        })
+    } else {
+        None
+    };
+    Some(resolve_safe_outfit_body_key(
+        body_entries,
+        first_entry_kind,
+        equipped_items,
+        gender,
+    ))
+}
 
 /// Returns `true` if `addr` is inside the canonical Windows x64 user-space range.
 #[inline]
@@ -2337,7 +2550,7 @@ pub fn apply_body_shape_sliders(
 /// stretches the neck). Negative values shrink the head, positive values grow it (checked live
 /// from -0.4 to 0.7 on 2026-12-10).
 pub const CTRL_HEAD_SCALE: u32 = 0x9C97_8205;
-/// Head size for player bases: stock (`0.0`), picked by Lucas from side-by-side shots of -0.4 to
+/// Head size for player bases: stock (`0.0`), picked from side-by-side shots of -0.4 to
 /// 0.7 next to Jason and Lucia bots (2026-12-10). The old `0.2` made heads bigger. Still written
 /// on every spawn so a value left from tuning never sticks.
 /// Fixed on purpose: never a Creator slider, and no age control (no child-like characters).
@@ -3673,12 +3886,17 @@ mod tests {
                             canvas: &mut OverlayCanvas,
                             target: HitAction|
          -> Option<OverlayCommand> {
-            ui.render(canvas, &hud);
-            let rect = ui
-                .hit_rects
-                .iter()
-                .find_map(|&(r, a)| (a == target).then_some(r))
-                .expect("expected hit rect for creator control");
+            // The Creator shows one tab at a time: open the tab that has the control.
+            let mut found = None;
+            for tab in 0..4u8 {
+                ui.creator_tab = tab;
+                ui.render(canvas, &hud);
+                found = ui.hit_rects.iter().find_map(|&(r, a)| (a == target).then_some(r));
+                if found.is_some() {
+                    break;
+                }
+            }
+            let rect = found.expect("expected hit rect for creator control");
             ui.on_left_click(rect.x + rect.w / 2, rect.y + rect.h / 2, Instant::now())
         };
 
@@ -4165,5 +4383,55 @@ mod tests {
             vec![pants.item_hash],
             "only host-dropped requested dependency (pants) should be reapplied; intact shoes stay untouched"
         );
+    }
+
+    #[test]
+    fn v3_safe_outfit_body_key_falls_back_to_default_kind_when_missing_or_sentinel() {
+        let empty = resolve_safe_outfit_body_key(0, None, 12, WardrobeGender::Male);
+        assert_eq!(empty.body_kind, DEFAULT_OUTFIT_BODY_KIND);
+        assert_eq!(empty.body_kind, 2);
+        assert_eq!(empty.gender, WardrobeGender::Male);
+        assert_eq!(empty.equipped_items, 12);
+
+        let sentinel = resolve_safe_outfit_body_key(1, Some(0xFF), 8, WardrobeGender::Female);
+        assert_eq!(sentinel.body_kind, DEFAULT_OUTFIT_BODY_KIND);
+
+        let unreadable = resolve_safe_outfit_body_key(2, None, 4, WardrobeGender::Male);
+        assert_eq!(unreadable.body_kind, DEFAULT_OUTFIT_BODY_KIND);
+
+        let valid = resolve_safe_outfit_body_key(1, Some(1), 15, WardrobeGender::Female);
+        assert_eq!(valid.body_kind, 1);
+        assert_eq!(valid.body_entries, 1);
+        assert_eq!(valid.equipped_items, 15);
+    }
+
+    #[test]
+    fn v3_overlay_bag_and_gear_flags_set_keep_existing_and_preserve_strip_categories() {
+        assert!(is_overlay_gear_category("bags"));
+        assert!(is_overlay_gear_category("Backpacks"));
+        assert!(is_overlay_gear_category("altbags"));
+        assert!(is_overlay_gear_category("proxyholstersshoulder"));
+        assert!(!is_overlay_gear_category("jackets"));
+        assert!(!is_overlay_gear_category("pants"));
+
+        let bag_flags = outfit_apply_flags_for_category("bags");
+        assert!(
+            bag_flags.keep_existing,
+            "overlay bags must keep existing worn clothing"
+        );
+        assert!(!bag_flags.rebuild_head_binding);
+
+        let shirt_flags = outfit_apply_flags_for_category("shirts");
+        assert!(!shirt_flags.keep_existing);
+
+        let strip_default = strip_categories_preserving_overlay_gear(false);
+        assert!(strip_default.contains(&joaat("bags")));
+
+        let strip_preserving = strip_categories_preserving_overlay_gear(true);
+        assert!(
+            !strip_preserving.contains(&joaat("bags")),
+            "bags category must not be stripped when overlay gear is equipped"
+        );
+        assert!(strip_preserving.contains(&joaat("hats")));
     }
 }

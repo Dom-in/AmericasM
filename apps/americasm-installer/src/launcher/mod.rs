@@ -8,6 +8,8 @@ mod ui;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +20,7 @@ use americasm_browser::{
     SignedNotificationAck, WhitelistBrowserClient,
 };
 use americasm_installer::game_dir::{
-    GameDirFile, discover_game_dir_in_system, inspect_game_dir_file, is_game_dir, set_game_dir_file,
+    GameDirFile, inspect_game_dir_file, is_game_dir, set_game_dir_file,
 };
 use americasm_installer::hub::alerts::{
     AvailabilityAlertTracker, PendingJoinConfirmation, WindowsDesktopNotifier,
@@ -36,6 +38,13 @@ use americasm_installer::hub::preflight::{
     PreflightKind, PreflightReport, PreflightTone, start_preflight_check,
 };
 use americasm_installer::hub::refresh::{self, Update};
+use americasm_installer::hub::trust::{
+    DeltaDownloadPreview, LocalResourceCacheIndex, ServerAssetPreviewSource,
+    parse_advertised_size_from_tags, resolve_resource_cache_dir,
+};
+use americasm_installer::prefetch::{
+    PrefetchAssetSpec, PrefetchConfig, PrefetchProgress, PrefetchReport, prefetch_assets_parallel,
+};
 use americasm_proto::PlayerIdentity;
 use americasm_installer::hub::{
     HubServerEntry, HubTab, filter_hub_servers, guard_installer_mp_write_path,
@@ -87,6 +96,8 @@ const WM_APP_NEWS: u32 = WM_APP + 41;
 const WM_APP_PREFLIGHT: u32 = WM_APP + 42;
 const WM_APP_MEDIA: u32 = WM_APP + 43;
 const WM_APP_WHITELIST: u32 = WM_APP + 44;
+const WM_APP_PREFETCH: u32 = WM_APP + 45;
+const WM_APP_CACHE_SCAN: u32 = WM_APP + 46;
 
 const TIMER_CARET: usize = 3102;
 const TIMER_TOAST: usize = 3103;
@@ -97,7 +108,9 @@ const DEFAULT_W: f32 = 1280.0;
 const DEFAULT_H: f32 = 800.0;
 const MIN_W: f32 = 940.0;
 const MIN_H: f32 = 600.0;
-pub const HEADER_H: f32 = 76.0;
+pub const HEADER_H: f32 = 56.0;
+pub const RAIL_W_FULL: f32 = 216.0;
+pub const RAIL_W_COMPACT: f32 = 72.0;
 
 const HERO_JPG: &[u8] = include_bytes!("../../assets/launcher/hero.jpg");
 
@@ -112,12 +125,40 @@ pub enum Page {
     Settings,
 }
 
-/// Server list filter chips.
-pub const FILTERS: [(&str, HubTab); 4] = [
-    ("All", HubTab::All),
-    ("Favorites", HubTab::Favorites),
-    ("Recent", HubTab::Recents),
-    ("LAN", HubTab::Lan),
+/// Category / mode filter chips on the Servers page.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ServerFilterKind {
+    All,
+    Roleplay,
+    Freeroam,
+    Drift,
+    Favorites,
+    Lan,
+}
+
+/// Server list filter pills.
+pub const FILTERS: [(&str, ServerFilterKind); 6] = [
+    ("All", ServerFilterKind::All),
+    ("Roleplay", ServerFilterKind::Roleplay),
+    ("Freeroam", ServerFilterKind::Freeroam),
+    ("Drift", ServerFilterKind::Drift),
+    ("Favorites", ServerFilterKind::Favorites),
+    ("LAN", ServerFilterKind::Lan),
+];
+
+/// Active sort column on the Servers page.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum ServerSort {
+    #[default]
+    Players,
+    Ping,
+    Name,
+}
+
+pub const SORTS: [(&str, ServerSort); 3] = [
+    ("Players", ServerSort::Players),
+    ("Ping", ServerSort::Ping),
+    ("Name", ServerSort::Name),
 ];
 
 /// Owner-authored showcase metadata for one server, as the directory last reported it.
@@ -260,6 +301,52 @@ enum WhitelistEvent {
     },
 }
 
+/// Live UI state for an explicit user-clicked `L4a` server asset pre-download.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum PrefetchUiState {
+    #[default]
+    Idle,
+    Downloading {
+        bytes_done: u64,
+        bytes_total: u64,
+        files_done: usize,
+        files_total: usize,
+    },
+    Cached {
+        files: usize,
+        total_bytes: u64,
+    },
+    Failed(String),
+}
+
+impl PrefetchUiState {
+    /// Percentage complete (`0..=100`) while downloading.
+    pub fn percent(&self) -> u8 {
+        match self {
+            Self::Downloading {
+                bytes_done,
+                bytes_total,
+                ..
+            } if *bytes_total > 0 => {
+                ((*bytes_done).saturating_mul(100) / *bytes_total).min(100) as u8
+            }
+            Self::Cached { .. } => 100,
+            _ => 0,
+        }
+    }
+}
+
+enum PrefetchEvent {
+    Progress {
+        endpoint_key: String,
+        progress: PrefetchProgress,
+    },
+    Finished {
+        endpoint_key: String,
+        result: Result<PrefetchReport, String>,
+    },
+}
+
 pub enum Media {
     Loading,
     Ready(ImageId),
@@ -309,6 +396,17 @@ pub struct State {
     game_dir: Option<PathBuf>,
     known_servers_path: Option<PathBuf>,
     alerts_config_path: Option<PathBuf>,
+    resource_cache_dir: Option<PathBuf>,
+    pub local_resource_cache: LocalResourceCacheIndex,
+    pub asset_manifests: HashMap<String, ServerAssetPreviewSource>,
+    pub prefetch_specs: HashMap<String, (String, Vec<PrefetchAssetSpec>)>,
+    pub prefetch_states: HashMap<String, PrefetchUiState>,
+    prefetch_tx: Sender<PrefetchEvent>,
+    prefetch_rx: Receiver<PrefetchEvent>,
+    prefetch_cancel: Arc<AtomicBool>,
+    cache_scan_tx: Sender<(u64, LocalResourceCacheIndex)>,
+    cache_scan_rx: Receiver<(u64, LocalResourceCacheIndex)>,
+    cache_scan_gen: u64,
     pub series_s: bool,
     pub onboarding_dismissed: bool,
     pub onboarding_active: bool,
@@ -340,12 +438,21 @@ pub struct State {
     whitelist_rx: Receiver<WhitelistEvent>,
     #[cfg(test)]
     pub whitelist_base_override: Option<String>,
+    #[cfg(test)]
+    pub prefetch_allow_loopback_test: bool,
 
     // Navigation and UI state.
     pub page: Page,
     pub page_t: f32,
     pub detail: Option<String>,
+    pub inspector: Option<String>,
+    pub inspector_last: Option<String>,
+    pub inspector_t: f32,
     pub filter: usize,
+    pub hide_empty: bool,
+    pub hide_full: bool,
+    pub sort: ServerSort,
+    pub sort_asc: bool,
     pub search: TextBox,
     pub direct: TextBox,
     pub focus: Option<Id>,
@@ -452,6 +559,13 @@ impl State {
             .unwrap_or_default();
         let (media_tx, media_rx) = mpsc::channel();
         let (whitelist_tx, whitelist_rx) = mpsc::channel();
+        let (prefetch_tx, prefetch_rx) = mpsc::channel();
+        let (cache_scan_tx, cache_scan_rx) = mpsc::channel();
+        let resource_cache_dir =
+            resolve_resource_cache_dir(target_dir.as_deref(), active_appdata.as_ref());
+        // Avoid blocking startup/UI thread with synchronous 65k-entry `fs::read_dir` scans;
+        // `WM_CREATE` (and folder switches / detail opens / prefetch completion) scan asynchronously.
+        let local_resource_cache = LocalResourceCacheIndex::default();
         Self {
             hwnd: null_mut(),
             gfx: None,
@@ -461,6 +575,17 @@ impl State {
             game_dir: None,
             known_servers_path,
             alerts_config_path,
+            resource_cache_dir,
+            local_resource_cache,
+            asset_manifests: HashMap::new(),
+            prefetch_specs: HashMap::new(),
+            prefetch_states: HashMap::new(),
+            prefetch_tx,
+            prefetch_rx,
+            prefetch_cancel: Arc::new(AtomicBool::new(false)),
+            cache_scan_tx,
+            cache_scan_rx,
+            cache_scan_gen: 0,
             series_s,
             onboarding_dismissed,
             onboarding_active: false,
@@ -490,10 +615,19 @@ impl State {
             whitelist_rx,
             #[cfg(test)]
             whitelist_base_override: None,
+            #[cfg(test)]
+            prefetch_allow_loopback_test: false,
             page: Page::Home,
             page_t: 0.0,
             detail: None,
+            inspector: None,
+            inspector_last: None,
+            inspector_t: 0.0,
             filter: 0,
+            hide_empty: false,
+            hide_full: false,
+            sort: ServerSort::Players,
+            sort_asc: false,
             search: TextBox::default(),
             direct: TextBox::new(&direct_initial),
             focus: None,
@@ -582,6 +716,7 @@ impl State {
             self.news_rx = Some(rx);
         }
         self.start_preflight();
+        self.start_local_resource_cache_scan();
         self.refresh_servers();
     }
 
@@ -656,7 +791,7 @@ impl State {
                     };
                 }
                 Update::Finished => finished = true,
-                Update::Status(_) => {}
+                Update::Trust(_) | Update::Status(_) => {}
             }
             let fired = self.alert_tracker.ingest_refresh_update(&update, now);
             if !fired.is_empty() {
@@ -782,8 +917,126 @@ impl State {
 
     // ---------------------------------------------------------------- derived data
 
+    pub fn matches_filter_kind(e: &HubServerEntry, kind: ServerFilterKind) -> bool {
+        let has_any = |needles: &[&str]| {
+            let gm = e.gamemode.to_ascii_lowercase();
+            needles.iter().any(|n| gm.contains(n))
+                || e.tags.iter().any(|t| {
+                    let tl = t.to_ascii_lowercase();
+                    needles.iter().any(|n| tl.contains(n))
+                })
+                || e.name.to_ascii_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| {
+                    needles.contains(&w)
+                })
+        };
+        match kind {
+            ServerFilterKind::All => true,
+            ServerFilterKind::Roleplay => has_any(&["roleplay", "rp"]),
+            ServerFilterKind::Freeroam => has_any(&["freeroam", "sandbox", "cruising", "stunts"]),
+            ServerFilterKind::Drift => has_any(&["drift", "racing", "race"]),
+            ServerFilterKind::Favorites => e.favorite,
+            ServerFilterKind::Lan => e.lan,
+        }
+    }
+
+    pub fn filter_count(&self, kind: ServerFilterKind) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| Self::matches_filter_kind(e, kind))
+            .count()
+    }
+
     pub fn filtered(&self) -> Vec<HubServerEntry> {
-        filter_hub_servers(&self.entries, &self.search.text, FILTERS[self.filter].1)
+        let kind = FILTERS[self.filter.min(FILTERS.len() - 1)].1;
+        let base_tab = match kind {
+            ServerFilterKind::Favorites => HubTab::Favorites,
+            ServerFilterKind::Lan => HubTab::Lan,
+            _ => HubTab::All,
+        };
+        let mut out: Vec<HubServerEntry> =
+            filter_hub_servers(&self.entries, &self.search.text, base_tab)
+                .into_iter()
+                .filter(|e| Self::matches_filter_kind(e, kind))
+                .filter(|e| {
+                    if self.hide_empty {
+                        let online_players = e.players.map_or(0, |p| p.0);
+                        if online_players == 0 {
+                            return false;
+                        }
+                    }
+                    if self.hide_full
+                        && let Some((p, m)) = e.players
+                        && m > 0
+                        && p >= m
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+        let asc = self.sort_asc;
+        match self.sort {
+            ServerSort::Players => out.sort_by(|a, b| {
+                let ap = a.players.map_or(0, |p| p.0);
+                let bp = b.players.map_or(0, |p| p.0);
+                let ord = if asc { ap.cmp(&bp) } else { bp.cmp(&ap) };
+                ord.then_with(|| b.favorite.cmp(&a.favorite)).then_with(|| {
+                    a.display_name()
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name().to_ascii_lowercase())
+                })
+            }),
+            ServerSort::Ping => out.sort_by(|a, b| {
+                let ap = a.ping_ms.unwrap_or(u32::MAX);
+                let bp = b.ping_ms.unwrap_or(u32::MAX);
+                let ord = if asc { ap.cmp(&bp) } else { bp.cmp(&ap) };
+                ord.then_with(|| {
+                    b.players
+                        .map_or(0, |p| p.0)
+                        .cmp(&a.players.map_or(0, |p| p.0))
+                })
+            }),
+            ServerSort::Name => out.sort_by(|a, b| {
+                let an = a.display_name().to_ascii_lowercase();
+                let bn = b.display_name().to_ascii_lowercase();
+                if asc { an.cmp(&bn) } else { bn.cmp(&an) }
+            }),
+        }
+        out
+    }
+
+    pub fn popular_servers(&self, limit: usize) -> Vec<HubServerEntry> {
+        let mut out: Vec<HubServerEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.online != Some(false))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            let ap = a.players.map_or(0, |p| p.0);
+            let bp = b.players.map_or(0, |p| p.0);
+            bp.cmp(&ap)
+                .then_with(|| b.favorite.cmp(&a.favorite))
+                .then_with(|| a.ping_ms.unwrap_or(9999).cmp(&b.ping_ms.unwrap_or(9999)))
+        });
+        out.truncate(limit);
+        out
+    }
+
+    pub fn open_inspector(&mut self, endpoint: &str) {
+        self.inspector = Some(endpoint.to_owned());
+        self.inspector_last = Some(endpoint.to_owned());
+        self.start_local_resource_cache_scan();
+        self.invalidate();
+    }
+
+    pub fn close_inspector(&mut self) {
+        self.inspector = None;
+        self.invalidate();
+    }
+
+    pub fn inspected_endpoint(&self) -> Option<&str> {
+        self.inspector.as_deref().or(self.inspector_last.as_deref())
     }
 
     pub fn showcase_for(&self, endpoint: &str) -> Showcase {
@@ -797,6 +1050,257 @@ impl State {
         self.entries
             .iter()
             .find(|e| e.endpoint.eq_ignore_ascii_case(endpoint))
+    }
+
+    /// Re-scans `<data-mp>\resource-cache` read-only synchronously (used in tests).
+    #[cfg(test)]
+    pub fn refresh_local_resource_cache(&mut self) {
+        self.local_resource_cache = self
+            .resource_cache_dir
+            .as_deref()
+            .map(LocalResourceCacheIndex::scan_read_only)
+            .unwrap_or_default();
+    }
+
+    /// Scans `<data-mp>\resource-cache` read-only on a background thread so the Direct2D UI
+    /// thread never stalls on large cache directories (`P2-3`).
+    pub fn start_local_resource_cache_scan(&mut self) {
+        self.cache_scan_gen = self.cache_scan_gen.wrapping_add(1).max(1);
+        let scan_gen = self.cache_scan_gen;
+        let Some(dir) = self.resource_cache_dir.clone() else {
+            self.local_resource_cache = LocalResourceCacheIndex::default();
+            return;
+        };
+        let tx = self.cache_scan_tx.clone();
+        let w = self.hwnd as usize;
+        let _ = std::thread::Builder::new()
+            .name("launcher-cache-scan".to_owned())
+            .spawn(move || {
+                let idx = LocalResourceCacheIndex::scan_read_only(&dir);
+                if tx.send((scan_gen, idx)).is_ok() && w != 0 {
+                    // SAFETY: `tx.send` succeeded so `State` (and its live `HWND`) still owns `rx`.
+                    unsafe { PostMessageW(w as HWND, WM_APP_CACHE_SCAN, 0, 0) };
+                }
+            });
+    }
+
+    /// Applies the newest completed background resource-cache scan result.
+    pub fn apply_cache_scan(&mut self) {
+        let mut latest = None;
+        while let Ok((scan_gen, idx)) = self.cache_scan_rx.try_recv() {
+            if scan_gen == self.cache_scan_gen {
+                latest = Some(idx);
+            }
+        }
+        if let Some(idx) = latest {
+            self.local_resource_cache = idx;
+            self.invalidate();
+        }
+    }
+
+    /// Signals all in-flight background prefetch threads to stop cleanly before launch/destroy.
+    fn cancel_prefetch_workers(&mut self) {
+        self.prefetch_cancel.store(true, Ordering::Release);
+        self.prefetch_cancel = Arc::new(AtomicBool::new(false));
+    }
+
+    /// Computes the local unforgeable Delta-MB download preview for `entry` against the
+    /// read-only `<data-mp>\resource-cache` index (zero disk I/O during frame paint).
+    pub fn delta_preview_for(&self, entry: &HubServerEntry) -> Option<DeltaDownloadPreview> {
+        let key = canonical_endpoint_key(&entry.endpoint);
+        if let Some(source) = self.asset_manifests.get(&key) {
+            return DeltaDownloadPreview::compute(source, &self.local_resource_cache);
+        }
+        let advertised = entry
+            .delta_manifest_bytes
+            .or_else(|| parse_advertised_size_from_tags(&entry.tags))?;
+        DeltaDownloadPreview::compute(
+            &ServerAssetPreviewSource::AdvertisedTotalBytes(advertised),
+            &self.local_resource_cache,
+        )
+    }
+
+    /// Returns `true` when `endpoint` has published `L4a` pre-download specs so Server Detail
+    /// only renders the `Pre-download` button for servers that actually publish manifests (`R2-P1-3`).
+    pub fn has_prefetch_specs(&self, endpoint: &str) -> bool {
+        let key = canonical_endpoint_key(endpoint);
+        self.prefetch_specs.contains_key(&key)
+    }
+
+    /// Returns the active `L4a` pre-download UI state for `endpoint`.
+    pub fn prefetch_state_for(&self, endpoint: &str) -> PrefetchUiState {
+        let key = canonical_endpoint_key(endpoint);
+        self.prefetch_states
+            .get(&key)
+            .cloned()
+            .unwrap_or(PrefetchUiState::Idle)
+    }
+
+    /// Starts an explicit user-clicked `L4a` parallel asset pre-download for `endpoint`.
+    ///
+    /// Strictly invoked from `Id::PreDownload` click handling (NEVER on hover or page open),
+    /// always passing [`PrefetchConfig::explicit_user_click`] (`PrefetchTrigger::UserClicked`).
+    pub fn start_explicit_prefetch(&mut self, endpoint: &str) {
+        let key = canonical_endpoint_key(endpoint);
+        if matches!(
+            self.prefetch_states.get(&key),
+            Some(PrefetchUiState::Downloading { .. })
+        ) {
+            return;
+        }
+        if let Some(entry) = self.entry(endpoint).cloned()
+            && let Some(preview) = self.delta_preview_for(&entry)
+            && preview.is_instant()
+        {
+            self.prefetch_states.insert(
+                key,
+                PrefetchUiState::Cached {
+                    files: preview.total_assets,
+                    total_bytes: preview.total_bytes,
+                },
+            );
+            self.toast("All server assets are already cached.", ToastKind::Success);
+            self.invalidate();
+            return;
+        }
+        let Some((host_port, specs)) = self.prefetch_specs.get(&key).cloned() else {
+            self.toast(
+                "Pre-download isn't published by this server yet — assets will download on join.",
+                ToastKind::Info,
+            );
+            self.invalidate();
+            return;
+        };
+        let Some(cache_dir) = self.resource_cache_dir.clone() else {
+            self.toast(
+                "Install AmericasM first so cached server assets have a destination folder.",
+                ToastKind::Error,
+            );
+            self.invalidate();
+            return;
+        };
+        let total_bytes: u64 = specs.iter().map(|s| s.expected_size).sum();
+        let files_total = specs.len();
+        self.prefetch_states.insert(
+            key.clone(),
+            PrefetchUiState::Downloading {
+                bytes_done: 0,
+                bytes_total: total_bytes,
+                files_done: 0,
+                files_total,
+            },
+        );
+        self.invalidate();
+
+        let tx = self.prefetch_tx.clone();
+        let w = self.hwnd as usize;
+        let mut cfg = PrefetchConfig::explicit_user_click(host_port, cache_dir);
+        cfg.cancel = Some(Arc::clone(&self.prefetch_cancel));
+        #[cfg(test)]
+        if self.prefetch_allow_loopback_test {
+            cfg = cfg.with_loopback_test_opt_in();
+        }
+        let _ = std::thread::Builder::new()
+            .name("launcher-prefetch".to_owned())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let key_prog = key.clone();
+                let res = prefetch_assets_parallel(&cfg, &specs, move |progress| {
+                    if tx_prog
+                        .send(PrefetchEvent::Progress {
+                            endpoint_key: key_prog.clone(),
+                            progress,
+                        })
+                        .is_ok()
+                        && w != 0
+                    {
+                        // SAFETY: `tx_prog.send` succeeded so `State` (and its live `HWND`) still owns `rx`.
+                        unsafe { PostMessageW(w as HWND, WM_APP_PREFETCH, 0, 0) };
+                    }
+                })
+                .map_err(|e| e.to_string());
+                if tx
+                    .send(PrefetchEvent::Finished {
+                        endpoint_key: key,
+                        result: res,
+                    })
+                    .is_ok()
+                    && w != 0
+                {
+                    // SAFETY: `tx.send` succeeded so `State` (and its live `HWND`) still owns `rx`.
+                    unsafe { PostMessageW(w as HWND, WM_APP_PREFETCH, 0, 0) };
+                }
+            });
+    }
+
+    /// Applies queued progress and completion events from the background `L4a` prefetcher.
+    pub fn apply_prefetch(&mut self) {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.prefetch_rx.try_recv() {
+            events.push(ev);
+        }
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            match ev {
+                PrefetchEvent::Progress {
+                    endpoint_key,
+                    progress,
+                } => {
+                    let (prev_bytes, prev_files) = match self.prefetch_states.get(&endpoint_key) {
+                        Some(PrefetchUiState::Downloading {
+                            bytes_done,
+                            files_done,
+                            ..
+                        }) => (*bytes_done, *files_done),
+                        _ => (0, 0),
+                    };
+                    self.prefetch_states.insert(
+                        endpoint_key,
+                        PrefetchUiState::Downloading {
+                            bytes_done: prev_bytes
+                                .max(progress.total_bytes_done)
+                                .min(progress.total_bytes),
+                            bytes_total: progress.total_bytes,
+                            files_done: prev_files
+                                .max(progress.files_completed)
+                                .min(progress.files_total),
+                            files_total: progress.files_total,
+                        },
+                    );
+                }
+                PrefetchEvent::Finished {
+                    endpoint_key,
+                    result,
+                } => match result {
+                    Ok(report) => {
+                        self.start_local_resource_cache_scan();
+                        self.prefetch_states.insert(
+                            endpoint_key,
+                            PrefetchUiState::Cached {
+                                files: report.total_files,
+                                total_bytes: report.total_bytes,
+                            },
+                        );
+                        let msg = if report.bytes_downloaded == 0 {
+                            "Server assets verified in local cache — ready for instant join."
+                                .to_owned()
+                        } else {
+                            let mb = (report.bytes_downloaded as f64 / (1024.0 * 1024.0)).max(0.1);
+                            format!("Pre-downloaded {mb:.1} MB — ready for instant join.")
+                        };
+                        self.toast(msg, ToastKind::Success);
+                    }
+                    Err(err) => {
+                        self.prefetch_states
+                            .insert(endpoint_key, PrefetchUiState::Failed(err.clone()));
+                        self.toast(format!("Pre-download failed: {err}"), ToastKind::Error);
+                    }
+                },
+            }
+        }
+        self.invalidate();
     }
 
     pub fn last_played(&self) -> Option<&HubServerEntry> {
@@ -903,6 +1407,7 @@ impl State {
     pub fn open_detail(&mut self, endpoint: &str) {
         self.detail = Some(endpoint.to_owned());
         self.scroll.insert(Page::Detail, (0.0, 0.0));
+        self.start_local_resource_cache_scan();
         self.go(Page::Detail);
         if self
             .entry(endpoint)
@@ -1004,12 +1509,17 @@ impl State {
                     };
                     Ok((form, status))
                 })();
-                let _ = tx.send(WhitelistEvent::Loaded {
-                    endpoint: ep,
-                    result: res.map(Box::new),
-                });
-                unsafe {
-                    PostMessageW(w as HWND, WM_APP_WHITELIST, 0, 0);
+                if tx
+                    .send(WhitelistEvent::Loaded {
+                        endpoint: ep,
+                        result: res.map(Box::new),
+                    })
+                    .is_ok()
+                    && w != 0
+                {
+                    unsafe {
+                        PostMessageW(w as HWND, WM_APP_WHITELIST, 0, 0);
+                    }
                 }
             });
     }
@@ -1123,12 +1633,17 @@ impl State {
                 let res = WhitelistBrowserClient::new(&base_url, Duration::from_secs(5))
                     .and_then(|c| c.submit_application(&signed))
                     .map_err(|e| format!("{e}"));
-                let _ = tx.send(WhitelistEvent::Submitted {
-                    endpoint: ep,
-                    result: res.map(Box::new),
-                });
-                unsafe {
-                    PostMessageW(w as HWND, WM_APP_WHITELIST, 0, 0);
+                if tx
+                    .send(WhitelistEvent::Submitted {
+                        endpoint: ep,
+                        result: res.map(Box::new),
+                    })
+                    .is_ok()
+                    && w != 0
+                {
+                    unsafe {
+                        PostMessageW(w as HWND, WM_APP_WHITELIST, 0, 0);
+                    }
                 }
             });
     }
@@ -1195,12 +1710,17 @@ impl State {
                 let res = WhitelistBrowserClient::new(&base_url, Duration::from_secs(5))
                     .and_then(|c| c.withdraw_application(&signed))
                     .map_err(|e| format!("{e}"));
-                let _ = tx.send(WhitelistEvent::Withdrawn {
-                    endpoint: ep,
-                    result: res.map(Box::new),
-                });
-                unsafe {
-                    PostMessageW(w as HWND, WM_APP_WHITELIST, 0, 0);
+                if tx
+                    .send(WhitelistEvent::Withdrawn {
+                        endpoint: ep,
+                        result: res.map(Box::new),
+                    })
+                    .is_ok()
+                    && w != 0
+                {
+                    unsafe {
+                        PostMessageW(w as HWND, WM_APP_WHITELIST, 0, 0);
+                    }
                 }
             });
     }
@@ -1442,6 +1962,7 @@ impl State {
         if self.game_already_running(&target_dir, Some(&target)) {
             return;
         }
+        self.cancel_prefetch_workers();
         self.launched = Some(Handoff {
             connect_target: Some(target),
             pending_recent,
@@ -1465,6 +1986,7 @@ impl State {
         if self.game_already_running(&target_dir, None) {
             return;
         }
+        self.cancel_prefetch_workers();
         self.launched = Some(Handoff {
             connect_target: None,
             pending_recent: None,
@@ -1712,10 +2234,15 @@ impl State {
     }
 
     fn detect_display_game_dir(install_dir: &Path) -> Option<PathBuf> {
+        // Strictly O(1) metadata/text check on the UI thread (never runs `detect_host` binary
+        // scans here); `start_preflight()` resolves VODKA/env game-dir paths off-thread and
+        // populates `self.game_dir` in `apply_preflight()`.
         match inspect_game_dir_file(install_dir) {
             GameDirFile::Valid(p) => Some(p),
-            GameDirFile::Missing => discover_game_dir_in_system(install_dir),
-            GameDirFile::Invalid => None,
+            GameDirFile::Missing if install_dir.is_absolute() && is_game_dir(install_dir) => {
+                Some(install_dir.to_path_buf())
+            }
+            GameDirFile::Missing | GameDirFile::Invalid => None,
         }
     }
 
@@ -1725,8 +2252,28 @@ impl State {
         saved_path_file: Option<&Path>,
         appdata: Option<&AppDataLayout>,
     ) {
+        self.cancel_prefetch_workers();
+        self.prefetch_states.clear();
         self.target_dir = Some(picked.clone());
         self.game_dir = Self::detect_display_game_dir(&picked);
+        let active_appdata =
+            resolve_active_appdata_for_target(&picked, true).or_else(|| appdata.cloned());
+        self.known_servers_path = if let Some(ref layout) = active_appdata {
+            let p = layout.known_servers_path();
+            guard_installer_mp_write_path(&p).ok().map(|()| p)
+        } else {
+            known_servers_path_for_target(&picked).ok()
+        };
+        self.alerts_config_path = self
+            .known_servers_path
+            .as_deref()
+            .and_then(|p| p.parent().map(|dir| dir.join("availability_alerts.json")))
+            .filter(|p| guard_installer_mp_write_path(p).is_ok())
+            .or_else(|| availability_alerts_path_for_target(&picked).ok());
+        self.resource_cache_dir =
+            resolve_resource_cache_dir(Some(&picked), active_appdata.as_ref());
+        self.local_resource_cache = LocalResourceCacheIndex::default();
+        self.start_local_resource_cache_scan();
         if let Some(sf) = saved_path_file {
             let _ = save_install_path(sf, &picked);
         }
@@ -1859,10 +2406,36 @@ impl State {
                     self.connect(&e);
                 }
             }
+            Id::HomeServer(i) => {
+                if let Some(e) = self.popular_servers(3).get(i).map(|e| e.endpoint.clone()) {
+                    self.go(Page::Servers);
+                    self.open_inspector(&e);
+                }
+            }
             Id::NewsTab(i) => self.news_tab = i,
             Id::Filter(i) => {
                 self.filter = usize::from(i).min(FILTERS.len() - 1);
                 self.scroll.insert(Page::Servers, (0.0, 0.0));
+                self.anim.forget_rows();
+            }
+            Id::ToggleHideEmpty => {
+                self.hide_empty = !self.hide_empty;
+                self.scroll.insert(Page::Servers, (0.0, 0.0));
+                self.anim.forget_rows();
+            }
+            Id::ToggleHideFull => {
+                self.hide_full = !self.hide_full;
+                self.scroll.insert(Page::Servers, (0.0, 0.0));
+                self.anim.forget_rows();
+            }
+            Id::Sort(i) => {
+                let picked = SORTS[usize::from(i).min(SORTS.len() - 1)].1;
+                if self.sort == picked {
+                    self.sort_asc = !self.sort_asc;
+                } else {
+                    self.sort = picked;
+                    self.sort_asc = matches!(picked, ServerSort::Ping | ServerSort::Name);
+                }
                 self.anim.forget_rows();
             }
             Id::Search => {
@@ -1872,12 +2445,56 @@ impl State {
             Id::Refresh => self.refresh_servers(),
             Id::Row(i) => {
                 if let Some(e) = self.filtered().get(i).map(|e| e.endpoint.clone()) {
-                    self.open_detail(&e);
+                    self.open_inspector(&e);
                 }
             }
             Id::RowStar(i) => {
                 if let Some(e) = self.filtered().get(i).map(|e| e.endpoint.clone()) {
                     self.toggle_favorite(&e);
+                }
+            }
+            Id::InspectorBackdrop | Id::InspectorClose => self.close_inspector(),
+            Id::InspectorFullDetail => {
+                if let Some(ep) = self.inspector.clone() {
+                    self.open_detail(&ep);
+                }
+            }
+            Id::InspectorJoin => {
+                if let Some(ep) = self.inspector.clone() {
+                    self.connect(&ep);
+                }
+            }
+            Id::InspectorFavorite => {
+                if let Some(ep) = self.inspector.clone() {
+                    self.toggle_favorite(&ep);
+                }
+            }
+            Id::InspectorCopyAddr => {
+                if let Some(ep) = self.inspector.clone() {
+                    self.copy(&ep, "Server address");
+                }
+            }
+            Id::InspectorPreDownload => {
+                if let Some(ep) = self.inspector.clone() {
+                    self.start_explicit_prefetch(&ep);
+                }
+            }
+            Id::InspectorWebsite | Id::InspectorDiscord => {
+                if let Some(ep) = self.inspector.clone() {
+                    let sc = self.showcase_for(&ep);
+                    let url = if id == Id::InspectorWebsite {
+                        sc.website.as_deref().and_then(validate_website_url)
+                    } else {
+                        sc.discord.as_deref().and_then(validate_discord_invite_url)
+                    };
+                    match url {
+                        Some(u) => {
+                            if !self.shell_open("open", &u) {
+                                self.toast("Couldn't open your web browser.", ToastKind::Error);
+                            }
+                        }
+                        None => self.toast("That link isn't safe to open.", ToastKind::Error),
+                    }
                 }
             }
             Id::Back => self.go(Page::Servers),
@@ -1889,6 +2506,11 @@ impl State {
             Id::Join => {
                 if let Some(d) = self.detail.clone() {
                     self.connect(&d);
+                }
+            }
+            Id::PreDownload => {
+                if let Some(d) = self.detail.clone() {
+                    self.start_explicit_prefetch(&d);
                 }
             }
             Id::Favorite => {
@@ -2512,6 +3134,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 st.apply_whitelist();
                 0
             }
+            WM_APP_PREFETCH => {
+                st.apply_prefetch();
+                0
+            }
+            WM_APP_CACHE_SCAN => {
+                st.apply_cache_scan();
+                0
+            }
             WM_MOUSEMOVE => {
                 if !st.tracking_mouse {
                     let mut tme = TRACKMOUSEEVENT {
@@ -2636,6 +3266,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     VK_ESCAPE => {
                         if st.focus.as_ref().is_some_and(Id::is_input) {
                             st.focus = None;
+                        } else if st.page == Page::Servers && st.inspector.is_some() {
+                            st.close_inspector();
                         } else if st.page == Page::Detail {
                             st.go(Page::Servers);
                         } else if st.page == Page::Servers && !st.search.text.is_empty() {
@@ -2680,6 +3312,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 0
             }
             WM_DESTROY => {
+                st.cancel_prefetch_workers();
                 for t in [TIMER_CARET, TIMER_TOAST, TIMER_POLL] {
                     KillTimer(hwnd, t);
                 }
@@ -2694,9 +3327,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 /// Renders one page offscreen at `w`×`h` DIPs and `dpi` into a PNG (tests and screenshots).
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn render_offscreen_png(
     page: Page,
     detail: Option<&str>,
+    entries: Vec<HubServerEntry>,
+    showcase: Vec<(String, Showcase)>,
+    size: (f32, f32),
+    dpi: f32,
+    out: &std::path::Path,
+) -> Result<()> {
+    render_offscreen_png_with_inspector(page, detail, None, entries, showcase, size, dpi, out)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn render_offscreen_png_with_inspector(
+    page: Page,
+    detail: Option<&str>,
+    inspector: Option<&str>,
     entries: Vec<HubServerEntry>,
     showcase: Vec<(String, Showcase)>,
     size: (f32, f32),
@@ -2707,6 +3356,21 @@ pub fn render_offscreen_png(
     let mut st = State::new(None);
     st.target_dir = Some(PathBuf::from("K:\\Larp Game"));
     st.game_dir = Some(PathBuf::from("K:\\Games\\Americas"));
+    st.preflight.is_checking = false;
+    st.preflight.host_name = Some("VODKA".to_owned());
+    st.preflight.installed_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    for c in &mut st.preflight.checks {
+        c.tone = PreflightTone::Ready;
+        c.value = match c.kind {
+            PreflightKind::HostRuntime => "VODKA".to_owned(),
+            PreflightKind::InstallFiles => format!("v{}", env!("CARGO_PKG_VERSION")),
+            PreflightKind::PipelineCache => "Warmed".to_owned(),
+            PreflightKind::Updates => "Up to date".to_owned(),
+        };
+    }
+    st.onboarding_dismissed = true;
+    // The shots show the notes shipped in this build, not whatever this PC has cached.
+    st.news = NewsFeed::builtin_fallback();
     st.entries = entries;
     st.refreshed_once = true;
     st.showcase = showcase
@@ -2715,6 +3379,13 @@ pub fn render_offscreen_png(
         .collect();
     st.page = page;
     st.detail = detail.map(str::to_owned);
+    if let Some(ep) = inspector {
+        st.inspector = Some(ep.to_owned());
+        st.inspector_last = Some(ep.to_owned());
+    }
+    if page == Page::Direct {
+        st.direct = TextBox::new("harbor.example.net:30120");
+    }
     let mut g = Gfx::new().map_err(|e| anyhow::anyhow!("{e}"))?;
     let s = dpi / 96.0;
     let bmp = g
@@ -2754,8 +3425,15 @@ mod render_tests {
             "harbor.example.net:30120",
             (48, 64),
             24,
-            &["roleplay", "whitelisted", "voice"],
+            &[
+                "roleplay",
+                "whitelisted",
+                "voice",
+                "signed-resources",
+                "assets-mb:18.4",
+            ],
         );
+        a.server_id = "harbor-city-rp-ed25519".to_owned();
         a.favorite = true;
         a.last_connected_unix = 1_765_600_000;
         let mut b = entry(
@@ -2793,24 +3471,102 @@ mod render_tests {
         vec![a, b, c, d, e, f]
     }
 
+    /// Renders every launcher page at 100%, 125%, 150% and 200% Windows scaling with the DPI
+    /// forced on the offscreen target (the monitor's own DPI is never read), and checks each
+    /// frame comes out at the full physical size. Set LAUNCHER_SHOTS to keep the PNGs.
+    #[test]
+    fn launcher_pages_render_at_every_scaling() {
+        let keep = std::env::var_os("LAUNCHER_SHOTS").map(PathBuf::from);
+        let out = keep.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("americasm-launcher-dpi-{}", std::process::id()))
+        });
+        std::fs::create_dir_all(&out).unwrap();
+        let showcase = vec![(
+            "harbor.example.net:30120".to_owned(),
+            Showcase {
+                description: Some("A grounded roleplay city with weekly events.".to_owned()),
+                website: Some("https://harbor.example.net".to_owned()),
+                discord: Some("https://discord.gg/example".to_owned()),
+                ..Default::default()
+            },
+        )];
+        for (dpi, pct) in [(96.0_f32, 100), (120.0, 125), (144.0, 150), (192.0, 200)] {
+            // The tall Home and Detail frames show everything below the fold too
+            // (the patch notes and the whole server-info panel).
+            for (page, name, size) in [
+                (Page::Home, "home", (1280.0_f32, 800.0_f32)),
+                (Page::Servers, "servers", (1280.0, 800.0)),
+                (Page::Detail, "detail", (1280.0, 800.0)),
+                (Page::Direct, "direct", (1280.0, 800.0)),
+                (Page::Settings, "settings", (1280.0, 800.0)),
+                (Page::Home, "home-full", (1280.0, 2000.0)),
+                (Page::Detail, "detail-full", (1280.0, 1400.0)),
+            ] {
+                let path = out.join(format!("launcher-{name}-{pct}pct.png"));
+                render_offscreen_png(
+                    page,
+                    Some("harbor.example.net:30120"),
+                    sample(),
+                    showcase.clone(),
+                    size,
+                    dpi,
+                    &path,
+                )
+                .unwrap();
+                let png = std::fs::read(&path).unwrap();
+                assert_eq!(&png[1..4], b"PNG", "{name} at {pct}%");
+                let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+                let s = dpi / 96.0;
+                assert_eq!(
+                    (dim(16), dim(20)),
+                    ((size.0 * s) as u32, (size.1 * s) as u32),
+                    "{name} at {pct}% is not drawn at full resolution"
+                );
+                assert!(png.len() > 20_000, "{name} at {pct}% looks empty");
+            }
+        }
+        if keep.is_none() {
+            let _ = std::fs::remove_dir_all(&out);
+        }
+    }
+
     #[test]
     #[ignore = "writes screenshots; run with --ignored"]
     fn render_all_pages() {
         let out = std::env::var("LAUNCHER_SHOTS")
             .unwrap_or_else(|_| std::env::temp_dir().display().to_string());
         let _ = std::fs::create_dir_all(&out);
-        let showcase = vec![(
-            "harbor.example.net:30120".to_owned(),
-            Showcase {
-                description: Some("A grounded roleplay city with active departments, player-run businesses and weekly events across the bay. Built-in proximity voice and crew radio.".to_owned()),
-                website: Some("https://harbor.example.net".to_owned()),
-                discord: Some("https://discord.gg/example".to_owned()),
-                ..Default::default()
-            },
-        )];
+        let showcase = vec![
+            (
+                "harbor.example.net:30120".to_owned(),
+                Showcase {
+                    description: Some("A grounded roleplay city with active departments, player-run businesses and weekly events across the bay. Built-in proximity voice and crew radio.".to_owned()),
+                    website: Some("https://harbor.example.net".to_owned()),
+                    discord: Some("https://discord.gg/example".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "drift.example.net:30120".to_owned(),
+                Showcase {
+                    description: Some("Tandem causeway drifting, custom handling presets, and open freeroam meets with zero griefing.".to_owned()),
+                    website: Some("https://drift.example.net".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "cruise.example.net:30120".to_owned(),
+                Showcase {
+                    description: Some("Evening highway cruises, coastal car shows, and clean freeroam sessions across the map.".to_owned()),
+                    discord: Some("https://discord.gg/cruisers".to_owned()),
+                    ..Default::default()
+                },
+            ),
+        ];
         for (dpi, sz, tag) in [
             (96.0, (1280.0, 800.0), "1x"),
             (144.0, (1280.0, 800.0), "15x"),
+            (192.0, (1280.0, 800.0), "2x"),
             (96.0, (960.0, 620.0), "small"),
             (96.0, (1920.0, 1040.0), "big"),
         ] {
@@ -2833,6 +3589,18 @@ mod render_tests {
                 )
                 .unwrap();
             }
+            let insp_path = std::path::Path::new(&out).join(format!("servers_inspector_{tag}.png"));
+            render_offscreen_png_with_inspector(
+                Page::Servers,
+                None,
+                Some("harbor.example.net:30120"),
+                sample(),
+                showcase.clone(),
+                sz,
+                dpi,
+                &insp_path,
+            )
+            .unwrap();
         }
         // Also capture the 3-step onboarding card in 1/3 wide, 3/3 All-set wide, and 1/3 stacked narrow views.
         let _com = crate::gui::ComGuard::init();
@@ -3350,5 +4118,414 @@ mod render_tests {
         assert!(st.hits.iter().any(|h| h.id == Id::ShowSetupGuide));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn l10_detail_page_renders_trust_badges_and_local_delta_mb_preview() {
+        use americasm_installer::hub::trust::{
+            AdvertisedAssetEntry, ServerTrustBadges, TrustBadgeKind,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_l10_detail_{}_{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_dir = dir.join("data-mp").join("resource-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let cached_blob = vec![0x42u8; 4 * 1024 * 1024]; // 4 MiB already cached
+        let cached_hash = blake3::hash(&cached_blob).to_hex().to_string();
+        std::fs::write(cache_dir.join(&cached_hash), &cached_blob).unwrap();
+
+        let missing_hash = blake3::hash(b"remote-only-pack").to_hex().to_string();
+
+        let mut st = State::new(None);
+        st.prefetch_allow_loopback_test = true;
+        st.resource_cache_dir = Some(cache_dir.clone());
+        let mut srv = entry(
+            "Harbor City RP",
+            "harbor.example.net:30120",
+            (48, 64),
+            24,
+            &["roleplay", "signed-resources"],
+        );
+        srv.server_id = "harbor-ed25519-verified".to_owned();
+        st.entries = vec![srv.clone()];
+        st.asset_manifests.insert(
+            canonical_endpoint_key(&srv.endpoint),
+            ServerAssetPreviewSource::Manifest(vec![
+                AdvertisedAssetEntry {
+                    blake3_hex: cached_hash.clone(),
+                    size_bytes: cached_blob.len() as u64,
+                },
+                AdvertisedAssetEntry {
+                    blake3_hex: missing_hash.clone(),
+                    size_bytes: 6 * 1024 * 1024, // 6 MiB missing
+                },
+            ]),
+        );
+
+        st.open_detail(&srv.endpoint);
+        for _ in 0..50 {
+            st.apply_cache_scan();
+            if st
+                .delta_preview_for(&srv)
+                .is_some_and(|p| p.cached_bytes > 0)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Trust badges reflect Ed25519 masterlist identity + signed resources.
+        let trust = ServerTrustBadges::from_entry(&srv);
+        assert!(trust.verified_identity);
+        assert!(trust.signed_resources);
+        assert_eq!(
+            trust.badges().iter().map(|b| b.kind).collect::<Vec<_>>(),
+            vec![
+                TrustBadgeKind::VerifiedIdentity,
+                TrustBadgeKind::SignedResources
+            ]
+        );
+
+        // Partial cache -> "~6.0 MB to download".
+        let preview = st.delta_preview_for(&srv).expect("delta preview");
+        assert_eq!(preview.cached_bytes, 4 * 1024 * 1024);
+        assert_eq!(preview.delta_bytes, 6 * 1024 * 1024);
+        assert_eq!(preview.label(), "~6.0 MB to download");
+
+        // Paint Detail page offscreen at 1280x800 to confirm zero layout/paint issues.
+        let _com = crate::gui::ComGuard::init();
+        let mut g = Gfx::new().unwrap();
+        let _bmp = g.offscreen_target(1280, 800, 96.0).unwrap();
+        st.size = (1280.0, 800.0);
+        st.last_frame = Some(Instant::now() - Duration::from_millis(16));
+        st.paint_frame(&mut g);
+        g.end().unwrap();
+
+        // Now cache the remaining file -> "Instant join (cached)".
+        let missing_blob = vec![0x77u8; 6 * 1024 * 1024];
+        std::fs::write(cache_dir.join(&missing_hash), &missing_blob).unwrap();
+        st.refresh_local_resource_cache();
+        let instant = st.delta_preview_for(&srv).expect("instant preview");
+        assert!(instant.is_instant());
+        assert_eq!(instant.label(), "Instant join (cached)");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l4a_explicit_predownload_button_updates_progress_and_cached_state_without_hover_download() {
+        use americasm_installer::hub::trust::{AdvertisedAssetEntry, parse_masterlist_trust_json};
+        use americasm_installer::prefetch::PrefetchAssetSpec;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let blob_a = vec![0x33u8; 32_768];
+        let blob_b = vec![0x66u8; 32_768];
+        let hash_a = blake3::hash(&blob_a).to_hex().to_string();
+        let hash_b = blake3::hash(&blob_b).to_hex().to_string();
+        let path_a = format!("/assets/{hash_a}");
+        let path_b = format!("/assets/{hash_b}");
+        let mut map = HashMap::new();
+        map.insert(path_a.clone(), blob_a.clone());
+        map.insert(path_b.clone(), blob_b.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let map = Arc::new(map);
+        let srv_handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let map = map.clone();
+                        let stop = stop_bg.clone();
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 1024];
+                            while !stop.load(Ordering::Relaxed) {
+                                let hdr_end = loop {
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        break Some(pos);
+                                    }
+                                    match stream.read(&mut tmp) {
+                                        Ok(0) => break None,
+                                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                        Err(_) => break None,
+                                    }
+                                };
+                                let Some(hdr_end) = hdr_end else { break };
+                                let head = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                                buf.drain(..hdr_end + 4);
+                                let req_path = head
+                                    .lines()
+                                    .next()
+                                    .and_then(|l| l.split_whitespace().nth(1))
+                                    .unwrap_or("");
+                                if let Some(data) = map.get(req_path) {
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                        data.len()
+                                    );
+                                    if stream.write_all(resp.as_bytes()).is_err()
+                                        || stream.write_all(data).is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_l4a_launcher_ui_{}_{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_dir = dir.join("data-mp").join("resource-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let mut st = State::new(None);
+        st.prefetch_allow_loopback_test = true;
+        st.resource_cache_dir = Some(cache_dir.clone());
+        let mut srv = entry(
+            "Sunset Coastal RP",
+            "203.0.113.88:30120",
+            (52, 64),
+            19,
+            &["roleplay"],
+        );
+        let v3_trust_map = parse_masterlist_trust_json(
+            r#"[{"endpoint":"203.0.113.88:30120","trust":{"verified_identity":true,"signed_resources":true,"anomaly_score":0.000,"delta_manifest_bytes":65536}}]"#,
+        );
+        srv.apply_masterlist_trust(v3_trust_map["203.0.113.88:30120"]);
+        st.entries = vec![srv.clone()];
+        let ep_key = canonical_endpoint_key(&srv.endpoint);
+        st.asset_manifests.insert(
+            ep_key.clone(),
+            ServerAssetPreviewSource::Manifest(vec![
+                AdvertisedAssetEntry {
+                    blake3_hex: hash_a.clone(),
+                    size_bytes: blob_a.len() as u64,
+                },
+                AdvertisedAssetEntry {
+                    blake3_hex: hash_b.clone(),
+                    size_bytes: blob_b.len() as u64,
+                },
+            ]),
+        );
+        st.prefetch_specs.insert(
+            ep_key,
+            (
+                srv_addr.to_string(),
+                vec![
+                    PrefetchAssetSpec {
+                        blake3_hex: hash_a,
+                        expected_size: blob_a.len() as u64,
+                        url_path: path_a,
+                    },
+                    PrefetchAssetSpec {
+                        blake3_hex: hash_b,
+                        expected_size: blob_b.len() as u64,
+                        url_path: path_b,
+                    },
+                ],
+            ),
+        );
+
+        // Opening Detail & hovering NEVER initiates a silent prefetch!
+        st.open_detail(&srv.endpoint);
+        for _ in 0..50 {
+            st.apply_cache_scan();
+            if st
+                .delta_preview_for(&srv)
+                .is_some_and(|p| p.cached_bytes > 0)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(st.prefetch_state_for(&srv.endpoint), PrefetchUiState::Idle);
+        assert!(!st.delta_preview_for(&srv).unwrap().is_instant());
+
+        let _com = crate::gui::ComGuard::init();
+        let mut g = Gfx::new().unwrap();
+        let _bmp = g.offscreen_target(1280, 800, 96.0).unwrap();
+        st.size = (1280.0, 800.0);
+        st.last_frame = Some(Instant::now() - Duration::from_millis(16));
+        st.paint_frame(&mut g);
+        g.end().unwrap();
+
+        let join_hit = st.hits.iter().find(|h| h.id == Id::Join).expect("Join hit").r;
+        let fav_hit = st.hits.iter().find(|h| h.id == Id::Favorite).expect("Favorite hit").r;
+        let pre_hit = st.hits.iter().find(|h| h.id == Id::PreDownload).expect("Pre-download hit").r;
+        assert!(pre_hit.right() < fav_hit.x, "Pre-download must sit left of Favorite with gap");
+        assert!(fav_hit.right() < join_hit.x, "Favorite must sit left of Join with gap");
+
+        // Explicit user click runs parallel prefetch and transitions to Cached!
+        st.click(Id::PreDownload);
+        for _ in 0..100 {
+            st.apply_prefetch();
+            st.apply_cache_scan();
+            if matches!(st.prefetch_state_for(&srv.endpoint), PrefetchUiState::Cached { .. })
+                && st.delta_preview_for(&srv).is_some_and(|p| p.is_instant())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            st.prefetch_state_for(&srv.endpoint),
+            PrefetchUiState::Cached {
+                files: 2,
+                total_bytes: 65_536
+            }
+        );
+        assert!(
+            st.delta_preview_for(&srv).unwrap().is_instant(),
+            "after explicit Pre-download completes, local cache preview must show Instant join (cached)"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_p1_3_predownload_button_hidden_without_published_prefetch_specs() {
+        let mut st = State::new(None);
+        let srv = entry(
+            "Live Server Without Prefetch",
+            "203.0.113.10:7777",
+            (12, 64),
+            24,
+            &["freeroam"],
+        );
+        st.entries = vec![srv.clone()];
+        st.open_detail(&srv.endpoint);
+
+        let _com = crate::gui::ComGuard::init();
+        let mut g = Gfx::new().unwrap();
+        let _bmp = g.offscreen_target(1280, 800, 96.0).unwrap();
+        st.size = (1280.0, 800.0);
+        st.last_frame = Some(Instant::now() - Duration::from_millis(16));
+
+        // Without published `prefetch_specs`, `Id::PreDownload` MUST NOT be rendered!
+        assert!(!st.has_prefetch_specs(&srv.endpoint));
+        st.paint_frame(&mut g);
+        g.end().unwrap();
+        assert!(
+            st.hits.iter().any(|h| h.id == Id::Join),
+            "Join button must still be present"
+        );
+        assert!(
+            st.hits.iter().any(|h| h.id == Id::Favorite),
+            "Favorite button must still be present"
+        );
+        assert!(
+            !st.hits.iter().any(|h| h.id == Id::PreDownload),
+            "Pre-download button must be hidden when server publishes no prefetch_specs"
+        );
+
+        // Once `prefetch_specs` is published for this endpoint, `Id::PreDownload` appears!
+        st.prefetch_specs.insert(
+            canonical_endpoint_key(&srv.endpoint),
+            (
+                "203.0.113.10:8080".to_owned(),
+                vec![PrefetchAssetSpec {
+                    blake3_hex: "0".repeat(64),
+                    expected_size: 4096,
+                    url_path: "/assets/a.bin".to_owned(),
+                }],
+            ),
+        );
+        assert!(st.has_prefetch_specs(&srv.endpoint));
+        let _bmp2 = g.offscreen_target(1280, 800, 96.0).unwrap();
+        st.paint_frame(&mut g);
+        g.end().unwrap();
+        assert!(
+            st.hits.iter().any(|h| h.id == Id::PreDownload),
+            "Pre-download button must render once server publishes prefetch_specs"
+        );
+    }
+
+    #[test]
+    fn servers_filter_sort_and_slide_over_inspector_preserve_scroll() {
+        let mut st = State::new(None);
+        let mut rows = sample();
+        let mut empty_srv = entry("Empty Dev Box", "empty.example.net:30120", (0, 32), 18, &["freeroam"]);
+        empty_srv.online = Some(true);
+        let full_srv = entry("Full RP Peak", "full.example.net:30120", (64, 64), 31, &["roleplay"]);
+        rows.push(empty_srv);
+        rows.push(full_srv);
+        st.entries = rows;
+        st.refreshed_once = true;
+        st.page = Page::Servers;
+
+        // Default sort is Players descending.
+        let all = st.filtered();
+        assert_eq!(all[0].name, "Full RP Peak");
+
+        // Roleplay filter narrows to RP servers only.
+        st.click(Id::Filter(1));
+        let rp = st.filtered();
+        assert!(rp.iter().all(|e| State::matches_filter_kind(e, ServerFilterKind::Roleplay)));
+        assert_eq!(rp.len(), 2);
+
+        // Hide Full excludes 64/64 server.
+        st.click(Id::ToggleHideFull);
+        assert_eq!(st.filtered().len(), 1);
+        assert_eq!(st.filtered()[0].name, "Harbor City RP");
+
+        // Switch back to All + Hide Empty excludes 0/32 server.
+        st.click(Id::Filter(0));
+        st.click(Id::ToggleHideFull);
+        st.click(Id::ToggleHideEmpty);
+        assert!(!st.filtered().iter().any(|e| e.name == "Empty Dev Box"));
+
+        // Sort by Ping ascending puts 4 ms LAN lobby first.
+        st.click(Id::Sort(1));
+        assert_eq!(st.filtered()[0].name, "Local Dev Lobby");
+
+        // Clicking a server row opens the slide-over inspector WITHOUT leaving Page::Servers or resetting scroll!
+        st.scroll.insert(Page::Servers, (120.0, 120.0));
+        st.click(Id::Row(0));
+        assert_eq!(st.page, Page::Servers);
+        assert_eq!(st.inspector.as_deref(), Some("192.168.1.20:30120"));
+        assert_eq!(st.scroll.get(&Page::Servers), Some(&(120.0, 120.0)));
+
+        // Paint offscreen with Inspector open -> Inspector action hit targets present.
+        let _com = crate::gui::ComGuard::init();
+        let mut g = Gfx::new().unwrap();
+        let _bmp = g.offscreen_target(1280, 800, 96.0).unwrap();
+        st.size = (1280.0, 800.0);
+        for _ in 0..30 {
+            st.last_frame = Some(Instant::now() - Duration::from_millis(20));
+            st.paint_frame(&mut g);
+            g.end().unwrap();
+        }
+        assert!(st.hits.iter().any(|h| h.id == Id::InspectorJoin));
+        assert!(st.hits.iter().any(|h| h.id == Id::InspectorClose));
+        assert!(st.hits.iter().any(|h| h.id == Id::InspectorFullDetail));
+
+        // Expanding to full detail transitions cleanly to Page::Detail.
+        st.click(Id::InspectorFullDetail);
+        assert_eq!(st.page, Page::Detail);
+        assert_eq!(st.detail.as_deref(), Some("192.168.1.20:30120"));
     }
 }

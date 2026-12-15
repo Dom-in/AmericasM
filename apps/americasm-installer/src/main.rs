@@ -155,6 +155,16 @@ enum Commands {
         out_dir: PathBuf,
     },
 
+    /// Probe dual-endpoint STUN servers to classify NAT type (Open/Cone/Symmetric) for co-op hosting.
+    NatCheck {
+        /// Primary STUN UDP endpoint (`host:port`).
+        #[arg(long, default_value = "74.125.250.129:19302")]
+        stun_a: String,
+        /// Secondary STUN UDP endpoint (`host:port`).
+        #[arg(long, default_value = "64.233.163.127:19302")]
+        stun_b: String,
+    },
+
     /// Cleanly uninstall AmericasM without touching singleplayer data/.
     Uninstall {
         /// Host runtime installation directory.
@@ -557,6 +567,28 @@ fn main() -> Result<()> {
                 println!("  Profile: americasm-signatures.toml (verified)");
             }
             println!("  Singleplayer data/: UNTOUCHED");
+            Ok(())
+        }
+        Some(Commands::NatCheck { stun_a, stun_b }) => {
+            use std::net::ToSocketAddrs;
+            let addr_a = stun_a
+                .to_socket_addrs()
+                .with_context(|| format!("resolve --stun-a '{stun_a}'"))?
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("no address resolved for '{stun_a}'"))?;
+            let addr_b = stun_b
+                .to_socket_addrs()
+                .with_context(|| format!("resolve --stun-b '{stun_b}'"))?
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("no address resolved for '{stun_b}'"))?;
+            let res = americasm_installer::nat_probe::probe_nat_dual_endpoint(
+                addr_a,
+                addr_b,
+                std::time::Duration::from_secs(2),
+            );
+            println!("NAT kind: {:?}", res.kind);
+            println!("Can host co-op (up to {}p): {}", res.max_coop_players, res.can_host_recommended);
+            println!("Guidance: {}", res.guidance);
             Ok(())
         }
         Some(Commands::MakeDeltaPatch {

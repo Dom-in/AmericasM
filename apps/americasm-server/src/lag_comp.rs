@@ -186,6 +186,48 @@ pub fn max_rewind_window_ms(shooter_rtt_ms: u32, interp_delay_ms: u32) -> u32 {
         .min(MAX_LAG_COMP_REWIND_MS)
 }
 
+/// Maximum past age (ms) for a client-reported `WeaponFireEvent::client_time_ms` to be treated as
+/// a plausible server-timeline view time rather than an unsynchronized clock. Ages in
+/// `(MAX_LAG_COMP_REWIND_MS, MAX_PLAUSIBLE_CLIENT_TIME_PAST_MS]` clamp to
+/// [`MAX_LAG_COMP_REWIND_MS`] (250 ms); older timestamps fall back to `rtt / 2 + interp`.
+pub const MAX_PLAUSIBLE_CLIENT_TIME_PAST_MS: i32 = 2_000;
+
+/// Maximum small forward clock skew (ms) before treating `WeaponFireEvent::client_time_ms` as
+/// implausible. Skew in `[-MAX_PLAUSIBLE_CLIENT_TIME_FUTURE_MS, 0)` clamps to `now_ms` (never
+/// rewinding into the future); timestamps further ahead fall back to `rtt / 2 + interp`.
+pub const MAX_PLAUSIBLE_CLIENT_TIME_FUTURE_MS: i32 = 250;
+
+/// Resolves the historical server timestamp (ms) to evaluate a shot against.
+///
+/// Uses `client_time_ms` (mapped by the client onto the server timeline through its clock offset)
+/// clamped strictly to `[now_ms - MAX_LAG_COMP_REWIND_MS, now_ms]` — never exceeding the 250 ms
+/// ceiling and never rewinding into the future. Falls back to the legacy `rtt / 2 + interp`
+/// window when `client_time_ms == 0` or the reported timestamp is implausible.
+#[inline]
+pub fn resolve_rewind_time_ms(
+    now_ms: u32,
+    client_time_ms: u32,
+    shooter_rtt_ms: u32,
+    interp_delay_ms: u32,
+) -> u32 {
+    let fallback_rewind_ms = max_rewind_window_ms(shooter_rtt_ms, interp_delay_ms);
+    let fallback = if shooter_rtt_ms < 10 && client_time_ms == 0 {
+        now_ms.saturating_sub((shooter_rtt_ms / 2).min(fallback_rewind_ms))
+    } else {
+        now_ms.saturating_sub(fallback_rewind_ms)
+    };
+    if client_time_ms == 0 {
+        return fallback;
+    }
+    let delta = now_ms.wrapping_sub(client_time_ms) as i32;
+    if !(-MAX_PLAUSIBLE_CLIENT_TIME_FUTURE_MS..=MAX_PLAUSIBLE_CLIENT_TIME_PAST_MS).contains(&delta)
+    {
+        return fallback;
+    }
+    let rewind_ms = delta.clamp(0, MAX_LAG_COMP_REWIND_MS as i32) as u32;
+    now_ms.saturating_sub(rewind_ms)
+}
+
 /// Single timestamped position sample in a player's lag-compensation ring buffer.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HistorySample {
@@ -511,15 +553,15 @@ impl LagCompensator {
             event.dir[2] / dir_len,
         ];
 
-        // Derive historical rewind strictly server-side from measured RTT + interp delay,
-        // clamped to `<= 250 ms` (never trusting unsynchronized client clocks!).
-        // On ultra-low-RTT loopback (`< 10 ms`) without client interpolation timestamp, use `rtt / 2`.
-        let max_rewind_ms = max_rewind_window_ms(shooter_rtt_ms, self.interp_delay_ms);
-        let rewind_ms = if shooter_rtt_ms < 10 && event.client_time_ms == 0 {
-            now_ms.saturating_sub((shooter_rtt_ms / 2).min(max_rewind_ms))
-        } else {
-            now_ms.saturating_sub(max_rewind_ms)
-        };
+        // Rewind to the shooter's rendered view time (`WeaponFireEvent::client_time_ms` on the
+        // server timeline), strictly clamped to `<= 250 ms` and never into the future, falling
+        // back to `rtt / 2 + interp` when `client_time_ms == 0` or implausible.
+        let rewind_ms = resolve_rewind_time_ms(
+            now_ms,
+            event.client_time_ms,
+            shooter_rtt_ms,
+            self.interp_delay_ms,
+        );
 
         let Some(victim_pos) = self.sample_at(victim_id, rewind_ms) else {
             return Err(reject(self.health(victim_id)));
@@ -1041,6 +1083,124 @@ mod tests {
         assert_eq!(
             lc.check_fire_rate(p, 0x83bf_0278, 3_000),
             FireRateVerdict::Allowed
+        );
+    }
+
+    #[test]
+    fn t007_server_rewind_matches_shooter_view_on_rough_wan_and_enforces_bounds() {
+        use americasm_proto::net_timeline::RenderClock;
+
+        // T-005 rough-WAN profile: 120 ms nominal RTT (60 ms one-way), 35 ms symmetric jitter
+        // (matching `NetImpairmentConfig(120, 35, 3.0)`), ~190-194 ms adaptive RenderClock delay.
+        let mut lc = LagCompensator::new();
+        let victim = PlayerId(2);
+        let shooter = PlayerId(1);
+        let speed_mps = 20.0_f32; // driving car at 20 m/s along +X
+        for t in (0..=4000u32).step_by(20) {
+            let x = speed_mps * (t as f32 / 1000.0);
+            lc.record_sample(victim, t, [x, 15.0, 0.0]);
+        }
+
+        // Drive a real RenderClock with rough-WAN arrival jitter (25..95 ms one-way downlink)
+        // and an arbitrary non-zero client/server clock offset (+50_000 ms).
+        let clock_offset: u64 = 50_000;
+        let mut rc = RenderClock::new(40.0);
+        let jitter_pattern: [u64; 8] = [25, 95, 40, 88, 30, 92, 55, 60];
+        for (i, s_ms) in (40..=3600u64).step_by(40).enumerate() {
+            let d_down = jitter_pattern[i % jitter_pattern.len()];
+            let local_arr = clock_offset + s_ms + d_down;
+            rc.observe_polled(local_arr, s_ms, 0);
+            let _ = rc.render_ms(local_arr);
+        }
+
+        // Verify RenderClock adapted up into the T-005 rough-WAN delay regime (~180-200 ms).
+        assert!(
+            rc.delay_ms() >= 175.0,
+            "expected rough-WAN render delay >= 175 ms, got {:.1} ms",
+            rc.delay_ms()
+        );
+
+        // Shooter fires at true server time 3600 ms; packet arrives after 50 ms uplink (now=3650),
+        // with observed RTT = 101 ms (T-005 netfeel_live rough WAN).
+        let s_fire = 3600u64;
+        let d_up = 50u32;
+        let now_ms = s_fire as u32 + d_up;
+        let rtt_ms = 101u32;
+        let render_ms = rc.render_ms(clock_offset + s_fire).expect("render_ms");
+        let rendered_victim_x = speed_mps * (render_ms as f32 / 1000.0);
+
+        let shot = WeaponFireEvent {
+            shooter_id: shooter,
+            shot_seq: 1,
+            client_time_ms: render_ms as u32,
+            weapon_hash: 0x1b06_d571,
+            origin: [rendered_victim_x, 0.0, 0.0],
+            dir: [0.0, 1.0, 0.0],
+            claimed_target: Some(victim),
+            claimed_hit_pos: [rendered_victim_x, 15.0, 0.0],
+            headshot: false,
+        };
+        let hit = lc
+            .preview_shot(&shot, Some([rendered_victim_x, 0.0, 0.0]), rtt_ms, now_ms)
+            .expect("shot aimed directly at shooter's rendered 20 m/s target on rough WAN must hit");
+        let rewound_time_ms = (hit.hit_pos[0] / speed_mps * 1000.0).round() as i64;
+        let view_err_ms = (rewound_time_ms - render_ms as i64).abs();
+        assert!(
+            view_err_ms <= 30,
+            "server rewind must match shooter's view within 30 ms on rough WAN (got err={view_err_ms} ms, rewound={rewound_time_ms}, render={render_ms})"
+        );
+
+        // Future client_time_ms must NEVER rewind into the future (clamped to now_ms).
+        let now_x = speed_mps * (now_ms as f32 / 1000.0);
+        let future_shot = WeaponFireEvent {
+            shooter_id: shooter,
+            shot_seq: 2,
+            client_time_ms: now_ms + 80,
+            weapon_hash: 0x1b06_d571,
+            origin: [now_x, 0.0, 0.0],
+            dir: [0.0, 1.0, 0.0],
+            claimed_target: Some(victim),
+            claimed_hit_pos: [now_x, 15.0, 0.0],
+            headshot: false,
+        };
+        let future_hit = lc
+            .preview_shot(&future_shot, Some([now_x, 0.0, 0.0]), rtt_ms, now_ms)
+            .expect("small future skew clamps to now_ms (never future)");
+        assert!(
+            (future_hit.hit_pos[0] - now_x).abs() < 0.1,
+            "future timestamp must clamp to now_ms (x={now_x}), got x={}",
+            future_hit.hit_pos[0]
+        );
+
+        // Implausible client_time_ms (wildly stale) must fall back to rtt/2 + interp (150 ms).
+        let fallback_ms = now_ms - max_rewind_window_ms(rtt_ms, lc.interp_delay_ms());
+        let fallback_x = speed_mps * (fallback_ms as f32 / 1000.0);
+        let implausible_shot = WeaponFireEvent {
+            shooter_id: shooter,
+            shot_seq: 3,
+            client_time_ms: 1, // > 3.6 s stale -> implausible
+            weapon_hash: 0x1b06_d571,
+            origin: [fallback_x, 0.0, 0.0],
+            dir: [0.0, 1.0, 0.0],
+            claimed_target: Some(victim),
+            claimed_hit_pos: [fallback_x, 15.0, 0.0],
+            headshot: false,
+        };
+        assert!(
+            lc.preview_shot(&implausible_shot, Some([fallback_x, 0.0, 0.0]), rtt_ms, now_ms)
+                .is_ok(),
+            "implausible client_time_ms must fall back to rtt/2 + interp"
+        );
+
+        // client_time_ms == 0 must keep rtt/2 + interp fallback.
+        let zero_ts_shot = WeaponFireEvent {
+            client_time_ms: 0,
+            ..implausible_shot
+        };
+        assert!(
+            lc.preview_shot(&zero_ts_shot, Some([fallback_x, 0.0, 0.0]), rtt_ms, now_ms)
+                .is_ok(),
+            "client_time_ms == 0 must keep rtt/2 + interp fallback"
         );
     }
 }

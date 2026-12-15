@@ -216,10 +216,16 @@ interface AmericasmExports_americasm_compat_framework {
 interface AmericasmExports_americasm_death_respawn {
   /** Returns the most recent hospital respawn location. */
   GetLastHospital(): Record<string, any> | null;
+  /** Returns the monotonic death/recovery generation for the player. */
+  GetRecoveryGeneration(src: number): number;
   /** Returns true if player is currently incapacitated. */
   IsDowned(src: number): boolean;
   /** Returns true while the local player is incapacitated. */
   IsLocalDowned(): boolean;
+  /** Returns true while an authoritative hospital respawn or downed recovery is pending. */
+  IsRecoveryPending(src: number): boolean;
+  /** Returns true while authoritative recovery/respawn is pending in any mode. */
+  IsRespawnPending(): boolean;
   /** Places a player into server-authoritative downed state and notifies EMS. */
   MarkDowned(src: number, x?: number, y?: number, z?: number): Record<string, any>;
   /** Respawns a player at the nearest configured hospital. */
@@ -334,8 +340,10 @@ interface AmericasmExports_americasm_lib {
   FindNearestZone(px: number, py: number, pz: number): Record<string, any> | null;
   /** Returns count of registered V1 callbacks. */
   GetCallbackCount(): number;
-  /** Reads a completed V1 callback response. */
+  /** Reads and consumes a completed V1 callback response. */
   GetCallbackResult(reqId: number): Record<string, any> | null;
+  /** Returns current pending and completed V1 callback counts. */
+  GetCallbackStats(): Record<string, any>;
   /** Returns true if a V1 callback name is registered. */
   HasCallback(name: string): boolean;
   /** Shows a client contextual help prompt. */
@@ -350,8 +358,36 @@ interface AmericasmExports_americasm_lib {
   RegisterInteractZone(id: string, x: number, y: number, z: number, radius?: number, prompt?: string, eventName?: string): boolean;
   /** Removes a legacy V1 interact zone. */
   RemoveInteractZone(id: string): boolean;
+  /** Runs the lib.points, lib.timer, lib.addKeybind, radial and alert dialog checks and returns { ok, checks, failures }. */
+  SelfTest(): Record<string, any>;
   /** Legacy V1 client callback trigger (use lib.callback.await in V2). */
   TriggerCallback(name: string, ...args: any[]): number;
+}
+
+/** Configurable and persistent custom map markers (blips, radius zones, and proximity 3D ground markers) with ACE-gated admin commands and server exports. (v1.0.0) */
+interface AmericasmExports_americasm_map_markers {
+  /** Validates, persists, and broadcasts a new runtime map marker; returns its id (or nil, err). */
+  addMarker(def: Record<string, any>): [string | null, string | null];
+  /** Returns all currently active blip handles owned by this resource. */
+  getActiveBlipHandles(): number[];
+  /** Returns the number of markers currently rendered for the local player. */
+  getActiveMarkerCount(): number;
+  /** Returns a sorted list of marker ids currently rendered for the local player. */
+  getActiveMarkerIds(): string[];
+  /** Returns a copy of all active authoritative markers (config + runtime). */
+  getMarkers(): Record<string, any>[];
+  /** Returns live blip, radius blip, and 3D proximity state for a rendered marker id. */
+  getRenderedMarker(id: string): Record<string, any> | null;
+  /** Reloads authoritative markers from config and database and resyncs connected clients. */
+  reloadFromStorage(): number;
+  /** Removes a marker by id (and deletes its database row if runtime-created) and broadcasts the removal. */
+  removeMarker(id: string): [boolean, string | null];
+  /** Runs /marker subcommand logic for a connected player after enforcing ACE command.marker permission; returns { ok, value?, reason? }. */
+  runMarkerCommand(src: number, args: string[]): Record<string, any>;
+  /** Updates fields on an existing marker, persists runtime changes, and broadcasts the delta. */
+  updateMarker(id: string, partial: Record<string, any>): [boolean, string | null];
+  /** Validates a config marker array and returns { valid = table[], errors = string[] }. */
+  validateConfigList(entries: Record<string, any>): Record<string, any>;
 }
 
 /** MySQL-style database API for converted FiveM resources: MySQL.query / single / scalar / insert / update / prepare / transaction (oxmysql style), MySQL.Async / MySQL.Sync (mysql-async style) and the oxmysql, mysql-async and ghmattimysql exports. MySQL-dialect statements run on the server's SQLite database in shared res_mysql__* tables. Converted resources that use MySQL import lib/MySQL.lua automatically. (v1.0.0) */
@@ -446,7 +482,7 @@ interface AmericasmExports_americasm_spawnmanager {
 
 /** Server-authoritative vehicle spawning, seat locking, headlights/engine state, and owner cleanup (/veh, /dv, /vlock, /seat) (v2.0.0) */
 interface AmericasmExports_americasm_vehicles {
-  /** Authoritatively assigns a nearby player into a vehicle seat enforcing lock & capacity. */
+  /** Requests a nearby seat for up to five seconds. ok means accepted. status is pending, occupied (server confirmed), or denied. Enter normally in game. */
   enterSeat(playerId: number, netId: number, seatIdx: number): Record<string, any>;
   /** Returns total active personal vehicles tracked by this resource. */
   getActiveVehicleCount(): number;
@@ -462,12 +498,30 @@ interface AmericasmExports_americasm_vehicles {
 interface AmericasmExports_americasm_voice_ui {
   /** Returns a player's server-authoritative voice range & radio frequency. */
   GetPlayerVoiceState(src: number): Record<string, any> | null;
-  /** Returns local proximity range, radio frequency, and PTT talking state. */
+  /** Returns local proximity range, confirmation/lock state, radio frequency, and actual TX state. */
   GetVoiceHudState(): Record<string, any>;
+  /** Routes a voice range change through the single server-acknowledged request path. */
+  RequestVoiceRange(rangeId: string): boolean;
   /** Tunes a player to a radio channel (0 = off). */
   SetPlayerRadio(src: number, freq: number): Record<string, any>;
   /** Sets a player's proximity voice range (whisper, normal, shout). */
   SetPlayerRange(src: number, rangeId: string): Record<string, any>;
+  /** Locks or unlocks a player's proximity voice range by server policy. */
+  SetPlayerRangeLocked(src: number, locked: boolean, rangeId?: string, reason?: string): Record<string, any>;
+  /** Updates the HUD TX indicator from actual transmitted audio rather than raw key state. */
+  SetVoiceTxState(active: boolean): boolean;
+}
+
+/** Weapon wheel for any game mode: hold Tab, point at a weapon or gadget, let go to draw it (or tap Tab and click). The centre puts your hands away. Lists only what you own, each with an icon. (v1.0.0) */
+interface AmericasmExports_americasm_weaponwheel {
+  /** Closes the weapon wheel. */
+  CloseWheel(): boolean;
+  /** What the wheel shows now: { id, hash, label, group, held }. */
+  GetEntries(): Record<string, any>[];
+  /** Opens the weapon wheel. */
+  OpenWheel(): boolean;
+  /** Draws a wheel entry by id ('holster' puts the hands away). */
+  SelectById(id: string): boolean;
 }
 
 /** First-join welcome card: server name, a short message, the keys that matter and optional rules. Shown once per player (again when amwelcome_version changes); /welcome reopens it. (v1.0.0) */
@@ -480,6 +534,264 @@ interface AmericasmExports_americasm_welcome {
   ResetSeen(src: number): boolean;
   /** Shows the welcome card to a player now. */
   ShowWelcome(src: number): boolean;
+}
+
+/** ASX bills: players and on-duty workers send bills, the recipient pays or declines. Company bills pay into the company account in the same transaction that marks them paid. (v0.1.0) */
+interface AmericasmExports_asx_billing {
+  /** A character's unpaid and recent bills, newest first: { toPay = {...}, sent = {...} }. */
+  GetBills(citizenid: string): Record<string, any>;
+  /** Bill a nearby player. With company set, the bill is from the sender's job and pays into its company account. Result { ok, value = bill id, error }. asx-* only. */
+  SendBill(src: number, target: number, amount: number, label: string, company?: boolean): Record<string, any>;
+}
+
+/** es_extended API surface (getSharedObject, xPlayer, callbacks, commands, usable items, events) mapped onto asx-core, for community scripts written against it. (v0.1.0) */
+interface AmericasmExports_asx_compat_esx {
+  /** Forwards one ESX-surface call to asx-core on behalf of the importing resource. */
+  Call(name: string, ...args: any[]): any;
+  /** Forwards one ESX-surface item call to asx-inventory on behalf of the importing resource. */
+  Inv(name: string, ...args: any[]): any;
+  /** Exercises extended ESX parity and edge cases for a player: { ok, checks, failures }. */
+  ParityTest(src: number, mode: string): Record<string, any>;
+  /** Exercises the ESX object for a loaded player: { ok, checks, failures }. */
+  SelfTest(src: number): Record<string, any>;
+}
+
+/** ASX roleplay framework core: players, characters, accounts, jobs, groups, metadata, callbacks, commands, usable items and transactional persistence. (v0.2.0) */
+interface AmericasmExports_asx_core {
+  /** Credits an account in one transaction with ledger and audit. */
+  AddMoney(src: number, account: string, amount: number, reason?: string): [boolean, number | string];
+  /** Adds company money (asx-* only). */
+  AddSocietyMoney(society: string, amount: number, reason?: string): Record<string, any>;
+  /** Headless tests only: holds a lock as a stopped call would. */
+  AsxTestLeakLock(key: string): boolean;
+  /** Changes an account and writes asx_inventory/asx_stashes statements in the same transaction (asx-* only). */
+  ChangeMoneyWith(src: number, account: string, delta: number, reason: string, steps: Record<string, any>): Record<string, any>;
+  /** Creates a character in a free slot; returns its citizenid. */
+  CreateCharacter(src: number, data: Record<string, any>): [boolean, string];
+  /** Deletes one of the player's characters that is not loaded. */
+  DeleteCharacter(src: number, citizenid: string): [boolean, string | null];
+  /** user, mod, admin or superadmin. */
+  GetGroup(src: number): string | null;
+  /** Every job with its grades. */
+  GetJobs(): Record<string, any>;
+  /** Bank history of a character or company, newest first. */
+  GetLedger(accountId: string, limit?: number, beforeId?: number): Record<string, any>[];
+  /** One metadata value, or all of them. */
+  GetMetadata(src: number, key?: string): any;
+  /** Balance of cash, bank or black_money. */
+  GetMoney(src: number, account: string): number | null;
+  /** Player data of an online character. */
+  GetPlayerByCitizenId(citizenid: string): Record<string, any> | null;
+  /** Player data of the online character of an identity. */
+  GetPlayerByIdentifier(identifier: string): Record<string, any> | null;
+  /** The loaded character of a player as plain data. */
+  GetPlayerData(src: number): Record<string, any> | null;
+  /** Loaded players, optionally filtered ("job", "police"). */
+  GetPlayers(key?: string, value?: any): Record<string, any>[];
+  /** A company account's balance. */
+  GetSocietyMoney(society: string): number | null;
+  /** True when the player's group ranks at or above group. */
+  HasGroup(src: number, group: string): boolean;
+  /** Platform permission check. */
+  IsAllowed(src: number, perm: string): boolean;
+  /** True when a resource registered the item. */
+  IsItemUsable(item: string): boolean;
+  /** True while the player has a character loaded. */
+  IsPlayerLoaded(src: number): boolean;
+  /** True once the schema is migrated and jobs are seeded. */
+  IsReady(): boolean;
+  /** Character cards of the player's identity: { maxSlots, characters }. */
+  ListCharacters(src: number): Record<string, any> | null;
+  /** Selects a character and places the player. */
+  LoadCharacter(src: number, citizenid: string, spawn?: Record<string, any>): [boolean, Record<string, any> | string];
+  /** Moves money between two of a player's accounts in one transaction (asx-* only). */
+  MoveMoney(src: number, from: string, to: string, amount: number, reason?: string): Record<string, any>;
+  /** Routes uses of the item to the calling resource. */
+  RegisterUsableItem(item: string): boolean;
+  /** Debits an account; refuses overdrafts. */
+  RemoveMoney(src: number, account: string, amount: number, reason?: string): [boolean, number | string];
+  /** Takes company money (asx-* only). */
+  RemoveSocietyMoney(society: string, amount: number, reason?: string): Record<string, any>;
+  /** Writes the player's character to the database now. */
+  SavePlayer(src: number): [boolean, string | null];
+  /** Writes every loaded character now; the count saved. */
+  SavePlayers(): [boolean, number];
+  /** Starts the schema constraint self-test once the schema is ready; false while one runs. */
+  SchemaSelfTest(): boolean;
+  /** Result of the last schema self-test: { ok, checks, failures }. */
+  SchemaSelfTestResult(): Record<string, any> | null;
+  /** Migration status: { status, version, latest, error }. */
+  SchemaState(): Record<string, any>;
+  /** Clocks in or out. */
+  SetDuty(src: number, onDuty: boolean): [boolean, string | null];
+  /** Sets job and grade (off duty). */
+  SetJob(src: number, job: string, grade: number): [boolean, string | null];
+  /** Sets the job of a loaded or offline character (asx-* only). */
+  SetJobByCitizenId(citizenid: string, name: string, grade: number): Record<string, any>;
+  /** Stores a metadata value (saved on the next flush). */
+  SetMetadata(src: number, key: string, value: any): [boolean, string | null];
+  /** Sets an account balance. */
+  SetMoney(src: number, account: string, amount: number, reason?: string): [boolean, number | string];
+  /** Saves and applies the character's appearance. */
+  SetSkin(src: number, skin: Record<string, any>): [boolean, string | null];
+  /** Player pays a company in one transaction (asx-* only). */
+  SocietyDeposit(src: number, society: string, account: string, amount: number, reason?: string, steps?: Record<string, any>): Record<string, any>;
+  /** Company pays a player in one transaction (asx-* only). */
+  SocietyWithdraw(src: number, society: string, account: string, amount: number, reason?: string, steps?: Record<string, any>): Record<string, any>;
+  /** Moves money to any character, online or offline, atomically. */
+  TransferMoney(fromSrc: number, toCitizenId: string, account: string, amount: number, reason?: string): [boolean, number | string];
+  /** Saves and unloads the player's character. */
+  UnloadCharacter(src: number, reason?: string): [boolean, string | null];
+  /** Sends a use of the item to the resource that registered it. */
+  UseItem(src: number, item: string, slotData?: Record<string, any>): boolean;
+}
+
+/** ASX EMS on top of the platform's downed state: medics on duty revive or heal the nearest patient and bill them, and anyone can check in at the hospital when no medic is on duty. (v0.1.0) */
+interface AmericasmExports_asx_ems {
+  /** How many medics are on duty right now. */
+  MedicsOnDuty(): number;
+}
+
+/** ASX homes: buy and sell apartments, private storage and shared keys. Payment and ownership change in one transaction. (v0.1.0) */
+interface AmericasmExports_asx_housing {
+  /** Homes a character owns or holds a key for. */
+  GetHomes(citizenid: string): Record<string, any>;
+  /** True for the owner and key holders. */
+  HasAccess(citizenid: string, home: string): boolean;
+  /** The home id the player is inside, or nil. */
+  InsideHome(src: number): string | null;
+}
+
+/** Development checks across ASX resources. Not needed on a live server. (v0.1.0) */
+interface AmericasmExports_asx_integration {
+  /** Sends every { name, args } server request at once, without waiting between them. */
+  Burst(calls: Record<string, any>): boolean;
+  /** Replies of the last burst, in order; nil where none arrived yet. */
+  BurstResults(): Record<string, any>;
+  /** How many of an item the database holds in a container, read past the inventory's memory. */
+  DbItemCount(invId: string, item: string): number;
+  /** Raises the server's player-left event for that player, as a disconnect does. */
+  Drop(src: number): boolean;
+  /** Runs the ESX item methods for a loaded player and returns what each gave. */
+  EsxItems(src: number): Record<string, any>;
+  /** Runs the ESX weapon, place, name and save helpers and returns what each gave. */
+  EsxMore(src: number): Record<string, any>;
+  /** Sends an asx: event with that many rows to the player. */
+  PushBig(src: number, rows: number): boolean;
+  /** What the big reply and the big event delivered. */
+  Received(): Record<string, any>;
+  /** Bytes the value takes in one engine event. */
+  WireSize(value: any): number;
+}
+
+/** ASX slot and weight inventory: pockets, hotbar, stashes, trunks, gloveboxes and ground drops. Every change is one database transaction under container locks. (v0.1.0) */
+interface AmericasmExports_asx_inventory {
+  /** Result { ok, error }. asx-* and trusted resources only. */
+  AddItem(invId: string, item: string, count: number, metadata?: Record<string, any>): Record<string, any>;
+  /** Game weapon hashes this player holds because the item is in their pockets. */
+  ArmedWeapons(playerId: number): number[];
+  /** Charges the player and adds the items to their pockets in one transaction. */
+  BuyItem(src: number, item: string, count: number, price: number, account: string, reason: string): Record<string, any>;
+  /** True if the items fit by slots and weight. */
+  CanCarry(invId: string, item: string, count: number): boolean;
+  /** A container's slots, weight and limits. */
+  GetInventory(invId: string): Record<string, any> | null;
+  /** How many of an item a container holds. */
+  GetItemCount(invId: string, item: string): number;
+  /** Item definitions. */
+  GetItems(): Record<string, any>;
+  /** True while the inventory screen is open. */
+  IsOpen(): boolean;
+  /** Lets the player see and move items in the container until they close it. With at = { x, y, z, reach } it also closes once they walk away from that spot. */
+  OpenContainer(src: number, invId: string, at?: Record<string, any>): Record<string, any>;
+  /** Opens a nearby player's pockets to src (a search); closes when they move apart. The caller decides whether the search is allowed. */
+  OpenPockets(src: number, target: number, reach?: number): Record<string, any>;
+  /** The loaded character's pockets id. */
+  PlayerInventoryId(src: number): string | null;
+  /** Creates a stash, trunk, glovebox, society or property container if it does not exist. */
+  RegisterContainer(invId: string, kind: string, label: string, slots: number, weight: number, owner?: string): Record<string, any>;
+  /** Result { ok, error }. asx-* and trusted resources only. */
+  RemoveItem(invId: string, item: string, count: number): Record<string, any>;
+  /** Takes the items from the player's pockets and pays them in one transaction. */
+  SellItem(src: number, item: string, count: number, price: number, account: string, reason: string): Record<string, any>;
+}
+
+/** ASX jobs: on-duty permissions (EMS may /revive), paid route jobs, and the taxi meter. (v0.1.0) */
+interface AmericasmExports_asx_jobs {
+  /** Server taxi fare from distance (metres) and running time (seconds) using the taxi job's rates. */
+  CalculateTaxiFare(distance: number, elapsed: number): number;
+  /** True when the player holds a permission, duty permissions included. */
+  Can(src: number, permission: string): boolean;
+  /** The player's current delivery shift: next stop, drops done, earned. */
+  GetDelivery(src: number): Record<string, any> | null;
+  /** The player's current route shift of any kind: kind, next stop, what it pays, stops done, earned. */
+  GetRoute(src: number): Record<string, any> | null;
+  /** Active taxi meter snapshot for a driver or attached passenger, or nil. */
+  GetTaxiMeter(src: number): Record<string, any> | null;
+}
+
+/** ASX mechanics: repair, clean and inspect the car next to you, and a repair kit anyone can use. Needs the engine's vehicle health and dirt natives; says so while a server lacks them. (v0.1.0) */
+interface AmericasmExports_asx_mechanic {
+  /** Which vehicle natives this server has: { inspect, repair, clean }. */
+  Available(): Record<string, any>;
+}
+
+/** ASX character selection: slot cards, play, delete with typed confirmation, and /logout back to selection in a private routing bucket. (v0.1.0) */
+interface AmericasmExports_asx_multichar {
+  /** Characters listed on the player's selection screen, nil when not selecting. */
+  CharacterCount(src: number): number | null;
+  /** Ends selection state (asx-identity calls it once a new character spawned). */
+  EndSelection(src: number): boolean;
+  /** True while the player is on the character selection screen. */
+  IsSelecting(src: number): boolean;
+  /** The routing bucket the player is in now. */
+  RoutingBucketOf(src: number): number;
+}
+
+/** ASX police: cuffs, escort, search, fines, jail, dispatch calls and the MDT (people, plates, warrants, reports). Only on-duty police may act; the server checks every step. (v0.1.0) */
+interface AmericasmExports_asx_police {
+  /** Sends a dispatch call to every on-duty officer (for example a shop robbery). Returns how many officers got it. */
+  Alert(kind: string, x: number, y: number, z: number, text: string): number;
+  /** True while the player is in cuffs. */
+  IsCuffed(src: number): boolean;
+  /** Unix time the player's jail time ends, or 0. */
+  JailedUntil(src: number): number;
+  /** The last ten dispatch calls, newest last: id, kind, text, x, y, z, at. */
+  RecentCalls(): Record<string, any>;
+}
+
+/** ASX stores: markets, hardware and licensed gun stores. Prices and distance are checked on the server; money and items change in one transaction. (v0.1.0) */
+interface AmericasmExports_asx_shops {
+  /** Shop locations and their catalogs. */
+  GetShops(): Record<string, any>;
+}
+
+/** ASX companies: boss menu with staff, ranks, wages and company storage, and payday from the company account. (v0.1.0) */
+interface AmericasmExports_asx_society {
+  /** Current wage of a rank, after any change by the boss. */
+  GetWage(job: string, grade: number): number;
+  /** Starts a payday now (it also runs on its own timer). Workers are paid over the next ticks. asx-* only. */
+  RunPayday(): boolean;
+}
+
+/** ASX owned vehicles: dealership, plates, keys and locks. The server spawns every owned car and checks keys by distance; payment and ownership are one transaction. (v0.1.0) */
+interface AmericasmExports_asx_vehicles {
+  /** Adds a vehicle to a character without payment. Result { ok, value = plate, error }. asx-* only. */
+  CreateOwned(citizenid: string, model: string, garage: string, job?: string): Record<string, any>;
+  /** Removes a spawned vehicle and sets it stored or impounded. Result { ok, error }. asx-* only. */
+  Despawn(plate: string, state: string, garage?: string, fee?: number): Record<string, any>;
+  /** Vehicle models with label, class, seats and price. */
+  GetCatalog(): Record<string, any>;
+  /** Vehicles a character owns: plate, model, label, state, garage, impound fee. */
+  GetOwned(citizenid: string): Record<string, any>;
+  /** Net id and position of a spawned owned vehicle. */
+  GetSpawned(plate: string): Record<string, any> | null;
+  /** True for the owner and anyone given a key. */
+  HasKey(citizenid: string, plate: string): boolean;
+  /** The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance. */
+  NearestSpawned(src: number, radius: number): Record<string, any> | null;
+  /** Spawns a stored owned vehicle and marks it out. Result { ok, value = net id, error }. asx-* only. */
+  Spawn(src: number, plate: string, x: number, y: number, z: number, heading: number): Record<string, any>;
 }
 
 interface AmericasmExportsTable {
@@ -502,6 +814,7 @@ interface AmericasmExportsTable {
   "americasm-inventory": AmericasmExports_americasm_inventory;
   "americasm-jobs-starter": AmericasmExports_americasm_jobs_starter;
   "americasm-lib": AmericasmExports_americasm_lib;
+  "americasm-map-markers": AmericasmExports_americasm_map_markers;
   "americasm-mysql": AmericasmExports_americasm_mysql;
   "americasm-permissions": AmericasmExports_americasm_permissions;
   "americasm-queue": AmericasmExports_americasm_queue;
@@ -510,7 +823,22 @@ interface AmericasmExportsTable {
   "americasm-spawnmanager": AmericasmExports_americasm_spawnmanager;
   "americasm-vehicles": AmericasmExports_americasm_vehicles;
   "americasm-voice-ui": AmericasmExports_americasm_voice_ui;
+  "americasm-weaponwheel": AmericasmExports_americasm_weaponwheel;
   "americasm-welcome": AmericasmExports_americasm_welcome;
+  "asx-billing": AmericasmExports_asx_billing;
+  "asx-compat-esx": AmericasmExports_asx_compat_esx;
+  "asx-core": AmericasmExports_asx_core;
+  "asx-ems": AmericasmExports_asx_ems;
+  "asx-housing": AmericasmExports_asx_housing;
+  "asx-integration": AmericasmExports_asx_integration;
+  "asx-inventory": AmericasmExports_asx_inventory;
+  "asx-jobs": AmericasmExports_asx_jobs;
+  "asx-mechanic": AmericasmExports_asx_mechanic;
+  "asx-multichar": AmericasmExports_asx_multichar;
+  "asx-police": AmericasmExports_asx_police;
+  "asx-shops": AmericasmExports_asx_shops;
+  "asx-society": AmericasmExports_asx_society;
+  "asx-vehicles": AmericasmExports_asx_vehicles;
   [resourceName: string]: any;
 }
 
@@ -524,8 +852,8 @@ declare const exports: AmericasmExportsTable;
 declare function RegisterNetEvent(eventName: string, handler?: (...args: any[]) => void): void;
 
 /**
- * [shared] Registers a handler function for a local or registered network event.
- * @param eventName Name of the event to listen for.
+ * [shared] Registers a handler function for a local, engine-originated, or registered network event. Built-in server events include `playerConnecting`, `playerJoining`, `playerDropped`, `playerDied`, `OnWeaponDamage`, and `americasm:shotFired(source, data)` where `data` is `{ source, weaponHash, x, y, z, hit, victimId, count }` (coalesced to <= ~10 events/s per player via `count`).
+ * @param eventName Name of the event to listen for (e.g. `onResourceStart`, `americasm:shotFired`).
  * @param handler Callback receiving event arguments.
  */
 declare function AddEventHandler(eventName: string, handler: (...args: any[]) => void): void;
@@ -632,16 +960,36 @@ declare function SetGameDeathScreenEnabled(enabled: boolean): void;
 declare function GetResourceState(resourceName: string): string;
 
 /**
- * [server] Returns the verified persistent Ed25519 `cta:<hex>` identity string for a connected player ID, or nil if unknown.
- * @param playerId Connected player ID (`1..=65535`).
+ * [server] Returns one identifier of a connected player, or nil. Without `index` it is the verified persistent Ed25519 `cta:<hex>` identity; with it, entry `index` (from 0, as in FiveM) of `GetPlayerIdentifiers`.
+ * @param playerId Connected player ID (`1..=65535`); a numeric string is accepted.
+ * @param index Optional 0-based index into the player's identifiers.
  */
-declare function GetPlayerIdentifier(playerId: number): string | null;
+declare function GetPlayerIdentifier(playerId: number, index?: number): string | null;
 
 /**
- * [server] Returns an array of all verified identifiers for a connected player: the primary `cta:<hex>` Ed25519 identity followed by any verified federated identity tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`).
- * @param playerId Connected player ID (`1..=65535`).
+ * [server] Returns an array of every identifier of a connected player, each `type:value`: the primary `cta:<hex>` Ed25519 identity, then any verified federated tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`), then `ip:<address>` when the server sets `script_player_ips = true`. Players have identifiers from `playerJoining` on; in `playerConnecting` the `cta:` identity is the handler's second argument.
+ * @param playerId Connected player ID (`1..=65535`); a numeric string is accepted.
  */
 declare function GetPlayerIdentifiers(playerId: number): string[];
+
+/**
+ * [server] Returns how many identifiers `GetPlayerIdentifiers` lists for a connected player (0 when unknown).
+ * @param playerId Connected player ID (`1..=65535`); a numeric string is accepted.
+ */
+declare function GetNumPlayerIdentifiers(playerId: number): number;
+
+/**
+ * [server] Returns a connected player's first identifier of one type, whole (`discord:123...`), or nil. Types: `cta`, `discord`, `steam`, `github`, `sso`, `ip`; `license`/`license2` give the `cta:` identity under that name.
+ * @param playerId Connected player ID (`1..=65535`); a numeric string is accepted.
+ * @param type Identifier type, without the colon (case ignored).
+ */
+declare function GetPlayerIdentifierByType(playerId: number, type: string): string | null;
+
+/**
+ * [shared] Returns a character's display name, or nil until the appearance is available.
+ * @param playerId Connected player ID (`1..=65535`).
+ */
+declare function GetPlayerCharacterName(playerId: number): string | null;
 
 /**
  * [shared] Returns a player's latest world position as (x, y, z), or the local player's coords when playerId is omitted on client.
@@ -678,28 +1026,183 @@ declare function GetShopZones(): Record<string, any>[];
 declare function GetCurrentShopZone(): Record<string, any> | null;
 
 /**
- * [client] Creates a resource-owned coordinate map blip (allowlisted in story blip sweep, max 64 per resource) and returns its numeric handle.
+ * [client] Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. Optional 5th and 6th arguments set the sprite and colour as SetBlipSprite and SetBlipColour do.
  * @param x World X coordinate.
  * @param y World Y coordinate.
  * @param z World Z coordinate.
- * @param label Short display label for the blip (<= 64 bytes).
+ * @param label Name on the map (<= 64 bytes); FiveM scripts use BeginTextCommandSetBlipName.
  */
-declare function AddBlipForCoord(x: number, y: number, z: number, label: string): number;
+declare function AddBlipForCoord(x: number, y: number, z: number, label?: string): number;
 
 /**
- * [client] Removes a coordinate blip previously created by this resource via AddBlipForCoord.
- * @param blipId Numeric blip handle returned by AddBlipForCoord.
+ * [client] Removes a blip this resource made. FiveM passes the blip by reference; Lua passes the id.
+ * @param blipId Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
  */
 declare function RemoveBlip(blipId: number): boolean;
 
 /**
- * [client] Displays a transparent toast notification above the minimap (bounded to 256 UTF-8 bytes with auto-fade TTL).
+ * [client] Creates a blip that follows a player's ped. Ped handles are player server ids in AmericasM's FiveM model (`PlayerPedId()`, `GetPlayerPed(id)`). Returns the blip id, or 0.
+ * @param entity The player's ped (their server id).
+ */
+declare function AddBlipForEntity(entity: number): number;
+
+/**
+ * [client] Creates an area blip: a place with a radius in metres (above 0, at most 10000). Returns the blip id, or 0.
+ * @param x World X coordinate.
+ * @param y World Y coordinate.
+ * @param z World Z coordinate.
+ * @param radius Radius in metres.
+ */
+declare function AddBlipForRadius(x: number, y: number, z: number, radius: number): number;
+
+/**
+ * [client] Whether a blip id names a live script blip (of any resource).
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ */
+declare function DoesBlipExist(blip: number): boolean;
+
+/**
+ * [client] Sets the icon from a FiveM sprite id. Common ids map to the closest style of this game (1 plain, 8 waypoint, 40 safehouse, 50/357 garage, 52 shop, 72 car mod, 73 clothes, 75 tattoo, 93 bar, 108 bank, 109 golf, 110 gun shop, 225 car, 280 friend, 315 race, 361 gas, 446 spray shop); other ids pass through raw and leave the icon as it is. A style hash or `BLIP_STYLE_*` name works too.
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ * @param sprite FiveM sprite id, style hash or style name.
+ */
+declare function SetBlipSprite(blip: number, sprite: number | string): boolean;
+
+/**
+ * [client] Sets this game's blip style directly: a hash or a `BLIP_STYLE_*` name (hashed). Unknown styles leave the icon as it is.
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ * @param style Style hash or name, for example 'BLIP_STYLE_STORE_GUN'.
+ */
+declare function SetBlipSpriteRaw(blip: number, style: number | string): boolean;
+
+/**
+ * [client] The FiveM sprite id of a blip's style where one is mapped, else the style hash.
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ */
+declare function GetBlipSprite(blip: number): number;
+
+/**
+ * [client] Sets the icon colour from a FiveM colour id (0..85). Values above 255 are 0xRRGGBB. `SetBlipColor` is the same.
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ * @param colour FiveM colour id, or 0xRRGGBB.
+ */
+declare function SetBlipColour(blip: number, colour: number): boolean;
+
+/**
+ * [client] The colour value last set with `SetBlipColour` (0 if none). `GetBlipColor` is the same.
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ */
+declare function GetBlipColour(blip: number): number;
+
+/**
+ * [client] Sets the icon size (1.0 as the game draws it; kept between 0.05 and 10).
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ * @param scale Size factor.
+ */
+declare function SetBlipScale(blip: number, scale: number): boolean;
+
+/**
+ * [client] Shows the blip only when the player is near (within 400 m).
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ * @param toggle true for short range.
+ */
+declare function SetBlipAsShortRange(blip: number, toggle: boolean): boolean;
+
+/**
+ * [client] FiveM display mode. 0 and 1 hide the blip; every other mode shows it (pause map and minimap are not told apart yet).
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ * @param mode Display mode (0..255).
+ */
+declare function SetBlipDisplay(blip: number, mode: number): boolean;
+
+/**
+ * [client] FiveM blip category. Kept only: the game has no list it changes yet.
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ * @param category Category (0..255).
+ */
+declare function SetBlipCategory(blip: number, category: number): boolean;
+
+/**
+ * [client] Sets the icon's opacity, 0 (unseen) to 255.
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ * @param alpha Opacity, clamped to 0..255.
+ */
+declare function SetBlipAlpha(blip: number, alpha: number): boolean;
+
+/**
+ * [client] The opacity last set with `SetBlipAlpha` (255 if none).
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ */
+declare function GetBlipAlpha(blip: number): number;
+
+/**
+ * [client] FiveM GPS route to the blip. Kept only: no GPS route call is known in this build yet, so no route line is drawn.
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ * @param enabled true for a route.
+ */
+declare function SetBlipRoute(blip: number, enabled: boolean): boolean;
+
+/**
+ * [client] FiveM route colour. Kept only, like `SetBlipRoute`. `SetBlipRouteColor` is the same.
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ * @param colour FiveM colour id.
+ */
+declare function SetBlipRouteColour(blip: number, colour: number): boolean;
+
+/**
+ * [client] Moves a blip. An entity blip stops following its player.
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ * @param x World X coordinate.
+ * @param y World Y coordinate.
+ * @param z World Z coordinate.
+ */
+declare function SetBlipCoords(blip: number, x: number, y: number, z: number): boolean;
+
+/**
+ * [client] A blip's place as a vector3 (a `{x, y, z}` table without `vector3`); an entity blip's is its player's position.
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ */
+declare function GetBlipCoords(blip: number): vector3;
+
+/**
+ * [client] Starts a blip name. Pass 'STRING' and add the text with `AddTextComponentString`; other entries (GTA V labels) are kept as text.
+ * @param entry Usually 'STRING'.
+ */
+declare function BeginTextCommandSetBlipName(entry: string): void;
+
+/**
+ * [client] Adds text to the text command being built. `AddTextComponentSubstringPlayerName` and `AddTextComponentSubstringPlainText` are the same.
+ * @param text Text to add (a name is at most 64 bytes in all).
+ */
+declare function AddTextComponentString(text: string): void;
+
+/**
+ * [client] Gives the built text to a blip as its name on the map.
+ * @param blip Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
+ */
+declare function EndTextCommandSetBlipName(blip: number): boolean;
+
+/**
+ * [client] Shows a line in the game's own notification feed (the ticker), as an info `Notify` does. Falls back to an overlay toast above the minimap when the feed is not available or AMERICASM_NATIVE_NOTIFY=0. Control characters are dropped and the text is cut to 180 characters (and 200 UTF-8 bytes on the game's feed).
  * @param text Notification text to display.
  */
 declare function ShowNotification(text: string): void;
 
 /**
- * [client] Displays a compact contextual help prompt on the HUD (bounded to 256 UTF-8 bytes).
+ * [client] Shows a notification: a text, or a table as ox_lib's `lib.notify` takes it. An `info` notice goes to the game's own notification feed (the ticker) as `title: description`; a coloured one, or any when the feed is not available or AMERICASM_NATIVE_NOTIFY=0, is an overlay toast above the minimap. `type` colours the toast (`info`/`inform`, `success`, `warning`, `error`); `duration` is 1000-30000 ms (default 6000). The body is cut to 256 bytes and the title to 64. ESX's and QBCore's notifications and the FiveM feed natives (`BeginTextCommandThefeedPost`...) show through it in the compat resources.
+ * @param notice Text, or `{ title?, description (or text / message), type?, duration? }`.
+ */
+declare function Notify(notice: string | Record<string, any>): void;
+
+/**
+ * [server] Shows a notification on one player's screen, or every player's with -1, as `Notify` does on the client; no client script is needed. Returns false when the target or the notice is not valid.
+ * @param playerId Connected player ID, or -1 for every player.
+ * @param notice As `Notify` takes it.
+ */
+declare function NotifyPlayer(playerId: number, notice: string | Record<string, any>): boolean;
+
+/**
+ * [client] Shows the text in the game's own hint box for about 3 seconds. Calling it again with the same text while it shows does not post it again, so it can be called every tick. Falls back to the overlay's help prompt when the hint box is not available or AMERICASM_NATIVE_NOTIFY=0. Cut to 160 characters.
  * @param text Help prompt text (e.g. '[E] Open Shop').
  */
 declare function ShowHelpText(text: string): void;
@@ -735,6 +1238,12 @@ declare function SetTimeout(delayMs: number, fn: () => void): void;
  * @param defaultValue Fallback string returned when the ConVar is not set.
  */
 declare function GetConvar(name: string, defaultValue: string): string;
+
+/**
+ * [shared] Reads one of the server's [story] switches by name, or nil for an unknown name.
+ * @param name Switch name, for example 'disable_native_weapon_wheel'.
+ */
+declare function GetStorySwitch(name: string): boolean | null;
 
 /**
  * [shared] Reads an integer ConVar value by name, returning defaultValue if unset or non-numeric.
@@ -840,6 +1349,40 @@ declare function FindKvp(handle: number): string | null;
 declare function EndFindKvp(handle: number): boolean;
 
 /**
+ * [server] Sets the world clock for every player. Returns false for a time out of range.
+ * @param hour Hour, 0-23.
+ * @param minute Minute, 0-59 (default 0).
+ */
+declare function SetWorldTime(hour: number, minute?: number): boolean;
+
+/**
+ * [server] Sets the weather for every player: CLEAR, EXTRASUNNY, CLOUDS, OVERCAST, RAIN, THUNDER, FOGGY, ... (the server's preset list; another name is ignored).
+ * @param weather Weather preset name (any case).
+ */
+declare function SetWorldWeather(weather: string): boolean;
+
+/**
+ * [server] Stops (true) or restarts (false) the world clock for every player.
+ * @param frozen true to stop the clock.
+ */
+declare function FreezeWorldTime(frozen: boolean): boolean;
+
+/**
+ * [shared] The server's world clock: hour, minute, second, and whether it is frozen. On a client, nothing while the server does not control the clock.
+ */
+declare function GetWorldTime(): [number, number, number, boolean];
+
+/**
+ * [shared] The server's weather preset name (on a client, nil while the server does not control the weather).
+ */
+declare function GetWorldWeather(): string | null;
+
+/**
+ * [client] Whether the game's pause menu, map or settings screen is up (for example to hide a HUD).
+ */
+declare function IsPauseMenuActive(): boolean;
+
+/**
  * [server] Assigns a player to an instanced routing bucket (dimension ID; default 0). Players only sync snapshots, vehicles, proximity voice, and entity ownership with peers in the same bucket.
  * @param playerId Target PlayerId.
  * @param bucket Routing bucket / dimension ID (0 = default shared world).
@@ -888,6 +1431,12 @@ declare function DbExecute(sql: string, params?: any[]): number;
 declare function MySqlExecute(sql: string, params?: any[] | Record<string, any>): [Record<string, any>, string[] | null];
 
 /**
+ * [server] Runs a list of MySQL-dialect statements as one transaction on the server database: every statement commits or, at the first failure, none does. Used by `MySQL.transaction` in `@americasm-mysql/lib/MySQL.lua`. Needs the `db` capability; counts as one DB call.
+ * @param list Up to 64 entries, each `{ sql, params }` with params as for `MySqlExecute`.
+ */
+declare function MySqlTransaction(list: any[][]): boolean;
+
+/**
  * [server] True when an ACE principal (such as `group.admin` or `identifier.cta:abc`) is allowed an ace, following inherited principals.
  * @param principal Principal name.
  * @param ace Ace to check, such as `command.kick`.
@@ -908,7 +1457,7 @@ declare function NetworkGetEntityOwner(entity: number): number;
 declare function SetPlayerAppearance(src: number, patch: Record<string, any>): boolean;
 
 /**
- * [shared] Cancels the currently dispatching cancellable hook (such as OnEntityCreating or OnWeaponDamage).
+ * [shared] Cancels the currently dispatching cancellable hook (such as OnEntityCreating, OnWeaponDamage, OnWeaponDrop, or OnWeaponPickup).
  */
 declare function CancelEvent(): void;
 
@@ -918,13 +1467,37 @@ declare function CancelEvent(): void;
 declare function WasEventCanceled(): boolean;
 
 /**
- * [server] Enqueues an off-tick SSRF-safe HTTP/HTTPS webhook request to an allowlisted host (max 16 KiB body, private/loopback/metadata IPs blocked post-DNS).
- * @param url Target http:// or https:// URL whose host is in webhook_allowed_hosts.
- * @param method HTTP method (default 'POST').
- * @param body Optional request payload (max 16 KiB).
- * @param headers Optional flat header map.
+ * [server] Two forms. With a callback (FiveM form `PerformHttpRequest(url, cb, method, data, headers)`) it sends one request off the tick and later calls `cb(status, body, headers, errorData)` with the status code, the response body (max 1 MiB) and the response headers; it returns a request id, or nil and an error. `status` is 0 and `errorData` says why when no answer arrived; `errorData` is `'HTTP <code>'` for 4xx/5xx. Without a callback (`PerformHttpRequest(url, method, body, headers)`) it queues a reliable webhook with retries and returns `ok, message`. Both need the http capability (`allow_http_resources`) and a host in `webhook_allowed_hosts` (ports 80/443, or a `host:port` entry); private, loopback and metadata addresses are blocked after DNS. The callback form may also reach an exact `host:port` in `private_backend_hosts` (e.g. `127.0.0.1:3000`); metadata and link-local addresses stay blocked. Max 16 KiB request body, 16 headers, 8 requests in flight per resource, 15 s timeout, no redirects.
+ * @param url Target http:// or https:// URL (allowlisted host, or a listed private backend for the callback form).
+ * @param callbackOrMethod A function selects the callback form; a string is the method of the queued form (default 'POST').
+ * @param methodOrBody Callback form: HTTP method (default 'GET'). Queued form: request body.
+ * @param bodyOrHeaders Callback form: request body (max 16 KiB; Content-Type defaults to application/json). Queued form: header map.
+ * @param headers Callback form: flat header map sent with the request (e.g. Authorization).
  */
-declare function PerformHttpRequest(url: string, method?: string, body?: string, headers?: Record<string, string>): [boolean, string];
+declare function PerformHttpRequest(url: string, callbackOrMethod?: any, methodOrBody?: string, bodyOrHeaders?: any, headers?: Record<string, string>): [any, string | null];
+
+/**
+ * [server] Opens a WebSocket client connection to a backend off the tick thread and returns its id at once (or nil and an error). Events go to this resource only: `onWebSocketOpen(id)`, `onWebSocketMessage(id, data, isBinary)`, `onWebSocketError(id, message)` and always a final `onWebSocketClose(id, code, reason)` (1006 when the link dropped). Needs the http capability (`allow_http_resources`) and the host in `websocket_allowed_hosts` (ports 80/443, or a `host:port` entry) or an exact `host:port` in `private_backend_hosts`. Private, loopback and metadata addresses are blocked after DNS unless the target is a listed private backend; metadata and link-local are always blocked. Prefer wss://. Max 4 sockets per resource, 64 KiB per message, 50 sends/s per socket; a backend that sends more than 200 messages/s is closed with 1008. Pings are answered and sent automatically. Reconnecting is up to the script. Stopping the resource closes its sockets (1001). These events cannot be raised with TriggerEvent.
+ * @param url wss:// (or ws://) URL.
+ * @param headers Extra handshake headers such as Authorization or Sec-WebSocket-Protocol (max 16).
+ */
+declare function WebSocketConnect(url: string, headers?: Record<string, string>): [number | null, string | null];
+
+/**
+ * [server] Queues one message on an open WebSocket (after onWebSocketOpen). Text by default (must be UTF-8); pass isBinary = true for raw bytes. Returns true, or false and an error (unknown id, not open yet, over 64 KiB, rate limit or full queue).
+ * @param id Id from WebSocketConnect.
+ * @param data Message payload (max 64 KiB).
+ * @param isBinary Send as a binary frame (default false).
+ */
+declare function WebSocketSend(id: number, data: string, isBinary?: boolean): [boolean, string | null];
+
+/**
+ * [server] Starts a clean close of a WebSocket; onWebSocketClose follows. Returns true, or false and an error.
+ * @param id Id from WebSocketConnect.
+ * @param code 1000 (default) or an application code 3000-4999.
+ * @param reason Short reason (max 123 bytes).
+ */
+declare function WebSocketClose(id: number, code?: number, reason?: string): [boolean, string | null];
 
 /**
  * [server] Reads a player's server-authoritative balance for `'cash'`, `'bank'`, or a custom `^[a-z0-9_]{1,24}$` account persisted in SQLite WAL.
@@ -1191,6 +1764,22 @@ declare function RemoveWorldText(handle: number): boolean;
 declare function PlayEmote(dictHashOrName: number | string, clipHashOrName: number | string, flags?: number, propSpec?: number | string | Record<string, any>): boolean;
 
 /**
+ * [client] Weapons and handheld items the local player can draw: `{ hash, group, label, held }` per entry. `group` is `pistol`, `rifle`, ... or `gadget`; `label` names gadgets.
+ */
+declare function GetOwnedWeapons(): Record<string, any>[];
+
+/**
+ * [client] The item hash in the local player's hands (0 = empty hands).
+ */
+declare function GetSelectedWeapon(): number;
+
+/**
+ * [client] Draws one of the local player's own weapons or handheld items (one `GetOwnedWeapons` lists); 0 or nil puts the hands away. Everyone nearby sees it.
+ * @param hash Item hash from GetOwnedWeapons, or 0 for empty hands.
+ */
+declare function SelectWeapon(hash: number | string | null): boolean;
+
+/**
  * [client] Stops the active synced emote on the local player and broadcasts AnimSync stop.
  */
 declare function StopEmote(): boolean;
@@ -1204,10 +1793,11 @@ declare function StopEmote(): boolean;
 declare function SubmitShopAppearance(shopId: string, kind: string | number, patchTable: Record<string, any>): boolean;
 
 /**
- * [client] Returns true on the tick an edge-triggered gameplay control (`E`, `G`, `L`, `Tab`, `I`, `M`, `Alt`) is pressed; suppressed whenever chat, F8 console, or focused NUI is active.
- * @param controlName Control key name (`'E'`, `'G'`, `'L'`, `'Tab'`, `'I'`, `'M'`, `'Alt'`).
+ * [client] FiveM form `IsControlJustPressed(group, control)`: true on the script tick after the control (an `INPUT_*` index, see docs/FIVEM_CONTROLS.md) went down, once per press, even for a tap shorter than a tick; false while disabled. The older form `IsControlJustPressed(keyName)` (`'E'`, `'G'`, `'Tab'`, `'Alt'`, letters, digits, `'F1'`..`'F12'`) still works. Both are suppressed whenever chat, the F8 console or a focused NUI is active.
+ * @param groupOrKeyName Input group (0, 1 or 2; ignored), or a key name for the older one-argument form.
+ * @param control Control index 0..360 (`38` = E, `51` = E context, `22` = Space).
  */
-declare function IsControlJustPressed(controlName: string): boolean;
+declare function IsControlJustPressed(groupOrKeyName: number | string, control?: number): boolean;
 
 /**
  * [server] Spawns a server-authoritative replicated WorldProp (`entity_spawn` capability required on `api_version >= 2`; auto-disposed on resource stop unless `opts.persist == true`).
@@ -1233,7 +1823,7 @@ declare function DeleteWorldProp(netId: number): boolean;
  * @param y World Y coordinate.
  * @param z World Z coordinate.
  * @param heading Yaw heading in radians.
- * @param opts Optional `{ routing_bucket, frozen, invincible, scenario, meta_json }`.
+ * @param opts Optional `{ routing_bucket, frozen, invincible, scenario, meta_json, max_health, health, death_seconds }`. The health options need the `ped_damage` capability to matter (see SetPedHealth).
  */
 declare function SpawnServerPed(modelHash: number | string, x: number, y: number, z: number, heading: number, opts?: Record<string, any>): number;
 
@@ -1242,4 +1832,519 @@ declare function SpawnServerPed(modelHash: number | string, x: number, y: number
  * @param netId Authoritative ServerPed NetEntityId (> 0).
  */
 declare function DeleteServerPed(netId: number): boolean;
+
+/**
+ * [server] Sets the health of a ped this resource spawned with SpawnServerPed (`ped_damage` capability required on `api_version >= 2`). 0 kills the ped and fires `pedDied(netId, 0, 0)`; above 0 heals it, or revives a dead ped. Health is capped at the ped's max health and every player sees the change. Peds spawned by a resource with `ped_damage` can be shot by players: the server checks each hit (attacker alive, same routing bucket, in range of the held weapon, at most the weapon's damage, at most 16 hits a second) and tells only the owning resource through `pedDamaged(netId, attacker, weaponHash, damage, healthLeft, lethal)` and, on a kill, `pedDied(netId, killer, weaponHash)`. A dead ped's body is removed after the spawn option `death_seconds` (default 30, 0 keeps it).
+ * @param netId ServerPed NetEntityId returned by SpawnServerPed.
+ * @param health New health, 0 up to the ped's max health.
+ */
+declare function SetPedHealth(netId: number, health: number): boolean;
+
+/**
+ * [server] Returns the health of a ped this resource spawned with SpawnServerPed, or nil for any other ped (`ped_damage` capability required on `api_version >= 2`).
+ * @param netId ServerPed NetEntityId returned by SpawnServerPed.
+ */
+declare function GetPedHealth(netId: number): number | null;
+
+/**
+ * [server] Sets the max health (1 to 10000, default 100) of a ped this resource spawned with SpawnServerPed. Health above the new max drops to it (`ped_damage` capability required on `api_version >= 2`).
+ * @param netId ServerPed NetEntityId returned by SpawnServerPed.
+ * @param maxHealth New max health, 1 to 10000.
+ */
+declare function SetPedMaxHealth(netId: number, maxHealth: number): boolean;
+
+/**
+ * [server] Returns the max health of a ped this resource spawned with SpawnServerPed, or nil for any other ped (`ped_damage` capability required on `api_version >= 2`).
+ * @param netId ServerPed NetEntityId returned by SpawnServerPed.
+ */
+declare function GetPedMaxHealth(netId: number): number | null;
+
+/**
+ * [server] Makes a ped this resource spawned with SpawnServerPed take no damage from players, or lets it take damage again (`ped_damage` capability required on `api_version >= 2`). SetPedHealth still works on an invincible ped.
+ * @param netId ServerPed NetEntityId returned by SpawnServerPed.
+ * @param invincible `true` to ignore player hits.
+ */
+declare function SetPedInvincible(netId: number, invincible: boolean): boolean;
+
+/**
+ * [server] Returns `true` when a ped this resource spawned with SpawnServerPed is dead (`ped_damage` capability required on `api_version >= 2`).
+ * @param netId ServerPed NetEntityId returned by SpawnServerPed.
+ */
+declare function IsPedDead(netId: number): boolean;
+
+/**
+ * [server] Sets the volume of one player's game sound (world, radio, weapons), from 0.0 (silent) to 1.0 (normal) (`audio` capability required on `api_version >= 2`). Voice chat and PlayPlayerSound sounds are not affected. The player's own volume comes back when the resource stops or the player leaves the server.
+ * @param source Player server id.
+ * @param volume 0.0 to 1.0.
+ */
+declare function SetPlayerGameVolume(source: number, volume: number): boolean;
+
+/**
+ * [server] Mutes or unmutes one player's game sound (`audio` capability required on `api_version >= 2`). Voice chat and PlayPlayerSound sounds keep playing. The mute is lifted when the resource stops or the player leaves the server.
+ * @param source Player server id.
+ * @param muted `true` to mute the game.
+ */
+declare function SetPlayerAudioMuted(source: number, muted: boolean): boolean;
+
+/**
+ * [server] Returns the game volume last set for a player with SetPlayerGameVolume (1.0 when never set), or nil when the player is not connected (`audio` capability required on `api_version >= 2`).
+ * @param source Player server id.
+ */
+declare function GetPlayerGameVolume(source: number): number | null;
+
+/**
+ * [server] Returns `true` when the player's game sound was muted with SetPlayerAudioMuted (`audio` capability required on `api_version >= 2`).
+ * @param source Player server id.
+ */
+declare function IsPlayerAudioMuted(source: number): boolean;
+
+/**
+ * [server] Plays a sound file to one player only and returns its sound id, or nil when refused (`audio` capability required on `api_version >= 2`). The file must be an `.ogg` or `.wav` that this resource ships to clients in its `[nui] files` or `[stream] assets`, given as a relative path inside the resource. Sounds are capped at 3 minutes and 10 a second per player. They play over the game mute and stop when the resource stops.
+ * @param source Player server id.
+ * @param file Relative path of an `.ogg` or `.wav` file this resource ships, such as `sounds/door.ogg`.
+ * @param opts Optional `{ volume = 0.0-1.0 (default 1.0), loop = boolean, fadeIn = seconds (up to 30) }`.
+ */
+declare function PlayPlayerSound(source: number, file: string, opts?: Record<string, any>): number | null;
+
+/**
+ * [server] Stops a sound started with PlayPlayerSound for that player, with a short fade (`audio` capability required on `api_version >= 2`).
+ * @param source Player server id.
+ * @param soundId Sound id returned by PlayPlayerSound.
+ */
+declare function StopPlayerSound(source: number, soundId: number): boolean;
+
+/**
+ * [server] Stops every sound this resource is playing to a player (`audio` capability required on `api_version >= 2`).
+ * @param source Player server id.
+ */
+declare function StopAllPlayerSounds(source: number): void;
+
+/**
+ * [client] Adds a tab of this resource to the game's own Settings screen (pause menu > Settings), or replaces the tab with the same id. Each section has a `title` and `rows`; a row has an `id` (1-32 of `A-Z a-z 0-9 _ -`), a `label`, an optional `description`, a `type` (`switch` with optional `off`/`on` words, `list` with 1-16 `options`, `slider` with `min` (default 0) and `max` up to 1000, or `button`) and a starting `value`. At most 4 tabs a resource, 8 sections a tab, 32 rows a section. When the player changes a row, only this resource hears the client event `americasm:settingChanged(tab, row, value)` (a switch's boolean, a list's option number from 1, a slider's number, `true` for a picked button). The player's picks are saved per server and come back as the same event the next time the tab is added. A tab added while the Settings screen is open shows the next time it opens.
+ * @param id The tab's id, unique among this resource's tabs.
+ * @param label The tab's name on the Settings screen (up to 40 characters).
+ * @param sections `{ { title = string, rows = { { id, label, description?, type, value?, options?, min?, max?, off?, on? }, ... } }, ... }`.
+ */
+declare function AddSettingsTab(id: string, label: string, sections: Record<string, any>[]): void;
+
+/**
+ * [client] Takes this resource's settings tab away (a stopped resource's tabs go by themselves).
+ * @param id The tab's id.
+ */
+declare function RemoveSettingsTab(id: string): void;
+
+/**
+ * [client] A row's value on one of this resource's settings tabs: a switch's boolean, a list's option number (from 1), a slider's number; nil for a button or an unknown row.
+ * @param tab The tab's id.
+ * @param row The row's id.
+ */
+declare function GetSettingsValue(tab: string, row: string): boolean | number | null;
+
+/**
+ * [client] Sets a row's value on one of this resource's settings tabs (shown at once, even with the screen open; not sent back as `americasm:settingChanged`). A list takes an option's number (from 1) or its text.
+ * @param tab The tab's id.
+ * @param row The row's id.
+ * @param value A switch's boolean, a list's option, a slider's number.
+ */
+declare function SetSettingsValue(tab: string, row: string, value: boolean | number | string): void;
+
+/**
+ * [client] FiveM-style: true while the control (an `INPUT_*` index, see docs/FIVEM_CONTROLS.md) is held on keyboard, mouse or pad, or was pressed since the last script tick. False while the control is disabled this tick, and while chat, the F8 console or a focused NUI owns the input. The group is accepted and ignored.
+ * @param group Input group (0, 1 or 2; ignored).
+ * @param control Control index 0..360 (`38` = E, `22` = Space, `24` = left mouse). Unknown ids read false and are logged once.
+ */
+declare function IsControlPressed(group: number, control: number): boolean;
+
+/**
+ * [client] True on the script tick after the control was let go (once per release). False while disabled.
+ * @param group Input group (ignored).
+ * @param control Control index 0..360.
+ */
+declare function IsControlJustReleased(group: number, control: number): boolean;
+
+/**
+ * [client] The opposite of `IsControlPressed` (also true while the control is disabled).
+ * @param group Input group (ignored).
+ * @param control Control index 0..360.
+ */
+declare function IsControlReleased(group: number, control: number): boolean;
+
+/**
+ * [client] Same as `IsControlPressed`, but also reads controls disabled with `DisableControlAction`. `IsDisabledControlJustPressed`, `IsDisabledControlJustReleased` and `IsDisabledControlReleased` work the same way.
+ * @param group Input group (ignored).
+ * @param control Control index 0..360.
+ */
+declare function IsDisabledControlPressed(group: number, control: number): boolean;
+
+/**
+ * [client] Same as `IsControlJustPressed(group, control)`, also for disabled controls.
+ * @param group Input group (ignored).
+ * @param control Control index 0..360.
+ */
+declare function IsDisabledControlJustPressed(group: number, control: number): boolean;
+
+/**
+ * [client] Same as `IsControlJustReleased`, also for disabled controls.
+ * @param group Input group (ignored).
+ * @param control Control index 0..360.
+ */
+declare function IsDisabledControlJustReleased(group: number, control: number): boolean;
+
+/**
+ * [client] Control value: 0 or 1 for buttons; -1..1 on keys for the movement axes (30/31 MOVE_LR/UD, 59, 146, 149, 195, 196, 218, 219, 8, 9). Mouse look and stick axes read 0. 0 while disabled; `GetDisabledControlNormal` reads disabled controls too.
+ * @param group Input group (ignored).
+ * @param control Control index 0..360.
+ */
+declare function GetControlNormal(group: number, control: number): number;
+
+/**
+ * [client] Same as `GetControlNormal`, also for disabled controls.
+ * @param group Input group (ignored).
+ * @param control Control index 0..360.
+ */
+declare function GetDisabledControlNormal(group: number, control: number): number;
+
+/**
+ * [client] Disables a control for the current script tick when `disable` is true or omitted (call it every tick, as in FiveM); passing `false` re-enables it instead. Scripts then read it as up (except the `IsDisabledControl*` reads), and its keys, mouse buttons and pad buttons are hidden from the game too. A key shared with an enabled control is hidden as well; mouse look is never hidden.
+ * @param group Input group (ignored).
+ * @param control Control index 0..360.
+ * @param disable Default true; `false` re-enables the control for this tick.
+ */
+declare function DisableControlAction(group: number, control: number, disable: boolean): void;
+
+/**
+ * [client] Enables a control for the current script tick, also after `DisableAllControlActions` (its keys stay visible to the game). `enable == false` disables it instead.
+ * @param group Input group (ignored).
+ * @param control Control index 0..360.
+ * @param enable Default true.
+ */
+declare function EnableControlAction(group: number, control: number, enable: boolean): void;
+
+/**
+ * [client] Disables every control for the current script tick (keys hidden from the game, except Esc: disable 200 explicitly to hide it).
+ * @param group Input group (ignored).
+ */
+declare function DisableAllControlActions(group: number): void;
+
+/**
+ * [client] True when the last input came from keyboard or mouse, false after pad input. `IsInputDisabled(2)` returns the same (FiveM's idiom for keyboard and mouse).
+ * @param padIndex Pad index (ignored).
+ */
+declare function IsUsingKeyboard(padIndex: number): boolean;
+
+/**
+ * [client] Same as `IsUsingKeyboard`: true while keyboard and mouse are in use.
+ * @param padIndex Pad index (ignored).
+ */
+declare function IsInputDisabled(padIndex: number): boolean;
+
+/**
+ * [client] Seconds between the last two script ticks (scripts run at 20 Hz, so about 0.05): scale per-iteration movement by it.
+ */
+declare function GetFrameTime(): number;
+
+/**
+ * [client] Game frames since the client started reading input.
+ */
+declare function GetFrameCount(): number;
+
+/**
+ * [shared] Distance between two points; with `useZ == false` (or nil) height is ignored.
+ * @param x1, y1, z1 First point.
+ * @param x2, y2, z2 Second point.
+ * @param useZ Count height.
+ */
+declare function GetDistanceBetweenCoords(x1, y1, z1: number, x2, y2, z2: number, useZ: boolean): number;
+
+/**
+ * [shared] 3D distance between two points.
+ * @param x1, y1, z1 First point.
+ * @param x2, y2, z2 Second point.
+ */
+declare function Vdist(x1, y1, z1: number, x2, y2, z2: number): number;
+
+/**
+ * [shared] Squared 3D distance (no square root: compare with a squared range).
+ * @param x1, y1, z1 First point.
+ * @param x2, y2, z2 Second point.
+ */
+declare function Vdist2(x1, y1, z1: number, x2, y2, z2: number): number;
+
+/**
+ * [shared] Heading in degrees (0..360, 0 = north/+Y, counter-clockwise like entity headings) of the direction `(dx, dy)`.
+ * @param dx X delta.
+ * @param dy Y delta.
+ */
+declare function GetHeadingFromVector_2d(dx: number, dy: number): number;
+
+/**
+ * [shared] Monotonic milliseconds (integer) since the scripting layer started; use differences for timeouts.
+ */
+declare function GetGameTimer(): number;
+
+/**
+ * [client] Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs.
+ * @param url nui://<resource>/<path> or an https://americasm-nui.local/ URL.
+ * @param width Page width in CSS pixels (1..2048).
+ * @param height Page height in CSS pixels (1..2048).
+ */
+declare function CreateDui(url: string, width: number, height: number): number | nil (DUI id);
+
+/**
+ * [client] Removes a DUI of this resource. A stopped resource's DUIs are removed too.
+ * @param dui DUI id from CreateDui.
+ */
+declare function DestroyDui(dui: number): void;
+
+/**
+ * [client] Loads another page into a DUI (same URL rules as CreateDui).
+ * @param dui DUI id from CreateDui.
+ * @param url The new page.
+ */
+declare function SetDuiUrl(dui: number, url: string): boolean;
+
+/**
+ * [client] Posts a JSON message to the DUI page (window 'message' event); held until the page has loaded.
+ * @param dui DUI id from CreateDui.
+ * @param json A JSON text.
+ */
+declare function SendDuiMessage(dui: number, json: string): void;
+
+/**
+ * [client] True while the DUI exists and belongs to this resource.
+ * @param dui DUI id from CreateDui.
+ */
+declare function IsDuiAvailable(dui: number): boolean;
+
+/**
+ * [client] The DUI's handle string, for CreateRuntimeTextureFromDuiHandle.
+ * @param dui DUI id from CreateDui.
+ */
+declare function GetDuiHandle(dui: number): string;
+
+/**
+ * [client] Names a runtime texture dictionary (returns the name) for CreateRuntimeTextureFromDuiHandle.
+ * @param name Dictionary name.
+ */
+declare function CreateRuntimeTxd(name: string): string;
+
+/**
+ * [client] Binds texture <txd>/<name> to a DUI, so DrawSprite(txd, name, ...) shows that page.
+ * @param txd From CreateRuntimeTxd.
+ * @param name Texture name.
+ * @param handle From GetDuiHandle.
+ */
+declare function CreateRuntimeTextureFromDuiHandle(txd: string, name: string, handle: string): string;
+
+/**
+ * [client] Shows a DUI texture for this tick as a 2D sprite: centre and size in 0..1 of the screen, turned by heading degrees. Call it every tick (Wait(0) loop). Only DUI textures for now.
+ * @param txd Texture dictionary.
+ * @param name Texture name.
+ * @param x Centre x (0..1).
+ * @param y Centre y (0..1).
+ * @param width Width (0..1 of the screen).
+ * @param height Height (0..1 of the screen).
+ * @param heading Rotation in degrees.
+ */
+declare function DrawSprite(txd: string, name: string, x: number, y: number, width: number, height: number, heading?: number): void;
+
+/**
+ * [client] Shows a DUI on a surface in the world until cleared: four corners (top-left, top-right, bottom-right, bottom-left), projected with the live camera every tick. Drawn over the world (no depth test yet).
+ * @param dui DUI id from CreateDui.
+ * @param x1, y1, z1 ... x4, y4, z4 The 12 corner coordinates.
+ */
+declare function SetDuiWorldQuad(dui: number, x1, y1, z1 ... x4, y4, z4: number): boolean;
+
+/**
+ * [client] Stops showing a DUI on its world quad.
+ * @param dui DUI id from CreateDui.
+ */
+declare function ClearDuiWorldQuad(dui: number): void;
+
+/**
+ * [client] Font of the next drawn text. Font ids map to the overlay's fonts: 0 Chalet London -> Segoe UI, 1 House Script -> Outfit, 2 monospace -> Consolas, 4 Chalet Comprime -> Segoe UI semibold, 7 Pricedown -> Outfit extra bold, others -> Segoe UI. Text state applies to the next `EndTextCommandDisplayText` and then goes back to the defaults (font 0, scale 0.35, white, left, no outline or shadow).
+ * @param font Font id.
+ */
+declare function SetTextFont(font: number): void;
+
+/**
+ * [client] Size of the next drawn text. `size` is used (as in GTA); `scale` stands in when `size` is 0. A scale of 0.35 is about 23 px tall at 1080p (approximate: the overlay's fonts are not the game's). Clamped to 0.05..5.
+ * @param scale Used only when `size` is 0.
+ * @param size Text scale.
+ */
+declare function SetTextScale(scale: number, size: number): void;
+
+/**
+ * [client] Colour of the next drawn text (also `SetTextColor`). `~s~` in the text goes back to this colour.
+ * @param r Red 0-255.
+ * @param g Green 0-255.
+ * @param b Blue 0-255.
+ * @param a Alpha 0-255.
+ */
+declare function SetTextColour(r: number, g: number, b: number, a: number): void;
+
+/**
+ * [client] Centres the next drawn text on its `x`.
+ * @param centre `true` (or 1) to centre.
+ */
+declare function SetTextCentre(centre: boolean): void;
+
+/**
+ * [client] Ends the next drawn text at the wrap end (`SetTextWrap`, default the screen's right edge) instead of starting it at `x`. `SetTextJustification(0 centre | 1 left | 2 right)` sets the same.
+ * @param right `true` (or 1) to right-justify.
+ */
+declare function SetTextRightJustify(right: boolean): void;
+
+/**
+ * [client] Horizontal room of the next drawn text (normalized): longer lines break between words; right-justified text ends at `endX`.
+ * @param startX Left edge, 0..1.
+ * @param endX Right edge, 0..1.
+ */
+declare function SetTextWrap(startX: number, endX: number): void;
+
+/**
+ * [client] Draws the next text with a 1 px black outline. `SetTextEdge(p0, r, g, b, a)` does the same (its colour is not used).
+ */
+declare function SetTextOutline(): void;
+
+/**
+ * [client] Draws the next text with a black drop shadow. `SetTextDropshadow(distance, r, g, b, a)` does the same (distance 0 turns it off; colour not used). `SetTextProportional` and `SetTextLeading` are accepted and do nothing.
+ */
+declare function SetTextDropShadow(): void;
+
+/**
+ * [client] Starts a text command (legacy `SetTextEntry`). `STRING` and `CELL_EMAIL_BCON` show their components one after another; a name registered with `AddTextEntry` uses that text, with each `~a~` / `~1~` / `~f~` taking the next component.
+ * @param entry Text entry name, usually `"STRING"`.
+ */
+declare function BeginTextCommandDisplayText(entry: string): void;
+
+/**
+ * [client] Adds text to the current text command (also `AddTextComponentSubstringPlayerName`; `AddTextComponentSubstringTextLabel(label)` adds a label's text). At most 32 components, 1024 bytes of text.
+ * @param text Text; may hold colour codes.
+ */
+declare function AddTextComponentString(text: string): void;
+
+/**
+ * [client] Adds a whole number to the current text command.
+ * @param value The number.
+ */
+declare function AddTextComponentInteger(value: number): void;
+
+/**
+ * [client] Adds a number with `decimals` decimal places (0-9) to the current text command.
+ * @param value The number.
+ * @param decimals Decimal places.
+ */
+declare function AddTextComponentFloat(value: number, decimals: number): void;
+
+/**
+ * [client] Draws the text command's text for this frame (legacy `DrawText(x, y)`), top edge at `y`, with the current text state, then resets the text state. Call it every frame (every tick of a `Wait(0)` loop) while it should show; a frame keeps showing until the next script tick replaces it. Colour codes `~r~ ~g~ ~b~ ~y~ ~p~ ~o~ ~c~ ~m~ ~u~ ~w~ ~s~` and `~n~` (new line) work; other `~codes~` are left out. At most 2000 drawn items per resource per frame.
+ * @param x 0..1 from the left edge.
+ * @param y 0..1 from the top edge.
+ */
+declare function EndTextCommandDisplayText(x: number, y: number): void;
+
+/**
+ * [client] Starts a text command to measure (legacy `SetTextEntryForWidth`); add components, then `EndTextCommandGetWidth`.
+ * @param entry Text entry name, usually `"STRING"`.
+ */
+declare function BeginTextCommandGetWidth(entry: string): void;
+
+/**
+ * [client] Approximate width of the text command's text in screen widths, for the current font scale (an average character width; the overlay's fonts are not the game's, so leave some margin). `GetTextScaleHeight(size, font)` gives the approximate line height in screen heights.
+ * @param font Ignored.
+ */
+declare function EndTextCommandGetWidth(font: boolean): number;
+
+/**
+ * [client] Draws a filled box for this frame, centred on `(x, y)` (normalized), blended over what is below it. Call it every frame while it should show.
+ * @param x Centre, 0..1 from the left.
+ * @param y Centre, 0..1 from the top.
+ * @param width Width in screen widths.
+ * @param height Height in screen heights.
+ * @param r Red 0-255.
+ * @param g Green 0-255.
+ * @param b Blue 0-255.
+ * @param a Alpha 0-255.
+ */
+declare function DrawRect(x: number, y: number, width: number, height: number, r: number, g: number, b: number, a: number): void;
+
+/**
+ * [client] Where a world point is on the screen with the live game camera (also `GetScreenCoordFromWorldCoord`): `onScreen, x, y` normalized. Behind the camera: `false, -1, -1`; in front but off screen: `false` with the coordinates. Text and boxes drawn at exactly the returned `x` (and `y`, or a little below it) follow the point smoothly between script ticks.
+ * @param x World X (or a vector3).
+ * @param y World Y.
+ * @param z World Z.
+ */
+declare function World3dToScreen2d(x: number, y: number, z: number): [boolean, number, number];
+
+/**
+ * [client] Makes this frame's later text and boxes offsets from a world point (drawn where the point is on screen, not drawn when it is behind the camera) until `ClearDrawOrigin()`.
+ * @param x World X (or a vector3).
+ * @param y World Y.
+ * @param z World Z.
+ */
+declare function SetDrawOrigin(x: number, y: number, z: number): void;
+
+/**
+ * [client] Ends `SetDrawOrigin`: later items use screen coordinates again.
+ */
+declare function ClearDrawOrigin(): void;
+
+/**
+ * [client] The game's screen size in pixels (1920 x 1080 until the overlay has drawn a frame). `GetScreenResolution` returns the same.
+ */
+declare function GetActiveScreenResolution(): [number, number];
+
+/**
+ * [client] The screen's width divided by its height.
+ * @param physical Ignored.
+ */
+declare function GetAspectRatio(physical: boolean): number;
+
+/**
+ * [client] Calls any game native by its 64-bit hash on the game's script thread and returns its first result as an integer (also for handles and booleans as 0/1). Arguments: integers, floats, booleans, strings, vectors ({x, y, z}, two slots) and PointerValue*() out-arguments, whose values come back after the result. Errors for an unknown hash.
+ * @param hash Native hash, as an integer or "0x..." text.
+ * @param args The native's arguments (at most 24).
+ */
+declare function InvokeNative(hash: number | string, ...args: any[]): [number, any];
+
+/**
+ * [client] InvokeNative, with the result read as a float.
+ * @param hash Native hash.
+ */
+declare function InvokeNativeFloat(hash: number | string): [number, any];
+
+/**
+ * [client] InvokeNative, with the result read as a boolean.
+ * @param hash Native hash.
+ */
+declare function InvokeNativeBool(hash: number | string): [boolean, any];
+
+/**
+ * [client] InvokeNative, with the result read as a vector (two slots: x, y then z).
+ * @param hash Native hash.
+ */
+declare function InvokeNativeVector(hash: number | string): [Record<string, any>, any];
+
+/**
+ * [client] InvokeNative, with the result read as a pointer to text (nil when unreadable).
+ * @param hash Native hash.
+ */
+declare function InvokeNativeString(hash: number | string): [string | null, any];
+
+/**
+ * [client] An out-argument for InvokeNative*: the native writes an integer there, returned after the result. PointerValueFloat and PointerValueVector work the same way.
+ */
+declare function PointerValueInt(): Record<string, any>;
+
+/**
+ * [client] True when the game has a native with this hash.
+ * @param hash Native hash.
+ */
+declare function DoesNativeExist(hash: number | string): boolean;
+
+/**
+ * [client] How many game natives InvokeNative can call (0 until the table is built, a moment after start).
+ */
+declare function GetNativeCount(): number;
 

@@ -847,6 +847,41 @@ impl EconomyStore {
         removed && self.commit(undo).is_ok()
     }
 
+    /// Revokes `weapon_hash` and any alias in `cta_id`'s loadout that resolves to the same
+    /// game item (`game_item_for`), returning the exact revoked hashes if saved.
+    pub fn revoke_weapon_matching(&mut self, cta_id: &str, weapon_hash: u32) -> Vec<u32> {
+        use americasm_proto::game_weapons::game_item_for;
+        if weapon_hash == 0 {
+            return Vec::new();
+        }
+        let item = game_item_for(weapon_hash);
+        let key = normalize_id(cta_id);
+        let undo = self.undo_point(&[&key]);
+        let removed: Vec<u32> = match self.accounts.get_mut(&key) {
+            Some(acc) => {
+                let matches: Vec<u32> = acc
+                    .weapons
+                    .iter()
+                    .copied()
+                    .filter(|&w| w == weapon_hash || game_item_for(w) == item)
+                    .collect();
+                for &w in &matches {
+                    acc.weapons.remove(&w);
+                }
+                matches
+            }
+            None => Vec::new(),
+        };
+        if removed.is_empty() {
+            return Vec::new();
+        }
+        if self.commit(undo).is_ok() {
+            removed
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Checks whether `cta_id` is authorized to fire `weapon_hash` (`0` = unarmed always allowed).
     /// A FiveM weapon hash that was granted covers the game item clients equip for it
     /// ([`americasm_proto::game_weapons::game_item_for`]), and the other way round.

@@ -2,36 +2,59 @@
 
 You can host AmericasM on Windows, Linux or macOS. The server runs without a local copy of the game. A startup preset selects the resources to load. A capacity profile sets the initial number of player slots.
 
-## Choose a starter
+## Quick start (3 steps)
 
-Put the bundled `resources` directory next to the executable in a new server folder. On Windows, open PowerShell in that folder and run the following commands.
+Get a working server running in under 2 minutes:
+
+### 1. Put the server files in a new folder
+
+Place `americasm-server.exe` (or `americasm-server` on Linux/macOS) and the bundled `resources/` folder into an empty server directory.
+
+If you want to start from a specific starter template before first launch, run `americasm-cli init`:
 
 ```powershell
-.\americasm-server.exe --init --non-interactive --preset rp-starter
-.\americasm-server.exe --config server.toml
+# Freeroam starter
+.\americasm-cli.exe init --template freeroam .
+
+# Full ASX roleplay starter (copies templates/asx-rp-starter/)
+.\americasm-cli.exe init --template roleplay .
 ```
 
-On Linux or macOS, build the server from the repository root with Rust 1.88 or later. Run the server from the same directory so it can find `resources/`.
+### 2. Start the server
+
+Open PowerShell (or a terminal) in your server folder and run the server:
+
+```powershell
+.\americasm-server.exe
+```
+
+On first launch with no `server.toml`, the server automatically writes a commented default `server.toml` (`AmericasM 3.0 Official Server`, safe defaults, and bundled resources), generates `admin_token.txt` (keep this file private), prints the join address and listening UDP port, and stays running.
+
+On Linux or macOS, build from the repository root with Rust 1.88 or later and run from the same directory so it finds `resources/`:
 
 ```sh
 cargo build --locked --release -p americasm-server
-./target/release/americasm-server --init --non-interactive --preset rp-starter
-./target/release/americasm-server --config server.toml
+./target/release/americasm-server
 ```
 
-Run `--init` once. The preset creates a new configuration and refuses to replace an existing one. Keep `admin_token.txt` private. On later starts, run only the command with `--config`.
+### 3. Check your setup and connect
 
-Starting without initialization uses the legacy template. To change presets on an existing server, use the panel. Editing the preset name alone leaves the list of scripts unchanged.
+Run `americasm-cli doctor` to verify your UDP port is free, `resources/` is present, every listed resource validates, any configured database is reachable, and your Windows Firewall rule is ready:
 
-- **`rp-starter`** starts the bundled resources except the Freeroam menu. Create a character, select Parcel Delivery at the Job Center and type `/duty`. Check your bank after finishing a checkpoint. At the market try `/buy item_water 2` and `/inv`. At the garage try `/garage buy sultan`, `/garage list`, `/garage spawn PLATE` and `/garage store PLATE`, replacing PLATE with the assigned plate. Reconnect with the same identity and check your balance, inventory, job and stored car. Duty resets on reconnect.
-- **`freeroam`** includes the F2 menu, chat, voice and vehicles. Try `/veh sultan` and `/dv`. These are temporary vehicles. The roleplay jobs, garage, shops, inventory, economy, character creator and death/respawn add-ons stay off.
-- **`blank-sandbox`** starts no resources, even if the directory is populated. The core server still manages identities and account records. There are no scripted payouts or resource menus.
+```powershell
+.\americasm-cli.exe doctor .
+```
 
-### Change modes between sessions
+Then connect to `127.0.0.1:30120` locally (or your server IP and port for remote players). If anything is misconfigured on startup (busy port, bad TOML line, unknown key, missing resource, or unreachable database), the server exits with a plain-English error and the exact fix.
 
-In World & Presets choose **Save for next start** twice. The built-in `/setup` page also has a separate startup selector. Saving updates the bundled resource list, mode and economy settings in `server.toml`. Only the wizard's default discovery tags follow the mode. Back up the database, restart the server, then check running resources with two clients. Saved character, wallet and garage data are shared if you reuse the same database.
+### Starter presets & changing modes
 
-**Apply live controls** changes world settings and a subset of add-ons for connected players. It does not save a startup mode. For a custom list, a disabled resource, a replicated `world_preset` override or `server.cfg`, manage the selection in the file. Keep an explicit empty `enabled_resources = []` for a blank TOML server. Omitting the key loads the bundled defaults.
+- **`freeroam`** (`americasm-cli init --template freeroam` or `americasm-server --init --non-interactive --preset freeroam`) includes the F2 menu, chat, voice, map markers, and temporary vehicles (`/veh sultan`, `/dv`).
+- **`roleplay`** (`americasm-cli init --template roleplay`) copies the ready-made ASX roleplay starter (`templates/asx-rp-starter/`) with characters, inventory, shops, banking, garages, housing, and jobs.
+- **`rp-starter`** (`americasm-server --init --non-interactive --preset rp-starter`) starts the built-in AmericasM roleplay scripts (character creator, Job Center, shops, inventory, garage, economy).
+- **`blank-sandbox`** (`americasm-server --init --non-interactive --preset blank-sandbox`) starts no resources (`enabled_resources = []`) while keeping core networking and identities active.
+
+To change built-in modes later from the panel, open World & Presets and choose **Save for next start** twice (or edit `server.toml` directly and restart). **Apply live controls** updates world settings for connected players without rewriting `server.toml`.
 
 ## 1. Capacity profiles
 
@@ -90,6 +113,19 @@ setr police_chatter false
   - `downtown_clothing_1` (`[-5333, 3481, 66.8]`, r = 12 m), `midtown_clothing_1` (`[125, -220, 54]`, r = 15 m), and `westside_clothing_1` (`[-1190, -770, 17]`, r = 15 m): **Clothing only**
   - `harbor_barber_1` (`[-5361, 3451, 66.5]`, r = 12 m), `midtown_barber_1` (`[-815, -184, 37.5]`, r = 12 m), and `westside_barber_1` (`[136, -1708, 29.3]`, r = 12 m): **Hair & beard only**
 
+### Your server's look
+
+Every in-game UI follows four replicated ConVars. Set them in `server.cfg` or type them in the server console; players see the change within a second, without reconnecting. A missing or invalid value keeps the AmericasM default.
+
+```cfg
+setr ui_brand "#C0392B"              # accent colour: buttons, highlights, the talking dot
+setr ui_radius 8                     # corner radius in px at 1080p, 0 to 24 (default 14)
+setr ui_font "Segoe UI"              # font for the web UIs, if players have it installed
+setr ui_hide "core:scoreboard,core:voice"  # HUD widgets hidden for everyone
+```
+
+`ui_hide` accepts `core:voice`, `core:health_armor`, `core:chat`, `core:scoreboard` and `core:weapon_ammo`. Players can still move and resize the rest with the HUD editor (F12). The overlay keeps its built-in font.
+
 ---
 
 ## 4. Economy, admin commands and audit history
@@ -107,6 +143,39 @@ With `disable_sp_economy = true`, the server tracks accounts by `cta:` ID. Revie
 | `givecash <id> <amount>` / `giveweapon <id> <hash>` | Authoritative economy & loadout grants |
 | `start` / `stop` / `restart` / `ensure <res>`, `refresh`, `resources` | Manage resources while players stay connected |
 | `bot add [mirror\|orbit\|crowd]` / `bot stress <n>` / `bot clear` | Solo & 64/128-player stress-test bots |
+
+### Weapons on the ground
+
+A player drops the weapon in their hand with the drop key (G by default, they can rebind it). Everyone nearby sees it lying there with a small name tag, and the first player to press E within 1.5 m gets it. The server decides who that is, so two players pressing at once never both get the gun. Pickups work on foot only.
+
+Two settings in the `[world]` section of `server.toml` control it:
+
+```toml
+drop_weapon_on_death = false     # true: a player who dies drops the weapon they were holding
+weapon_drop_expiry_secs = 300    # how long an unclaimed weapon stays on the ground (at least 5)
+```
+
+With `disable_sp_economy = true` a dropped weapon leaves the player's saved loadout and goes to whoever picks it up. If the server cannot save that, the weapon stays on the ground and the player sees a short notice. Scripts can veto a drop or a pickup with `OnWeaponDrop` and `OnWeaponPickup`, and hear about finished ones with `weaponDropped` and `weaponPickedUp`.
+
+### Story and singleplayer switches
+
+The `[story]` section of `server.toml` decides which of the game's story and singleplayer features players get. Every player on the server gets the same set, whatever their own `multiplayer.ini` says, and a change made from the admin panel or API reaches players already in the game. Leave a switch out to keep its default.
+
+| Switch | Default | What it does |
+|---|---|---|
+| `disable_highlight_mode` | `false` | `true` hides highlight mode (both sticks: loot and doors glow) |
+| `disable_alarm_highlight` | `false` | `true` hides the red glow on alarmed doors in highlight mode |
+| `disable_focus_mode` | `false` | `true` hides focus mode. Focus mode never slows time in multiplayer |
+| `disable_native_weapon_wheel` | `false` | `true` hides the game's weapon and gear wheel so your own script can use the key |
+| `disable_native_radio_panel` | `false` | `true` hides the game's radio panel in cars (stations, lights, trunk, locks) |
+| `disable_native_phone` | `false` | `true` hides the game's phone |
+| `disable_cutscenes`, `disable_character_switch`, `disable_story_phone_sms`, `disable_sp_story_hud` and the rest | see the panel | The panel's world policy lists all 27 |
+
+A typo or a value other than `true` or `false` stops the server at start with the line to fix.
+
+Scripts read any switch with `GetStorySwitch("name")`, which returns `true`, `false`, or `nil` for a name that isn't a switch. A replacement weapon wheel, for example, shows itself when `GetStorySwitch("disable_native_weapon_wheel")` is `true`. Hiding a game system keeps its key free for scripts: they still see the key press, the game doesn't.
+
+The game's own systems are on in multiplayer unless a switch hides them: highlight and focus mode, the weapon wheel, the phone, and in a car the radio wheel with its vehicle entries. The game's main story script runs to drive them, while the story itself (intro, missions, cutscenes, phone calls) stays off: the client drops that script's own scenes and its changes to the player's position and to the game's clock, speed and weather, and the player arrives on the server's spawn. Time always runs at normal speed, also while an ability is in use.
 
 ---
 
@@ -133,9 +202,13 @@ americasm-cli sign-resource resources\my-script --key resource-signing.key
 
 `GetPlayerIdentifiers(source)` lists a player's `cta:<hex>` identity first, then any verified `discord:`/`steam:`/`github:`/`sso:` tokens. Set `script_player_ips = true` in `server.toml` to add `ip:<address>` as well. It is off by default, so scripts never see player addresses unless you turn it on. `GetPlayerIdentifierByType(source, "discord")`, `GetNumPlayerIdentifiers(source)` and `GetPlayerIdentifier(source, index)` (from 0) read the same list.
 
+Set `[scripting] watchdog_hard_us` in `server.toml` (default `2000`, valid range `2000..=20000` microseconds) to adjust the per-call Lua CPU watchdog hard abort budget; a resource is quarantined only after 3 trips within 60 s.
+
 ## 7. Discord and other webhooks
 
 To use `PerformHttpRequest`, allow the resource in `allow_http_resources` and the destination in `webhook_allowed_hosts`. In `server.cfg`, the matching settings are `sv_allow_http_resources "my-logs"` and `sv_webhook_allowed_hosts "discord.com"`. The server refuses requests to private, loopback and cloud metadata addresses. For HTTPS webhooks, check that `curl` is installed on the host.
+
+Scripts that talk to their own backend have two more tools. The callback form `PerformHttpRequest(url, function(status, body, headers, err) ... end, method, data, headers)` returns the status, body and headers. `WebSocketConnect` keeps a two-way link open. Both still need the resource in `allow_http_resources`. Public WebSocket hosts go in `websocket_allowed_hosts` (`sv_websocket_allowed_hosts`). An entry such as `api.example.com` allows ports 80 and 443, and an entry such as `api.example.com:8443` allows that one port. To reach a backend on this machine or your private network, list its exact `host:port` in `private_backend_hosts` (`sv_private_backend_hosts "127.0.0.1:3000"`). That is the only way to reach a private or loopback address. Cloud metadata and link-local addresses stay blocked. Both lists are empty by default, so nothing is reachable until you add it.
 
 ## 8. Upload a resource from the panel
 
@@ -214,3 +287,58 @@ allow_csharp_resources = ["bank"]
 ```
 
 The host needs the .NET 8 runtime, and `americasm-server` needs the `dotnet` folder from the release package next to it. A resource that has C# but is not on the list does not start. The panel upload refuses `.dll` files, so copy C# resources to the server yourself. For writing them, see [CSHARP.md](CSHARP.md).
+
+## 12. Map markers
+
+Enable `americasm-map-markers` to place custom icons on the pause map and minimap without writing a script. Edit `resources/americasm-map-markers/shared/config.lua` and restart the resource to apply changes.
+
+```lua
+MapMarkersConfig = {
+    markers = {
+        {
+            id = "harbor_garage",
+            label = "Harbor Garage",
+            coords = { x = -5284.2, y = 3466.2, z = 65.9 },
+            sprite = 50,
+            colour = 3,
+            scale = 0.9,
+            short_range = true,
+            marker = {
+                type = 1,
+                size = { x = 1.5, y = 1.5, z = 1.0 },
+                colour = { r = 93, g = 182, b = 229, a = 180 },
+                draw_distance = 25.0,
+            },
+        },
+        {
+            id = "alpha_gas_station",
+            label = "Alpha Gas Station",
+            coords = { x = -5285.5, y = 3507.0, z = 65.7 },
+            sprite = 361,
+            colour = 5,
+            scale = 0.9,
+            short_range = true,
+        },
+        {
+            id = "harbor_corner_market",
+            label = "Harbor Corner Market",
+            coords = { x = -5329.7, y = 3437.0, z = 67.0 },
+            sprite = 52,
+            colour = 2,
+            scale = 0.9,
+            short_range = true,
+            radius = 20.0,
+        },
+    },
+}
+```
+
+Each entry takes `id`, `label` (up to 64 characters), `coords` (`{ x, y, z }`), `sprite` (`0..1000`), `colour` (`0..85`), optional `scale` (default `0.9`), `short_range` (default `true`), `radius` (area blip in metres), `marker` (3D ground marker drawn only inside `draw_distance`), and `job` (shown only to players with that job when ASX is running).
+
+Staff with ACE permission `command.marker` can also manage persistent runtime markers (saved in the `americasm_map_markers` table) directly in-game:
+
+- `/marker add <label> [sprite] [colour]` — places a persistent marker at your current position.
+- `/marker remove <id>` — removes a marker by ID.
+- `/marker list` — lists all active config and runtime markers.
+
+Server scripts can manage markers dynamically via `exports["americasm-map-markers"]:addMarker(def)`, `updateMarker(id, partial)`, `removeMarker(id)`, and `getMarkers()`.

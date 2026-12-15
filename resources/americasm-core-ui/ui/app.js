@@ -73,8 +73,8 @@
     byId("loading-progress-bar").style.width = pct + "%";
     const done = Number(data.assetsDone || 0);
     const total = Number(data.assetsTotal || 0);
-    byId("loading-blake3-label").textContent = "BLAKE3 assets: " + done + " / " + total;
-    byId("loading-ping-label").textContent = "RTT: " + Number(data.rttMs || 0) + " ms";
+    byId("loading-blake3-label").textContent = "Assets " + done + " / " + total;
+    byId("loading-ping-label").textContent = "Ping " + Number(data.rttMs || 0) + " ms";
 
     const badge = byId("loading-profile-badge");
     const isStandard = String(data.profile || "").toLowerCase() === "standard";

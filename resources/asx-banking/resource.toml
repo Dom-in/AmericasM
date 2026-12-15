@@ -1,0 +1,29 @@
+[resource]
+api_version = 2
+name = "asx-banking"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX banks and ATMs: balances, deposits, withdrawals, transfers, paged history and company accounts for bosses."
+dependencies = ["americasm-lib", "asx-core"]
+
+[capabilities]
+nui = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "safe"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]

@@ -314,6 +314,26 @@ fn contains_attr_assignment(lower: &str, attr: &str) -> bool {
 }
 
 /// Detects protocol-relative `//host/...` URLs inside HTML attributes, CSS `url()`, or JS `fetch`/`import`.
+/// W3C XML namespace identifiers that SVG/XHTML must declare. They are names, never fetched.
+const XML_NAMESPACE_IDENTIFIERS: &[&str] = &[
+    "http://www.w3.org/2000/svg",
+    "http://www.w3.org/1999/xlink",
+    "http://www.w3.org/1999/xhtml",
+];
+
+/// Length of the namespace identifier `lower` starts with, if it ends right after it (a quote,
+/// a percent-encoded quote, whitespace or `>`), so `http://www.w3.org/2000/svg.evil` stays a URL.
+fn xml_namespace_identifier_len(lower: &str) -> Option<usize> {
+    XML_NAMESPACE_IDENTIFIERS.iter().find_map(|ns| {
+        let tail = lower.strip_prefix(ns)?;
+        let ends = tail.is_empty()
+            || tail.starts_with(['"', '\'', ' ', '>', '\t', '\r', '\n'])
+            || tail.starts_with("%22")
+            || tail.starts_with("%27");
+        ends.then_some(ns.len())
+    })
+}
+
 fn contains_protocol_relative_url(lower: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "src=\"//",
@@ -371,6 +391,14 @@ fn contains_protocol_relative_url(lower: &str) -> bool {
 ///
 /// These never reach a network: the frame CSP header allows `connect-src` only to the virtual
 /// host, and the compat NUI script routes such requests to the resource's `RegisterNUICallback`.
+/// `true` when `after` (lowercased, starting at `http://`) is exactly the SVG or XLink namespace
+/// name closed by a quote, as in `xmlns="http://www.w3.org/2000/svg"`.
+fn is_xml_namespace_name(after: &str) -> bool {
+    ["http://www.w3.org/2000/svg", "http://www.w3.org/1999/xlink"]
+        .iter()
+        .any(|ns| after.strip_prefix(ns).is_some_and(|tail| tail.starts_with(['"', '\''])))
+}
+
 fn is_resource_callback_url(after_scheme: &str, resource: Option<&str>) -> bool {
     let bytes = after_scheme.as_bytes();
     match bytes.first().copied() {
@@ -442,7 +470,16 @@ pub fn audit_nui_asset_csp_for(
                 rest = &after[VIRTUAL_HOST_ORIGIN.len()..];
                 continue;
             }
+            if let Some(len) = xml_namespace_identifier_len(after) {
+                rest = &after[len..];
+                continue;
+            }
             let after_scheme = &after[scheme.len()..];
+            // An SVG's `xmlns` namespace names are identifiers the browser never fetches.
+            if scheme == "http://" && is_xml_namespace_name(after) {
+                rest = after_scheme;
+                continue;
+            }
             if matches!(scheme, "http://" | "https://")
                 && is_resource_callback_url(after_scheme, resource)
             {

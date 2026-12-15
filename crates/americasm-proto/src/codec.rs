@@ -2,14 +2,19 @@
 
 use thiserror::Error;
 
+use crate::shared_npc::{
+    LocalNpcBatch, LocalNpcEntry, MAX_NPCS_PER_LOCAL_BATCH, MAX_NPCS_PER_SNAPSHOT_PACKET,
+    SharedNpcState, npc_flags, npc_vel_is_nonzero, pack_npc_heading_i16, pack_npc_pos_9b,
+    pack_npc_vel_6b, unpack_npc_heading_i16, unpack_npc_pos_9b, unpack_npc_vel_6b,
+};
 use crate::state_bag::{
     BagTarget, BagValue, MAX_BAG_BYTES_LEN, MAX_BAG_KEY_LEN, MAX_BAG_STR_LEN, StateBagDelta,
 };
 use crate::sync::{
     AnimSync, CharacterAppearance, CharacterCreateRequest, CharacterResult, DamageAck, DoorState,
     MAX_VEHICLE_SEATS, MAX_VEHICLES_PER_SNAPSHOT_PACKET, MAX_VOICE_PAYLOAD_BYTES,
-    OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, ShopKind, VehicleState,
-    VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState,
+    OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, ShopKind, VehicleInputs,
+    VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState,
 };
 use crate::types::{
     EventTarget, ForceTeleport, MAX_EVENT_PAYLOAD_LEN, MAX_MANIFEST_FILES_PER_PACKET,
@@ -99,6 +104,26 @@ const TAG_VOICE_FRAME: u8 = 7;
 const TAG_COMPACT_STATE_SNAPSHOT: u8 = 8;
 const TAG_COMPACT_VEHICLE_SNAPSHOT: u8 = 9;
 const TAG_LOCAL_STATE_ACKED: u8 = 10;
+/// V3.0 compact quantized player snapshot stripping 21 redundant seated bytes
+/// (`veh_model` 8 B + `veh_pos` 11 B + `veh_heading` 2 B) when `veh_net_id.is_valid()`.
+const TAG_COMPACT_STATE_SNAPSHOT_V3: u8 = 11;
+/// V3.0 owner -> server unreliable shared NPC batch (`V3_SHARED_NPCS`).
+const TAG_LOCAL_NPC_BATCH: u8 = 12;
+/// V3.0 server -> viewer compact quantized shared NPC snapshot (`V3_SHARED_NPCS`).
+const TAG_COMPACT_NPC_SNAPSHOT: u8 = 13;
+
+// Presence bitmask for LocalNpcEntry records inside `TAG_LOCAL_NPC_BATCH`.
+const LN_HAS_NET_ID: u8 = 1 << 0;
+const LN_HAS_EPOCH: u8 = 1 << 1;
+const LN_HAS_MODEL: u8 = 1 << 2;
+const LN_HAS_VEL: u8 = 1 << 3;
+
+// Packed presence+flags byte for SharedNpcState records inside `TAG_COMPACT_NPC_SNAPSHOT`.
+// Low 3 bits are presence bits; high 5 bits store `npc_flags` (`0..=0x1F`).
+const CN_HAS_OWNER_EPOCH: u8 = 1 << 0;
+const CN_HAS_MODEL: u8 = 1 << 1;
+const CN_HAS_VEL: u8 = 1 << 2;
+const CN_FLAGS_SHIFT: u8 = 3;
 
 /// Maximum compact quantized player records packed into one MTU-safe `StateSnapshot` datagram.
 pub const MAX_COMPACT_STATES_PER_PACKET: usize = 128;
@@ -125,6 +150,18 @@ const CV_HAS_STEER: u8 = 1 << 4;
 const CV_HAS_FLAGS: u8 = 1 << 5;
 const CV_HAS_SEATS: u8 = 1 << 6;
 const CV_POS_FALLBACK_F32: u8 = 1 << 7;
+
+// Optional extension of the two vehicle messages carrying driver inputs. Every bit of the
+// compact record mask is taken and a record cannot grow without breaking older decoders, so the
+// inputs follow the message's last known field, where wire schema revision 1 and later decoders
+// ignore bytes they do not know. Senders gate it on `tolerates_unknown`.
+//
+// - `LocalVehicleState`: `marker(1) inputs(4)`.
+// - compact `VehicleSnapshot`: `marker(1) count(1)` then `count` of `record_index(1) inputs(4)`.
+const EXT_VEHICLE_INPUTS: u8 = 0xC1;
+const EXT_VEHICLE_STAMP: u8 = 0xC3;
+const EXT_VEHICLE_EPOCH: u8 = 0xC4;
+const VEHICLE_INPUTS_ENTRY_SIZE: usize = 1 + VehicleInputs::WIRE_SIZE;
 
 const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 const Q11_MAX: f32 = 2047.0;
@@ -454,6 +491,32 @@ pub fn append_compact_player_state_wire(
     include_ped_model: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), CodecError> {
+    append_compact_player_state_wire_inner(s, high_precision, include_ped_model, false, out)
+}
+
+/// Appends a V3 slim quantized compact [`PlayerState`] record onto `out` for peers that
+/// negotiated `V3_SCOPED_STATE_BAGS` (`TAG_COMPACT_STATE_SNAPSHOT_V3`).
+///
+/// When `slim_seated` is `true` and `s.veh_net_id.is_valid()`, omits the 21 redundant vehicle
+/// transform bytes (`veh_model` 8 B + `veh_pos` 11 B + `veh_heading` 2 B) because the observer
+/// already receives `VehicleState` for that `veh_net_id`.
+pub fn append_compact_player_state_wire_v3(
+    s: &PlayerState,
+    high_precision: bool,
+    include_ped_model: bool,
+    slim_seated: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), CodecError> {
+    append_compact_player_state_wire_inner(s, high_precision, include_ped_model, slim_seated, out)
+}
+
+fn append_compact_player_state_wire_inner(
+    s: &PlayerState,
+    high_precision: bool,
+    include_ped_model: bool,
+    slim_seated: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), CodecError> {
     if !s.pos[0].is_finite()
         || !s.pos[1].is_finite()
         || !s.pos[2].is_finite()
@@ -562,29 +625,55 @@ pub fn append_compact_player_state_wire(
     }
     if has_vehicle {
         w.u32(s.veh_net_id.raw());
-        w.u64(s.veh_model);
-        if high_precision {
-            if let Some(vp10) = pack_pos_submm_10b(s.veh_pos) {
-                w.u8(1);
-                w.bytes(&vp10);
-            } else {
-                w.u8(0);
-                w.vec3(s.veh_pos)?;
-            }
-            w.u16(quantize_heading_u16(s.veh_heading));
+        if slim_seated && s.veh_net_id.is_valid() {
+            // V3 slim seated record: omits redundant `veh_model (8 B) + veh_pos (11 B) +
+            // veh_heading (2 B)` = 21 B saved when observer tracks `VehicleState(veh_net_id)`.
+            w.i8(s.seat_idx);
         } else {
-            if let Some(vp7) = pack_pos_compact_7b(s.veh_pos) {
-                w.u8(2);
-                w.bytes(&vp7);
+            w.u64(s.veh_model);
+            if high_precision {
+                if let Some(vp10) = pack_pos_submm_10b(s.veh_pos) {
+                    w.u8(1);
+                    w.bytes(&vp10);
+                } else {
+                    w.u8(0);
+                    w.vec3(s.veh_pos)?;
+                }
+                w.u16(quantize_heading_u16(s.veh_heading));
             } else {
-                w.u8(0);
-                w.vec3(s.veh_pos)?;
+                if let Some(vp7) = pack_pos_compact_7b(s.veh_pos) {
+                    w.u8(2);
+                    w.bytes(&vp7);
+                } else {
+                    w.u8(0);
+                    w.vec3(s.veh_pos)?;
+                }
+                w.u8(quantize_heading_u8(s.veh_heading));
             }
-            w.u8(quantize_heading_u8(s.veh_heading));
+            w.i8(s.seat_idx);
         }
-        w.i8(s.seat_idx);
     }
     Ok(())
+}
+
+/// Begins a V3 slim `TAG_COMPACT_STATE_SNAPSHOT_V3` packet inside `out` (clearing `out` first).
+#[inline]
+pub fn begin_compact_state_snapshot_v3(
+    header: PacketHeader,
+    server_tick: u32,
+    server_time_ms: u32,
+    out: &mut Vec<u8>,
+) -> usize {
+    out.clear();
+    let mut w = Writer { buf: out };
+    let lane_bits = header.flags & header_flags::LANE_MASK;
+    encode_header(&mut w, header, header_flags::UNRELIABLE | lane_bits);
+    w.u8(TAG_COMPACT_STATE_SNAPSHOT_V3);
+    w.u32(server_tick);
+    w.u32(server_time_ms);
+    let count_offset = w.buf.len();
+    w.u8(0);
+    count_offset
 }
 
 /// Begins a `TAG_COMPACT_STATE_SNAPSHOT` packet inside `out` (clearing `out` first), returning
@@ -745,6 +834,33 @@ pub fn begin_compact_vehicle_snapshot(
     count_offset
 }
 
+/// Encoded size of the driver-inputs extension for `entries` vehicles (`0` when there are none).
+#[inline]
+pub const fn vehicle_inputs_ext_len(entries: usize) -> usize {
+    if entries == 0 {
+        0
+    } else {
+        2 + entries * VEHICLE_INPUTS_ENTRY_SIZE
+    }
+}
+
+/// Appends driver inputs after the last record of a compact vehicle snapshot, as
+/// `(record index, inputs)` pairs. Only for peers that ignore unknown trailing bytes
+/// ([`crate::compat::WIRE_SCHEMA_REV_TOLERANT`]). Writes nothing for no entries.
+pub fn append_vehicle_inputs_ext(entries: &[(u8, VehicleInputs)], out: &mut Vec<u8>) {
+    debug_assert!(entries.len() <= MAX_COMPACT_VEHICLES_PER_PACKET);
+    if entries.is_empty() {
+        return;
+    }
+    let mut w = Writer { buf: out };
+    w.u8(EXT_VEHICLE_INPUTS);
+    w.u8(entries.len() as u8);
+    for &(record, inputs) in entries {
+        w.u8(record);
+        w.bytes(&inputs.to_bytes());
+    }
+}
+
 /// Finalizes the record count byte for a compact state or vehicle snapshot packet.
 #[inline]
 pub fn finish_compact_snapshot_packet(out: &mut [u8], count_offset: usize, count: u8) {
@@ -805,7 +921,7 @@ pub const fn reliable_tag_known(tag: u8) -> bool {
 /// True when `tag` is an unreliable message tag this build can decode.
 #[inline]
 pub const fn unreliable_tag_known(tag: u8) -> bool {
-    tag >= TAG_LOCAL_STATE && tag <= TAG_LOCAL_STATE_ACKED
+    tag >= TAG_LOCAL_STATE && tag <= TAG_COMPACT_NPC_SNAPSHOT
 }
 
 /// Decodes a framed [`Packet`] from raw UDP bytes with strict bounds checking.
@@ -1571,6 +1687,30 @@ fn encode_unreliable(w: &mut Writer<'_>, msg: &UnreliableMsg) -> Result<(), Code
         UnreliableMsg::LocalVehicleState(veh) => {
             w.u8(TAG_LOCAL_VEHICLE_STATE);
             encode_vehicle_state(w, veh)?;
+            if let Some(inputs) = veh.inputs {
+                w.u8(EXT_VEHICLE_INPUTS);
+                w.bytes(&inputs.to_bytes());
+            }
+        }
+        UnreliableMsg::LocalVehicleStateStamped {
+            state: veh,
+            client_time_ms,
+            owner_epoch,
+        } => {
+            w.u8(TAG_LOCAL_VEHICLE_STATE);
+            encode_vehicle_state(w, veh)?;
+            if let Some(inputs) = veh.inputs {
+                w.u8(EXT_VEHICLE_INPUTS);
+                w.bytes(&inputs.to_bytes());
+            }
+            if *client_time_ms != 0 {
+                w.u8(EXT_VEHICLE_STAMP);
+                w.u32(*client_time_ms);
+            }
+            if *owner_epoch != 0 {
+                w.u8(EXT_VEHICLE_EPOCH);
+                w.u32(*owner_epoch);
+            }
         }
         UnreliableMsg::VehicleSnapshot {
             server_tick,
@@ -1605,6 +1745,105 @@ fn encode_unreliable(w: &mut Writer<'_>, msg: &UnreliableMsg) -> Result<(), Code
             w.u8(vf.range.as_u8());
             w.u32(vf.radio_freq);
             w.blob(&vf.data, MAX_VOICE_PAYLOAD_BYTES)?;
+        }
+        UnreliableMsg::LocalNpcBatch(batch) => {
+            if batch.npcs.len() > MAX_NPCS_PER_LOCAL_BATCH {
+                return Err(CodecError::LengthLimitExceeded {
+                    len: batch.npcs.len(),
+                    limit: MAX_NPCS_PER_LOCAL_BATCH,
+                });
+            }
+            w.u8(TAG_LOCAL_NPC_BATCH);
+            w.u32(batch.tick_ms);
+            w.u8(batch.npcs.len() as u8);
+            for npc in &batch.npcs {
+                let mut mask = 0u8;
+                if npc.net_id.is_valid() {
+                    mask |= LN_HAS_NET_ID;
+                }
+                if npc.owner_epoch != 0 {
+                    mask |= LN_HAS_EPOCH;
+                }
+                if npc.model != 0 {
+                    mask |= LN_HAS_MODEL;
+                }
+                let has_vel = npc_vel_is_nonzero(npc.vel);
+                if has_vel {
+                    mask |= LN_HAS_VEL;
+                }
+                w.u8(mask);
+                w.u32(npc.local_id);
+                if (mask & LN_HAS_NET_ID) != 0 {
+                    w.u32(npc.net_id.raw());
+                }
+                if (mask & LN_HAS_EPOCH) != 0 {
+                    w.u32(npc.owner_epoch);
+                }
+                if (mask & LN_HAS_MODEL) != 0 {
+                    w.u64(npc.model);
+                }
+                let pos_b = pack_npc_pos_9b(npc.pos)?;
+                w.bytes(&pos_b);
+                w.u16(pack_npc_heading_i16(npc.heading)? as u16);
+                if has_vel {
+                    let vq = pack_npc_vel_6b(npc.vel)?;
+                    w.u16(vq[0] as u16);
+                    w.u16(vq[1] as u16);
+                    w.u16(vq[2] as u16);
+                }
+                w.u8(npc.health);
+                w.u8(npc.flags & npc_flags::ALL_KNOWN);
+            }
+        }
+        UnreliableMsg::CompactNpcSnapshot {
+            server_tick,
+            server_time_ms,
+            npcs,
+        } => {
+            if npcs.len() > MAX_NPCS_PER_SNAPSHOT_PACKET {
+                return Err(CodecError::LengthLimitExceeded {
+                    len: npcs.len(),
+                    limit: MAX_NPCS_PER_SNAPSHOT_PACKET,
+                });
+            }
+            w.u8(TAG_COMPACT_NPC_SNAPSHOT);
+            w.u32(*server_tick);
+            w.u32(*server_time_ms);
+            w.u8(npcs.len() as u8);
+            for npc in npcs {
+                let has_owner_epoch = npc.owner.is_valid() || npc.owner_epoch != 0;
+                let has_model = npc.model != 0;
+                let has_vel = npc_vel_is_nonzero(npc.vel);
+                let mut mask = (npc.flags & npc_flags::ALL_KNOWN) << CN_FLAGS_SHIFT;
+                if has_owner_epoch {
+                    mask |= CN_HAS_OWNER_EPOCH;
+                }
+                if has_model {
+                    mask |= CN_HAS_MODEL;
+                }
+                if has_vel {
+                    mask |= CN_HAS_VEL;
+                }
+                w.u32(npc.net_id.raw());
+                w.u8(mask);
+                let pos_b = pack_npc_pos_9b(npc.pos)?;
+                w.bytes(&pos_b);
+                w.u16(pack_npc_heading_i16(npc.heading)? as u16);
+                w.u8(npc.health);
+                if has_vel {
+                    let vq = pack_npc_vel_6b(npc.vel)?;
+                    w.u16(vq[0] as u16);
+                    w.u16(vq[1] as u16);
+                    w.u16(vq[2] as u16);
+                }
+                if has_owner_epoch {
+                    w.u16(npc.owner.raw());
+                    w.u32(npc.owner_epoch);
+                }
+                if has_model {
+                    w.u64(npc.model);
+                }
+            }
         }
     }
     Ok(())
@@ -1654,7 +1893,37 @@ fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
             client_time_ms: r.u32()?,
             server_time_ms: r.u32()?,
         }),
-        TAG_LOCAL_VEHICLE_STATE => Ok(UnreliableMsg::LocalVehicleState(decode_vehicle_state(r)?)),
+        TAG_LOCAL_VEHICLE_STATE => {
+            let mut veh = decode_vehicle_state(r)?;
+            let mut client_time_ms = 0u32;
+            let mut owner_epoch = 0u32;
+            loop {
+                match r.peek_u8() {
+                    Ok(EXT_VEHICLE_INPUTS) if veh.inputs.is_none() => {
+                        r.u8()?;
+                        veh.inputs = Some(decode_vehicle_inputs(r)?);
+                    }
+                    Ok(EXT_VEHICLE_STAMP) if client_time_ms == 0 => {
+                        r.u8()?;
+                        client_time_ms = r.u32()?;
+                    }
+                    Ok(EXT_VEHICLE_EPOCH) if owner_epoch == 0 => {
+                        r.u8()?;
+                        owner_epoch = r.u32()?;
+                    }
+                    _ => break,
+                }
+            }
+            if client_time_ms != 0 || owner_epoch != 0 {
+                Ok(UnreliableMsg::LocalVehicleStateStamped {
+                    state: veh,
+                    client_time_ms,
+                    owner_epoch,
+                })
+            } else {
+                Ok(UnreliableMsg::LocalVehicleState(veh))
+            }
+        }
         TAG_VEHICLE_SNAPSHOT => {
             let server_tick = r.u32()?;
             let count = r.u8()? as usize;
@@ -1694,7 +1963,8 @@ fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
                 data,
             }))
         }
-        TAG_COMPACT_STATE_SNAPSHOT => {
+        TAG_COMPACT_STATE_SNAPSHOT | TAG_COMPACT_STATE_SNAPSHOT_V3 => {
+            let slim_v3 = tag == TAG_COMPACT_STATE_SNAPSHOT_V3;
             let server_tick = r.u32()?;
             let server_time_ms = r.u32()?;
             let count = r.u8()? as usize;
@@ -1706,7 +1976,12 @@ fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
             }
             let mut states = Vec::with_capacity(count.min(r.remaining() / 11));
             for _ in 0..count {
-                states.push(decode_compact_player_state(r, server_tick, server_time_ms)?);
+                states.push(decode_compact_player_state(
+                    r,
+                    server_tick,
+                    server_time_ms,
+                    slim_v3,
+                )?);
             }
             Ok(UnreliableMsg::StateSnapshot {
                 server_tick,
@@ -1727,9 +2002,133 @@ fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
             for _ in 0..count {
                 vehicles.push(decode_compact_vehicle_state(r)?);
             }
+            if next_is_vehicle_inputs(r) {
+                r.u8()?;
+                let entries = r.u8()?;
+                for _ in 0..entries {
+                    let record = r.u8()? as usize;
+                    let inputs = decode_vehicle_inputs(r)?;
+                    if let Some(veh) = vehicles.get_mut(record) {
+                        veh.inputs = Some(inputs);
+                    }
+                }
+            }
             Ok(UnreliableMsg::VehicleSnapshot {
                 server_tick,
                 vehicles,
+            })
+        }
+        TAG_LOCAL_NPC_BATCH => {
+            let tick_ms = r.u32()?;
+            let count = r.u8()? as usize;
+            if count > MAX_NPCS_PER_LOCAL_BATCH {
+                return Err(CodecError::LengthLimitExceeded {
+                    len: count,
+                    limit: MAX_NPCS_PER_LOCAL_BATCH,
+                });
+            }
+            let mut npcs = Vec::with_capacity(count.min(r.remaining() / 16));
+            for _ in 0..count {
+                let mask = r.u8()?;
+                let local_id = r.u32()?;
+                let net_id = if (mask & LN_HAS_NET_ID) != 0 {
+                    NetEntityId(r.u32()?)
+                } else {
+                    NetEntityId::NONE
+                };
+                let owner_epoch = if (mask & LN_HAS_EPOCH) != 0 {
+                    r.u32()?
+                } else {
+                    0
+                };
+                let model = if (mask & LN_HAS_MODEL) != 0 {
+                    r.u64()?
+                } else {
+                    0
+                };
+                let mut pos_b = [0u8; 9];
+                for slot in &mut pos_b {
+                    *slot = r.u8()?;
+                }
+                let pos = unpack_npc_pos_9b(pos_b);
+                let heading = unpack_npc_heading_i16(r.u16()? as i16);
+                let vel = if (mask & LN_HAS_VEL) != 0 {
+                    unpack_npc_vel_6b([r.u16()? as i16, r.u16()? as i16, r.u16()? as i16])
+                } else {
+                    [0.0; 3]
+                };
+                let health = r.u8()?;
+                let flags = r.u8()? & npc_flags::ALL_KNOWN;
+                npcs.push(LocalNpcEntry {
+                    local_id,
+                    net_id,
+                    owner_epoch,
+                    model,
+                    pos,
+                    heading,
+                    vel,
+                    health,
+                    flags,
+                });
+            }
+            Ok(UnreliableMsg::LocalNpcBatch(LocalNpcBatch {
+                tick_ms,
+                npcs,
+            }))
+        }
+        TAG_COMPACT_NPC_SNAPSHOT => {
+            let server_tick = r.u32()?;
+            let server_time_ms = r.u32()?;
+            let count = r.u8()? as usize;
+            if count > MAX_NPCS_PER_SNAPSHOT_PACKET {
+                return Err(CodecError::LengthLimitExceeded {
+                    len: count,
+                    limit: MAX_NPCS_PER_SNAPSHOT_PACKET,
+                });
+            }
+            let mut npcs = Vec::with_capacity(count.min(r.remaining() / 17));
+            for _ in 0..count {
+                let net_id = NetEntityId(r.u32()?);
+                let mask = r.u8()?;
+                let flags = (mask >> CN_FLAGS_SHIFT) & npc_flags::ALL_KNOWN;
+                let mut pos_b = [0u8; 9];
+                for slot in &mut pos_b {
+                    *slot = r.u8()?;
+                }
+                let pos = unpack_npc_pos_9b(pos_b);
+                let heading = unpack_npc_heading_i16(r.u16()? as i16);
+                let health = r.u8()?;
+                let vel = if (mask & CN_HAS_VEL) != 0 {
+                    unpack_npc_vel_6b([r.u16()? as i16, r.u16()? as i16, r.u16()? as i16])
+                } else {
+                    [0.0; 3]
+                };
+                let (owner, owner_epoch) = if (mask & CN_HAS_OWNER_EPOCH) != 0 {
+                    (PlayerId(r.u16()?), r.u32()?)
+                } else {
+                    (PlayerId::NONE, 0)
+                };
+                let model = if (mask & CN_HAS_MODEL) != 0 {
+                    r.u64()?
+                } else {
+                    0
+                };
+                npcs.push(SharedNpcState {
+                    net_id,
+                    owner,
+                    owner_epoch,
+                    model,
+                    pos,
+                    heading,
+                    vel,
+                    health,
+                    flags,
+                });
+            }
+            Ok(UnreliableMsg::CompactNpcSnapshot {
+                server_tick,
+                server_time_ms,
+                npcs,
             })
         }
         other => Err(CodecError::InvalidTag(other)),
@@ -1903,6 +2302,17 @@ fn encode_vehicle_state(w: &mut Writer<'_>, v: &VehicleState) -> Result<(), Code
     Ok(())
 }
 
+/// True when the next bytes are the driver-inputs extension. Any other trailing bytes are a newer
+/// build's and stay unread.
+fn next_is_vehicle_inputs(r: &Reader<'_>) -> bool {
+    r.peek_u8().is_ok_and(|marker| marker == EXT_VEHICLE_INPUTS)
+}
+
+fn decode_vehicle_inputs(r: &mut Reader<'_>) -> Result<VehicleInputs, CodecError> {
+    let b = r.take(VehicleInputs::WIRE_SIZE)?;
+    Ok(VehicleInputs::from_bytes([b[0], b[1], b[2], b[3]]))
+}
+
 fn decode_vehicle_state(r: &mut Reader<'_>) -> Result<VehicleState, CodecError> {
     let net_id = NetEntityId(r.u32()?);
     let owner = PlayerId(r.u16()?);
@@ -1935,6 +2345,7 @@ fn decode_vehicle_state(r: &mut Reader<'_>) -> Result<VehicleState, CodecError> 
         steer_angle,
         flags,
         seat_occupants,
+        inputs: None,
     })
 }
 
@@ -1942,6 +2353,7 @@ fn decode_compact_player_state(
     r: &mut Reader<'_>,
     server_tick: u32,
     server_time_ms: u32,
+    slim_v3: bool,
 ) -> Result<PlayerState, CodecError> {
     let player_id = PlayerId(r.u16()?);
     let mask = r.u8()?;
@@ -2012,27 +2424,34 @@ fn decode_compact_player_state(
 
     let (veh_net_id, veh_model, veh_pos, veh_heading, seat_idx) = if (mask & CP_HAS_VEHICLE) != 0 {
         let nid = NetEntityId(r.u32()?);
-        let vmod = r.u64()?;
-        let vpos_mode = r.u8()?;
-        let vpos = match vpos_mode {
-            1 => {
-                let b = r.take(10)?;
-                unpack_pos_submm_10b([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]])
-            }
-            2 => {
-                let b = r.take(7)?;
-                unpack_pos_compact_7b([b[0], b[1], b[2], b[3], b[4], b[5], b[6]])
-            }
-            0 => r.vec3()?,
-            other => return Err(CodecError::InvalidTag(other)),
-        };
-        let vhdg = if high_prec {
-            dequantize_heading_u16(r.u16()?)
+        if slim_v3 && nid.is_valid() {
+            let seat = r.i8()?;
+            (nid, 0, [0.0; 3], 0.0, seat)
         } else {
-            dequantize_heading_u8(r.u8()?)
-        };
-        let seat = r.i8()?;
-        (nid, vmod, vpos, vhdg, seat)
+            let vmod = r.u64()?;
+            let vpos_mode = r.u8()?;
+            let vpos = match vpos_mode {
+                1 => {
+                    let b = r.take(10)?;
+                    unpack_pos_submm_10b([
+                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9],
+                    ])
+                }
+                2 => {
+                    let b = r.take(7)?;
+                    unpack_pos_compact_7b([b[0], b[1], b[2], b[3], b[4], b[5], b[6]])
+                }
+                0 => r.vec3()?,
+                other => return Err(CodecError::InvalidTag(other)),
+            };
+            let vhdg = if high_prec {
+                dequantize_heading_u16(r.u16()?)
+            } else {
+                dequantize_heading_u8(r.u8()?)
+            };
+            let seat = r.i8()?;
+            (nid, vmod, vpos, vhdg, seat)
+        }
     } else {
         (NetEntityId::NONE, 0, [0.0; 3], 0.0, -1)
     };
@@ -2159,6 +2578,7 @@ fn decode_compact_vehicle_state(r: &mut Reader<'_>) -> Result<VehicleState, Code
         steer_angle,
         flags,
         seat_occupants,
+        inputs: None,
     })
 }
 
@@ -2638,5 +3058,140 @@ impl<'a> Reader<'a> {
     fn str(&mut self, limit: usize) -> Result<String, CodecError> {
         let bytes = self.blob(limit)?;
         String::from_utf8(bytes).map_err(|_| CodecError::InvalidUtf8)
+    }
+}
+
+#[cfg(test)]
+mod v3_slim_tests {
+    use super::*;
+
+    #[test]
+    fn v3_slim_seated_player_strips_exactly_21_redundant_bytes() {
+        let seated = PlayerState {
+            player_id: PlayerId(7),
+            seq: 10,
+            tick_ms: 400,
+            pos: [120.5, -45.25, 30.0],
+            heading: 1.25,
+            vel: [15.0, 2.0, 0.0],
+            ped_model: 0x1122_3344_5566_7788,
+            weapon_hash: 0,
+            flags: crate::types::player_flags::IN_VEHICLE,
+            veh_net_id: NetEntityId(42),
+            veh_model: 0x5416_13F9_417C_82BA,
+            veh_pos: [120.5, -45.25, 30.0],
+            veh_heading: 1.25,
+            seat_idx: 0,
+        };
+        let hdr = PacketHeader {
+            version: 2,
+            flags: header_flags::UNRELIABLE,
+            seq: 1,
+            ack: 0,
+            ack_bits: 0,
+        };
+
+        let mut v2_pkt = Vec::new();
+        let c2 = begin_compact_state_snapshot(hdr, 10, 400, &mut v2_pkt);
+        append_compact_player_state_wire(&seated, true, false, &mut v2_pkt).unwrap();
+        finish_compact_snapshot_packet(&mut v2_pkt, c2, 1);
+
+        let mut v3_pkt = Vec::new();
+        let c3 = begin_compact_state_snapshot_v3(hdr, 10, 400, &mut v3_pkt);
+        append_compact_player_state_wire_v3(&seated, true, false, true, &mut v3_pkt).unwrap();
+        finish_compact_snapshot_packet(&mut v3_pkt, c3, 1);
+
+        assert_eq!(
+            v2_pkt.len() - v3_pkt.len(),
+            21,
+            "V3 slim seated Near record must strip exactly 21 redundant vehicle bytes"
+        );
+
+        let decoded = decode_packet(&v3_pkt).expect("decode v3 slim snapshot");
+        let PacketPayload::Unreliable(UnreliableMsg::StateSnapshot { states, .. }) =
+            decoded.payload
+        else {
+            panic!("expected StateSnapshot");
+        };
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].player_id, PlayerId(7));
+        assert_eq!(states[0].veh_net_id, NetEntityId(42));
+        assert_eq!(states[0].seat_idx, 0);
+        assert_eq!(states[0].veh_model, 0);
+    }
+
+    #[test]
+    fn t008_local_vehicle_state_stamped_roundtrip_and_legacy_wire_compatibility() {
+        let hdr = PacketHeader {
+            version: 2,
+            flags: header_flags::UNRELIABLE,
+            seq: 9,
+            ack: 0,
+            ack_bits: 0,
+        };
+        let mut veh = VehicleState {
+            net_id: NetEntityId(42),
+            owner: PlayerId(7),
+            model: 0x5416_13F9_417C_82BA,
+            pos: [12.5, -34.25, 10.0],
+            rot_quat: [0.0, 0.0, 0.0, 1.0],
+            vel: [18.0, 2.0, 0.0],
+            ang_vel: [0.0, 0.0, 0.25],
+            steer_angle: 0.15,
+            flags: crate::sync::vehicle_flags::ENGINE_ON,
+            seat_occupants: vec![(0, PlayerId(7))],
+            inputs: Some(VehicleInputs::from_f32(0.2, 0.9, 0.0, 0.0)),
+        };
+
+        // 1. Both capture timestamp and owner_epoch + inputs round-trip cleanly.
+        let pkt_both = Packet {
+            header: hdr,
+            payload: PacketPayload::Unreliable(UnreliableMsg::LocalVehicleStateStamped {
+                state: veh.clone(),
+                client_time_ms: 123_456,
+                owner_epoch: 5,
+            }),
+        };
+        let wire_both = encode_packet(&pkt_both).expect("encode stamped+epoch");
+        let dec_both = decode_packet(&wire_both).expect("decode stamped+epoch");
+        assert_eq!(dec_both.payload, pkt_both.payload);
+
+        // 2. Capture timestamp only (owner_epoch == 0) round-trips without epoch bytes.
+        let pkt_stamp_only = Packet {
+            header: hdr,
+            payload: PacketPayload::Unreliable(UnreliableMsg::LocalVehicleStateStamped {
+                state: veh.clone(),
+                client_time_ms: 99_001,
+                owner_epoch: 0,
+            }),
+        };
+        let wire_stamp_only = encode_packet(&pkt_stamp_only).expect("encode stamp-only");
+        assert_eq!(wire_both.len() - wire_stamp_only.len(), 5);
+        assert_eq!(
+            decode_packet(&wire_stamp_only).expect("decode stamp-only").payload,
+            pkt_stamp_only.payload
+        );
+
+        // 3. Zero stamp & zero epoch decodes as legacy LocalVehicleState with 0 trailing bytes.
+        veh.inputs = None;
+        let pkt_legacy = Packet {
+            header: hdr,
+            payload: PacketPayload::Unreliable(UnreliableMsg::LocalVehicleState(veh.clone())),
+        };
+        let wire_legacy = encode_packet(&pkt_legacy).expect("encode legacy");
+        let wire_zero_stamped = encode_packet(&Packet {
+            header: hdr,
+            payload: PacketPayload::Unreliable(UnreliableMsg::LocalVehicleStateStamped {
+                state: veh,
+                client_time_ms: 0,
+                owner_epoch: 0,
+            }),
+        })
+        .expect("encode zero-stamped");
+        assert_eq!(wire_legacy, wire_zero_stamped);
+        assert_eq!(
+            decode_packet(&wire_legacy).expect("decode legacy").payload,
+            pkt_legacy.payload
+        );
     }
 }

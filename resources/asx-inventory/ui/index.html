@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Inventory</title>
+  <link rel="stylesheet" href="https://americasm-nui.local/asx-inventory/ui/style.css">
+</head>
+<body>
+  <main id="screen" class="screen hidden" aria-label="Inventory">
+    <section class="panel" aria-labelledby="player-title">
+      <header class="panel-head">
+        <div>
+          <div class="eyebrow">Pockets</div>
+          <h2 id="player-title" class="panel-title">Inventory</h2>
+        </div>
+        <div class="weight">
+          <span id="player-weight" class="weight-text"></span>
+          <div class="bar"><div id="player-bar" class="bar-fill"></div></div>
+        </div>
+      </header>
+      <div id="player-grid" class="grid" role="grid" aria-label="Your items"></div>
+    </section>
+
+    <aside class="middle" aria-label="Item and amount">
+      <label class="amount">
+        <span class="eyebrow">Amount</span>
+        <input id="amount" class="amount-input" type="number" min="0" step="1" value="0" inputmode="numeric" aria-describedby="amount-help">
+      </label>
+      <p id="amount-help" class="help">0 moves the whole stack. Hold Shift to move half.</p>
+      <div id="detail" class="detail hidden" aria-live="polite">
+        <div class="detail-head">
+          <div id="detail-icon" class="detail-icon" aria-hidden="true"></div>
+          <div id="detail-name" class="detail-name"></div>
+        </div>
+        <div id="detail-meta" class="detail-meta"></div>
+        <button id="detail-use" class="btn" type="button">Use</button>
+      </div>
+      <p class="help">Double-click or right-click an item to use it. Esc closes.</p>
+    </aside>
+
+    <section id="other-panel" class="panel hidden" aria-labelledby="other-title">
+      <header class="panel-head">
+        <div>
+          <div id="other-kind" class="eyebrow"></div>
+          <h2 id="other-title" class="panel-title"></h2>
+        </div>
+        <div class="weight">
+          <span id="other-weight" class="weight-text"></span>
+          <div class="bar"><div id="other-bar" class="bar-fill"></div></div>
+        </div>
+      </header>
+      <div id="other-grid" class="grid" role="grid" aria-label="Container items"></div>
+    </section>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </main>
+  <div id="ghost" class="ghost hidden" aria-hidden="true"></div>
+
+  <script src="https://americasm-nui.local/americasm-lib/ui/theme.js"></script>
+  <script src="https://americasm-nui.local/asx-inventory/ui/icons.js"></script>
+  <script src="https://americasm-nui.local/asx-inventory/ui/app.js"></script>
+</body>
+</html>

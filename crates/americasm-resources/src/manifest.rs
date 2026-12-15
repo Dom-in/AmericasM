@@ -269,6 +269,10 @@ pub enum ResourceCapability {
     EntitySpawn,
     RoutingBuckets,
     AceMutate,
+    /// Game volume, mute and resource sound playback for a player.
+    Audio,
+    /// Health, damage and death of the resource's own `ServerPed`s.
+    PedDamage,
 }
 
 impl ResourceCapability {
@@ -281,6 +285,8 @@ impl ResourceCapability {
             Self::EntitySpawn => "entity_spawn",
             Self::RoutingBuckets => "routing_buckets",
             Self::AceMutate => "ace_mutate",
+            Self::Audio => "audio",
+            Self::PedDamage => "ped_damage",
         }
     }
 }
@@ -301,6 +307,8 @@ pub struct CapabilitiesManifest {
     pub entity_spawn: bool,
     pub routing_buckets: bool,
     pub ace_mutate: bool,
+    pub audio: bool,
+    pub ped_damage: bool,
 }
 
 impl CapabilitiesManifest {
@@ -314,6 +322,8 @@ impl CapabilitiesManifest {
             entity_spawn: true,
             routing_buckets: true,
             ace_mutate: true,
+            audio: true,
+            ped_damage: true,
         }
     }
 
@@ -326,6 +336,8 @@ impl CapabilitiesManifest {
             ResourceCapability::EntitySpawn => self.entity_spawn,
             ResourceCapability::RoutingBuckets => self.routing_buckets,
             ResourceCapability::AceMutate => self.ace_mutate,
+            ResourceCapability::Audio => self.audio,
+            ResourceCapability::PedDamage => self.ped_damage,
         }
     }
 }
@@ -1025,6 +1037,10 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             }
             ("capabilities", "ace_mutate") => {
                 manifest.capabilities.ace_mutate = parse_toml_bool(val)?;
+            }
+            ("capabilities", "audio") => manifest.capabilities.audio = parse_toml_bool(val)?,
+            ("capabilities", "ped_damage") => {
+                manifest.capabilities.ped_damage = parse_toml_bool(val)?;
             }
             ("imports", "shared") => manifest.imports.shared = parse_toml_string_array(val)?,
             ("imports", "server") => manifest.imports.server = parse_toml_string_array(val)?,

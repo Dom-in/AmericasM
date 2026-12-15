@@ -39,6 +39,8 @@ impl MiniUpstream {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // On macOS an accepted socket keeps the listener's non-blocking mode.
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 8192];
@@ -553,6 +555,8 @@ fn webpanel_proxies_f18_and_f20_to_authoritative_upstream_with_actor_headers() {
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // On macOS an accepted socket keeps the listener's non-blocking mode.
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let mut buf = [0u8; 8192];
@@ -682,6 +686,8 @@ fn sec_high_05_06_07_08_and_low_03_webpanel_hardening_e2e() {
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // On macOS an accepted socket keeps the listener's non-blocking mode.
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut buf = [0u8; 8192];
                     let n = stream.read(&mut buf).unwrap_or(0);
@@ -975,6 +981,8 @@ fn sec_authz_r2_01_and_02_webpanel_delegation_header_and_console_temp_block() {
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // On macOS an accepted socket keeps the listener's non-blocking mode.
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut buf = [0u8; 8192];
                     let n = stream.read(&mut buf).unwrap_or(0);

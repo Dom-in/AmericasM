@@ -303,12 +303,25 @@ if type(RegisterCommand) == "function" then
     end, false)
 end
 
+local function isTrustedStreamerCaller()
+    local invoker = type(GetInvokingResource) == "function" and GetInvokingResource() or nil
+    return invoker == nil or invoker == "americasm-core-ui"
+end
+
 if type(exports) == "function" or type(exports) == "table" then
     exports("IsStreamerModeActive", function()
         return streamerModeActive
     end)
-    exports("SetStreamerMode", setStreamerMode)
+    exports("SetStreamerMode", function(enabled)
+        if not isTrustedStreamerCaller() then
+            return streamerModeActive
+        end
+        return setStreamerMode(enabled)
+    end)
     exports("ToggleStreamerMode", function()
+        if not isTrustedStreamerCaller() then
+            return streamerModeActive
+        end
         return setStreamerMode(not streamerModeActive)
     end)
     exports("RegisterSensitiveUi", registerSensitiveUi)

@@ -14,11 +14,14 @@ pub mod deeplink;
 pub mod delta_patch;
 pub mod game_dir;
 pub mod host;
+pub mod host_profiles;
 pub mod host_settings;
 pub mod hub;
 pub mod launch_watch;
 pub mod locator;
+pub mod nat_probe;
 pub mod player_id;
+pub mod prefetch;
 pub mod program;
 pub mod updater;
 pub mod winhttp;
@@ -51,6 +54,11 @@ pub use delta_patch::{
     DeltaPatchReport, apply_verified_delta_patch_file, create_delta_patch,
     verify_and_apply_delta_patch, write_release_delta_patch,
 };
+pub use host_profiles::{
+    CatalogLoadSource, HOST_PROFILES_DOMAIN, HOST_PROFILES_FILENAME, HOST_PROFILES_SIG_FILENAME,
+    HostProfileCatalog, HostProfileCatalogError, MAX_HOST_PROFILES_BYTES,
+    host_profiles_transcript, sign_host_profiles_toml, verify_host_profiles_toml,
+};
 pub use hub::{
     AMERICASM_SERIES_S_ENV, HubPingResult, HubServerEntry, HubTab, KNOWN_SERVERS_FILENAME,
     LARP_SERIES_S_ENV, apply_ping_result, filter_hub_servers, guard_installer_mp_write_path,
@@ -64,10 +72,11 @@ pub use player_id::{
 };
 
 pub use locator::{
-    LAUNCHER_CMD_FILENAME, OFFICIAL_RELEASE_PUBKEY_HEX, SAVED_PATH_DIR, SAVED_PATH_FILENAME,
-    auto_detect_install_dirs, default_saved_path_file, is_likely_host_runtime_dir,
-    load_saved_install_path, pick_folder_dialog, rank_install_candidates, resolve_release_pubkey,
-    save_install_path, scan_shallow_candidates, write_launcher_script,
+    AutoDetectEnv, LAUNCHER_CMD_FILENAME, OFFICIAL_RELEASE_PUBKEY_HEX, SAVED_PATH_DIR,
+    SAVED_PATH_FILENAME, auto_detect_install_dirs, default_saved_path_file,
+    discover_install_candidates, is_likely_host_runtime_dir, load_saved_install_path,
+    pick_folder_dialog, rank_install_candidates, resolve_release_pubkey, save_install_path,
+    scan_shallow_candidates, write_launcher_script,
 };
 
 pub use program::{
@@ -98,12 +107,13 @@ pub use winhttp::{
     validate_allowed_https_url,
 };
 pub use wizard::{
-    FolderValidation, FriendlyError, GameLaunchSpec, HUB_SHORTCUT_FILENAME, InstallOptions,
-    LAUNCHER_CONFIG_REL, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec,
-    WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState, build_game_launch_spec,
-    build_game_launch_spec_with_appdata, build_game_launch_spec_with_options,
-    build_game_launch_spec_with_server, build_shortcut_specs, format_hub_shortcut_args,
-    format_launch_shortcut_args, friendly_error, host_display_name, prepare_isolated_launch_dirs,
+    FolderInspection, FolderValidation, FriendlyError, GameLaunchSpec, HUB_SHORTCUT_FILENAME,
+    InstallOptions, LAUNCHER_CONFIG_REL, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR,
+    ShortcutSpec, WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState,
+    build_game_launch_spec, build_game_launch_spec_with_appdata,
+    build_game_launch_spec_with_options, build_game_launch_spec_with_server, build_shortcut_specs,
+    format_hub_shortcut_args, format_launch_shortcut_args, friendly_error, host_display_name,
+    inspect_folder_for_wizard, prepare_isolated_launch_dirs,
     prepare_isolated_launch_dirs_with_appdata, read_launcher_config, refresh_keeps_shortcut,
     shortcut_belongs_to, validate_install_folder, write_launcher_config,
 };

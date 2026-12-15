@@ -526,6 +526,71 @@ pub fn title_span() -> Option<(usize, usize)> {
     (base != 0 && size != 0).then_some((base, size))
 }
 
+/// Formats a [`crate::stall_watch::StallSnapshot`], records it as a crash breadcrumb, and appends
+/// it to a specific MP-guarded crash log path (e.g. `<data_mp_dir>/asi-crash.log`).
+pub fn record_stall_snapshot_to(
+    path: &Path,
+    snapshot: &crate::stall_watch::StallSnapshot,
+) -> std::io::Result<String> {
+    let line = snapshot.to_crash_log_line();
+    crate::diag_log::record_crash_breadcrumb(line.trim_end());
+    write_crash_log_to(path, &line)?;
+    Ok(line)
+}
+
+static LAST_STALL_SNAPSHOT: std::sync::OnceLock<
+    std::sync::Mutex<Option<crate::stall_watch::StallSnapshot>>,
+> = std::sync::OnceLock::new();
+
+/// Returns a clone of the most recent [`crate::stall_watch::StallSnapshot`] captured during this
+/// process session (if any), for inclusion in symbolized diagnostic crash bundles.
+pub fn last_stall_snapshot() -> Option<crate::stall_watch::StallSnapshot> {
+    LAST_STALL_SNAPSHOT
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+}
+
+/// Formats a [`crate::stall_watch::StallSnapshot`], records it in the crash breadcrumb ring, and
+/// appends it to the active MP crash log files (`<data_mp_dir>/asi-crash.log` and secondary
+/// `%LOCALAPPDATA%\AmericasM\logs\asi-crash.log`).
+pub fn record_stall_snapshot(snapshot: &crate::stall_watch::StallSnapshot) -> String {
+    if let Ok(mut slot) = LAST_STALL_SNAPSHOT
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        *slot = Some(snapshot.clone());
+    }
+    let line = snapshot.to_crash_log_line();
+    crate::diag_log::record_crash_breadcrumb(line.trim_end());
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let mut path_scratch = [0u16; MAX_CRASH_PATH_U16];
+        // SAFETY: plain Win32 append to the pre-validated MP crash log paths.
+        unsafe { write_crash_report_files(line.as_bytes(), &mut path_scratch) };
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        if let Some(cell) = CRASH_LOG_PATH.get()
+            && let Ok(guard) = cell.lock()
+            && let Some(path) = guard.as_ref()
+        {
+            let _ = write_crash_log_to(path, &line);
+        }
+    }
+    line
+}
+
+/// Captures a live lock-free thread-stall snapshot against the active [`title_span`] and appends
+/// the deduplicated title-RVA summary into `asi-crash.log` and crash breadcrumbs.
+///
+/// Returns `None` if no title image span has been registered yet.
+pub fn capture_and_log_stall_snapshot(mark_tid: u32) -> Option<String> {
+    let (base, size) = title_span()?;
+    let snapshot = crate::stall_watch::sample_stalled_threads(base, size, mark_tid);
+    Some(record_stall_snapshot(&snapshot))
+}
+
 #[cfg(windows)]
 fn store_utf16_path_slot(
     slot: &[AtomicU16; MAX_CRASH_PATH_U16],
@@ -1667,5 +1732,44 @@ mod report_format_tests {
         assert_eq!(exception_code_name(0xC000_0374), "HEAP_CORRUPTION");
         assert_eq!(exception_code_name(0xE06D_7363), "CPP_EXCEPTION");
         assert!(!is_fatal_exception_code(0xE06D_7363));
+    }
+
+    #[test]
+    fn stall_snapshot_records_into_mp_crash_log() {
+        let base = 0x0000_7FF7_1000_0000usize;
+        let size = 0x0800_0000usize;
+        let captured = vec![
+            crate::stall_watch::CapturedThreadStack {
+                tid: 100,
+                frames: vec![
+                    0x0000_7FFD_AAAA_0010,
+                    (base + 0x0020_1000) as u64,
+                    (base + 0x0020_2000) as u64,
+                ],
+            },
+            crate::stall_watch::CapturedThreadStack {
+                tid: 101,
+                frames: vec![0x0000_7FFD_BBBB_0020],
+            },
+        ];
+        let snap = crate::stall_watch::format_stall_snapshot(&captured, 2, base, size, 100);
+        let dir = std::env::temp_dir().join(format!(
+            "americasm-stall-crash-test-{}",
+            std::process::id()
+        ));
+        let log_path = dir.join("data-mp").join(CRASH_LOG_FILENAME);
+        let _ = std::fs::remove_file(&log_path);
+
+        let line = record_stall_snapshot_to(&log_path, &snap)
+            .expect("writing stall snapshot to data-mp/asi-crash.log must succeed");
+        assert!(line.starts_with("[americasm-stall] sha="));
+        assert!(line.contains("threads=2 no_title_frames=1"));
+        assert!(line.contains("1x*[wait>201000,202000]"));
+
+        let on_disk = std::fs::read_to_string(&log_path).expect("crash log should exist");
+        assert!(on_disk.contains("[americasm-stall]"));
+        assert!(on_disk.contains("1x*[wait>201000,202000]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

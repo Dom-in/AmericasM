@@ -228,25 +228,35 @@ local function changeMoney(rec, account, amount, mode)
     return true
 end
 
+local function extractItemCountFromInventory(inv, item)
+    if type(inv) ~= "table" then
+        return 0
+    end
+    local direct = inv[item]
+    if type(direct) == "number" then
+        return direct
+    end
+    local list = type(inv.items) == "table" and inv.items or inv
+    if type(list[item]) == "number" then
+        return list[item]
+    end
+    for _, entry in pairs(list) do
+        if type(entry) == "table" then
+            local id = entry.id or entry.itemId or entry.name
+            if id == item then
+                return tonumber(entry.qty or entry.count or entry.amount) or 0
+            end
+        end
+    end
+    return 0
+end
+
 local function itemCount(rec, item)
     item = tostring(item)
     if started(INVENTORY) then
         local ok, inv = callExport(INVENTORY, "GetInventory", rec.source)
         if ok and type(inv) == "table" then
-            local direct = inv[item]
-            if type(direct) == "number" then
-                return direct
-            end
-            local list = inv.items or inv
-            for _, entry in pairs(list) do
-                if type(entry) == "table" then
-                    local id = entry.id or entry.itemId or entry.name
-                    if id == item then
-                        return tonumber(entry.qty or entry.count or entry.amount) or 0
-                    end
-                end
-            end
-            return 0
+            return extractItemCountFromInventory(inv, item)
         end
     end
     return rec.items[item] or 0
@@ -287,7 +297,7 @@ local function snapshot(rec)
     if started(INVENTORY) then
         local ok, inv = callExport(INVENTORY, "GetInventory", rec.source)
         if ok and type(inv) == "table" then
-            items = inv
+            items = type(inv.items) == "table" and inv.items or inv
         end
     else
         for k, v in pairs(rec.items) do
@@ -460,6 +470,17 @@ end)
 exports("GetItemCount", function(src, item)
     local rec = getRecord(src)
     return rec and itemCount(rec, item) or 0
+end)
+
+exports("ExtractItemCount", function(inv, item)
+    return extractItemCountFromInventory(inv, tostring(item or ""))
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == RESOURCE then
+        players = {}
+        lastDataReqAt = {}
+    end
 end)
 
 exports("AddItem", function(src, item, count)

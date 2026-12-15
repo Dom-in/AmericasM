@@ -498,19 +498,35 @@ RegisterCommand("setmoney", function(src, args)
     end
 end, true)
 
-OnTick(function(_dtMs)
-    if not EconomyConfig.enabled then
-        return
-    end
-    if paycheckInProgress then
-        stepPaycheckCycle()
-        return
-    end
-    local now = os.time()
-    if now - lastPaycheckUnix >= EconomyConfig.paycheckIntervalSecs then
-        if startPaycheckCycle(now) then
-            stepPaycheckCycle()
+local economyStopped = false
+
+if type(CreateThread) == "function" and type(Wait) == "function" then
+    CreateThread(function()
+        while not economyStopped do
+            -- One batch per tick while a payday runs (a few ticks), one check per second idle.
+            Wait(paycheckInProgress and 0 or 1000)
+            if economyStopped or not EconomyConfig.enabled then
+                -- idle while disabled or stopping
+            elseif paycheckInProgress then
+                stepPaycheckCycle()
+            else
+                local now = os.time()
+                if now - lastPaycheckUnix >= EconomyConfig.paycheckIntervalSecs then
+                    if startPaycheckCycle(now) then
+                        stepPaycheckCycle()
+                    end
+                end
+            end
         end
+    end)
+end
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-economy" then
+        economyStopped = true
+        paycheckQueue = {}
+        paycheckCursor = 1
+        paycheckInProgress = false
     end
 end)
 
@@ -586,6 +602,8 @@ AddEventHandler("playerJoining", function(playerId)
     if pid ~= nil then
         activePlayers[pid] = true
         ensureLedger(pid)
+        syncAccountBags(pid, "cash")
+        syncAccountBags(pid, "bank")
     end
 end)
 

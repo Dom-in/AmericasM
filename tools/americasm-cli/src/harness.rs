@@ -9,6 +9,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "profile_budget.rs"]
+pub mod profile_budget;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,6 +48,24 @@ pub struct TestRunReport {
     pub client_leaked_handles: usize,
     pub quarantined_resources: Vec<String>,
     pub conflict_report: ConflictReport,
+    /// Tick cost per loaded resource and side after the idle ticks of
+    /// [`run_resource_tests_profiled`] (empty without them).
+    pub profile: Vec<TickProfile>,
+}
+
+/// One resource's Lua tick cost on one side, from the runtime's own metrics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TickProfile {
+    pub resource: String,
+    /// `server` or `client`.
+    pub side: &'static str,
+    /// Mean tick time over the idle ticks, microseconds.
+    pub idle_avg_us: f64,
+    /// Longest tick over the idle ticks, microseconds.
+    pub idle_max_us: u64,
+    /// Ticks over the warning budget so far (the test ticks included).
+    pub warnings: u64,
+    pub memory_bytes: usize,
 }
 
 /// In-memory SQLite [`DbBridge`] enforcing strict `validate_resource_sql` isolation.
@@ -150,6 +171,55 @@ impl DbBridge for MemorySqliteBridge {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(out)
     }
+
+    fn change_column(
+        &self,
+        resource: &str,
+        change: &americasm_scripting::ColumnChange,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().expect("sqlite lock");
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        americasm_scripting::run_column_change(
+            resource,
+            change,
+            &mut |table| read_table_schema(&tx, table),
+            &mut |sql| tx.execute_batch(sql).map_err(|e| e.to_string()),
+        )?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+}
+
+/// `CREATE TABLE` and named `CREATE INDEX` statements of `table` (`None`: no such table).
+fn read_table_schema(
+    conn: &rusqlite::Connection,
+    table: &str,
+) -> Result<Option<americasm_scripting::TableSchema>, String> {
+    use rusqlite::OptionalExtension;
+    let create_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(create_sql) = create_sql else {
+        return Ok(None);
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1 AND sql IS NOT NULL ORDER BY rowid",
+        )
+        .map_err(|e| e.to_string())?;
+    let index_sqls = stmt
+        .query_map([table], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(Some(americasm_scripting::TableSchema {
+        create_sql,
+        index_sqls,
+    }))
 }
 fn db_to_sql_value(v: &DbValue) -> rusqlite::types::Value {
     match v {
@@ -529,6 +599,16 @@ pub fn run_resource_tests(
     target_dir: &Path,
     extra_resources_dir: Option<&Path>,
 ) -> Result<TestRunReport, String> {
+    run_resource_tests_profiled(target_dir, extra_resources_dir, 0)
+}
+
+/// [`run_resource_tests`], then `idle_ticks` more ticks with nothing happening, and the tick
+/// cost of every loaded resource on both sides in [`TestRunReport::profile`].
+pub fn run_resource_tests_profiled(
+    target_dir: &Path,
+    extra_resources_dir: Option<&Path>,
+    idle_ticks: u32,
+) -> Result<TestRunReport, String> {
     if !target_dir.join("resource.toml").is_file() {
         return Err(format!(
             "resource.toml not found in {}",
@@ -695,6 +775,46 @@ pub fn run_resource_tests(
         }
     }
 
+    let mut profile = Vec::new();
+    if idle_ticks > 0 {
+        let mut st = state.lock().expect("state lock");
+        // (resource, side) -> (sum, max, ticks) of the tick time after each idle tick.
+        let mut acc: BTreeMap<(String, &'static str), (u64, u64, u64)> = BTreeMap::new();
+        for _ in 0..idle_ticks {
+            st.advance_ticks(1, 50)?;
+            for name in &st.loaded_order {
+                for (side, metrics) in [
+                    ("server", st.server_rt.metrics(name)),
+                    ("client", st.client_rt.metrics(name)),
+                ] {
+                    if let Some(m) = metrics {
+                        let e = acc.entry((name.clone(), side)).or_insert((0, 0, 0));
+                        e.0 += m.last_tick_us;
+                        e.1 = e.1.max(m.last_tick_us);
+                        e.2 += 1;
+                    }
+                }
+            }
+        }
+        for ((resource, side), (sum, max, ticks)) in acc {
+            let metrics = if side == "server" {
+                st.server_rt.metrics(&resource)
+            } else {
+                st.client_rt.metrics(&resource)
+            };
+            let (warnings, memory_bytes) = metrics.map_or((0, 0), |m| (m.warnings, m.memory_bytes));
+            profile.push(TickProfile {
+                resource,
+                side,
+                idle_avg_us: sum as f64 / ticks.max(1) as f64,
+                idle_max_us: max,
+                warnings,
+                memory_bytes,
+            });
+        }
+        profile.sort_by(|a, b| b.idle_avg_us.total_cmp(&a.idle_avg_us));
+    }
+
     // Deterministic teardown: unload in reverse dependency order and assert zero handle leaks!
     let mut st = state.lock().expect("state lock");
     let mut quarantined = Vec::new();
@@ -748,6 +868,7 @@ pub fn run_resource_tests(
         client_leaked_handles: client_leaks,
         quarantined_resources: quarantined,
         conflict_report,
+        profile,
     })
 }
 
@@ -1258,7 +1379,7 @@ mod r08_client_tests {
 
         // 4. Full dual-VM Lua test suite inside resources/americasm-lib/tests/ passes cleanly.
         let rep = run_resource_tests(&lib_dir, lib_dir.parent()).expect("americasm-lib tests");
-        assert_eq!(rep.test_files_executed, 1);
+        assert_eq!(rep.test_files_executed, 4); // + target_idle_keys, callback_busy_retry
         assert_eq!(rep.server_leaked_handles, 0);
         assert_eq!(rep.client_leaked_handles, 0);
     }

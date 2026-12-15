@@ -8,25 +8,32 @@
 //!   boundary decoding and automatic original-byte restoration on `Drop`
 
 pub mod asm;
+pub mod registry;
 pub mod trampoline;
 
 use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
 
 pub use asm::{HookCallback, HookRegs};
+pub use registry::{
+    DEFAULT_CIRCUIT_BREAKER_THRESHOLD, HookCriticality, HookMetricsSnapshot, HookRegistry,
+    HookSlot, ffi_guard_slot, global_registry, register_hook,
+};
 pub use trampoline::{
     HookError, NearAllocCallback, TrampolineMem, is_code_readable, patch_code,
     register_near_allocator, rel32, retired_trampoline_count,
 };
 
-// Retired `SafeCallbackBox`es must stay boxed so their heap pointer (`ctx_ptr`) embedded in
-// retired trampolines remains stably pinned for process lifetime.
+// Retired `SafeCallbackBox`es and `SafeCallbackPair`s must stay boxed so their heap pointers
+// embedded in retired trampolines remain stably pinned for process lifetime.
 #[allow(clippy::vec_box)]
 static RETIRED_SAFE_BOXES: OnceLock<Mutex<Vec<Box<SafeCallbackBox>>>> = OnceLock::new();
+#[allow(clippy::vec_box)]
+static RETIRED_SAFE_PAIRS: OnceLock<Mutex<Vec<Box<SafeCallbackPair>>>> = OnceLock::new();
 
 fn retire_safe_box(boxed: Option<Box<SafeCallbackBox>>) {
     if let Some(b) = boxed {
@@ -37,10 +44,19 @@ fn retire_safe_box(boxed: Option<Box<SafeCallbackBox>>) {
     }
 }
 
+fn retire_safe_pair(boxed: Option<Box<SafeCallbackPair>>) {
+    if let Some(b) = boxed {
+        let cell = RETIRED_SAFE_PAIRS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = cell.lock() {
+            guard.push(b);
+        }
+    }
+}
+
 /// Rust-ABI hook callback wrapped automatically inside `catch_unwind` at the FFI boundary.
 pub type SafeHookCallback = fn(regs: &mut HookRegs, user_data: usize);
 
-static CAUGHT_PANICS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CAUGHT_PANICS: AtomicU64 = AtomicU64::new(0);
 
 /// Total panics safely caught across FFI hook boundaries in this process.
 pub fn caught_panics_count() -> u64 {
@@ -73,9 +89,14 @@ pub fn ffi_guard<R, F: FnOnce() -> R>(hook_name: &'static str, default: R, f: F)
 }
 
 struct SafeCallbackBox {
-    name: &'static str,
+    slot: Arc<HookSlot>,
     cb: SafeHookCallback,
     user_data: usize,
+}
+
+struct SafeCallbackPair {
+    before: Box<SafeCallbackBox>,
+    after: Box<SafeCallbackBox>,
 }
 
 extern "C" fn safe_callback_trampoline(regs: *mut HookRegs, ctx_ptr: usize) {
@@ -85,7 +106,53 @@ extern "C" fn safe_callback_trampoline(regs: *mut HookRegs, ctx_ptr: usize) {
     // SAFETY: `ctx_ptr` points to a heap-allocated `SafeCallbackBox` kept alive for the
     // entire active lifetime of `CallSiteHook`/`EntryDetour` (unhooked before drop).
     let ctx = unsafe { &*(ctx_ptr as *const SafeCallbackBox) };
-    ffi_guard(ctx.name, (), || {
+    let completed = ctx.slot.execute(false, || {
+        // SAFETY: `regs` is a valid 16-byte aligned `HookRegs` frame constructed by `asm`.
+        let r = unsafe { &mut *regs };
+        (ctx.cb)(r, ctx.user_data);
+        true
+    });
+    if !completed {
+        // If a skippable callback panicked after setting `skip_call = 1` (or was bypassed),
+        // restore `skip_call = 0` so the original callee still executes normally.
+        // SAFETY: `regs` was validated non-null above and points to the live `HookRegs` frame.
+        unsafe {
+            (*regs).skip_call = 0;
+        }
+    }
+}
+
+extern "C" fn safe_pair_before_trampoline(regs: *mut HookRegs, pair_ptr: usize) {
+    if regs.is_null() || pair_ptr == 0 {
+        return;
+    }
+    // SAFETY: `pair_ptr` points to a heap-allocated `SafeCallbackPair` kept alive for the
+    // entire active lifetime of `CallSiteHook` (and retired on drop).
+    let pair = unsafe { &*(pair_ptr as *const SafeCallbackPair) };
+    let ctx = &pair.before;
+    let completed = ctx.slot.execute(false, || {
+        // SAFETY: `regs` is a valid 16-byte aligned `HookRegs` frame constructed by `asm`.
+        let r = unsafe { &mut *regs };
+        (ctx.cb)(r, ctx.user_data);
+        true
+    });
+    if !completed {
+        // SAFETY: `regs` was validated non-null above and points to the live `HookRegs` frame.
+        unsafe {
+            (*regs).skip_call = 0;
+        }
+    }
+}
+
+extern "C" fn safe_pair_after_trampoline(regs: *mut HookRegs, pair_ptr: usize) {
+    if regs.is_null() || pair_ptr == 0 {
+        return;
+    }
+    // SAFETY: `pair_ptr` points to a heap-allocated `SafeCallbackPair` kept alive for the
+    // entire active lifetime of `CallSiteHook` (and retired on drop).
+    let pair = unsafe { &*(pair_ptr as *const SafeCallbackPair) };
+    let ctx = &pair.after;
+    ctx.slot.execute((), || {
         // SAFETY: `regs` is a valid 16-byte aligned `HookRegs` frame constructed by `asm`.
         let r = unsafe { &mut *regs };
         (ctx.cb)(r, ctx.user_data);
@@ -100,6 +167,7 @@ pub struct CallSiteHook {
     original_bytes: [u8; 5],
     _trampoline: TrampolineMem,
     _safe_boxes: [Option<Box<SafeCallbackBox>>; 2],
+    _safe_pair: Option<Box<SafeCallbackPair>>,
     active: bool,
 }
 
@@ -142,7 +210,7 @@ impl CallSiteHook {
     }
 
     /// Panic-safe variant of [`Self::install_before`] that runs a Rust [`SafeHookCallback`]
-    /// inside `std::panic::catch_unwind` at the FFI boundary.
+    /// inside `std::panic::catch_unwind` at the FFI boundary (registered as [`HookCriticality::Critical`]).
     ///
     /// # Safety
     /// Same preconditions as [`Self::install_before`].
@@ -152,14 +220,92 @@ impl CallSiteHook {
         before_cb: SafeHookCallback,
         user_data: usize,
     ) -> Result<Self, HookError> {
+        unsafe {
+            Self::install_before_guarded(
+                call_site,
+                name,
+                HookCriticality::Critical,
+                before_cb,
+                user_data,
+            )
+        }
+    }
+
+    /// Registry-tracked, panic-safe variant of [`Self::install_before`] with explicit
+    /// [`HookCriticality`] circuit-breaking.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::install_before`].
+    pub unsafe fn install_before_guarded(
+        call_site: usize,
+        name: &'static str,
+        criticality: HookCriticality,
+        before_cb: SafeHookCallback,
+        user_data: usize,
+    ) -> Result<Self, HookError> {
         let original_target = unsafe { decode_call_site(call_site)? };
         let boxed = Box::new(SafeCallbackBox {
-            name,
+            slot: register_hook(name, criticality),
             cb: before_cb,
             user_data,
         });
         let ctx_ptr = (&*boxed as *const SafeCallbackBox) as usize;
         let stub = asm::build_before_stub(original_target, safe_callback_trampoline, ctx_ptr);
+        unsafe {
+            Self::patch_with_stub(call_site, original_target, &stub, [Some(boxed), None], None)
+        }
+    }
+
+    /// Panic-safe variant of [`Self::install_before_skippable`] wrapping `before_cb` in
+    /// [`HookRegistry`] panic containment (`HookCriticality::Critical`).
+    ///
+    /// If `before_cb` panics (or is bypassed via circuit-breaker in
+    /// [`Self::install_before_skippable_guarded`]), `regs.skip_call` remains `0` so the original
+    /// callee executes normally.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::install_before_skippable`].
+    pub unsafe fn install_before_skippable_safe(
+        call_site: usize,
+        name: &'static str,
+        before_cb: SafeHookCallback,
+        user_data: usize,
+    ) -> Result<Self, HookError> {
+        unsafe {
+            Self::install_before_skippable_guarded(
+                call_site,
+                name,
+                HookCriticality::Critical,
+                before_cb,
+                user_data,
+            )
+        }
+    }
+
+    /// Registry-tracked, panic-safe variant of [`Self::install_before_skippable`] with explicit
+    /// [`HookCriticality`] circuit-breaking.
+    ///
+    /// When a [`HookCriticality::NonCritical`] callback trips its circuit breaker, future calls
+    /// cleanly auto-bypass the callback and execute the original callee without skipping.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::install_before_skippable`].
+    pub unsafe fn install_before_skippable_guarded(
+        call_site: usize,
+        name: &'static str,
+        criticality: HookCriticality,
+        before_cb: SafeHookCallback,
+        user_data: usize,
+    ) -> Result<Self, HookError> {
+        let original_target = unsafe { decode_call_site(call_site)? };
+        let boxed = Box::new(SafeCallbackBox {
+            slot: register_hook(name, criticality),
+            cb: before_cb,
+            user_data,
+        });
+        let ctx_ptr = (&*boxed as *const SafeCallbackBox) as usize;
+        let stub =
+            asm::build_skippable_before_stub(original_target, safe_callback_trampoline, ctx_ptr);
         unsafe {
             Self::patch_with_stub(call_site, original_target, &stub, [Some(boxed), None], None)
         }
@@ -195,9 +341,32 @@ impl CallSiteHook {
         after_cb: SafeHookCallback,
         user_data: usize,
     ) -> Result<Self, HookError> {
+        unsafe {
+            Self::install_after_guarded(
+                call_site,
+                name,
+                HookCriticality::Critical,
+                after_cb,
+                user_data,
+            )
+        }
+    }
+
+    /// Registry-tracked, panic-safe variant of [`Self::install_after`] with explicit
+    /// [`HookCriticality`] circuit-breaking.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::install_after`].
+    pub unsafe fn install_after_guarded(
+        call_site: usize,
+        name: &'static str,
+        criticality: HookCriticality,
+        after_cb: SafeHookCallback,
+        user_data: usize,
+    ) -> Result<Self, HookError> {
         let original_target = unsafe { decode_call_site(call_site)? };
         let boxed = Box::new(SafeCallbackBox {
-            name,
+            slot: register_hook(name, criticality),
             cb: after_cb,
             user_data,
         });
@@ -241,11 +410,124 @@ impl CallSiteHook {
         }
     }
 
+    /// Panic-safe variant of [`Self::install_before_after`] wrapping both callbacks in
+    /// [`HookRegistry`] panic containment (`HookCriticality::Critical`).
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::install_after`].
+    pub unsafe fn install_before_after_safe(
+        call_site: usize,
+        before_name: &'static str,
+        before_cb: SafeHookCallback,
+        after_name: &'static str,
+        after_cb: SafeHookCallback,
+        user_data: usize,
+    ) -> Result<Self, HookError> {
+        unsafe {
+            Self::install_before_after_guarded(
+                call_site,
+                before_name,
+                before_cb,
+                after_name,
+                after_cb,
+                HookCriticality::Critical,
+                user_data,
+            )
+        }
+    }
+
+    /// Registry-tracked, panic-safe variant of [`Self::install_before_after`] with explicit
+    /// [`HookCriticality`] circuit-breaking.
+    ///
+    /// Note: both callbacks receive the same `SafeBeforeAfterCtx` pointer via `user_data` and
+    /// dispatch to their respective registered [`HookSlot`]s independently.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::install_after`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn install_before_after_guarded(
+        call_site: usize,
+        before_name: &'static str,
+        before_cb: SafeHookCallback,
+        after_name: &'static str,
+        after_cb: SafeHookCallback,
+        criticality: HookCriticality,
+        user_data: usize,
+    ) -> Result<Self, HookError> {
+        let original_target = unsafe { decode_call_site(call_site)? };
+        let before_box = Box::new(SafeCallbackBox {
+            slot: register_hook(before_name, criticality),
+            cb: before_cb,
+            user_data,
+        });
+        let after_box = Box::new(SafeCallbackBox {
+            slot: register_hook(after_name, criticality),
+            cb: after_cb,
+            user_data,
+        });
+        // `build_after_stub_with_unwind` passes one shared `user_data` to both callbacks; pack
+        // both stable `SafeCallbackBox` pointers into a dedicated pair wrapper so each callback
+        // tracks its own `HookSlot` cleanly without aliasing.
+        let pair = Box::new(SafeCallbackPair {
+            before: before_box,
+            after: after_box,
+        });
+        let pair_ptr = (&*pair as *const SafeCallbackPair) as usize;
+        let (stub, rf_off) = asm::build_after_stub_with_unwind(
+            original_target,
+            Some(safe_pair_before_trampoline),
+            safe_pair_after_trampoline,
+            pair_ptr,
+        );
+        unsafe {
+            Self::patch_with_stub_pair(call_site, original_target, &stub, pair, Some(rf_off))
+        }
+    }
+
     unsafe fn patch_with_stub(
         call_site: usize,
         original_target: usize,
         stub: &[u8],
         safe_boxes: [Option<Box<SafeCallbackBox>>; 2],
+        unwind_rf_off: Option<usize>,
+    ) -> Result<Self, HookError> {
+        unsafe {
+            Self::patch_with_stub_inner(
+                call_site,
+                original_target,
+                stub,
+                safe_boxes,
+                None,
+                unwind_rf_off,
+            )
+        }
+    }
+
+    unsafe fn patch_with_stub_pair(
+        call_site: usize,
+        original_target: usize,
+        stub: &[u8],
+        safe_pair: Box<SafeCallbackPair>,
+        unwind_rf_off: Option<usize>,
+    ) -> Result<Self, HookError> {
+        unsafe {
+            Self::patch_with_stub_inner(
+                call_site,
+                original_target,
+                stub,
+                [None, None],
+                Some(safe_pair),
+                unwind_rf_off,
+            )
+        }
+    }
+
+    unsafe fn patch_with_stub_inner(
+        call_site: usize,
+        original_target: usize,
+        stub: &[u8],
+        safe_boxes: [Option<Box<SafeCallbackBox>>; 2],
+        safe_pair: Option<Box<SafeCallbackPair>>,
         unwind_rf_off: Option<usize>,
     ) -> Result<Self, HookError> {
         let trampoline = TrampolineMem::allocate_and_seal(call_site, stub)?;
@@ -269,6 +551,7 @@ impl CallSiteHook {
             original_bytes,
             _trampoline: trampoline,
             _safe_boxes: safe_boxes,
+            _safe_pair: safe_pair,
             active: true,
         })
     }
@@ -303,6 +586,7 @@ impl Drop for CallSiteHook {
         let _ = self.unhook();
         retire_safe_box(self._safe_boxes[0].take());
         retire_safe_box(self._safe_boxes[1].take());
+        retire_safe_pair(self._safe_pair.take());
     }
 }
 
@@ -336,7 +620,8 @@ impl EntryDetour {
         unsafe { Self::install_inner(target_fn, callback, user_data, None) }
     }
 
-    /// Panic-safe variant of [`Self::install`] wrapping a Rust [`SafeHookCallback`] in `catch_unwind`.
+    /// Panic-safe variant of [`Self::install`] wrapping a Rust [`SafeHookCallback`] in `catch_unwind`
+    /// (`HookCriticality::Critical`).
     ///
     /// # Safety
     /// Same preconditions as [`Self::install`].
@@ -346,8 +631,31 @@ impl EntryDetour {
         callback: SafeHookCallback,
         user_data: usize,
     ) -> Result<Self, HookError> {
+        unsafe {
+            Self::install_guarded(
+                target_fn,
+                name,
+                HookCriticality::Critical,
+                callback,
+                user_data,
+            )
+        }
+    }
+
+    /// Registry-tracked, panic-safe variant of [`Self::install`] with explicit [`HookCriticality`]
+    /// circuit-breaking.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::install`].
+    pub unsafe fn install_guarded(
+        target_fn: usize,
+        name: &'static str,
+        criticality: HookCriticality,
+        callback: SafeHookCallback,
+        user_data: usize,
+    ) -> Result<Self, HookError> {
         let boxed = Box::new(SafeCallbackBox {
-            name,
+            slot: register_hook(name, criticality),
             cb: callback,
             user_data,
         });
@@ -355,11 +663,59 @@ impl EntryDetour {
         unsafe { Self::install_inner(target_fn, safe_callback_trampoline, ctx_ptr, Some(boxed)) }
     }
 
+    /// Like [`Self::install_safe`], but the callback may set `regs.skip_call = 1` to make the
+    /// hooked function return to its caller at once, without running. `rax` is then whatever
+    /// the callback left in it. A callback that panics never skips.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::install`]. Skipping is only sound for a function whose
+    /// caller needs nothing from it: no return value it reads, no state it expects changed.
+    pub unsafe fn install_skippable_safe(
+        target_fn: usize,
+        name: &'static str,
+        callback: SafeHookCallback,
+        user_data: usize,
+    ) -> Result<Self, HookError> {
+        let boxed = Box::new(SafeCallbackBox {
+            slot: register_hook(name, HookCriticality::Critical),
+            cb: callback,
+            user_data,
+        });
+        let ctx_ptr = (&*boxed as *const SafeCallbackBox) as usize;
+        unsafe {
+            Self::install_with(
+                target_fn,
+                safe_callback_trampoline,
+                ctx_ptr,
+                Some(boxed),
+                asm::build_skippable_detour_stub,
+            )
+        }
+    }
+
     unsafe fn install_inner(
         target_fn: usize,
         callback: HookCallback,
         user_data: usize,
         safe_box: Option<Box<SafeCallbackBox>>,
+    ) -> Result<Self, HookError> {
+        unsafe {
+            Self::install_with(
+                target_fn,
+                callback,
+                user_data,
+                safe_box,
+                asm::build_detour_stub,
+            )
+        }
+    }
+
+    unsafe fn install_with(
+        target_fn: usize,
+        callback: HookCallback,
+        user_data: usize,
+        safe_box: Option<Box<SafeCallbackBox>>,
+        build_stub: fn(&[u8], usize, HookCallback, usize) -> Vec<u8>,
     ) -> Result<Self, HookError> {
         if !is_code_readable(target_fn, 32) {
             return Err(HookError::UnreadableCode {
@@ -373,7 +729,7 @@ impl EntryDetour {
         let prologue_bytes = &entry_slice[..prologue_len];
         let resume_addr = target_fn + prologue_len;
 
-        let stub = asm::build_detour_stub(prologue_bytes, resume_addr, callback, user_data);
+        let stub = build_stub(prologue_bytes, resume_addr, callback, user_data);
         let trampoline = TrampolineMem::allocate_and_seal(target_fn, &stub)?;
         let disp = rel32(target_fn + 5, trampoline.addr())?;
 
@@ -475,4 +831,46 @@ fn compute_safe_prologue_len(target_fn: usize, bytes: &[u8]) -> Result<usize, Ho
         total += instr.len();
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod panic_skip_reset_tests {
+    use super::*;
+
+    fn panicking_skip_cb(regs: &mut HookRegs, _user_data: usize) {
+        regs.skip_call = 1;
+        panic!("simulated skippable hook panic after setting skip_call = 1");
+    }
+
+    #[test]
+    fn skippable_callback_panic_resets_skip_call_to_zero() {
+        let reg = HookRegistry::new();
+        let slot = reg.register("test_skip_reset", HookCriticality::Critical);
+        let boxed = Box::new(SafeCallbackBox {
+            slot,
+            cb: panicking_skip_cb,
+            user_data: 0,
+        });
+        let ctx_ptr = (&*boxed as *const SafeCallbackBox) as usize;
+        let mut regs: HookRegs = unsafe { std::mem::zeroed() };
+        safe_callback_trampoline(&mut regs as *mut HookRegs, ctx_ptr);
+        assert_eq!(
+            regs.skip_call, 0,
+            "panic after setting skip_call = 1 must reset skip_call to 0"
+        );
+    }
+
+    #[test]
+    fn registry_re_register_updates_changed_criticality() {
+        let reg = HookRegistry::new();
+        let s1 = reg.register("re_reg_hook", HookCriticality::NonCritical);
+        assert_eq!(s1.criticality(), HookCriticality::NonCritical);
+        let s2 = reg.register("re_reg_hook", HookCriticality::Critical);
+        assert_eq!(s2.criticality(), HookCriticality::Critical);
+        assert_eq!(reg.len(), 1);
+        assert_eq!(
+            reg.get("re_reg_hook").unwrap().criticality(),
+            HookCriticality::Critical
+        );
+    }
 }

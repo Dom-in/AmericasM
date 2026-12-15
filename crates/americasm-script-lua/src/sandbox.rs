@@ -1,9 +1,10 @@
 //! Sandboxed Lua 5.4 VM creation, `LUA_MASKCOUNT` CPU watchdog, memory limit, and
 //! generational/incremental GC configuration.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mlua::{
     Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Thread, Value, VmState,
@@ -17,6 +18,14 @@ pub const DEFAULT_WARN_BUDGET_US: u64 = 500;
 
 /// Default hard tick CPU watchdog abort threshold in microseconds (2.0 ms).
 pub const DEFAULT_HARD_BUDGET_US: u64 = 2_000;
+
+/// Default number of hard watchdog trips within [`DEFAULT_WATCHDOG_STRIKE_WINDOW_SECS`]
+/// required before quarantining a resource on a single-call entry point.
+pub const DEFAULT_WATCHDOG_STRIKE_LIMIT: usize = 3;
+
+/// Default rolling window (in seconds) over which single-call watchdog strikes accumulate
+/// before quarantining a resource.
+pub const DEFAULT_WATCHDOG_STRIKE_WINDOW_SECS: u64 = 60;
 
 /// Instruction count interval for `LUA_MASKCOUNT` watchdog checks.
 pub const WATCHDOG_INSTRUCTION_INTERVAL: u32 = 10_000;
@@ -78,10 +87,6 @@ impl Default for LuaSandboxConfig {
     }
 }
 
-/// Most blocking host I/O (database) time one call may take off the CPU watchdog. Calls are already
-/// limited per tick, so a script cannot loop on I/O to escape the watchdog.
-pub const MAX_NATIVE_IO_CREDIT_PER_CALL_US: u64 = 100_000;
-
 thread_local! {
     /// Blocking host I/O time on this thread (monotonic), excluded from every armed watchdog.
     static NATIVE_IO_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -91,12 +96,30 @@ fn native_io_total_us() -> u64 {
     NATIVE_IO_US.with(std::cell::Cell::get)
 }
 
-/// Excludes a blocking host I/O call that began at `started` (e.g. a synchronous SQLite write)
-/// from the CPU watchdogs armed on this thread, including those of cross-resource export callers.
-/// The watchdog bounds Lua CPU, and a slow disk must not abort a script mid-transaction.
+/// Excludes a blocking host I/O call that began at `started` (e.g. a synchronous SQLite query,
+/// write, transaction, or KVP operation) from every CPU watchdog armed on this thread, including
+/// cross-resource export callers.
+///
+/// Zero Lua bytecode runs during the host call, and DB/KVP bridges enforce their own timeouts
+/// while DB calls are capped per turn (`MAX_DB_CALLS_PER_TURN`), so the full blocked duration is
+/// credited without capping below slow-disk commit latency.
 pub(crate) fn credit_native_io(started: Instant) {
-    let us = (started.elapsed().as_micros() as u64).min(MAX_NATIVE_IO_CREDIT_PER_CALL_US);
+    let us = started.elapsed().as_micros() as u64;
     NATIVE_IO_US.with(|c| c.set(c.get().saturating_add(us)));
+}
+
+/// RAII guard crediting blocking host I/O time on drop (including error or panic exits).
+pub(crate) struct NativeIoGuard(Instant);
+
+impl Drop for NativeIoGuard {
+    fn drop(&mut self) {
+        credit_native_io(self.0);
+    }
+}
+
+/// Pauses CPU watchdog accounting on this thread until the returned guard drops.
+pub(crate) fn pause_watchdog_for_io() -> NativeIoGuard {
+    NativeIoGuard(Instant::now())
 }
 
 /// Credits the time since `started`, spent in trusted native code a resource called (its C#
@@ -114,6 +137,9 @@ pub struct WatchdogState {
     start_us: AtomicU64,
     /// [`native_io_total_us`] when armed; I/O credited since then is not counted.
     io_at_arm_us: AtomicU64,
+    /// Non-I/O time spent blocked inside cross-resource export calls during the current arm
+    /// (callee runs under its own watchdog; capped per arm so an export loop still aborts).
+    export_credit_us: AtomicU64,
     warn_us: AtomicU64,
     hard_us: AtomicU64,
     warned: AtomicBool,
@@ -128,6 +154,7 @@ impl WatchdogState {
             active: AtomicBool::new(false),
             start_us: AtomicU64::new(0),
             io_at_arm_us: AtomicU64::new(0),
+            export_credit_us: AtomicU64::new(0),
             warn_us: AtomicU64::new(warn_us),
             hard_us: AtomicU64::new(hard_us),
             warned: AtomicBool::new(false),
@@ -145,6 +172,7 @@ impl WatchdogState {
         self.start_us.store(now_us, Ordering::Relaxed);
         self.io_at_arm_us
             .store(native_io_total_us(), Ordering::Relaxed);
+        self.export_credit_us.store(0, Ordering::Relaxed);
         self.warned.store(false, Ordering::Relaxed);
         self.tripped.store(false, Ordering::Relaxed);
         self.last_elapsed_us.store(0, Ordering::Relaxed);
@@ -158,9 +186,23 @@ impl WatchdogState {
     pub fn elapsed_us(&self) -> u64 {
         let now_us = self.epoch.elapsed().as_micros() as u64;
         let io_us = native_io_total_us().saturating_sub(self.io_at_arm_us.load(Ordering::Relaxed));
+        let export_us = self.export_credit_us.load(Ordering::Relaxed);
         now_us
             .saturating_sub(self.start_us.load(Ordering::Relaxed))
             .saturating_sub(io_us)
+            .saturating_sub(export_us)
+    }
+
+    /// Excludes non-I/O time spent waiting on a cross-resource export call from this caller's
+    /// watchdog (the callee runs under its own watchdog). Subtracting only `wall - io_delta`
+    /// prevents double-crediting DB/KVP I/O performed inside the callee, and capping per arm
+    /// prevents a tight loop of slow export calls from stalling the tick.
+    pub(crate) fn pause_for_export(&self) -> ExportWaitGuard<'_> {
+        ExportWaitGuard {
+            state: self,
+            started: Instant::now(),
+            io_at_start: native_io_total_us(),
+        }
     }
 
     pub fn warned(&self) -> bool {
@@ -221,6 +263,135 @@ impl Drop for WatchdogGuard<'_> {
         }
         self.state.active.store(false, Ordering::Release);
         self.state.hard_us.store(self.prev_hard, Ordering::Relaxed);
+    }
+}
+
+/// RAII guard crediting non-I/O cross-resource export wait time on drop without double-counting
+/// blocking host I/O already credited via [`NATIVE_IO_US`].
+pub(crate) struct ExportWaitGuard<'a> {
+    state: &'a WatchdogState,
+    started: Instant,
+    io_at_start: u64,
+}
+
+impl Drop for ExportWaitGuard<'_> {
+    fn drop(&mut self) {
+        let wall_us = self.started.elapsed().as_micros() as u64;
+        let io_delta_us = native_io_total_us().saturating_sub(self.io_at_start);
+        let non_io_us = wall_us.saturating_sub(io_delta_us);
+        let cap = self.state.hard_us().saturating_mul(10).max(20_000);
+        let prev = self.state.export_credit_us.load(Ordering::Relaxed);
+        let next = prev.saturating_add(non_io_us).min(cap);
+        self.state.export_credit_us.store(next, Ordering::Relaxed);
+    }
+}
+
+/// One recorded hard-watchdog abort inside a resource's rolling strike window.
+#[derive(Clone, Debug)]
+pub(crate) struct WatchdogStrike {
+    pub(crate) at: Instant,
+    pub(crate) entry_point: String,
+    pub(crate) elapsed_us: u64,
+    pub(crate) budget_us: u64,
+}
+
+/// Outcome of recording a single-call hard-watchdog trip in [`WatchdogStrikeWindow`].
+#[derive(Clone, Debug)]
+pub(crate) struct WatchdogStrikeOutcome {
+    pub(crate) count: usize,
+    pub(crate) limit: usize,
+    pub(crate) window_secs: u64,
+    /// `Some(history)` once `count >= limit` and the resource should be quarantined.
+    pub(crate) quarantine_history: Option<String>,
+}
+
+/// Rolling-window strike tracker for single-call watchdog aborts.
+///
+/// A resource survives transient CPU-contention spikes and is only quarantined once it reaches
+/// `limit` trips inside `window` (defaults: 3 strikes in 60 seconds).
+#[derive(Clone, Debug)]
+pub(crate) struct WatchdogStrikeWindow {
+    strikes: VecDeque<WatchdogStrike>,
+    limit: usize,
+    window: Duration,
+}
+
+impl Default for WatchdogStrikeWindow {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_WATCHDOG_STRIKE_LIMIT,
+            Duration::from_secs(DEFAULT_WATCHDOG_STRIKE_WINDOW_SECS),
+        )
+    }
+}
+
+impl WatchdogStrikeWindow {
+    pub(crate) fn new(limit: usize, window: Duration) -> Self {
+        Self {
+            strikes: VecDeque::with_capacity(limit),
+            limit: limit.max(1),
+            window,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(front) = self.strikes.front() {
+            if now.saturating_duration_since(front.at) > self.window {
+                self.strikes.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn active_count(&self, now: Instant) -> usize {
+        self.strikes
+            .iter()
+            .filter(|s| now.saturating_duration_since(s.at) <= self.window)
+            .count()
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        now: Instant,
+        entry_point: impl Into<String>,
+        elapsed_us: u64,
+        budget_us: u64,
+    ) -> WatchdogStrikeOutcome {
+        self.prune(now);
+        self.strikes.push_back(WatchdogStrike {
+            at: now,
+            entry_point: entry_point.into(),
+            elapsed_us,
+            budget_us,
+        });
+        let count = self.strikes.len();
+        let quarantine_history = (count >= self.limit).then(|| self.format_history(now));
+        WatchdogStrikeOutcome {
+            count,
+            limit: self.limit,
+            window_secs: self.window.as_secs(),
+            quarantine_history,
+        }
+    }
+
+    pub(crate) fn format_history(&self, now: Instant) -> String {
+        self.strikes
+            .iter()
+            .enumerate()
+            .map(|(idx, strike)| {
+                let age_ms = now.saturating_duration_since(strike.at).as_millis();
+                format!(
+                    "#{}:{} ({}us/{}us, -{}ms)",
+                    idx + 1,
+                    strike.entry_point,
+                    strike.elapsed_us,
+                    strike.budget_us,
+                    age_ms
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -318,6 +489,62 @@ pub(crate) fn hook_current_thread(lua: &Lua, watchdog: &Arc<WatchdogState>) {
     );
 }
 
+/// Skips a Lua 5.4 short string literal starting at `b[open]` (`"` or `'`).
+/// Returns the index immediately past the closing quote, at an unescaped newline
+/// (`\n` or `\r`), or `b.len()`.
+///
+/// Follows Lua 5.4's lexical rules (`llex.c`) so `\z` (which skips arbitrary
+/// ASCII whitespace including `\r`, `\n`, `\v`, `\f`) and line continuations
+/// (`\\\n`, `\\\r`, `\\\r\n`, `\\\n\r`) never terminate string scanning early.
+pub(crate) fn skip_lua_short_string(b: &[u8], open: usize) -> usize {
+    debug_assert!(matches!(b.get(open), Some(b'"' | b'\'')));
+    let quote = b[open];
+    let mut i = open + 1;
+    while i < b.len() {
+        let c = b[i];
+        if c == quote {
+            return i + 1;
+        }
+        if c == b'\n' || c == b'\r' {
+            return i;
+        }
+        if c == b'\\' {
+            i += 1;
+            if i >= b.len() {
+                return b.len();
+            }
+            match b[i] {
+                b'z' => {
+                    i += 1;
+                    while i < b.len()
+                        && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+                    {
+                        i += 1;
+                    }
+                }
+                b'\r' => {
+                    i += 1;
+                    if b.get(i) == Some(&b'\n') {
+                        i += 1;
+                    }
+                }
+                b'\n' => {
+                    i += 1;
+                    if b.get(i) == Some(&b'\r') {
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    b.len()
+}
+
 /// Rejects the `<close>` local attribute. A to-be-closed variable's `__close` handler runs
 /// inside the watchdog hook's own error path, where Lua has hooks switched off, so a handler
 /// that loops can never be interrupted. `setmetatable` already refuses `__close`, but the field
@@ -356,7 +583,7 @@ pub(crate) fn reject_to_be_closed_syntax(src: &str) -> Result<(), String> {
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        let tok = if c.is_ascii_whitespace() {
+        let tok = if matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
             i += 1;
             continue;
         } else if c == b'-' && b.get(i + 1) == Some(&b'-') {
@@ -364,7 +591,7 @@ pub(crate) fn reject_to_be_closed_syntax(src: &str) -> Result<(), String> {
                 Some(eqs) => long_end(b, i + 4 + eqs, eqs),
                 None => b[i..]
                     .iter()
-                    .position(|&c| c == b'\n')
+                    .position(|&c| c == b'\n' || c == b'\r')
                     .map_or(b.len(), |n| i + n),
             };
             continue;
@@ -372,11 +599,7 @@ pub(crate) fn reject_to_be_closed_syntax(src: &str) -> Result<(), String> {
             i = long_end(b, i + 2 + eqs, eqs);
             Tok::Other
         } else if c == b'"' || c == b'\'' {
-            i += 1;
-            while i < b.len() && b[i] != c && b[i] != b'\n' {
-                i += if b[i] == b'\\' { 2 } else { 1 };
-            }
-            i += 1;
+            i = skip_lua_short_string(b, i);
             Tok::Other
         } else if c.is_ascii_alphabetic() || c == b'_' {
             let start = i;
@@ -585,15 +808,16 @@ fn install_uncatchable_coroutine_and_pcall_guards(
     Ok(())
 }
 
-/// Blocks `__gc` / `__close` metamethod registration in `setmetatable` and freezes the shared
-/// `string` metatable so untrusted scripts cannot hang `gc_step_kbytes` / VM drop or tamper with
-/// string method dispatch (`SEC-04`).
+/// Blocks `__gc` / `__close` metamethod registration in `setmetatable`, prevents post-hoc
+/// assignment of `__gc` / `__close` onto any table used as a metatable (closing Lua 5.4's
+/// generic-`for` 4th control value `OP_TFORPREP` unwind bypass `P0-R2-1`), blocks `rawset` of
+/// `__gc` / `__close`, and freezes the shared `string` metatable (`SEC-04`).
 fn install_metatable_and_finalizer_guards(
     lua: &Lua,
     watchdog: &Arc<WatchdogState>,
 ) -> mlua::Result<()> {
     // 1. Freeze the shared string metatable so scripts cannot overwrite `getmetatable("").__index`
-    //    or attach `__gc` to strings.
+    //    or attach `__gc` / `__close` to strings.
     lua.load(
         r#"
         local mt = getmetatable("")
@@ -606,26 +830,228 @@ fn install_metatable_and_finalizer_guards(
     .set_mode(mlua::ChunkMode::Text)
     .exec()?;
 
-    // 2. Wrap `setmetatable(t, mt)` to reject `__gc` and `__close` keys.
-    let globals = lua.globals();
-    let orig_setmt: Function = globals.get("setmetatable")?;
+    // 2. Private C-level metatable helpers (bypass `__metatable` ONLY for installing our internal
+    //    guard metatable on tables that are themselves used as metatables; script-facing
+    //    `setmetatable` and `getmetatable` preserve standard `__metatable` protection semantics).
+    let c_setmt = lua.create_function(|_, (tbl, mt): (Table, Option<Table>)| {
+        tbl.set_metatable(mt);
+        Ok(())
+    })?;
+    let c_getmt = lua.create_function(|_, tbl: Table| Ok(tbl.metatable()))?;
+    let c_raw_tostring =
+        lua.create_function(|_, tbl: Table| Ok(format!("table: {:p}", tbl.to_pointer())))?;
     let wd = watchdog.clone();
-    globals.set(
-        "setmetatable",
-        lua.create_function(move |_, (tbl, mt): (Table, Value)| {
-            check_watchdog_not_tripped(&wd)?;
-            if let Value::Table(ref mt_tbl) = mt {
-                let has_gc = !matches!(mt_tbl.raw_get::<Value>("__gc")?, Value::Nil);
-                let has_close = !matches!(mt_tbl.raw_get::<Value>("__close")?, Value::Nil);
-                if has_gc || has_close {
-                    return Err(mlua::Error::RuntimeError(
-                        "__gc and __close metamethods are forbidden by the Lua sandbox".to_owned(),
-                    ));
+    let check_wd = lua.create_function(move |_, ()| check_watchdog_not_tripped(&wd))?;
+
+    // 3. Install tamper-proof `setmetatable`, `getmetatable`, and `rawset` wrappers inside a
+    //    closed Lua chunk (no `debug` library exists in the sandbox, so upvalues are unreachable).
+    let installer: Function = lua
+        .load(
+            r##"
+            return function(c_setmt, c_getmt, c_raw_tostring, check_wd)
+                local orig_getmt = getmetatable
+                local orig_rawget = rawget
+                local orig_rawset = rawset
+                local orig_rawlen = rawlen
+                local orig_next = next
+                local orig_type = type
+                local orig_error = error
+                local orig_select = select
+
+                local FORBIDDEN_MSG = "__gc and __close metamethods are forbidden by the Lua sandbox"
+
+                -- Weak-keyed maps tracking every table ever used as a metatable (`guarded_mts`)
+                -- and its script-visible metatable (`user_mt_of`), if any.
+                local weak_k = { __mode = "k" }
+                local guarded_mts = {}
+                c_setmt(guarded_mts, weak_k)
+                local user_mt_of = {}
+                c_setmt(user_mt_of, weak_k)
+
+                local function guard_newindex(self, k, v)
+                    if k == "__close" or k == "__gc" then
+                        orig_error(FORBIDDEN_MSG, 2)
+                    end
+                    local u = user_mt_of[self]
+                    if u == nil then
+                        orig_rawset(self, k, v)
+                        return
+                    end
+                    local ni = orig_rawget(u, "__newindex")
+                    if ni == nil then
+                        orig_rawset(self, k, v)
+                    elseif orig_type(ni) == "function" then
+                        ni(self, k, v)
+                    else
+                        ni[k] = v
+                    end
+                end
+
+                -- Shared zero-allocation guard for metatables with no user metatable of their own.
+                local default_guard_mt = {
+                    __newindex = guard_newindex,
                 }
-            }
-            orig_setmt.call::<Table>((tbl, mt))
-        })?,
-    )?;
+
+                -- Shared chained guard for metatables that also have a user parent metatable
+                -- (e.g. Lua OOP class inheritance or self-metatables `setmetatable(t, t)`).
+                local function make_chained_guard(mode)
+                    local g = {
+                        __newindex = guard_newindex,
+                        __index = function(self, k)
+                            local u = user_mt_of[self]
+                            if u == nil then return nil end
+                            local idx = orig_rawget(u, "__index")
+                            if idx == nil then return nil end
+                            if orig_type(idx) == "function" then
+                                return idx(self, k)
+                            end
+                            return idx[k]
+                        end,
+                        __call = function(self, ...)
+                            local u = user_mt_of[self]
+                            local f = u ~= nil and orig_rawget(u, "__call") or nil
+                            if f == nil then
+                                orig_error("attempt to call a table value", 2)
+                            end
+                            return f(self, ...)
+                        end,
+                        __len = function(self)
+                            local u = user_mt_of[self]
+                            local f = u ~= nil and orig_rawget(u, "__len") or nil
+                            if f ~= nil then
+                                return f(self)
+                            end
+                            return orig_rawlen(self)
+                        end,
+                        __pairs = function(self)
+                            local u = user_mt_of[self]
+                            local f = u ~= nil and orig_rawget(u, "__pairs") or nil
+                            if f ~= nil then
+                                return f(self)
+                            end
+                            return orig_next, self, nil
+                        end,
+                        __tostring = function(self)
+                            local u = user_mt_of[self]
+                            local f = u ~= nil and orig_rawget(u, "__tostring") or nil
+                            if f ~= nil then
+                                return f(self)
+                            end
+                            return c_raw_tostring(self)
+                        end,
+                    }
+                    if mode ~= nil then
+                        g.__mode = mode
+                    end
+                    return g
+                end
+
+                local shared_chained_guard = make_chained_guard(nil)
+
+                local function guard_for_parent(parent)
+                    if parent == nil then
+                        return default_guard_mt
+                    end
+                    local mode = orig_rawget(parent, "__mode")
+                    if mode ~= nil then
+                        return make_chained_guard(mode)
+                    end
+                    return shared_chained_guard
+                end
+
+                local function ensure_guarded(mt)
+                    if guarded_mts[mt] then
+                        return
+                    end
+                    local existing = c_getmt(mt)
+                    if existing ~= nil and not guarded_mts[existing] then
+                        ensure_guarded(existing)
+                    end
+                    -- Allocate guard and attach it BEFORE marking `guarded_mts[mt] = true` so a
+                    -- mid-allocation OOM can never leave `mt` marked guarded without its guard!
+                    local guard = existing ~= nil and guard_for_parent(existing) or default_guard_mt
+                    user_mt_of[mt] = existing
+                    c_setmt(mt, guard)
+                    guarded_mts[mt] = true
+                end
+
+                rawset = function(tbl, k, v)
+                    check_wd()
+                    if (k == "__close" or k == "__gc") and v ~= nil then
+                        orig_error(FORBIDDEN_MSG, 2)
+                    end
+                    return orig_rawset(tbl, k, v)
+                end
+
+                getmetatable = function(obj)
+                    if orig_type(obj) == "table" and guarded_mts[obj] then
+                        local u = user_mt_of[obj]
+                        if u == nil then
+                            return nil
+                        end
+                        local pm = orig_rawget(u, "__metatable")
+                        if pm ~= nil then
+                            return pm
+                        end
+                        if orig_type(u) == "table" and not guarded_mts[u] then
+                            ensure_guarded(u)
+                        end
+                        return u
+                    end
+                    local m = orig_getmt(obj)
+                    if orig_type(m) == "table" and not guarded_mts[m] then
+                        ensure_guarded(m)
+                    end
+                    return m
+                end
+
+                setmetatable = function(tbl, mt, ...)
+                    check_wd()
+                    if orig_type(tbl) ~= "table" then
+                        orig_error("bad argument #1 to 'setmetatable' (table expected)", 2)
+                    end
+                    if orig_select("#", mt, ...) == 0 then
+                        orig_error("bad argument #2 to 'setmetatable' (nil or table expected)", 2)
+                    end
+                    if mt ~= nil and orig_type(mt) ~= "table" then
+                        orig_error("bad argument #2 to 'setmetatable' (nil or table expected)", 2)
+                    end
+
+                    -- Preserve standard Lua `__metatable` immutability protection.
+                    local cur_user_mt
+                    if guarded_mts[tbl] then
+                        cur_user_mt = user_mt_of[tbl]
+                    else
+                        cur_user_mt = c_getmt(tbl)
+                    end
+                    if cur_user_mt ~= nil and orig_rawget(cur_user_mt, "__metatable") ~= nil then
+                        orig_error("cannot change a protected metatable", 2)
+                    end
+
+                    if mt ~= nil then
+                        if orig_rawget(mt, "__gc") ~= nil or orig_rawget(mt, "__close") ~= nil then
+                            orig_error(FORBIDDEN_MSG, 2)
+                        end
+                        ensure_guarded(mt)
+                    end
+
+                    if guarded_mts[tbl] then
+                        local guard = guard_for_parent(mt)
+                        user_mt_of[tbl] = mt
+                        c_setmt(tbl, guard)
+                    else
+                        c_setmt(tbl, mt)
+                    end
+                    return tbl
+                end
+            end
+            "##,
+        )
+        .set_name("=@cta_metatable_guards")
+        .set_mode(mlua::ChunkMode::Text)
+        .eval()?;
+
+    installer.call::<()>((c_setmt, c_getmt, c_raw_tostring, check_wd))?;
 
     Ok(())
 }
@@ -1133,5 +1559,231 @@ mod io_credit_tests {
             wd.check_budget().is_err(),
             "CPU time must still trip the watchdog"
         );
+    }
+
+    #[test]
+    fn slow_db_and_export_wait_do_not_double_credit_or_hide_cpu_spin() {
+        let wd = WatchdogState::new(500, 2_000);
+        let _guard = wd.arm(None);
+        {
+            let _export = wd.pause_for_export();
+            // Simulate a 150 ms DB commit inside a cross-resource export (> old 100 ms cap).
+            {
+                let _io = pause_watchdog_for_io();
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            // Plus 4 ms of callee work inside the export.
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        assert!(
+            wd.check_budget().is_ok(),
+            "slow DB inside export tripped caller watchdog ({} us)",
+            wd.elapsed_us()
+        );
+        // After the export returns, uncredited CPU time must still trip within the 2 ms budget
+        // (proving the 150 ms DB I/O was not double-subtracted).
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        assert!(
+            wd.check_budget().is_err(),
+            "CPU spin after slow export must still trip the watchdog ({} us)",
+            wd.elapsed_us()
+        );
+    }
+
+    #[test]
+    fn reject_to_be_closed_blocks_z_crlf_cr_and_vtab_escapes() {
+        let attacks = [
+            // `\z` skips newline inside double- and single-quoted strings
+            "local s = \"x\\z\n\"; local x <close> = t -- \"",
+            "local s = 'x\\z\r\n  '; local x <close> = t -- '",
+            // Windows CRLF and LFCR line continuations inside short strings
+            "local s = \"x\\\r\n\"; local x <close> = t -- \"",
+            "local s = 'x\\\n\r'; local x <close> = t -- '",
+            "local s = \"x\\\n\"; local x <close> = t -- \"",
+            "local s = \"x\\\r\"; local x <close> = t -- \"",
+            // CR-only single-line comment ending
+            "-- comment\rlocal x <close> = t",
+            // Vertical tab (0x0B) is Lua 5.4 whitespace between `<` and `close`
+            "local x <\x0Bclose> = t",
+            "local x <close\x0B> = t",
+        ];
+        for src in attacks {
+            assert!(
+                reject_to_be_closed_syntax(src).is_err(),
+                "expected <close> escape to be rejected: {src:?}"
+            );
+        }
+
+        // Legitimate strings containing "<close>" across \z or CRLF continuations remain allowed.
+        let benign = [
+            "local s = \"prefix\\z\n <close> suffix\"",
+            "local s = \"prefix\\\r\n <close> suffix\"",
+            "local s = 'prefix\\\n\r <close> suffix'",
+            "local s = \"escaped \\\\z\" -- <close>",
+        ];
+        for src in benign {
+            assert!(
+                reject_to_be_closed_syntax(src).is_ok(),
+                "legitimate string should be allowed: {src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p0_r2_1_metatable_guard_blocks_post_hoc_close_and_generic_for_bypass() {
+        let cfg = LuaSandboxConfig {
+            hard_budget_us: 25_000,
+            warn_budget_us: 10_000,
+            ..LuaSandboxConfig::default()
+        };
+        let (lua, wd) = create_sandboxed_vm(cfg).expect("create sandboxed vm");
+
+        // 1. All post-hoc __close / __gc mutation attempts must fail cleanly.
+        let attacks = [
+            // Direct & dynamic assignment onto a metatable after setmetatable
+            r#"local mt = {}; setmetatable({}, mt); mt.__close = function() end"#,
+            r#"local mt = {}; setmetatable({}, mt); mt["__" .. "close"] = function() end"#,
+            r#"local mt = {}; setmetatable({}, mt); mt["__" .. "gc"] = function() end"#,
+            // rawset bypass
+            r#"local mt = {}; setmetatable({}, mt); rawset(mt, "__close", function() end)"#,
+            r#"rawset({}, "__gc", function() end)"#,
+            // Trying to strip or replace the guard metatable on `mt`
+            r#"local mt = {}; setmetatable({}, mt); setmetatable(mt, nil); mt.__close = function() end"#,
+            r#"local mt = {}; setmetatable({}, mt); setmetatable(mt, {}); mt.__close = function() end"#,
+            // Pre-existing protected metatable on `mt` BEFORE `setmetatable({}, mt)`
+            r#"local lock = { __metatable = "locked" }; local mt = setmetatable({}, lock); setmetatable({}, mt); mt.__close = function() end"#,
+            // Self-metatable `setmetatable(t, t)`
+            r#"local t = {}; setmetatable(t, t); t.__close = function() end"#,
+        ];
+        for (idx, code) in attacks.iter().enumerate() {
+            let res = lua.load(*code).exec();
+            assert!(
+                res.is_err(),
+                "attack #{idx} unexpectedly succeeded: {code}"
+            );
+        }
+
+        // 2. Generic-for 4th control value cannot acquire `__close`, so Lua 5.4 rejects the
+        //    non-closable 4th value immediately instead of executing an unguarded `__close`
+        //    during watchdog unwind.
+        let _guard = wd.arm(Some(25_000));
+        let started = Instant::now();
+        let res = lua
+            .load(
+                r#"
+                local mt = {}
+                local t = setmetatable({}, mt)
+                local ok_set = pcall(function() mt["__" .. "close"] = function() while true do end end end)
+                assert(not ok_set, "post-hoc __close must be rejected")
+                local function make_iter()
+                    return function() return 1 end, nil, nil, t
+                end
+                for _ in make_iter() do
+                    while true do end
+                end
+                "#,
+            )
+            .exec();
+        let elapsed_ms = started.elapsed().as_millis();
+        let err_msg = res
+            .expect_err("generic-for with non-closable 4th value must fail cleanly")
+            .to_string();
+        assert!(
+            err_msg.contains("non-closable"),
+            "expected Lua 5.4 non-closable rejection, got: {err_msg}"
+        );
+        assert!(
+            elapsed_ms < 500,
+            "generic-for unwind must not hang in __close (elapsed={elapsed_ms}ms)"
+        );
+
+        // 3. Legitimate Lua OOP inheritance & getmetatable transparency must remain intact.
+        drop(_guard);
+        let ok: bool = lua
+            .load(
+                r#"
+                local Animal = { kind = "animal" }
+                Animal.__index = Animal
+                local Dog = setmetatable({ legs = 4 }, { __index = Animal })
+                Dog.__index = Dog
+                local d = setmetatable({ name = "Rex" }, Dog)
+                assert(d.name == "Rex")
+                assert(d.legs == 4)
+                assert(d.kind == "animal")
+                assert(getmetatable(d) == Dog)
+                assert(getmetatable(Animal) == nil)
+                local locked = setmetatable({}, { __metatable = "sealed" })
+                assert(getmetatable(locked) == "sealed")
+                local ok_change = pcall(setmetatable, locked, {})
+                assert(not ok_change)
+                -- Self-metatable OOP pattern still works for normal fields & __index
+                local Proto = {}
+                Proto.__index = Proto
+                setmetatable(Proto, Proto)
+                Proto.hello = "world"
+                local inst = setmetatable({}, Proto)
+                assert(inst.hello == "world")
+                assert(type(tostring(Proto)) == "string")
+                return true
+                "#,
+            )
+            .eval()
+            .expect("legitimate Lua OOP patterns must succeed");
+        assert!(ok);
+
+        // 4. P0-R3-1 defense-in-depth: even if host Rust attaches a raw metatable without
+        //    `__metatable = "protected"`, `getmetatable` must auto-guard it so `__close`
+        //    cannot be injected onto it.
+        let raw_host_tbl = lua.create_table().unwrap();
+        let raw_host_mt = lua.create_table().unwrap();
+        raw_host_tbl.set_metatable(Some(raw_host_mt));
+        lua.globals().set("__raw_host_tbl", raw_host_tbl).unwrap();
+        let blocked: bool = lua
+            .load(
+                r#"
+                local mt = getmetatable(__raw_host_tbl)
+                assert(type(mt) == "table")
+                local ok_close = pcall(function() mt.__close = function() end end)
+                local ok_gc = pcall(function() mt.__gc = function() end end)
+                return (not ok_close) and (not ok_gc)
+                "#,
+            )
+            .eval()
+            .expect("getmetatable defense-in-depth must block __close/__gc");
+        assert!(blocked);
+    }
+
+    #[test]
+    fn watchdog_strike_window_rolls_over_60s() {
+        let t0 = Instant::now();
+        let mut win = WatchdogStrikeWindow::default();
+        assert_eq!(win.active_count(t0), 0);
+
+        let o1 = win.record(t0, "server_callback:a", 2_500, 2_000);
+        assert_eq!(o1.count, 1);
+        assert_eq!(o1.limit, DEFAULT_WATCHDOG_STRIKE_LIMIT);
+        assert!(o1.quarantine_history.is_none());
+
+        let o2 = win.record(t0 + Duration::from_secs(50), "net_event:b", 2_600, 2_000);
+        assert_eq!(o2.count, 2);
+        assert!(o2.quarantine_history.is_none());
+
+        // At t+65s, strike #1 (at t0) is 65s old and pruned; strike #2 (at t+50s) remains.
+        let o3 = win.record(t0 + Duration::from_secs(65), "export:c", 2_700, 2_000);
+        assert_eq!(o3.count, 2);
+        assert!(o3.quarantine_history.is_none());
+
+        // At t+70s, strikes at t+50s, t+65s, and t+70s are all inside 60s -> quarantine!
+        let o4 = win.record(t0 + Duration::from_secs(70), "nui_callback:d", 2_800, 2_000);
+        assert_eq!(o4.count, 3);
+        let hist = o4
+            .quarantine_history
+            .expect("3rd strike within 60s must trigger quarantine");
+        assert!(hist.contains("net_event:b"), "{hist}");
+        assert!(hist.contains("export:c"), "{hist}");
+        assert!(hist.contains("nui_callback:d"), "{hist}");
+
+        // After >60s quiet window from the latest strike, active_count drops to 0.
+        assert_eq!(win.active_count(t0 + Duration::from_secs(131)), 0);
     }
 }

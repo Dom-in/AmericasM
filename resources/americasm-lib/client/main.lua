@@ -282,7 +282,18 @@ AddEventHandler("americasm:lib:nui:send", function(action, data)
     end
 end)
 
+-- Set when a lib UI asks for focus; the reply callbacks below use it to not take focus away from
+-- a UI that the reply's own handler just opened (e.g. a radial item opening an alert dialog).
+local focusAskedDuringReply = false
+local libFocusOwned = false
+
 AddEventHandler("americasm:lib:nui:focus", function(hasFocus, hasCursor, keepInput)
+    if hasFocus == true then
+        focusAskedDuringReply = true
+        libFocusOwned = true
+    else
+        libFocusOwned = false
+    end
     if type(SetNuiFocus) == "function" then
         pcall(SetNuiFocus, hasFocus == true, hasCursor == true)
     end
@@ -298,6 +309,15 @@ if type(RegisterNUICallback) == "function" then
         end
         if type(SetNuiFocusKeepInput) == "function" then
             pcall(SetNuiFocusKeepInput, false)
+        end
+    end
+
+    -- Delivers a reply, then releases focus unless its handler opened another lib UI.
+    local function replyThenRelease(kind, data)
+        focusAskedDuringReply = false
+        TriggerEvent("americasm:lib:nui:reply", kind, data or {})
+        if not focusAskedDuringReply then
+            releaseLibFocus()
         end
     end
 
@@ -338,6 +358,21 @@ if type(RegisterNUICallback) == "function" then
     RegisterNUICallback("lib:inputCancel", function(data, cb)
         releaseLibFocus()
         TriggerEvent("americasm:lib:nui:reply", "inputCancel", data or {})
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+
+    RegisterNUICallback("lib:alertResult", function(data, cb)
+        replyThenRelease("alertResult", data)
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+
+    RegisterNUICallback("lib:radialSelect", function(data, cb)
+        replyThenRelease("radialSelect", data)
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+
+    RegisterNUICallback("lib:radialClose", function(data, cb)
+        replyThenRelease("radialClose", data)
         if type(cb) == "function" then cb({ ok = true }) end
     end)
 
@@ -420,5 +455,127 @@ AddEventHandler("onResourceStop", function(resName)
     if resName == "americasm-lib" then
         clearCallbacks()
         interactZones = {}
+        if libFocusOwned then
+            libFocusOwned = false
+            if type(SetNuiFocus) == "function" then
+                pcall(SetNuiFocus, false, false)
+            end
+            if type(SetNuiFocusKeepInput) == "function" then
+                pcall(SetNuiFocusKeepInput, false)
+            end
+        end
     end
+end)
+
+-- Checks of the pure-logic helpers (`americasm-cli test resources/americasm-lib`).
+exports("SelfTest", function()
+    local checks, failures = 0, {}
+    local function check(ok, what)
+        checks = checks + 1
+        if not ok then
+            failures[#failures + 1] = what
+        end
+    end
+
+    -- lib.points: enter, nearby, closest, exit, remove.
+    lib.points.clear()
+    local log = {}
+    local a = lib.points.new({
+        coords = { x = 0, y = 0, z = 0 },
+        distance = 5,
+        label = "a",
+        onEnter = function(p) log[#log + 1] = "enter:" .. p.label end,
+        onExit = function(p) log[#log + 1] = "exit:" .. p.label end,
+        nearby = function(p) log[#log + 1] = "near:" .. p.label end,
+    })
+    local b = lib.points.new({ coords = { x = 3, y = 0, z = 0 }, distance = 2, label = "b" })
+    check(a ~= nil and b ~= nil and a.label == "a", "points.new keeps fields")
+    check(lib.points.new({ coords = { x = 0, y = 0, z = 0 }, distance = -1 }) == nil, "bad distance refused")
+    lib.points.step(20, 0, 0)
+    check(#log == 0 and lib.points.getClosestPoint() == nil, "far away: nothing")
+    lib.points.step(1, 0, 0)
+    check(log[1] == "enter:a" and log[2] == "near:a", "enter then nearby")
+    check(lib.points.getClosestPoint() == a and a.isClosest, "closest is a")
+    lib.points.step(2.6, 0, 0)
+    check(lib.points.getClosestPoint() == b and not a.isClosest, "closest moves to b")
+    check(#lib.points.getNearbyPoints() == 2, "inside both")
+    check(math.abs(a.currentDistance - 2.6) < 1e-6, "currentDistance")
+    lib.points.step(9, 0, 0)
+    check(log[#log] == "exit:a", "exit when leaving")
+    lib.points.step(1, 0, 0)
+    check(a:remove() and log[#log] == "exit:a", "remove while inside exits")
+    check(lib.points.count() == 1, "count after remove")
+    lib.points.clear()
+    check(lib.points.count() == 0, "clear")
+
+    -- lib.timer: runs out, pause holds, restart, force end.
+    local ended = 0
+    local t = lib.timer(1000, function() ended = ended + 1 end, false)
+    check(t:isPaused() and t:getTimeLeft() == 1000, "not started")
+    t:play(0)
+    lib.timers.step(500)
+    check(ended == 0 and t:getTimeLeft(nil, 500) == 500, "half way")
+    t:pause(500)
+    lib.timers.step(5000)
+    check(ended == 0 and t:getTimeLeft() == 500, "paused holds")
+    t:play(6000)
+    check(t:getTimeLeft("s", 6250) == 0.25, "seconds format")
+    lib.timers.step(6500)
+    check(ended == 1 and t:hasEnded(), "ends after the rest")
+    t:restart(10000)
+    t:forceEnd(false)
+    check(ended == 1 and t:hasEnded(), "force end without onEnd")
+    check(lib.timer(-5) == nil, "negative length refused")
+
+    -- lib.addKeybind: press/release once each, disable, duplicate names.
+    local presses, releases = 0, 0
+    local kb = lib.addKeybind({
+        name = "libselftest_kb",
+        description = "lib self test",
+        defaultKey = "F7",
+        onPressed = function() presses = presses + 1 end,
+        onReleased = function() releases = releases + 1 end,
+    })
+    check(kb ~= nil and lib.getKeybind("libselftest_kb") == kb, "keybind made")
+    check(lib.addKeybind({ name = "libselftest_kb" }) == nil, "duplicate name refused")
+    check(lib.addKeybind({ name = "bad name!" }) == nil, "bad name refused")
+    kb:_press()
+    kb:_press()
+    check(presses == 1 and kb.isPressed, "press once while held")
+    kb:_release()
+    kb:_release()
+    check(releases == 1 and not kb.isPressed, "release once")
+    kb:_press()
+    kb:disable(true)
+    check(releases == 2 and kb:isDisabled(), "disable releases a held key")
+    kb:_press()
+    check(presses == 2, "disabled ignores presses")
+
+    -- lib.registerRadial / showRadial: submenu, back, select, close.
+    local picked = nil
+    check(lib.registerRadial({ id = "st_main", items = {
+        { label = "Car", menu = "st_car" },
+        { label = "Wave", onSelect = function(args) picked = args end, args = "wave" },
+    } }), "radial registered")
+    lib.registerRadial({ id = "st_car", items = { { label = "Lock", onSelect = function() picked = "lock" end } } })
+    check(lib.registerRadial({ items = {} }) == false, "radial without id refused")
+    check(lib.showRadial("st_main") and lib.getOpenRadial() == "st_main", "radial open")
+    lib._handleRadialReply("radialSelect", { id = "st_main", index = 1 })
+    check(lib.getOpenRadial() == "st_car", "submenu opens")
+    lib._handleRadialReply("radialClose", { id = "st_car" })
+    check(lib.getOpenRadial() == "st_main", "back returns to the parent")
+    lib._handleRadialReply("radialSelect", { id = "st_main", index = 2 })
+    check(picked == "wave" and lib.getOpenRadial() == nil, "select runs onSelect and closes")
+    lib.showRadial("st_main")
+    lib._handleRadialReply("radialSelect", { id = "st_other", index = 2 })
+    check(lib.getOpenRadial() == "st_main", "reply for another menu ignored")
+    check(lib.hideRadial() and lib.getOpenRadial() == nil, "hide")
+
+    -- lib.alertDialog: closing it answers "cancel".
+    local answer = nil
+    check(type(lib.alertDialog({ header = "Sure?", content = "Line 1\nLine 2", cancel = true }, function(r) answer = r end)) == "number", "alert opens")
+    check(lib.closeAlertDialog() and answer == "cancel", "close answers cancel")
+    check(lib.closeAlertDialog() == false, "nothing to close")
+
+    return { ok = #failures == 0, checks = checks, failures = failures }
 end)

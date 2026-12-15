@@ -4,14 +4,18 @@
 //! Stays 100% dormant in singleplayer unless `AMERICASM_MP=1`, `CTA_MP=1`, `LARP_MP=1`,
 //! or an `americasm-mp.enabled` / `cta-mp.enabled` marker file is present beside the DLL.
 
+pub mod ability_probe;
 pub mod boot_engage;
 pub mod boot_guard;
 pub mod boot_spawn;
 pub mod client_resources;
 pub mod command_palette;
 pub mod crash;
+pub mod crash_bundle;
 pub mod diag_log;
+pub mod discord_ipc;
 pub mod discovery;
+pub mod dui_place;
 pub mod emote_clip;
 pub mod engine_stream;
 pub mod host_abi;
@@ -23,6 +27,7 @@ pub mod instance_env_client;
 pub mod isolation;
 pub mod join_gate;
 pub mod keybinds;
+pub mod killer_cam;
 pub mod local_action;
 pub mod loco_archetype;
 pub mod locomotion;
@@ -32,7 +37,11 @@ pub mod marker_los;
 pub mod metaped_wardrobe;
 pub mod minimap;
 pub mod mouse_sens;
+pub mod native_hashes;
 pub mod native_invoker;
+pub mod native_table;
+pub mod native_guard;
+mod native_params;
 pub mod native_notify;
 pub mod net_feel;
 pub mod netdump;
@@ -52,25 +61,47 @@ pub mod player_blocks;
 pub mod police_quiet;
 pub mod presentation_playback;
 pub mod process_audio;
+pub mod game_volume;
+pub mod script_audio;
 pub mod process_mem;
 pub mod remote_actions;
+pub mod resmon_hud;
+pub mod restart_hold;
 pub mod runtime;
 pub mod screen_effects;
 pub mod script_blips;
 pub mod script_controls;
+pub mod script_draw;
 pub mod script_keybinds;
+pub mod script_log;
+pub mod session_switch;
 pub mod settings_mirror;
 pub mod settings_mouse;
 pub mod settings_tabs;
+pub mod shared_npcs;
+pub mod sig_cache;
 pub mod sp_isolation;
+pub mod spawn_budget;
+pub mod splitscreen_pads;
 pub mod sprint_assist;
 pub mod stability_hooks;
+pub mod stall_watch;
+pub mod story_abilities;
+pub mod story_guard;
+pub mod story_moves;
 pub mod story_purge;
 pub mod streamer_mode;
 pub mod ui_panels;
+pub mod vehicle_condition;
+pub mod vehicle_lights;
+pub mod vehicle_look;
+pub mod voice_listen;
+pub mod ui_theme;
+pub mod vehicle_inputs;
 pub mod wardrobe_full;
 pub mod model_sweep;
 pub mod wardrobe_sweep;
+pub mod weapon_drops;
 pub mod world_props;
 pub mod world_sync;
 
@@ -119,6 +150,25 @@ pub unsafe extern "C" fn cta_mp_init_host_abi(abi: *const host_abi::HostAbi) -> 
             return false;
         };
         runtime::init_host_abi(validated)
+    })
+}
+
+/// Optional V2 C-ABI handoff export for host emulator forks (DX12 frame-gen mode, UI lock,
+/// validated SP-isolated `data_mp_root`, near-allocator, and tick callback).
+///
+/// # Safety
+/// `abi` must point to a valid [`host_abi::HostAbiV2`] struct with valid UTF-8 slices for any
+/// non-null pointer/length pairs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cta_mp_init_host_abi_v2(abi: *const host_abi::HostAbiV2) -> bool {
+    americasm_hook::ffi_guard("cta_mp_init_host_abi_v2", false, || {
+        AUTO_START_SCHEDULED.store(true, Ordering::Release);
+        // SAFETY: `validate_host_abi_v2` validates null, version, size, reserved flags,
+        // pointer/length invariants, module range overflow, and SP write isolation.
+        let Ok(validated) = (unsafe { host_abi::validate_host_abi_v2(abi) }) else {
+            return false;
+        };
+        runtime::init_host_abi_v2(validated)
     })
 }
 
@@ -260,6 +310,17 @@ unsafe extern "system" fn deferred_autostart_work_cb(
     });
 }
 
+/// Deferred start of the singleplayer test probe (`AMERICASM_SP_PROBE`), outside the loader lock.
+#[cfg(all(windows, target_arch = "x86_64", not(test)))]
+unsafe extern "system" fn deferred_sp_probe_cb(
+    _instance: windows_sys::Win32::System::Threading::PTP_CALLBACK_INSTANCE,
+    _context: *mut core::ffi::c_void,
+) {
+    americasm_hook::ffi_guard("asi::deferred_sp_probe", (), || {
+        let _ = ability_probe::sp_start();
+    });
+}
+
 /// Claims the one AmericasM slot of this process. Returns `false` when another copy of the mod
 /// already holds it, so that copy stays dormant. Uses a named mutex scoped to the process id
 /// (kernel32 only, safe under the loader lock); the handle is kept until the process exits.
@@ -337,6 +398,19 @@ pub unsafe extern "system" fn DllMain(
                     ) != 0
                 }
             });
+            // Test only: with multiplayer off and `AMERICASM_SP_PROBE` set, start the watch-only
+            // singleplayer probe. Everything else stays dormant.
+            if !mp_enabled && std::env::var_os("AMERICASM_SP_PROBE").is_some_and(|p| !p.is_empty())
+            {
+                // SAFETY: as above, safe under the loader lock; the work runs later.
+                unsafe {
+                    let _ = TrySubmitThreadpoolCallback(
+                        Some(deferred_sp_probe_cb),
+                        ptr::null_mut(),
+                        ptr::null(),
+                    );
+                }
+            }
         }
         DLL_PROCESS_DETACH => {
             // Always signal lock-free teardown first; skip blocking waits when `reserved != null`

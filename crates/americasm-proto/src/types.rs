@@ -293,6 +293,22 @@ pub struct SpDisableSwitches {
     // --- World, Time, Weather & Population (Ambient NPC/Traffic ON by default!) ---
     pub server_controls_time_weather: bool,
     pub server_controls_population: bool,
+
+    // --- Story abilities (on unless the server hides them) ---
+    /// Hides the highlight mode (both sticks: loot and doors glow).
+    pub disable_highlight_mode: bool,
+    /// Hides the red tint on alarmed doors in highlight mode.
+    pub disable_alarm_highlight: bool,
+    /// Hides focus mode. When on, it never slows time, so players stay in sync.
+    pub disable_focus_mode: bool,
+
+    // --- The game's own systems (on unless the server uses its own scripted version) ---
+    /// Hides the game's weapon and gear wheel.
+    pub disable_native_weapon_wheel: bool,
+    /// Hides the game's radio panel in cars (stations, lights, trunk, locks).
+    pub disable_native_radio_panel: bool,
+    /// Hides the game's phone.
+    pub disable_native_phone: bool,
 }
 
 impl Default for SpDisableSwitches {
@@ -319,9 +335,57 @@ impl Default for SpDisableSwitches {
             block_platform_online: true,
             server_controls_time_weather: true,
             server_controls_population: false,
+            disable_highlight_mode: false,
+            disable_alarm_highlight: false,
+            disable_focus_mode: false,
+            disable_native_weapon_wheel: false,
+            disable_native_radio_panel: false,
+            disable_native_phone: false,
         }
     }
 }
+
+/// Lists every switch as `(name, field)` once, for name lookup and the compact bag form.
+macro_rules! sp_switch_fields {
+    ($m:ident) => {
+        $m!(
+            disable_story_missions,
+            disable_cutscenes,
+            disable_intro_prologue,
+            disable_sp_autosave,
+            disable_character_switch,
+            disable_story_phone_sms,
+            disable_mission_markers_blips,
+            disable_sp_random_events,
+            disable_sp_criminal_profile,
+            disable_sp_story_hud,
+            disable_pause_on_menu_or_focus,
+            disable_slowmo_special_ability,
+            disable_wanted,
+            disable_sp_economy,
+            disable_sp_shops_garages,
+            disable_sp_stats,
+            server_controls_respawn,
+            disable_achievements,
+            block_platform_online,
+            server_controls_time_weather,
+            server_controls_population,
+            disable_highlight_mode,
+            disable_alarm_highlight,
+            disable_focus_mode,
+            disable_native_weapon_wheel,
+            disable_native_radio_panel,
+            disable_native_phone
+        )
+    };
+}
+
+macro_rules! sp_switch_names {
+    ($($f:ident),*) => { &[$(stringify!($f)),*] };
+}
+
+/// Global state bag key holding the server's switches in [`SpDisableSwitches::to_bits`] form.
+pub const STORY_SWITCHES_BAG_KEY: &str = "world:story_switches";
 
 impl SpDisableSwitches {
     /// Returns true if any story/mission/phone/blip/random-event suppression switch is enabled.
@@ -350,6 +414,67 @@ impl SpDisableSwitches {
         self.disable_sp_random_events = disable;
         self.disable_sp_criminal_profile = disable;
         self.disable_sp_story_hud = disable;
+    }
+
+    /// Every switch name, in the order [`Self::to_bits`] writes them. New switches go at the end.
+    pub const NAMES: &'static [&'static str] = sp_switch_fields!(sp_switch_names);
+
+    /// Reads a switch by name.
+    pub fn get(&self, name: &str) -> Option<bool> {
+        macro_rules! get_field {
+            ($($f:ident),*) => {
+                match name { $(stringify!($f) => Some(self.$f),)* _ => None }
+            };
+        }
+        sp_switch_fields!(get_field)
+    }
+
+    /// Sets a switch by name. Returns `false` for an unknown name.
+    pub fn set(&mut self, name: &str, value: bool) -> bool {
+        macro_rules! set_field {
+            ($($f:ident),*) => {
+                match name { $(stringify!($f) => { self.$f = value; true })* _ => false }
+            };
+        }
+        sp_switch_fields!(set_field)
+    }
+
+    /// The game controls each `disable_native_*` switch hides from the game when set
+    /// (scripts still read them, so a scripted replacement can use the same key).
+    ///
+    /// The radio panel's control is hidden only while the player is `in_vehicle`: on foot its
+    /// key and button belong to other things (taking cover, for one) that must keep working.
+    pub fn native_blocked_controls(&self, in_vehicle: bool) -> impl Iterator<Item = i64> {
+        [
+            // INPUT_SELECT_WEAPON
+            (self.disable_native_weapon_wheel, 37),
+            // INPUT_VEH_RADIO_WHEEL
+            (self.disable_native_radio_panel && in_vehicle, 85),
+            // INPUT_PHONE
+            (self.disable_native_phone, 27),
+        ]
+        .into_iter()
+        .filter_map(|(on, id)| on.then_some(id))
+    }
+
+    /// One `0`/`1` per switch in [`Self::NAMES`] order, small enough for a state bag string.
+    pub fn to_bits(&self) -> String {
+        Self::NAMES
+            .iter()
+            .map(|n| if self.get(n) == Some(true) { '1' } else { '0' })
+            .collect()
+    }
+
+    /// Applies a [`Self::to_bits`] string. Switches past its end, and any character other
+    /// than `0` or `1`, keep their current value, so older and newer servers both work.
+    pub fn apply_bits(&mut self, bits: &str) {
+        for (name, c) in Self::NAMES.iter().zip(bits.chars()) {
+            match c {
+                '0' => self.set(name, false),
+                '1' => self.set(name, true),
+                _ => continue,
+            };
+        }
     }
 }
 
@@ -687,6 +812,17 @@ pub enum UnreliableMsg {
     },
     /// Authoritative owner->server 6-DOF vehicle state update.
     LocalVehicleState(VehicleState),
+    /// Authoritative owner->server 6-DOF vehicle state update with optional LMP3 sender capture
+    /// timestamp (`V3_VEHICLE_TIMESTAMP`) and/or monotonic ownership epoch (`V3_OWNERSHIP_EPOCH`).
+    /// Encodes on `TAG_LOCAL_VEHICLE_STATE` with trailing extension markers so older decoders
+    /// ignore unknown trailing bytes and older servers never receive them.
+    LocalVehicleStateStamped {
+        state: VehicleState,
+        /// Sender monotonic capture clock in ms (`0` = unset / legacy).
+        client_time_ms: u32,
+        /// Sender observed monotonic `owner_epoch` (`0` = unset / legacy).
+        owner_epoch: u32,
+    },
     /// Server->client chunked 6-DOF vehicle snapshot.
     VehicleSnapshot {
         server_tick: u32,
@@ -694,6 +830,14 @@ pub enum UnreliableMsg {
     },
     /// LMP2 encrypted unreliable 3D proximity or radio voice frame.
     VoiceFrame(VoiceFrame),
+    /// Owner -> server unreliable batch of up to 24 nearest on-foot NPCs (`V3_SHARED_NPCS`).
+    LocalNpcBatch(crate::shared_npc::LocalNpcBatch),
+    /// Server -> viewer compact quantized shared NPC snapshot (`V3_SHARED_NPCS`).
+    CompactNpcSnapshot {
+        server_tick: u32,
+        server_time_ms: u32,
+        npcs: Vec<crate::shared_npc::SharedNpcState>,
+    },
 }
 
 /// Independent ordered reliable stream lanes (eliminates cross-subsystem head-of-line blocking).

@@ -20,11 +20,18 @@
 //! hooked), and `AMERICASM_PAUSE_TRIM_TRACE=1` logs each distinct panel id and prompt seen, per menu
 //! opening.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use americasm_hook::{HookCriticality, HookSlot, ffi_guard_slot, register_hook};
 
 use crate::discovery::ResolvedPauseTrim;
 use crate::ui_panels::heap;
+
+fn panel_hook_slot() -> &'static Arc<HookSlot> {
+    static SLOT: OnceLock<Arc<HookSlot>> = OnceLock::new();
+    SLOT.get_or_init(|| register_hook("asi::pause_trim_panel", HookCriticality::NonCritical))
+}
 
 /// Where a panel's "shown" bytes are (u16; 0 leaves the entry out of the list).
 const PANEL_SHOWN: usize = 0x154;
@@ -145,14 +152,19 @@ pub unsafe fn install(image: usize, r: &ResolvedPauseTrim, parts: Parts) -> Resu
 }
 
 /// A UI panel the game is calling, from [`crate::ui_panels`], with its data id: an entry taken
-/// out is left out of the list. Only an exact id is touched.
+/// out is left out of the list, and any Pause Menu first-screen (`0x770f_1a11`) header emblem
+/// panel has its `PART_NODE` opacity zeroed on frame 0 so our transparent AmericasM logo replaces
+/// it cleanly with zero flash and zero layout collapse.
 pub(crate) fn panel_called(id: u64, this: usize) {
     let tracing = TRACING.load(Ordering::Relaxed);
     let name = dropped(id).filter(|_| active());
-    if name.is_none() && !tracing {
+    let check_logo = name.is_none()
+        && (id & 0xFFFF_FFFF) == u64::from(crate::pause_ui::PAUSE_FIRST_SCREEN_HASH)
+        && crate::pause_ui::pause_logo_hide_active();
+    if name.is_none() && !tracing && !check_logo {
         return;
     }
-    americasm_hook::ffi_guard("pause_trim_panel", (), || {
+    ffi_guard_slot(panel_hook_slot(), (), || {
         let shown = (this + PANEL_SHOWN) as *mut u16;
         if tracing {
             // SAFETY: a live panel the game is calling; all are 0x1c8 bytes or more.
@@ -172,6 +184,21 @@ pub(crate) fn panel_called(id: u64, this: usize) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .hidden(this, name);
+        } else if check_logo {
+            let part_node_vt = crate::pause_ui::part_node_vtable_abs() as u64;
+            if part_node_vt != 0
+                && let Some(rect) = crate::pause_ui::read_part_layout_rect(this)
+                && crate::pause_ui::is_pause_header_logo_rect(rect)
+            {
+                crate::pause_ui::register_pause_logo_panel(this, id, rect);
+                let changed = crate::pause_ui::hide_part_node_tree_opacity(this, part_node_vt);
+                if changed > 0 {
+                    REPORT
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .hidden(this, "stock_logo");
+                }
+            }
         }
     });
 }

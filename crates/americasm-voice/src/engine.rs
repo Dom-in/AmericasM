@@ -16,7 +16,7 @@ use crate::codec::{
 };
 use crate::dsp::{
     CameraListenerPose, DSP_DEFAULT_SAMPLE_RATE_HZ, EnergyZcrVad, RadioDspConfig,
-    RadioDspProcessor, SpatialVoiceMixer,
+    RadioDspProcessor, SpatialVoiceMixer, VoiceAcousticMode, VoiceZoneModifier,
 };
 use crate::jitter::{DEFAULT_JITTER_TARGET_FRAMES, JitterBuffer, JitterPlayout};
 use crate::opus::{
@@ -169,9 +169,14 @@ pub struct LiveAudioEngine {
     spatial_mixer: SpatialVoiceMixer,
     radio_dsp: RadioDspProcessor,
     muted_speakers: HashMap<PlayerId, bool>,
+    speaker_modifiers: HashMap<PlayerId, VoiceZoneModifier>,
+    /// Speakers a script hears directly, at any distance (radio and phone calls); these win
+    /// over `speaker_modifiers`.
+    direct_speakers: HashMap<PlayerId, VoiceZoneModifier>,
     rx_decode_scratch: Vec<i16>,
     rx_resampled_scratch: Vec<i16>,
     rx_mono_f32_scratch: Vec<f32>,
+    radio_bus_f32: Vec<f32>,
     mix_accum_f32: Vec<f32>,
     mix_out_i16: Vec<i16>,
     tx_frames: u64,
@@ -225,9 +230,12 @@ impl LiveAudioEngine {
             spatial_mixer: SpatialVoiceMixer::new(DSP_DEFAULT_SAMPLE_RATE_HZ),
             radio_dsp: RadioDspProcessor::new(RadioDspConfig::default()),
             muted_speakers: HashMap::new(),
+            speaker_modifiers: HashMap::new(),
+            direct_speakers: HashMap::new(),
             rx_decode_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES),
             rx_resampled_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES),
             rx_mono_f32_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES),
+            radio_bus_f32: vec![0.0f32; OPUS_FRAME_SAMPLES],
             mix_accum_f32: vec![0.0f32; OPUS_FRAME_SAMPLES * 2],
             mix_out_i16: Vec::with_capacity(OPUS_FRAME_SAMPLES * 2),
             tx_frames: 0,
@@ -351,6 +359,64 @@ impl LiveAudioEngine {
     pub fn set_player_muted(&mut self, player_id: PlayerId, muted: bool) {
         self.muted_speakers.insert(player_id, muted);
         self.spatial_mixer.set_player_muted(player_id, muted);
+    }
+
+    /// Adds or removes `player_id` from the hard `F06` blocked-speaker list.
+    ///
+    /// Blocked speakers are suppressed across ALL modes (Proximity3D, Radio, Megaphone, Intercom)
+    /// and their incoming frames are dropped immediately on ingest.
+    pub fn set_player_blocked(&mut self, player_id: PlayerId, blocked: bool) {
+        self.spatial_mixer.set_player_blocked(player_id, blocked);
+        if blocked {
+            self.speakers.remove(&player_id);
+            self.spatial_mixer.remove_player(player_id);
+        }
+    }
+
+    /// Returns `true` when `player_id` is on the `F06` blocked-speaker list.
+    pub fn is_player_blocked(&self, player_id: PlayerId) -> bool {
+        self.spatial_mixer.is_player_blocked(player_id)
+    }
+
+    /// Assigns a scriptable [`VoiceZoneModifier`] (`Proximity3D`, `Radio`, `Megaphone`, `Intercom`)
+    /// to a remote speaker. Blocked speakers (`F06`) remain suppressed in every mode.
+    pub fn set_speaker_modifier(&mut self, player_id: PlayerId, modifier: VoiceZoneModifier) {
+        self.speaker_modifiers.insert(player_id, modifier);
+    }
+
+    /// Clears any scriptable [`VoiceZoneModifier`] override for `player_id`.
+    pub fn clear_speaker_modifier(&mut self, player_id: PlayerId) {
+        self.speaker_modifiers.remove(&player_id);
+    }
+
+    /// Hears `player_id`'s proximity voice directly, with no distance falloff, at `gain`
+    /// (`0.0..=2.0`) through the radio filter (`radio`) or a plain centred mix; `None` returns
+    /// them to normal proximity voice. Radio and phone scripts set this for the players they
+    /// connect. Blocked speakers stay silent.
+    pub fn set_speaker_direct(&mut self, player_id: PlayerId, direct: Option<(f32, bool)>) {
+        match direct {
+            Some((gain, radio)) => {
+                let mut m = if radio {
+                    VoiceZoneModifier::radio()
+                } else {
+                    VoiceZoneModifier::intercom(0)
+                };
+                m.gain_multiplier = if gain.is_finite() {
+                    gain.clamp(0.0, crate::dsp::MAX_PLAYER_VOLUME_GAIN)
+                } else {
+                    1.0
+                };
+                self.direct_speakers.insert(player_id, m);
+            }
+            None => {
+                self.direct_speakers.remove(&player_id);
+            }
+        }
+    }
+
+    /// The direct-listening mode set by [`Self::set_speaker_direct`], if any.
+    pub fn speaker_direct(&self, player_id: PlayerId) -> Option<VoiceZoneModifier> {
+        self.direct_speakers.get(&player_id).copied()
     }
 
     /// Toggles per-player mute state and returns the new muted flag (`true` = muted).
@@ -498,6 +564,10 @@ impl LiveAudioEngine {
             if frame.data.is_empty() || frame.data.len() > MAX_VOICE_PAYLOAD_BYTES {
                 continue;
             }
+            // Hard F06 blocklist enforcement on ingest across all modes (proximity/radio/megaphone/intercom).
+            if self.spatial_mixer.is_player_blocked(frame.speaker_id) {
+                continue;
+            }
             self.rx_frames = self.rx_frames.saturating_add(1);
             // Late radio frames must never fall through to proximity mixing.
             if frame.radio_freq != 0 && frame.radio_freq != self.radio_freq {
@@ -564,7 +634,31 @@ impl LiveAudioEngine {
         local_occlusion: f32,
         now: Instant,
     ) -> bool {
-        let listener_pose: CameraListenerPose = listener.into();
+        let empty_cabins = HashMap::new();
+        self.step_rx_mix_with_cabin(
+            listener,
+            speaker_positions,
+            &empty_cabins,
+            local_occlusion,
+            now,
+        )
+    }
+
+    /// Runs one 20 ms 48 kHz Voice v2/v3 stereo spatial + `L2b` cabin/interior occlusion mix tick.
+    ///
+    /// - Sums all active radio speakers onto a shared mono radio bus and processes [`RadioDspProcessor`]
+    ///   **once** per tick (eliminating multi-speaker biquad discontinuity clicks and N× static).
+    /// - Uses `speaker_cabins` (when present for a speaker) to evaluate [`crate::dsp::CabinAcousticState`]
+    ///   so same-vehicle passengers hear each other clearly while external/closed-cabin voices muffle.
+    pub fn step_rx_mix_with_cabin(
+        &mut self,
+        listener_pose: impl Into<CameraListenerPose>,
+        speaker_positions: &HashMap<PlayerId, [f32; 3]>,
+        speaker_cabins: &HashMap<PlayerId, crate::dsp::CabinAcousticState>,
+        local_occlusion: f32,
+        now: Instant,
+    ) -> bool {
+        let listener_pose: CameraListenerPose = listener_pose.into();
         self.speakers.retain(|&pid, st| {
             let keep = now.duration_since(st.last_heard) < SPEAKER_EVICT_AFTER;
             if !keep {
@@ -577,6 +671,9 @@ impl LiveAudioEngine {
         }
 
         self.mix_accum_f32.fill(0.0);
+        self.radio_bus_f32.resize(OPUS_FRAME_SAMPLES, 0.0);
+        self.radio_bus_f32.fill(0.0);
+        let mut radio_bus_active = false;
         let mut mixed_any = false;
         let listener_radio = self.radio_freq;
         let occlusion = if local_occlusion.is_finite() {
@@ -676,37 +773,94 @@ impl LiveAudioEngine {
             self.rx_mono_f32_scratch
                 .extend(mono_48k.iter().map(|&s| f32::from(s) * (1.0 / 32768.0)));
 
-            // Shared active radio channel -> process through RadioDspProcessor (300-3400 Hz bandpass + static/squelch).
-            if listener_radio != 0 && radio_freq == listener_radio {
-                self.radio_dsp.process_block(&mut self.rx_mono_f32_scratch);
-                let radio_gain = 0.85 * player_gain;
-                for (&s, dst) in self
-                    .rx_mono_f32_scratch
-                    .iter()
-                    .zip(self.mix_accum_f32.chunks_exact_mut(2))
-                {
-                    dst[0] += s * radio_gain;
-                    dst[1] += s * radio_gain;
-                }
-                mixed_any = true;
-            } else if radio_freq == 0 {
-                // Consume only this frame. Radio from the same peer needs no world pose.
-                let Some(&spk_pos) = speaker_positions.get(&pid) else {
-                    continue;
+            // Shared active radio channel or explicit scriptable VoiceZoneModifier routing.
+            let modifier = self
+                .direct_speakers
+                .get(&pid)
+                .or_else(|| self.speaker_modifiers.get(&pid))
+                .copied();
+            let is_tuned_radio = listener_radio != 0 && radio_freq == listener_radio;
+            let is_modifier_radio =
+                radio_freq == 0 && modifier.is_some_and(|m| m.mode == VoiceAcousticMode::Radio);
+
+            if is_tuned_radio || is_modifier_radio {
+                let radio_mod = match modifier {
+                    Some(m) if m.mode == VoiceAcousticMode::Radio => m,
+                    _ => VoiceZoneModifier::radio(),
                 };
-                let params = self.spatial_mixer.mix_speaker_f32(
-                    pid,
-                    listener_pose,
-                    spk_pos,
-                    range,
-                    occlusion,
-                    &self.rx_mono_f32_scratch,
-                    &mut self.mix_accum_f32,
-                );
+                let g = player_gain * radio_mod.clamped_gain_multiplier();
+                if g > 0.0 {
+                    for (dst, &s) in self
+                        .radio_bus_f32
+                        .iter_mut()
+                        .zip(self.rx_mono_f32_scratch.iter())
+                    {
+                        *dst += s * g;
+                    }
+                    radio_bus_active = true;
+                }
+            } else if radio_freq == 0 {
+                let effective_mod = modifier.unwrap_or_else(VoiceZoneModifier::proximity);
+                let spk_pos = match effective_mod.mode {
+                    VoiceAcousticMode::Radio | VoiceAcousticMode::Intercom => {
+                        speaker_positions.get(&pid).copied().unwrap_or([0.0; 3])
+                    }
+                    VoiceAcousticMode::Proximity3D | VoiceAcousticMode::Megaphone => {
+                        // Consume only this frame. Radio/Intercom from the same peer needs no world pose.
+                        let Some(&pos) = speaker_positions.get(&pid) else {
+                            continue;
+                        };
+                        pos
+                    }
+                };
+                let params = if let Some(&cabin) = speaker_cabins.get(&pid) {
+                    self.spatial_mixer
+                        .mix_speaker_with_cabin_f32(
+                            pid,
+                            listener_pose,
+                            spk_pos,
+                            range,
+                            occlusion,
+                            cabin,
+                            effective_mod,
+                            &mut self.radio_dsp,
+                            &self.rx_mono_f32_scratch,
+                            &mut self.mix_accum_f32,
+                        )
+                        .0
+                } else {
+                    self.spatial_mixer.mix_speaker_with_mode_f32(
+                        pid,
+                        listener_pose,
+                        spk_pos,
+                        range,
+                        occlusion,
+                        effective_mod,
+                        &mut self.radio_dsp,
+                        &self.rx_mono_f32_scratch,
+                        &mut self.mix_accum_f32,
+                    )
+                };
                 if params.left_gain > 0.0 || params.right_gain > 0.0 {
                     mixed_any = true;
                 }
             }
+        }
+
+        // Process the summed mono radio bus through `self.radio_dsp` strictly ONCE per 20 ms tick.
+        if radio_bus_active {
+            for (&bus_s, dst) in self
+                .radio_bus_f32
+                .iter()
+                .zip(self.mix_accum_f32.chunks_exact_mut(2))
+            {
+                let processed = self.radio_dsp.process_sample(bus_s.clamp(-1.0, 1.0));
+                if processed.is_finite() {
+                    dst[0] += processed;
+                    dst[1] += processed;
+                }
+            }
+            mixed_any = true;
         }
 
         if !mixed_any {
@@ -759,17 +913,21 @@ impl LiveAudioEngine {
             }
         } else {
             self.muted_speakers.remove(&player_id);
+            self.speaker_modifiers.remove(&player_id);
+            self.direct_speakers.remove(&player_id);
             self.spatial_mixer.clear_player_override(player_id);
+            self.spatial_mixer.set_player_blocked(player_id, false);
         }
         self.speakers.remove(&player_id);
     }
 
-    /// Resets transient speaker buffers and clears rings cleanly on disconnect.
+    /// Resets transient speaker buffers, per-player mutes/blocks/modifiers, and rings cleanly on disconnect.
     pub fn reset(&mut self) {
-        for &pid in self.speakers.keys() {
-            self.spatial_mixer.remove_player(pid);
-        }
         self.speakers.clear();
+        self.muted_speakers.clear();
+        self.speaker_modifiers.clear();
+        self.direct_speakers.clear();
+        self.spatial_mixer.reset_all_players();
         // Main thread is the consumer of `capture_ring` and producer of `playback_ring`:
         // signal `playback_ring.request_clear()` so the WASAPI render consumer drains safely.
         self.clear_capture_queue();
@@ -1132,5 +1290,131 @@ mod tests {
         assert!(!engine.status().tx_active);
         engine.push_capture_pcm(&loud_pcm);
         assert!(engine.poll_tx_frame(PlayerId(1)).is_none());
+    }
+
+    #[test]
+    fn f06_block_cannot_be_bypassed_by_mute_toggle_and_clears_on_remove_and_reset() {
+        let pid = PlayerId(9);
+        let mut engine = LiveAudioEngine::headless();
+
+        engine.set_player_blocked(pid, true);
+        assert!(engine.is_player_blocked(pid));
+        assert_eq!(engine.player_effective_gain(pid), 0.0);
+
+        // Toggling mute off MUST NOT bypass hard F06 block!
+        let _ = engine.toggle_player_mute(pid);
+        let _ = engine.toggle_player_mute(pid);
+        assert!(engine.is_player_blocked(pid));
+        assert_eq!(engine.player_effective_gain(pid), 0.0);
+
+        // Permanent speaker removal (`routing_change == false`) clears block so PlayerId reuse is clean.
+        engine.remove_speaker(pid, false);
+        assert!(!engine.is_player_blocked(pid));
+        assert!(engine.player_effective_gain(pid) > 0.0);
+
+        // `reset()` clears blocks, mutes, overrides, and speaker modifiers across server switches.
+        engine.set_player_blocked(pid, true);
+        engine.set_player_muted(PlayerId(10), true);
+        engine.set_speaker_modifier(PlayerId(11), VoiceZoneModifier::megaphone(2.0));
+        engine.reset();
+        assert!(!engine.is_player_blocked(pid));
+        assert!(engine.player_effective_gain(pid) > 0.0);
+        assert!(engine.player_effective_gain(PlayerId(10)) > 0.0);
+        assert!(!engine.speaker_modifiers.contains_key(&PlayerId(11)));
+    }
+
+    #[test]
+    fn multi_speaker_radio_bus_runs_radio_dsp_once_and_pa_filter_reconfigures_on_mode_switch() {
+        let now = Instant::now();
+        let listener = ListenerPose::from_pos_heading([0.0, 0.0, 0.0], 0.0);
+        let mut engine = LiveAudioEngine::headless();
+        engine.set_radio_freq(101);
+
+        // Two simultaneous radio speakers transmitting silence-like small tones on channel 101.
+        let mut frames = Vec::new();
+        for spk in [PlayerId(2), PlayerId(3)] {
+            for seq in 1..=3u32 {
+                let mut pcm = Vec::with_capacity(640);
+                for _ in 0..320 {
+                    pcm.extend_from_slice(&400i16.to_le_bytes());
+                }
+                frames.push(VoiceFrame {
+                    speaker_id: spk,
+                    seq,
+                    codec_id: CODEC_PCM16,
+                    sample_rate: VOICE_SAMPLE_RATE_HZ,
+                    channels: 1,
+                    range: VoiceRange::Normal,
+                    radio_freq: 101,
+                    data: pcm,
+                });
+            }
+        }
+        engine.ingest_rx_frames(frames, now);
+        let positions = HashMap::new();
+        assert!(engine.step_rx_mix_v2(listener, &positions, 0.0, now));
+        // Exactly 1 stereo 20 ms frame (960 * 2 = 1920 samples) mixed through single radio bus.
+        assert_eq!(engine.playback_ring().available(), OPUS_FRAME_SAMPLES * 2);
+
+        // Switching PA filter between Megaphone and Intercom reconfigures the cached filter!
+        let mut mixer = SpatialVoiceMixer::new(DSP_DEFAULT_SAMPLE_RATE_HZ);
+        let mut radio = RadioDspProcessor::new(RadioDspConfig::default());
+        let mono = vec![0.25f32; OPUS_FRAME_SAMPLES];
+        let mut bus = vec![0.0f32; OPUS_FRAME_SAMPLES * 2];
+        mixer.mix_speaker_with_mode_f32(
+            PlayerId(5),
+            listener,
+            [2.0, 0.0, 0.0],
+            VoiceRange::Normal,
+            0.0,
+            VoiceZoneModifier::megaphone(2.0),
+            &mut radio,
+            &mono,
+            &mut bus,
+        );
+        mixer.mix_speaker_with_mode_f32(
+            PlayerId(5),
+            listener,
+            [2.0, 0.0, 0.0],
+            VoiceRange::Normal,
+            0.0,
+            VoiceZoneModifier::intercom(1),
+            &mut radio,
+            &mono,
+            &mut bus,
+        );
+        // Verify cabin mix preserves same-vehicle clarity vs sealed external cabin.
+        let mut cabins = HashMap::new();
+        cabins.insert(
+            PlayerId(7),
+            crate::dsp::CabinAcousticState {
+                listener_vehicle_id: Some(42),
+                speaker_vehicle_id: Some(42),
+                ..Default::default()
+            },
+        );
+        let mut cab_engine = LiveAudioEngine::headless();
+        let mut cab_frames = Vec::new();
+        for seq in 1..=3u32 {
+            let mut pcm = Vec::with_capacity(640);
+            for i in 0..320 {
+                let s = ((i as f32 * 0.1).sin() * 8000.0) as i16;
+                pcm.extend_from_slice(&s.to_le_bytes());
+            }
+            cab_frames.push(VoiceFrame {
+                speaker_id: PlayerId(7),
+                seq,
+                codec_id: CODEC_PCM16,
+                sample_rate: VOICE_SAMPLE_RATE_HZ,
+                channels: 1,
+                range: VoiceRange::Normal,
+                radio_freq: 0,
+                data: pcm,
+            });
+        }
+        cab_engine.ingest_rx_frames(cab_frames, now);
+        let mut pos_map = HashMap::new();
+        pos_map.insert(PlayerId(7), [1.0, 0.0, 0.0]);
+        assert!(cab_engine.step_rx_mix_with_cabin(listener, &pos_map, &cabins, 0.0, now));
     }
 }

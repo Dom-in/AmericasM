@@ -11,6 +11,8 @@ use americasm_proto::ServerListing;
 
 fn city() -> StandaloneOverlayUi {
     let mut ui = StandaloneOverlayUi::new("https://example.invalid");
+    // Frames are compared pixel for pixel, so transitions are off here.
+    ui.accessibility.reduced_motion = true;
     for (index, (name, tag, players)) in [
         ("Harbor City", "roleplay", 27),
         ("Coastline", "freeroam", 14),
@@ -128,7 +130,11 @@ fn overlay_screens() {
         ui.set_loading_theme(Some(americasm::overlay_ui::LoadingScreenTheme {
             title: "Harbor City".into(),
             subtitle: "Community roleplay".into(),
-            rules: vec!["Respect other players.".into(), "Stay in character.".into()],
+            rules: vec![
+                "Respect other players.".into(),
+                "Don’t cheat, exploit bugs or use unauthorized automation of any kind.".into(),
+                "Stay in character.".into(),
+            ],
             tips: vec!["Press T to chat.".into()],
             accent_rgba: [149, 198, 240, 255],
             bg_rgba: [16, 20, 32, 255],
@@ -222,22 +228,26 @@ fn creator_keeps_controls_clear_of_error_and_submit() {
         ui.screen = OverlayScreen::InWorld;
         ui.open_character_creator("Kai");
         ui.set_creator_error("Choose a different name.".into());
-        ui.render(&mut canvas, &InWorldHudSnapshot::default());
-        let (submit, _) = ui
-            .hit_rects
-            .iter()
-            .find(|(_, action)| *action == HitAction::CreatorSubmit)
-            .unwrap();
-        assert!(submit.y + submit.h <= h as i32);
+        // The settings are split over tabs: every tab must clear the footer.
         let mut arrows = 0;
-        for (r, action) in &ui.hit_rects {
-            if matches!(action, HitAction::CreatorAdjust(_, _)) {
-                arrows += 1;
-                assert!(
-                    r.y >= 0 && r.y + r.h <= submit.y - 22,
-                    "{action:?} at {r:?} crosses footer at {} on {w}x{h}",
-                    submit.y - 22
-                );
+        for tab in 0..4u8 {
+            ui.creator_tab = tab;
+            ui.render(&mut canvas, &InWorldHudSnapshot::default());
+            let (submit, _) = ui
+                .hit_rects
+                .iter()
+                .find(|(_, action)| *action == HitAction::CreatorSubmit)
+                .unwrap();
+            assert!(submit.y + submit.h <= h as i32);
+            for (r, action) in &ui.hit_rects {
+                if matches!(action, HitAction::CreatorAdjust(_, _)) {
+                    arrows += 1;
+                    assert!(
+                        r.y >= 0 && r.y + r.h <= submit.y - 22,
+                        "{action:?} at {r:?} crosses footer at {} on {w}x{h}",
+                        submit.y - 22
+                    );
+                }
             }
         }
         assert_eq!(arrows, 30);

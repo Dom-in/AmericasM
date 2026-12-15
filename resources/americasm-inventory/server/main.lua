@@ -936,7 +936,7 @@ AddEventHandler("playerDropped", function(playerId)
         if ctaId == nil and type(GetPlayerIdentifier) == "function" then
             ctaId = GetPlayerIdentifier(pid)
         end
-        if type(ctaId) == "string" and ctaId ~= "" then
+        if storage == "sqlite" and type(ctaId) == "string" and ctaId ~= "" then
             playerInventories[ctaId] = nil
         end
         activeCtaByPid[pid] = nil

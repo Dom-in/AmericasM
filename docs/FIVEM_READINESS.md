@@ -13,6 +13,7 @@ AmericasM implements the public FiveM resource API independently. Some functions
 | Area | Status | How it works here |
 |---|---|---|
 | `fxmanifest.lua` / `__resource.lua` | Works | Read statically (never executed) and converted to `resource.toml` on server start. See [Manifests](#manifests). |
+| Hash literals (`` `adder` ``) | Works | Compile-time hashes are turned into the same integer `GetHashKey` returns before a script is compiled. Backticks inside strings and comments are left as text. |
 | `exports` | Works | `exports["res"]:fn(...)`, `exports.res.fn(...)`, `exports("name", fn)`. Plain values cross resources (no functions or userdata). |
 | Events | Works | `RegisterNetEvent`, `AddEventHandler`, `TriggerEvent`, `TriggerServerEvent`, `TriggerClientEvent` (`-1` broadcasts), `CancelEvent`, `WasEventCanceled`. Latent variants send at once. |
 | Callbacks | Works | `lib.callback` (ox_lib style) via `americasm-lib`, or native `RegisterServerCallback` / `TriggerServerCallback`. |
@@ -23,12 +24,12 @@ AmericasM implements the public FiveM resource API independently. Some functions
 | Admin panel (txAdmin-like) | Works | Built-in web panel: players, kick, ban / unban, whitelist, announcements, live console, logs, resource start / stop / restart, resource monitor, presets, loading screen editor. |
 | NUI | Works | `SendNUIMessage`, `RegisterNUICallback`, `SetNuiFocus`, `SetNuiFocusKeepInput`. FiveM-style pages (`fetch("https://<resource>/cb")`, `GetParentResourceName()`) work through one script include. Any visual style is allowed in your own pages. |
 | Key bindings | Works | `RegisterKeyMapping` (`+cmd` / `-cmd`), saved per player, rebindable in F8. |
-| Controls (`IsControlPressed`) | Partial | `IsControlPressed` / `JustPressed` / `JustReleased` / `Released` with FiveM control ids, the `IsDisabledControl*` reads, `GetControlNormal`, `DisableControlAction`, `EnableControlAction`, `DisableAllControlActions`, `IsUsingKeyboard`, `IsInputDisabled`, `GetFrameTime`, `GetFrameCount`, plus `GetDistanceBetweenCoords`, `Vdist`, `Vdist2`, `GetHeadingFromVector_2d`. Mouse look and stick axes read 0. See [Controls](#controls). |
-| Natives used by scripts | Partial | The common player, entity, vehicle, blip, timer, KVP and hash natives exist, plus `SetPlayerModel`, `SetPedComponentVariation`, `SetPedHeadOverlay`, `SetPedHairColor`, `DrawMarker` and the blip setters (sprite, colour, scale, name, entity and radius blips). See [Player looks](#player-looks), [Blips](#blips) and [Markers](#markers) for what they map to. |
+| Controls (`IsControlPressed`) | Partial | `IsControlPressed` / `JustPressed` / `JustReleased` / `Released` with FiveM control ids, the `IsDisabledControl*` reads, `GetControlNormal`, `DisableControlAction`, `EnableControlAction`, `DisableAllControlActions`, `IsUsingKeyboard`, `IsInputDisabled`, `GetFrameTime`, `GetFrameCount`, plus `GetDistanceBetweenCoords`, `Vdist`, `Vdist2`, `GetHeadingFromVector_2d`. Look axes read the mouse or right stick, movement axes the left stick. See [Controls](#controls). |
+| Natives used by scripts | Partial | The common player, entity, vehicle, blip, timer, KVP and hash natives exist, plus `SetPlayerModel`, `SetPedComponentVariation`, `SetPedHeadOverlay`, `SetPedHairColor`, `DrawMarker` and the blip setters (sprite, colour, scale, name, entity and radius blips). Player peds also answer `GetEntitySpeed`, `GetEntityVelocity` (measured from positions over the last second), `GetEntityForwardVector`, `GetOffsetFromEntityInWorldCoords`, `GetEntityRotation`, `IsPedOnFoot`, and the network ID natives (a player's ped is its own network ID). The weapon natives `GetSelectedPedWeapon`, `GetCurrentPedWeapon`, `IsPedArmed`, `HasPedGotWeapon` and `SetCurrentPedWeapon` work on the local player: the game's weapons are not GTA V's, so a `WEAPON_*` name matches an owned weapon of the same kind (`WEAPON_PISTOL` is any pistol), and the hash a script reads back is the game's own. Setting another entity's position, health or weapons from a client script is not available. See [Player looks](#player-looks), [Blips](#blips), [Vehicles in client scripts](#vehicles-in-client-scripts) and [Markers](#markers) for what they map to. |
 | OneSync-style entities | Works | Server-created vehicles, peds and objects, network IDs, entity state bags, orphan mode, routing per entity, `NetworkGetEntityOwner`. |
 | ESX / QBCore | Partial | Opt-in bridge for the core player API (money, job, items, metadata, notify). Add-ons that keep their own data in MySQL run through `americasm-mysql`. |
 | Custom content (`stream/`) | Partial | `stream/` folders are sent to players and registered with the game. RAGE9 formats load; GTA V formats (`.yft`, `.ydr`, `.ytd`, ...) need converting first. `vehicles.meta` names are read; other `data_file` types are not loaded yet. |
-| MySQL (`oxmysql`, `mysql-async`, `ghmattimysql`) | Partial | `americasm-mysql` runs their APIs and MySQL-dialect SQL on the built-in database, and imports the `.sql` files resources ship. No `ALTER TABLE` beyond adding columns; transactions do not roll back. See [MySQL](#mysql). |
+| MySQL (`oxmysql`, `mysql-async`, `ghmattimysql`) | Partial | `americasm-mysql` runs their APIs and MySQL-dialect SQL on the built-in database, and imports the `.sql` files resources ship. No stored procedures, triggers or views. See [MySQL](#mysql). |
 
 ---
 
@@ -91,13 +92,24 @@ add_ace group.vip americasm.appearance allow   # these players may always change
 
 ## Blips
 
-Client scripts make blips the FiveM way, and they show on the pause map and the minimap as the game's own blips: `AddBlipForCoord`, `AddBlipForEntity` (player peds; it follows the player), `AddBlipForRadius`, `RemoveBlip` (takes the id, as Lua has no references), `DoesBlipExist`, `SetBlipSprite`, `SetBlipColour`, `SetBlipScale`, `SetBlipAlpha`, `SetBlipAsShortRange`, `SetBlipDisplay`, `SetBlipCoords`, `GetBlipCoords`, and the name text command (`BeginTextCommandSetBlipName("STRING")`, `AddTextComponentString` / `AddTextComponentSubstringPlayerName`, `EndTextCommandSetBlipName`).
+Client scripts make blips the FiveM way, and they show on the pause map and the minimap as the game's own blips: `AddBlipForCoord`, `AddBlipForEntity` (player peds and vehicles; it follows them, see [Vehicles in client scripts](#vehicles-in-client-scripts)), `AddBlipForRadius`, `RemoveBlip` (takes the id, as Lua has no references), `DoesBlipExist`, `SetBlipSprite`, `SetBlipColour`, `SetBlipScale`, `SetBlipAlpha`, `SetBlipAsShortRange`, `SetBlipDisplay`, `SetBlipCoords`, `GetBlipCoords`, and the name text command (`BeginTextCommandSetBlipName("STRING")`, `AddTextComponentString` / `AddTextComponentSubstringPlayerName`, `EndTextCommandSetBlipName`).
 
 - **Sprites:** this game names its blip icons with styles (`BLIP_STYLE_*` hashes), not GTA V's numbers. Common FiveM sprite ids map to the closest style: 1 plain, 8 waypoint, 40 safehouse, 50 and 357 garage, 52 shop, 72 car mod, 73 clothes, 75 tattoo, 93 bar, 108 bank, 109 golf, 110 gun shop, 225 car, 280 friend, 315 race, 361 gas station, 446 spray shop. Other ids (police 60, hospital 61, ...) have no known match: they pass through raw and the icon stays as it was. `SetBlipSpriteRaw(blip, "BLIP_STYLE_...")` sets a style directly.
 - **Colours:** FiveM colour ids 0 to 85 map to RGB; values above 255 are `0xRRGGBB`.
 - **Display:** modes 0 and 1 hide the blip; the other modes show it on both the pause map and the minimap.
 - **Short range:** shown within 400 m.
 - **Kept only:** `SetBlipRoute`, `SetBlipRouteColour` (no GPS route yet) and `SetBlipCategory`.
+
+## Vehicles in client scripts
+
+Client scripts see the vehicles the server sent, parked ones included, and the vehicles players sit in. A vehicle handle is the vehicle's network id plus `0x100000`, so it never equals a ped handle (a player server id).
+
+- `GetVehiclePedIsIn(ped, last)` (`last` keeps the local player's last vehicle after getting out), `GetVehiclePedIsUsing`, `IsPedInVehicle`, `GetPedInVehicleSeat` (-1 is the driver), `IsVehicleSeatFree`.
+- `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed` (metres per second; a ped in a vehicle reads the vehicle's speed, on foot 0), `GetEntityModel`, `DoesEntityExist`, `IsEntityAVehicle`, `IsEntityAPed`.
+- `NetworkGetNetworkIdFromEntity`, `NetworkGetEntityFromNetworkId`, `NetworkDoesNetworkIdExist`, `VehToNet`, `NetToVeh`, and `GetGamePool("CVehicle")`.
+- Under them: `GetPlayerVehicle([player])` (network id and seat, driver 0), `GetVehicleState(netId)` (model, position, heading in radians, speed, occupants by seat) and `GetKnownVehicles()`.
+
+A vehicle's place, speed and seats come from the server; a driver's own report places their car. At most 512 vehicles are listed. The vehicle setters (engine, doors, colours, ...) are not covered.
 
 ## Markers
 
@@ -114,7 +126,9 @@ Resources written for `oxmysql`, `mysql-async` or `ghmattimysql` run without cha
 - Exports: `exports.oxmysql:query(...)` and the rest of its names (including `execute`, `fetchSync`, `scalar_async`), `exports['mysql-async']:mysql_fetch_all(...)`, `exports.ghmattimysql:execute(...)`.
 - Parameters: `?` with a list, or `@name` / `:name` with a table (keys with or without the `@`).
 
-**SQL that works:** MySQL syntax as scripts write it. Backtick names, `INSERT IGNORE`, `REPLACE INTO`, `INSERT ... SET`, `ON DUPLICATE KEY UPDATE` with `VALUES(col)`, `NOW()`, `UNIX_TIMESTAMP()`, `CURDATE()`, `LAST_INSERT_ID()`, `IF()`, `TRUNCATE`, `SELECT ... FOR UPDATE`. `CREATE TABLE` accepts `AUTO_INCREMENT`, `UNSIGNED`, `ENUM`, keys, character sets, comments and table options. `ALTER TABLE ... ADD COLUMN` works.
+**SQL that works:** MySQL syntax as scripts write it. Backtick names, `INSERT IGNORE`, `REPLACE INTO`, `INSERT ... SET`, `ON DUPLICATE KEY UPDATE` with `VALUES(col)`, `NOW()`, `UNIX_TIMESTAMP()`, `CURDATE()`, `LAST_INSERT_ID()`, `IF()`, `TRUNCATE`, `SELECT ... FOR UPDATE`. `CREATE TABLE` accepts `AUTO_INCREMENT`, `UNSIGNED`, `ENUM`, keys, character sets, comments and table options. `ALTER TABLE` with `ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN a TO b`, `RENAME TO`, `MODIFY [COLUMN] c <definition>` and `CHANGE [COLUMN] a b <definition>`, plus `CREATE [UNIQUE] INDEX` and `DROP INDEX` (index names are namespaced like tables).
+
+**`MODIFY` and `CHANGE`:** SQLite cannot change a column in place, so the table is rebuilt in one transaction: a new table with the new definition, the rows copied over, the old table replaced, its indexes made again. The column keeps its keys as in MySQL (a primary key or `UNIQUE` stays unless the new definition states it), and an `AUTO_INCREMENT` id keeps numbering rows. If anything fails, nothing changes: for example `NOT NULL` on a column that still holds `NULL`s, a value that breaks a `UNIQUE` key or a foreign key, or a copy that takes longer than the database write limit (a quarter of a second). `FIRST` / `AFTER` are accepted but the column keeps its place. A `MODIFY` or `CHANGE` runs as its own call, not inside `MySQL.transaction`.
 
 **Tables:** every MySQL-style resource shares one set of tables, the way FiveM resources share one MySQL database. They live in the server's SQLite file (`res_mysql__<table>`), next to the server's own data, which they cannot reach.
 
@@ -122,13 +136,13 @@ Resources written for `oxmysql`, `mysql-async` or `ghmattimysql` run without cha
 
 **Limits:**
 
-- One statement per call, at most 2048 characters after conversion; long `INSERT`s in `.sql` files are split for you.
-- `ALTER TABLE` only adds columns. Stored procedures, triggers, views and `CREATE INDEX` are not available (indexes are left out; they only change speed).
-- `MySQL.transaction` runs its statements in order and stops at the first failure, but earlier statements stay applied.
+- One statement per call, at most 16384 characters after conversion; long `INSERT`s in `.sql` files are split for you.
+- One change per `ALTER TABLE`; `ALTER [COLUMN] c SET DEFAULT` / `DROP DEFAULT` is not available (use `MODIFY` with the full definition). Stored procedures, triggers and views are not available. In imported `.sql` files, unique indexes are folded into their `CREATE TABLE` and other indexes are left out (they only change speed); scripts can create them with `CREATE INDEX`.
+- Transactions (`MySQL.transaction`, `MySQL.Async.transaction`, `MySQL.Sync.transaction`, `exports.ghmattimysql:transaction`) are all or nothing: every statement is translated and checked before the first one runs, they run as one database transaction, and if any statement fails none of them stay applied and the call gives `false` (the callback gets `false`). Up to 64 statements per transaction, counted as one database call. A malformed list also gives `false`. Table changes inside a transaction roll back too (MySQL would commit them on the spot).
 - Values come back as SQLite stores them: `TINYINT(1)` is a number (not `true` / `false`), dates are text.
 - At most 8 statements run per server tick per resource; calls from `CreateThread` and callbacks wait for the next tick automatically.
 
-Check it on a server: type `mysqltest` in the server console. It prints `[americasm-mysql] self-test passed (11 checks)`.
+Check it on a server: type `mysqltest` in the server console. It prints `[americasm-mysql] self-test passed (15 checks)`.
 
 ---
 
@@ -211,7 +225,7 @@ Client scripts read input the FiveM way: `IsControlJustPressed(0, 38)` is E (or 
 - Scripts run 20 times a second. Presses are collected every game frame, so a tap between two script ticks is still seen once by `IsControlJustPressed`, and `IsControlPressed` is true for that tick.
 - Input is ignored while chat, the F8 console, a focused NUI or photo mode has it, as in FiveM. A key still held when that closes counts again only after it is let go.
 - `DisableControlAction` lasts one script tick: call it every tick, as in FiveM. The control's keys, mouse buttons and pad buttons are hidden from the game too, so `DisableControlAction(0, 24, true)` stops shooting with the left mouse button. Hiding works per key: every game action on that key is blocked, not just the one control. `DisableAllControlActions` hides every key except Esc (disable 200 to hide Esc as well); `EnableControlAction` keeps a control's keys working. Mouse movement (camera look) cannot be hidden.
-- Mouse look and stick axes (`GetControlNormal(0, 1)`, `(0, 2)`, left stick) read 0. The keyboard movement axes (30, 31 and the like) read -1, 0 or 1 from their keys.
+- Look axes (`GetControlNormal(0, 1)` and `(0, 2)`, the look-only, vehicle gun and camera, script right axis and scaled look ids) read the mouse: its average movement per frame since the last script tick, 40 raw counts a frame reading 1.0, more when it moves faster, right and down positive. Out of its dead zone the right stick reads instead (-1..1). Nothing is counted while the pause menu, map or settings are open. The movement axes (30, 31 and the like) read -1, 0 or 1 from their keys, or the left stick when it is pushed further.
 - Controls read FiveM's default keys, not the keys set in the game's own menu.
 - `GetFrameTime()` is the time between script ticks (about 0.05 s), which is what scripts that scale their movement per loop need.
 
@@ -219,7 +233,7 @@ Client scripts read input the FiveM way: `IsControlJustPressed(0, 38)` is E (or 
 
 ## Not yet available
 
-- MySQL features beyond the [limits](#mysql) above: `ALTER TABLE` changes other than adding columns, stored procedures, rollback.
+- MySQL features beyond the [limits](#mysql) above: stored procedures, triggers, views.
 - `data_file` game data other than vehicle names (handling, carcols, carvariations, layouts, audio, weapons, map data).
 - GTA V model formats in `stream/` until the converter ships.
 - Remote ped animation from client scripts; clothing on other peds from client scripts.

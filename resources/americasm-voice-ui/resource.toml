@@ -34,6 +34,10 @@ server = [
     { name = "SetPlayerRange", params = ["src: integer", "rangeId: string"], returns = "table", description = "Sets a player's proximity voice range (whisper, normal, shout)." },
     { name = "SetPlayerRangeLocked", params = ["src: integer", "locked: boolean", "rangeId: string?", "reason: string?"], returns = "table", description = "Locks or unlocks a player's proximity voice range by server policy." },
     { name = "SetPlayerRadio", params = ["src: integer", "freq: integer"], returns = "table", description = "Tunes a player to a radio channel (0 = off)." },
+    { name = "StartCall", params = ["caller: integer", "callee: integer"], returns = "table", description = "Rings callee from caller (one-to-one phone call; no audio until answered)." },
+    { name = "AcceptCall", params = ["src: integer"], returns = "table", description = "Answers the call ringing for src; both parties then hear each other at any distance." },
+    { name = "EndCall", params = ["src: integer"], returns = "table", description = "Hangs up or rejects src's call for both parties." },
+    { name = "GetCall", params = ["src: integer"], returns = "table", description = "Returns src's call: { state = idle | ringing | active, peer, outgoing }." },
 ]
 client = [
     { name = "GetVoiceHudState", params = [], returns = "table", description = "Returns local proximity range, confirmation/lock state, radio frequency, and actual TX state." },

@@ -1,5 +1,5 @@
 //! LMP2 authenticated UDP handshake, stateless anti-amplification cookies,
-//! ChaCha20-Poly1305 AEAD framing, and 256-packet sliding anti-replay window.
+//! ChaCha20-Poly1305 AEAD framing, and 1024-packet sliding anti-replay window.
 //!
 //! Protocol overview (all post-handshake traffic is 100% encrypted):
 //! 1. `ClientHello` (118 B padded): ephemeral X25519 pub + Ed25519 pub + random nonce
@@ -182,11 +182,14 @@ pub fn parse_lmp2_frame(bytes: &[u8]) -> Result<Lmp2Frame<'_>, CryptoError> {
             })
         }
         KIND_CLIENT_AUTH => {
-            if bytes.len() != CLIENT_AUTH_SIZE {
+            if bytes.len() < CLIENT_AUTH_SIZE {
                 return Err(CryptoError::MalformedFrame);
             }
             if bytes[5] != LMP2_VERSION {
                 return Err(CryptoError::UnsupportedVersion(bytes[5]));
+            }
+            if bytes.len() > CLIENT_AUTH_SIZE {
+                let _ = parse_client_auth_reconnect_token(bytes)?;
             }
             Ok(Lmp2Frame::ClientAuth {
                 client_random: copy_8(&bytes[6..14]),
@@ -338,6 +341,62 @@ pub fn encode_client_auth(
     out[86..118].copy_from_slice(&client_ed_pub);
     out[118..182].copy_from_slice(&client_sig);
     out
+}
+
+/// Encodes a `ClientAuth` frame with an optional LMP3 [`crate::lmp3::ReconnectPriorityToken`]
+/// trailer (`"RT" + len_u16_le + token_bytes`). When `reconnect_token` is `None`, emits the exact
+/// 182-byte 2.0-compatible `ClientAuth` wire frame.
+pub fn encode_client_auth_with_reconnect_token(
+    client_random: [u8; 8],
+    cookie_epoch: u64,
+    cookie_mac: [u8; 32],
+    client_eph_pub: [u8; 32],
+    client_ed_pub: [u8; 32],
+    client_sig: [u8; 64],
+    reconnect_token: Option<&crate::lmp3::ReconnectPriorityToken>,
+) -> Vec<u8> {
+    let base = encode_client_auth(
+        client_random,
+        cookie_epoch,
+        cookie_mac,
+        client_eph_pub,
+        client_ed_pub,
+        client_sig,
+    );
+    let Some(token) = reconnect_token else {
+        return base.to_vec();
+    };
+    let tok_bytes = token.encode();
+    let mut out = Vec::with_capacity(CLIENT_AUTH_SIZE + 4 + tok_bytes.len());
+    out.extend_from_slice(&base);
+    out.extend_from_slice(&crate::lmp3::LMP3_RECONNECT_TOKEN_TRAILER_MAGIC);
+    out.extend_from_slice(&(tok_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&tok_bytes);
+    out
+}
+
+/// Extracts an optional LMP3 [`crate::lmp3::ReconnectPriorityToken`] trailer from a raw
+/// `ClientAuth` datagram. Returns `Ok(None)` for standard 182-byte 2.0 `ClientAuth` frames.
+pub fn parse_client_auth_reconnect_token(
+    bytes: &[u8],
+) -> Result<Option<crate::lmp3::ReconnectPriorityToken>, CryptoError> {
+    if bytes.len() < CLIENT_AUTH_SIZE || bytes[..4] != LMP2_MAGIC || bytes[4] != KIND_CLIENT_AUTH {
+        return Err(CryptoError::MalformedFrame);
+    }
+    if bytes.len() == CLIENT_AUTH_SIZE {
+        return Ok(None);
+    }
+    let trailer = &bytes[CLIENT_AUTH_SIZE..];
+    if trailer.len() < 4 || trailer[..2] != crate::lmp3::LMP3_RECONNECT_TOKEN_TRAILER_MAGIC {
+        return Err(CryptoError::MalformedFrame);
+    }
+    let tok_len = usize::from(u16::from_le_bytes([trailer[2], trailer[3]]));
+    if tok_len == 0 || tok_len > 256 || trailer.len() != 4 + tok_len {
+        return Err(CryptoError::MalformedFrame);
+    }
+    let token = crate::lmp3::ReconnectPriorityToken::decode(&trailer[4..])
+        .ok_or(CryptoError::MalformedFrame)?;
+    Ok(Some(token))
 }
 
 /// Encodes a 118-byte `ServerHello` frame.
@@ -507,28 +566,33 @@ pub fn generate_random_8() -> Result<[u8; 8], CryptoError> {
     Ok(out)
 }
 
-/// 256-packet sliding anti-replay window (RFC 6479 style).
+/// 1024-packet sliding anti-replay window (RFC 6479 style).
 ///
+/// Widened from 256 → 1024 packets (`[u64; 16]`, 128 B/client, zero wire break) so high-rate
+/// 256–512p voice + snapshot WAN jitter bursts never drop valid out-of-order packets.
 /// Crucially separates [`Self::check`] from [`Self::commit`] so unauthenticated
 /// forged packets can NEVER advance or poison the replay window.
 #[derive(Clone, Debug, Default)]
 pub struct ReplayWindow {
     highest: u64,
-    bitmap: [u64; 4],
+    bitmap: [u64; 16],
 }
 
 impl ReplayWindow {
-    /// Total sliding window width in packets (`4 * 64 = 256`).
-    pub const WINDOW_SIZE: u64 = 256;
+    /// Number of 64-bit bitmap words backing the sliding window (`16 * 64 = 1024`).
+    const BITMAP_WORDS: usize = 16;
+
+    /// Total sliding window width in packets (`16 * 64 = 1024`).
+    pub const WINDOW_SIZE: u64 = (Self::BITMAP_WORDS as u64) * 64;
 
     pub fn new() -> Self {
         Self {
             highest: 0,
-            bitmap: [0; 4],
+            bitmap: [0; Self::BITMAP_WORDS],
         }
     }
 
-    /// Returns `Ok(())` if `nonce` is fresh and within the 256-packet sliding window.
+    /// Returns `Ok(())` if `nonce` is fresh and within the 1024-packet sliding window.
     /// Does NOT mutate state (call [`Self::commit`] only after AEAD verification succeeds).
     #[inline]
     pub fn check(&self, nonce: u64) -> Result<(), CryptoError> {
@@ -559,12 +623,13 @@ impl ReplayWindow {
         if nonce > self.highest {
             let shift = nonce - self.highest;
             if shift >= Self::WINDOW_SIZE {
-                self.bitmap = [1, 0, 0, 0];
+                self.bitmap = [0; Self::BITMAP_WORDS];
+                self.bitmap[0] = 1;
             } else {
                 let word_shift = (shift >> 6) as usize;
                 let bit_shift = (shift & 63) as u32;
-                let mut next = [0u64; 4];
-                for i in (word_shift..4).rev() {
+                let mut next = [0u64; Self::BITMAP_WORDS];
+                for i in (word_shift..Self::BITMAP_WORDS).rev() {
                     let lo = self.bitmap[i - word_shift] << bit_shift;
                     let hi = if bit_shift != 0 && i > word_shift {
                         self.bitmap[i - word_shift - 1] >> (64 - bit_shift)
@@ -592,7 +657,7 @@ impl ReplayWindow {
     }
 }
 
-/// Per-session directional ChaCha20-Poly1305 AEAD cipher + 256-packet anti-replay window.
+/// Per-session directional ChaCha20-Poly1305 AEAD cipher + 1024-packet anti-replay window.
 pub struct SessionCipher {
     session_id: u64,
     tx_cipher: ChaCha20Poly1305,
@@ -1633,5 +1698,80 @@ mod tests {
 
         let roundtrip = KnownServersStore::parse_json(&store.to_json()).expect("valid JSON");
         assert_eq!(roundtrip.get("example.com:7777"), Some(&pk_a));
+    }
+
+    #[test]
+    fn replay_window_1024_accepts_out_of_order_up_to_1000_behind_and_rejects_replays() {
+        assert_eq!(ReplayWindow::WINDOW_SIZE, 1024);
+
+        let mut rw = ReplayWindow::new();
+        assert_eq!(rw.check(0), Err(CryptoError::ReplayDetected(0)));
+
+        // Advance highest to 1_500 via several jumps across word boundaries.
+        for &n in &[1u64, 65, 300, 777, 1_500] {
+            assert!(rw.check(n).is_ok());
+            rw.commit(n);
+        }
+        assert_eq!(rw.highest_nonce(), 1_500);
+
+        // Previously committed nonces within the 1024 window (1500 - 777 = 723 < 1024) MUST fail.
+        assert_eq!(rw.check(777), Err(CryptoError::ReplayDetected(777)));
+        assert_eq!(rw.check(1_500), Err(CryptoError::ReplayDetected(1_500)));
+
+        // Out-of-order packets up to 1,000 packets behind (and all the way to 1,023 behind) MUST pass.
+        for behind in [1u64, 63, 64, 255, 256, 512, 999, 1_000, 1_023] {
+            let n = 1_500 - behind;
+            assert!(
+                rw.check(n).is_ok(),
+                "nonce {n} ({behind} behind) should be accepted inside 1024-packet window"
+            );
+            rw.commit(n);
+            // Duplicate after commit MUST be rejected.
+            assert_eq!(rw.check(n), Err(CryptoError::ReplayDetected(n)));
+        }
+
+        // Exactly 1,024 packets behind (1500 - 1024 = 476) is outside the window and MUST fail.
+        assert_eq!(rw.check(476), Err(CryptoError::ReplayDetected(476)));
+        assert_eq!(rw.check(1), Err(CryptoError::ReplayDetected(1)));
+
+        // Large jump >= 1024 clears old history cleanly without retaining stale bits.
+        assert!(rw.check(4_000).is_ok());
+        rw.commit(4_000);
+        assert_eq!(rw.check(4_000), Err(CryptoError::ReplayDetected(4_000)));
+        assert!(rw.check(3_000).is_ok()); // 1,000 behind new highest
+        assert_eq!(rw.check(2_976), Err(CryptoError::ReplayDetected(2_976))); // 1,024 behind
+    }
+
+    #[test]
+    fn session_cipher_handles_1000_packet_reorder_with_zero_wire_change() {
+        let k_c2s = [0x11u8; 32];
+        let k_s2c = [0x22u8; 32];
+        let mut sender = SessionCipher::from_keys(42, k_c2s, k_s2c);
+        let mut receiver = SessionCipher::from_keys(42, k_s2c, k_c2s);
+
+        let mut packets: Vec<Vec<u8>> = Vec::with_capacity(1_005);
+        for i in 0..1_005u32 {
+            let mut frame = Vec::new();
+            sender
+                .encrypt_into(&i.to_le_bytes(), &mut frame)
+                .expect("encrypt");
+            packets.push(frame);
+        }
+
+        // Deliver newest packet (#1004, nonce 1005) first, then deliver #4 (nonce 5, 1000 behind).
+        let mut pt = Vec::new();
+        receiver.decrypt_into(&packets[1_004], &mut pt).expect("newest");
+        assert_eq!(pt, 1_004u32.to_le_bytes());
+
+        receiver
+            .decrypt_into(&packets[4], &mut pt)
+            .expect("1000 packets behind must succeed");
+        assert_eq!(pt, 4u32.to_le_bytes());
+
+        // Replaying packet #4 MUST fail.
+        assert!(matches!(
+            receiver.decrypt_into(&packets[4], &mut pt),
+            Err(CryptoError::ReplayDetected(5))
+        ));
     }
 }

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
-use std::net::{Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,8 @@ use crate::codec::{
 use crate::compat::{BuildInfo, CompatReport, EVENT_COMPAT_BUILD};
 use crate::crypto::{
     CryptoError, DEFAULT_GAME_BUILD_HASH, KnownServersStore, Lmp2Frame, MAX_WIRE_PACKET_SIZE,
-    SessionCipher, TofuOutcome, client_finish_handshake, encode_client_auth, encode_client_hello,
+    SessionCipher, TofuOutcome, client_finish_handshake, encode_client_auth_with_reconnect_token,
+    encode_client_hello,
     generate_random_8, generate_x25519_keypair, handshake_transcript_hash_with_context,
     parse_lmp2_frame,
 };
@@ -31,8 +32,8 @@ use crate::reliability::{DEFAULT_RESEND_INTERVAL, ReliableChannel};
 use crate::state_bag::{BagTarget, BagValue, StateBagDelta, StateBagStore};
 use crate::sync::{
     AnimSync, CharacterAppearance, CharacterCreateRequest, CharacterResult, DamageAck, DoorState,
-    OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, VehicleState, VoiceFrame,
-    WeaponFireEvent, WorldEnvState,
+    OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, VehicleInputs,
+    VehicleState, VoiceFrame, WeaponFireEvent, WorldEnvState,
 };
 use crate::types::{
     DEFAULT_PORT, EVENT_VEHICLE_REMOVED, EventTarget, ForceTeleport, MAX_PACKET_SIZE, NetEntityId,
@@ -131,6 +132,9 @@ const MAX_RECV_PER_POLL: usize = 4096;
 const MAX_PENDING_BAG_DELTAS: usize = 512;
 const MAX_PENDING_WORLD_EVENTS: usize = 512;
 const MAX_PENDING_VOICE_FRAMES: usize = 256;
+
+/// Player State Bag key the server sets to the other party of the player's phone call.
+const VOICE_CALL_BAG_KEY: &str = "voice:call";
 const MAX_CLIENT_DOORS: usize = 2048;
 
 /// Maximum simultaneous remote players tracked by a [`ClientTransport`] (memory DoS guard).
@@ -446,7 +450,7 @@ enum HandshakeState {
         server_static_x25519: [u8; 32],
         server_ed_pub: [u8; 32],
         transcript_hash: [u8; 32],
-        auth_packet: [u8; 182],
+        auth_packet: Vec<u8>,
         last_sent: Instant,
     },
     Established(Box<SessionCipher>),
@@ -537,6 +541,31 @@ pub struct ClientTransport {
     /// Vehicles the server deleted: server tick of the deletion and when we heard. A reordered
     /// snapshot from before the deletion cannot bring them back while the entry lasts.
     removed_vehicles: BTreeMap<NetEntityId, (u32, Instant)>,
+    /// Negotiated LMP3 capability bitmask observed from server `__americasm:lmp3:ack`.
+    negotiated_lmp3_caps: crate::lmp3::Lmp3Capabilities,
+    /// Monotonic `owner_epoch` tracked per entity for `V3_OWNERSHIP_EPOCH` peers.
+    entity_owner_epochs: BTreeMap<NetEntityId, u32>,
+    /// Change-only extended vehicle states tracked for `V3_VEHICLE_EXTENDED` peers.
+    vehicle_extended: BTreeMap<NetEntityId, crate::vehicle_ext::VehicleExtendedState>,
+    /// Replicated shared on-foot NPC states received via `CompactNpcSnapshot` (`V3_SHARED_NPCS`).
+    shared_npcs: BTreeMap<NetEntityId, crate::shared_npc::SharedNpcState>,
+    /// Last accepted server broadcast tick per shared NPC (ignores out-of-order older packets).
+    shared_npc_last_tick: BTreeMap<NetEntityId, u32>,
+    /// Server -> owner `(local_id -> net_id, owner_epoch)` confirmations.
+    pending_npc_assignments: Vec<crate::shared_npc::NpcAssignment>,
+    /// Server -> viewer shared NPC despawn / out-of-scope removals.
+    pending_npc_despawns: Vec<NetEntityId>,
+    /// Server -> owner authoritative incoming NPC damage forwards.
+    pending_npc_damage: Vec<crate::shared_npc::NpcDamageWire>,
+    /// Server -> this player's game: script audio commands (`EVENT_SCRIPT_AUDIO`), in order.
+    pending_script_audio: Vec<crate::script_audio::ScriptAudioCmd>,
+    /// Epoch-stamped ownership transfers relevant to shared NPCs (`EVENT_LMP3_OWNERSHIP_EPOCH`).
+    pending_npc_ownership_transfers: Vec<crate::lmp3::OwnershipEpochWire>,
+    /// Most recent graceful server-restart holding directive & signed reconnect priority token
+    /// (retained across disconnect so the holding screen can present it on reconnect).
+    last_server_restarting: Option<crate::lmp3::ServerRestarting>,
+    /// Explicit reconnect priority token queued for the next pre-join `ClientAuth` handshake.
+    pending_reconnect_token: Option<crate::lmp3::ReconnectPriorityToken>,
     doors: BTreeMap<u32, DoorState>,
     world_env: WorldEnvState,
     instance_env_fence: crate::instance_state::ClientInstanceEnvFence,
@@ -601,11 +630,15 @@ pub struct ClientTransport {
     rx_window_start: Instant,
     rx_window_packets: u32,
     rx_packets_per_sec: u32,
+    rx_wire_bytes: u64,
+    replay_window_drops: u64,
 
     tx_buf: Vec<u8>,
     wire_tx_buf: Vec<u8>,
     plain_rx_buf: Vec<u8>,
     rx_buf: [u8; MAX_WIRE_PACKET_SIZE + 64],
+    /// Local source IP for the UDP socket; `None` binds the wildcard address.
+    local_bind_ip: Option<IpAddr>,
 }
 
 impl Default for ClientTransport {
@@ -620,6 +653,7 @@ impl ClientTransport {
         let now = Instant::now();
         Self {
             socket: None,
+            local_bind_ip: None,
             impairment: None,
             server_addr: None,
             status: ConnectionStatus::Disconnected,
@@ -650,6 +684,18 @@ impl ClientTransport {
             vehicle_last_seen: BTreeMap::new(),
             vehicle_motion_overflows: 0,
             removed_vehicles: BTreeMap::new(),
+            negotiated_lmp3_caps: crate::lmp3::Lmp3Capabilities::NONE,
+            entity_owner_epochs: BTreeMap::new(),
+            vehicle_extended: BTreeMap::new(),
+            shared_npcs: BTreeMap::new(),
+            shared_npc_last_tick: BTreeMap::new(),
+            pending_npc_assignments: Vec::new(),
+            pending_npc_despawns: Vec::new(),
+            pending_npc_damage: Vec::new(),
+            pending_script_audio: Vec::new(),
+            pending_npc_ownership_transfers: Vec::new(),
+            last_server_restarting: None,
+            pending_reconnect_token: None,
             doors: BTreeMap::new(),
             world_env: WorldEnvState::default(),
             instance_env_fence: crate::instance_state::ClientInstanceEnvFence::new(),
@@ -699,6 +745,8 @@ impl ClientTransport {
             rx_window_start: now,
             rx_window_packets: 0,
             rx_packets_per_sec: 0,
+            rx_wire_bytes: 0,
+            replay_window_drops: 0,
             tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             wire_tx_buf: Vec::with_capacity(MAX_WIRE_PACKET_SIZE),
             plain_rx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
@@ -732,12 +780,29 @@ impl ClientTransport {
         &self.nickname
     }
 
+    /// Returns the total encrypted wire bytes received during this session.
+    pub fn rx_wire_bytes(&self) -> u64 {
+        self.rx_wire_bytes
+    }
+
+    /// Returns the number of encrypted packets rejected by `ReplayWindow` during this session.
+    pub fn replay_window_drops(&self) -> u64 {
+        self.replay_window_drops
+    }
+
     /// Returns true once the LMP2 ChaCha20-Poly1305 encrypted session is established.
     pub fn is_encrypted(&self) -> bool {
         matches!(self.handshake, HandshakeState::Established(_))
     }
 
     /// Overrides handshake and idle timeouts (useful for integration tests).
+    /// Binds the next `connect` to this local source IP instead of the wildcard address.
+    /// Load tests use distinct loopback IPs (`127.x.y.z`) so a crowd of simulated players on
+    /// one host is not one IP to the server's per-IP rate limits.
+    pub fn set_local_bind_ip(&mut self, ip: Option<IpAddr>) {
+        self.local_bind_ip = ip;
+    }
+
     pub fn set_timeouts(&mut self, connect_timeout: Duration, idle_timeout: Duration) {
         self.connect_timeout = connect_timeout;
         self.idle_timeout = idle_timeout;
@@ -903,10 +968,10 @@ impl ClientTransport {
             }
         };
 
-        let bind_addr = if addr.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
+        let bind_addr = match self.local_bind_ip {
+            Some(ip) => SocketAddr::new(ip, 0),
+            None if addr.is_ipv6() => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            None => SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
         };
         let socket = UdpSocket::bind(bind_addr)?;
         socket.set_nonblocking(true)?;
@@ -953,6 +1018,18 @@ impl ClientTransport {
         self.vehicles.clear();
         self.vehicle_last_seen.clear();
         self.removed_vehicles.clear();
+        self.negotiated_lmp3_caps = crate::lmp3::Lmp3Capabilities::NONE;
+        self.entity_owner_epochs.clear();
+        self.vehicle_extended.clear();
+        self.shared_npcs.clear();
+        self.shared_npc_last_tick.clear();
+        self.pending_npc_assignments.clear();
+        self.pending_npc_despawns.clear();
+        self.pending_npc_damage.clear();
+        self.pending_script_audio.clear();
+        self.pending_npc_ownership_transfers.clear();
+        self.rx_wire_bytes = 0;
+        self.replay_window_drops = 0;
         self.doors.clear();
         self.world_env = WorldEnvState::default();
         self.instance_env_fence.reset();
@@ -1209,6 +1286,19 @@ impl ClientTransport {
         self.receive_voice = enabled;
         if !enabled {
             self.pending_voice_frames.clear();
+        }
+    }
+
+    /// Whether the server put the local player in a phone call with `speaker` (the local
+    /// player's `voice:call` State Bag names them). Call audio crosses routing buckets.
+    fn is_call_partner(&self, speaker: PlayerId) -> bool {
+        let Some(me) = self.local_player_id else {
+            return false;
+        };
+        match self.state_bags.get(BagTarget::Player(me), VOICE_CALL_BAG_KEY) {
+            Some(BagValue::Int(id)) => *id == i64::from(speaker.0),
+            Some(BagValue::Float(f)) => *f == f64::from(speaker.0),
+            _ => false,
         }
     }
 
@@ -1512,7 +1602,22 @@ impl ClientTransport {
         }
     }
 
+    /// Returns the transport's local monotonic clock in milliseconds (always non-zero, wrapping
+    /// at 2^32) for stamping [`PlayerState::tick_ms`] at engine capture time before
+    /// [`Self::send_local_state`].
+    pub fn local_tick_ms(&self) -> u32 {
+        self.local_tick_ms_at(Instant::now())
+    }
+
+    /// Returns the transport's local monotonic clock at an explicit `Instant` (always non-zero).
+    pub fn local_tick_ms_at(&self, now: Instant) -> u32 {
+        self.elapsed_ms_u32(now).max(1)
+    }
+
     /// Sends the local player's latest transform/vehicle state over the encrypted unreliable channel.
+    ///
+    /// Preserves a caller-supplied non-zero `state.tick_ms` capture timestamp; only falls back to
+    /// send time when `state.tick_ms == 0`.
     pub fn send_local_state(&mut self, state: &PlayerState) -> Result<(), TransportError> {
         let Some(local_id) = self.local_player_id else {
             return Err(TransportError::NotConnected);
@@ -1527,7 +1632,7 @@ impl ClientTransport {
             self.local_state_seq = self.local_state_seq.wrapping_add(1).max(1);
         }
         if stamped.tick_ms == 0 {
-            stamped.tick_ms = self.elapsed_ms_u32(Instant::now());
+            stamped.tick_ms = self.local_tick_ms();
         }
         let pkt = self
             .reliable
@@ -1576,6 +1681,179 @@ impl ClientTransport {
         self.send_net_event_to(EventTarget::Server, name, payload)
     }
 
+    /// Returns the negotiated LMP3 capability bitmask observed from the server.
+    pub fn negotiated_lmp3_caps(&self) -> crate::lmp3::Lmp3Capabilities {
+        self.negotiated_lmp3_caps
+    }
+
+    /// Returns the latest monotonic `owner_epoch` observed for `net_id` (`V3_OWNERSHIP_EPOCH`).
+    pub fn entity_owner_epoch(&self, net_id: NetEntityId) -> Option<u32> {
+        self.entity_owner_epochs.get(&net_id).copied()
+    }
+
+    /// Returns the latest extended vehicle state tracked for `net_id` (`V3_VEHICLE_EXTENDED`).
+    pub fn vehicle_extended(
+        &self,
+        net_id: NetEntityId,
+    ) -> Option<&crate::vehicle_ext::VehicleExtendedState> {
+        self.vehicle_extended.get(&net_id)
+    }
+
+    /// Sends reliable [`crate::lmp3::EVENT_LMP3_ENTITY_SPAWN_ACK`] acknowledging local entity spawns.
+    pub fn send_entity_spawn_ack(&mut self, net_ids: &[NetEntityId]) -> Result<(), TransportError> {
+        for payload in crate::lmp3::encode_entity_spawn_ack_payloads(net_ids) {
+            self.send_net_event(crate::lmp3::EVENT_LMP3_ENTITY_SPAWN_ACK, &payload)?;
+        }
+        Ok(())
+    }
+
+    /// Sends a change-only [`crate::vehicle_ext::VehicleExtendedDelta`] to the server (`V3_VEHICLE_EXTENDED`).
+    pub fn send_vehicle_extended_delta(
+        &mut self,
+        delta: &crate::vehicle_ext::VehicleExtendedDelta,
+    ) -> Result<(), TransportError> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let payload = delta.encode();
+        self.send_net_event(crate::vehicle_ext::EVENT_LMP3_VEHICLE_EXT, &payload)
+    }
+
+    /// Returns the most recent graceful [`crate::lmp3::ServerRestarting`] notice (with signed
+    /// [`crate::lmp3::ReconnectPriorityToken`]), preserved across disconnect for reconnect handoff.
+    pub fn last_server_restarting(&self) -> Option<&crate::lmp3::ServerRestarting> {
+        self.last_server_restarting.as_ref()
+    }
+
+    /// Configures a signed [`crate::lmp3::ReconnectPriorityToken`] to be carried in the pre-join
+    /// `ClientAuth` handshake trailer on the next connect attempt (bypassing full-server rejection
+    /// after a graceful restart).
+    pub fn set_reconnect_priority_token(
+        &mut self,
+        token: Option<crate::lmp3::ReconnectPriorityToken>,
+    ) {
+        self.pending_reconnect_token = token;
+    }
+
+    /// Presents a previously issued signed [`crate::lmp3::ReconnectPriorityToken`] to the server.
+    pub fn send_reconnect_priority_token(
+        &mut self,
+        token: &crate::lmp3::ReconnectPriorityToken,
+    ) -> Result<(), TransportError> {
+        let payload = token.encode();
+        self.send_net_event(crate::lmp3::EVENT_LMP3_RECONNECT_TOKEN, &payload)
+    }
+
+    /// Sends an epoch-fenced vehicle transform update (`V3_OWNERSHIP_EPOCH`).
+    pub fn send_vehicle_epoch_update(
+        &mut self,
+        update: &crate::lmp3::VehicleEpochUpdateWire,
+    ) -> Result<(), TransportError> {
+        let Some(payload) = update.encode() else {
+            return Ok(());
+        };
+        self.send_net_event(crate::lmp3::EVENT_LMP3_VEHICLE_EPOCH_UPDATE, &payload)
+    }
+
+    /// Returns the latest replicated shared NPCs received via `CompactNpcSnapshot` (`V3_SHARED_NPCS`).
+    pub fn shared_npcs(&self) -> &BTreeMap<NetEntityId, crate::shared_npc::SharedNpcState> {
+        &self.shared_npcs
+    }
+
+    /// Drains server -> owner `NpcAssignment` confirmations (`local_id -> net_id, owner_epoch`).
+    pub fn drain_npc_assignments(&mut self) -> Vec<crate::shared_npc::NpcAssignment> {
+        std::mem::take(&mut self.pending_npc_assignments)
+    }
+
+    /// Drains server -> viewer shared NPC despawn notifications.
+    pub fn drain_npc_despawns(&mut self) -> Vec<NetEntityId> {
+        std::mem::take(&mut self.pending_npc_despawns)
+    }
+
+    /// Drains server -> owner incoming shared NPC damage forwards (`EVENT_LMP3_NPC_DAMAGE`).
+    pub fn drain_npc_damage(&mut self) -> Vec<crate::shared_npc::NpcDamageWire> {
+        std::mem::take(&mut self.pending_npc_damage)
+    }
+
+    /// Drains script audio commands for this player's game, oldest first.
+    pub fn drain_script_audio(&mut self) -> Vec<crate::script_audio::ScriptAudioCmd> {
+        std::mem::take(&mut self.pending_script_audio)
+    }
+
+    /// Reports a hit by the local player on a script-spawned server ped. `dmg.damage` is the
+    /// percent of the ped's health the hit took; the server checks and applies it.
+    pub fn send_server_ped_damage(
+        &mut self,
+        dmg: &crate::shared_npc::NpcDamageWire,
+    ) -> Result<(), TransportError> {
+        if self.local_player_id.is_none() {
+            return Err(TransportError::NotConnected);
+        }
+        let Some(payload) = dmg.encode() else {
+            return Ok(());
+        };
+        self.send_net_event(crate::script_audio::EVENT_SERVER_PED_DAMAGE, &payload)
+    }
+
+    /// Drains epoch-stamped ownership transfers relevant to shared NPCs.
+    pub fn drain_npc_ownership_transfers(&mut self) -> Vec<crate::lmp3::OwnershipEpochWire> {
+        std::mem::take(&mut self.pending_npc_ownership_transfers)
+    }
+
+    /// Sends an unreliable batch of owned on-foot NPCs to the server (`V3_SHARED_NPCS`).
+    /// No-op when `V3_SHARED_NPCS` has not been negotiated with the server.
+    pub fn send_local_npc_batch(
+        &mut self,
+        batch: &crate::shared_npc::LocalNpcBatch,
+    ) -> Result<(), TransportError> {
+        if self.local_player_id.is_none() {
+            return Err(TransportError::NotConnected);
+        }
+        if !self
+            .negotiated_lmp3_caps
+            .contains(crate::lmp3::Lmp3Capabilities::V3_SHARED_NPCS)
+        {
+            return Ok(());
+        }
+        if batch.npcs.is_empty() {
+            return Ok(());
+        }
+        let mut capped = batch.clone();
+        if capped.npcs.len() > crate::shared_npc::MAX_NPCS_PER_LOCAL_BATCH {
+            capped
+                .npcs
+                .truncate(crate::shared_npc::MAX_NPCS_PER_LOCAL_BATCH);
+        }
+        if capped.tick_ms == 0 {
+            capped.tick_ms = self.local_tick_ms();
+        }
+        let pkt = self
+            .reliable
+            .build_unreliable(UnreliableMsg::LocalNpcBatch(capped));
+        self.send_packet(&pkt)
+    }
+
+    /// Sends a reliable damage report for a remote shared NPC copy (`attacker -> server`).
+    /// No-op when `V3_SHARED_NPCS` has not been negotiated.
+    pub fn send_npc_damage(
+        &mut self,
+        dmg: &crate::shared_npc::NpcDamageWire,
+    ) -> Result<(), TransportError> {
+        if self.local_player_id.is_none() {
+            return Err(TransportError::NotConnected);
+        }
+        if !self
+            .negotiated_lmp3_caps
+            .contains(crate::lmp3::Lmp3Capabilities::V3_SHARED_NPCS)
+        {
+            return Ok(());
+        }
+        let Some(payload) = dmg.encode() else {
+            return Ok(());
+        };
+        self.send_net_event(crate::shared_npc::EVENT_LMP3_NPC_DAMAGE, &payload)
+    }
+
     /// Sends a resource-based reliable `NetEvent` with an explicit routing target.
     pub fn send_net_event_to(
         &mut self,
@@ -1612,16 +1890,98 @@ impl ClientTransport {
     }
 
     /// Sends a 6-DOF vehicle state update for an entity owned by the local player.
+    ///
+    /// When `V3_VEHICLE_TIMESTAMP` is negotiated, attaches the local monotonic clock so the
+    /// server uses the sender's capture timestamp directly instead of motion heuristics.
+    /// When `V3_OWNERSHIP_EPOCH` is negotiated and an epoch was observed for `state.net_id`,
+    /// attaches that epoch for server-side stale-owner fencing.
     pub fn send_vehicle_state(&mut self, state: &VehicleState) -> Result<(), TransportError> {
+        self.send_vehicle_state_at(state, 0)
+    }
+
+    /// Sends a 6-DOF vehicle state update using an explicit capture timestamp (`capture_ms`,
+    /// from [`Self::local_tick_ms`] at pose-read time; falls back to send time when `0`).
+    ///
+    /// Both `client_time_ms` and `owner_epoch` extensions are strictly gated on the negotiated
+    /// LMP3 capability bits so older servers receive legacy `LocalVehicleState` bytes only.
+    pub fn send_vehicle_state_at(
+        &mut self,
+        state: &VehicleState,
+        capture_ms: u32,
+    ) -> Result<(), TransportError> {
         let Some(local_id) = self.local_player_id else {
             return Err(TransportError::NotConnected);
         };
         let mut stamped = state.clone();
         stamped.owner = local_id;
-        let pkt = self
-            .reliable
-            .build_unreliable(UnreliableMsg::LocalVehicleState(stamped));
+        stamped.inputs = self.sendable_inputs(state);
+        let client_time_ms = if self
+            .negotiated_lmp3_caps
+            .contains(crate::lmp3::Lmp3Capabilities::V3_VEHICLE_TIMESTAMP)
+        {
+            if capture_ms != 0 {
+                capture_ms
+            } else {
+                self.local_tick_ms()
+            }
+        } else {
+            0
+        };
+        let owner_epoch = if stamped.net_id.is_valid()
+            && self
+                .negotiated_lmp3_caps
+                .contains(crate::lmp3::Lmp3Capabilities::V3_OWNERSHIP_EPOCH)
+        {
+            self.entity_owner_epoch(stamped.net_id).unwrap_or(0)
+        } else {
+            0
+        };
+        let msg = if client_time_ms != 0 || owner_epoch != 0 {
+            UnreliableMsg::LocalVehicleStateStamped {
+                state: stamped,
+                client_time_ms,
+                owner_epoch,
+            }
+        } else {
+            UnreliableMsg::LocalVehicleState(stamped)
+        };
+        let pkt = self.reliable.build_unreliable(msg);
         self.send_packet(&pkt)
+    }
+
+    /// Sends a 6-DOF vehicle state update with explicit capture timestamp and owner epoch
+    /// (for testing stale-epoch fencing without mutating tracked epochs).
+    pub fn send_vehicle_state_with_stamp_and_epoch(
+        &mut self,
+        state: &VehicleState,
+        client_time_ms: u32,
+        owner_epoch: u32,
+    ) -> Result<(), TransportError> {
+        let Some(local_id) = self.local_player_id else {
+            return Err(TransportError::NotConnected);
+        };
+        let mut stamped = state.clone();
+        stamped.owner = local_id;
+        stamped.inputs = self.sendable_inputs(state);
+        let msg = if client_time_ms != 0 || owner_epoch != 0 {
+            UnreliableMsg::LocalVehicleStateStamped {
+                state: stamped,
+                client_time_ms,
+                owner_epoch,
+            }
+        } else {
+            UnreliableMsg::LocalVehicleState(stamped)
+        };
+        let pkt = self.reliable.build_unreliable(msg);
+        self.send_packet(&pkt)
+    }
+
+    /// The driver inputs to send with `state`. They are appended bytes, over which a server that
+    /// never told its build drops the whole message.
+    fn sendable_inputs(&self, state: &VehicleState) -> Option<VehicleInputs> {
+        state
+            .inputs
+            .filter(|_| self.server_compat().tolerates_unknown())
     }
 
     /// Sends a weapon fire event for server lag-compensation validation.
@@ -1902,6 +2262,8 @@ impl ClientTransport {
         // 7. Evict stale vehicles that have not received a snapshot within TTL.
         if self.status == ConnectionStatus::Connected && !self.vehicles.is_empty() {
             let last_seen = &mut self.vehicle_last_seen;
+            let vehicle_extended = &mut self.vehicle_extended;
+            let entity_owner_epochs = &mut self.entity_owner_epochs;
             self.vehicles.retain(|net_id, _| {
                 let keep = last_seen.get_mut(net_id).is_some_and(|receipt| {
                     // Mark polled so the first caller reading `vehicle_server_time_ms` freezes the
@@ -1911,6 +2273,8 @@ impl ClientTransport {
                 });
                 if !keep {
                     last_seen.remove(net_id);
+                    vehicle_extended.remove(net_id);
+                    entity_owner_epochs.remove(net_id);
                 }
                 keep
             });
@@ -2051,15 +2415,27 @@ impl ClientTransport {
                     &self.game_build_hash,
                 );
                 let sig = identity.sign(&transcript_hash);
-                let auth_packet = encode_client_auth(
+                let reconnect_token = self.pending_reconnect_token.as_ref().or_else(|| {
+                    let notice = self.last_server_restarting.as_ref()?;
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    notice
+                        .priority_token
+                        .verify(&server_ed_pub, identity.id().as_str(), now_unix)
+                        .then_some(&notice.priority_token)
+                });
+                let auth_packet = encode_client_auth_with_reconnect_token(
                     client_random,
                     cookie_epoch,
                     cookie_mac,
                     eph_pub,
                     client_ed_pub,
                     sig,
+                    reconnect_token,
                 );
                 self.last_heard = now;
+                let _ = self.send_wire_bytes(&auth_packet);
                 self.handshake = HandshakeState::SentAuth {
                     client_random,
                     eph_secret,
@@ -2069,7 +2445,6 @@ impl ClientTransport {
                     auth_packet,
                     last_sent: now,
                 };
-                let _ = self.send_wire_bytes(&auth_packet);
             }
             Lmp2Frame::ServerHello {
                 client_random,
@@ -2161,10 +2536,14 @@ impl ClientTransport {
                 }
             }
             Lmp2Frame::EncryptedData { .. } => {
+                self.rx_wire_bytes = self.rx_wire_bytes.saturating_add(raw.len() as u64);
                 let HandshakeState::Established(cipher) = &mut self.handshake else {
                     return;
                 };
                 if let Err(err) = cipher.decrypt_into(raw, &mut self.plain_rx_buf) {
+                    if matches!(err, CryptoError::ReplayDetected(_)) {
+                        self.replay_window_drops = self.replay_window_drops.saturating_add(1);
+                    }
                     tracing::debug!(%err, "dropping tampered/replayed LMP2 packet");
                     return;
                 }
@@ -2324,6 +2703,43 @@ impl ClientTransport {
                     if self.pending_snapshot_tick == Some(server_tick) {
                         self.pending_snapshot_seen.insert(id);
                     }
+                    // Hydrate slim V3 seated `PlayerState` records (which omit the 21 redundant
+                    // vehicle bytes) from the observer's synced `VehicleState` table, falling back
+                    // to the peer's last cached vehicle snapshot or the player's own pose so a
+                    // transient vehicle cache miss never snaps to `(0, 0, 0)` / model `0`.
+                    let mut state = state;
+                    if self
+                        .negotiated_lmp3_caps
+                        .contains(crate::lmp3::Lmp3Capabilities::V3_SCOPED_STATE_BAGS)
+                        && state.veh_net_id.is_valid()
+                        && state.veh_model == 0
+                        && state.veh_pos == [0.0, 0.0, 0.0]
+                        && state.veh_heading == 0.0
+                    {
+                        if let Some(veh) = self.vehicles.get(&state.veh_net_id) {
+                            state.veh_model = if veh.model != 0 {
+                                veh.model
+                            } else {
+                                peer.latest_state()
+                                    .filter(|prev| prev.veh_net_id == state.veh_net_id)
+                                    .map_or(0, |prev| prev.veh_model)
+                            };
+                            state.veh_pos = veh.pos;
+                            let [qx, qy, qz, qw] = veh.rot_quat;
+                            state.veh_heading = (2.0 * (qw * qz + qx * qy))
+                                .atan2(1.0 - 2.0 * (qy * qy + qz * qz));
+                        } else if let Some(prev) = peer.latest_state()
+                            && prev.veh_net_id == state.veh_net_id
+                            && prev.veh_model != 0
+                        {
+                            state.veh_model = prev.veh_model;
+                            state.veh_pos = prev.veh_pos;
+                            state.veh_heading = prev.veh_heading;
+                        } else {
+                            state.veh_pos = state.pos;
+                            state.veh_heading = state.heading;
+                        }
+                    }
                     peer.set_snapshot_interval_ms(snapshot_interval);
                     peer.push_snapshot_at_tick(state, now_ms, wire_server_ms, Some(server_tick));
                 }
@@ -2396,6 +2812,8 @@ impl ClientTransport {
                         if let Some(victim) = self.select_vehicle_eviction_victim(&vehicle) {
                             self.vehicles.remove(&victim);
                             self.vehicle_last_seen.remove(&victim);
+                            self.vehicle_extended.remove(&victim);
+                            self.entity_owner_epochs.remove(&victim);
                         } else {
                             continue;
                         }
@@ -2446,10 +2864,11 @@ impl ClientTransport {
                 }
                 if Some(frame.speaker_id) != self.local_player_id
                     && frame.speaker_id.is_valid()
-                    && self
+                    && (self
                         .recently_left
                         .get(&frame.speaker_id)
                         .is_none_or(|left| left.allows_voice(&frame))
+                        || self.is_call_partner(frame.speaker_id))
                 {
                     push_bounded_vec(
                         &mut self.pending_voice_frames,
@@ -2458,10 +2877,54 @@ impl ClientTransport {
                     );
                 }
             }
+            PacketPayload::Unreliable(UnreliableMsg::CompactNpcSnapshot {
+                server_tick,
+                npcs,
+                ..
+            }) => {
+                if self.status != ConnectionStatus::Connected {
+                    return;
+                }
+                for mut npc in npcs {
+                    if !npc.net_id.is_valid() {
+                        continue;
+                    }
+                    if let Some(&prev_tick) = self.shared_npc_last_tick.get(&npc.net_id)
+                        && server_tick.wrapping_sub(prev_tick) >= 0x8000_0000
+                    {
+                        continue;
+                    }
+                    self.shared_npc_last_tick.insert(npc.net_id, server_tick);
+                    if let Some(prev) = self.shared_npcs.get(&npc.net_id) {
+                        if !npc.owner.is_valid() {
+                            npc.owner = prev.owner;
+                        }
+                        if npc.owner_epoch == 0 {
+                            npc.owner_epoch = prev.owner_epoch;
+                        }
+                        if npc.model == 0 {
+                            npc.model = prev.model;
+                        }
+                    }
+                    if npc.owner_epoch != 0 {
+                        let cur = self
+                            .entity_owner_epochs
+                            .get(&npc.net_id)
+                            .copied()
+                            .unwrap_or(0);
+                        if npc.owner_epoch >= cur {
+                            self.entity_owner_epochs.insert(npc.net_id, npc.owner_epoch);
+                        }
+                    }
+                    self.shared_npcs.insert(npc.net_id, npc);
+                }
+            }
             PacketPayload::Unreliable(
                 UnreliableMsg::LocalState(_)
                 | UnreliableMsg::LocalStateAcked { .. }
                 | UnreliableMsg::LocalVehicleState(_)
+                | UnreliableMsg::LocalVehicleStateStamped { .. }
+                | UnreliableMsg::LocalNpcBatch(_)
                 | UnreliableMsg::Keepalive { .. },
             )
             | PacketPayload::AckOnly => {}
@@ -2490,6 +2953,8 @@ impl ClientTransport {
             {
                 self.vehicles.remove(&id);
                 self.vehicle_last_seen.remove(&id);
+                self.vehicle_extended.remove(&id);
+                self.entity_owner_epochs.remove(&id);
             }
             if self.removed_vehicles.len() < MAX_CLIENT_VEHICLES
                 || self.removed_vehicles.contains_key(&id)
@@ -2523,6 +2988,16 @@ impl ClientTransport {
                 self.status = ConnectionStatus::Connected;
                 self.local_player_id = Some(player_id);
                 self.server_info = server_info.clone();
+                self.pending_reconnect_token = None;
+                let max_p = usize::from(server_info.max_players);
+                self.state_bags.set_caps(
+                    max_p
+                        .saturating_mul(32)
+                        .max(crate::state_bag::MAX_STATE_BAG_ENTRIES),
+                    max_p
+                        .saturating_mul(16)
+                        .max(crate::state_bag::MAX_CLIENT_STATE_BAG_ENTRIES),
+                );
                 self.render_clock
                     .set_nominal_interval_ms(self.snapshot_interval_ms() as f32);
                 self.last_error = None;
@@ -2789,6 +3264,145 @@ impl ClientTransport {
                                 .apply_wire_msg(msg, local_ms, self.poll_gap_ms);
                         }
                         return;
+                    }
+                    if name == crate::lmp3::EVENT_LMP3_BAG_PRUNE {
+                        if let Some(targets) =
+                            crate::lmp3::decode_scoped_bag_prune_payload(&payload)
+                        {
+                            for target in targets {
+                                self.state_bags.prune_scoped_target(target);
+                                if let BagTarget::Entity(net_id) = target {
+                                    self.vehicle_extended.remove(&net_id);
+                                    self.entity_owner_epochs.remove(&net_id);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if name == crate::lmp3::EVENT_LMP3_OWNERSHIP_EPOCH {
+                        if let Some(ev) = crate::lmp3::OwnershipEpochWire::decode(&payload) {
+                            let cur = self
+                                .entity_owner_epochs
+                                .get(&ev.net_id)
+                                .copied()
+                                .unwrap_or(0);
+                            if ev.owner_epoch >= cur {
+                                self.entity_owner_epochs.insert(ev.net_id, ev.owner_epoch);
+                                if let Some(veh) = self.vehicles.get_mut(&ev.net_id) {
+                                    veh.owner = ev.new_owner;
+                                }
+                                let is_npc = if let Some(npc) = self.shared_npcs.get_mut(&ev.net_id)
+                                {
+                                    npc.owner = ev.new_owner;
+                                    npc.owner_epoch = ev.owner_epoch;
+                                    true
+                                } else {
+                                    !self.vehicles.contains_key(&ev.net_id)
+                                };
+                                if is_npc {
+                                    push_bounded_vec(
+                                        &mut self.pending_npc_ownership_transfers,
+                                        ev,
+                                        MAX_PENDING_WORLD_EVENTS,
+                                    );
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if name == crate::shared_npc::EVENT_LMP3_NPC_ASSIGN {
+                        if let Some(assigns) = crate::shared_npc::decode_npc_assignments(&payload) {
+                            for assign in assigns {
+                                let cur = self
+                                    .entity_owner_epochs
+                                    .get(&assign.net_id)
+                                    .copied()
+                                    .unwrap_or(0);
+                                if assign.owner_epoch >= cur {
+                                    self.entity_owner_epochs
+                                        .insert(assign.net_id, assign.owner_epoch);
+                                }
+                                push_bounded_vec(
+                                    &mut self.pending_npc_assignments,
+                                    assign,
+                                    MAX_PENDING_WORLD_EVENTS,
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    if name == crate::shared_npc::EVENT_LMP3_NPC_DESPAWN {
+                        if let Some(ids) = crate::shared_npc::decode_npc_despawns(&payload) {
+                            for id in ids {
+                                self.shared_npcs.remove(&id);
+                                self.shared_npc_last_tick.remove(&id);
+                                self.entity_owner_epochs.remove(&id);
+                                push_bounded_vec(
+                                    &mut self.pending_npc_despawns,
+                                    id,
+                                    MAX_PENDING_WORLD_EVENTS,
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    if name == crate::script_audio::EVENT_SCRIPT_AUDIO {
+                        if let Some(cmd) = crate::script_audio::ScriptAudioCmd::decode(&payload) {
+                            push_bounded_vec(
+                                &mut self.pending_script_audio,
+                                cmd,
+                                MAX_PENDING_WORLD_EVENTS,
+                            );
+                        }
+                        return;
+                    }
+                    if name == crate::shared_npc::EVENT_LMP3_NPC_DAMAGE {
+                        if let Some(dmg) = crate::shared_npc::NpcDamageWire::decode(&payload) {
+                            push_bounded_vec(
+                                &mut self.pending_npc_damage,
+                                dmg,
+                                MAX_PENDING_WORLD_EVENTS,
+                            );
+                        }
+                        return;
+                    }
+                    if name == crate::vehicle_ext::EVENT_LMP3_VEHICLE_EXT {
+                        if let Ok(delta) =
+                            crate::vehicle_ext::VehicleExtendedDelta::decode(&payload)
+                        {
+                            let entry = self
+                                .vehicle_extended
+                                .entry(delta.net_id)
+                                .or_insert_with(|| {
+                                    crate::vehicle_ext::VehicleExtendedState::new(delta.net_id)
+                                });
+                            entry.apply_delta(&delta);
+                        }
+                        return;
+                    }
+                    if name == "__americasm:lmp3:ack" {
+                        let parsed = crate::lmp3::decode_capability_tlv(&payload)
+                            .ok()
+                            .or_else(|| {
+                                let text = std::str::from_utf8(&payload).ok()?.trim();
+                                let bits = if let Some(hex) = text
+                                    .strip_prefix("0x")
+                                    .or_else(|| text.strip_prefix("0X"))
+                                {
+                                    u64::from_str_radix(hex, 16).ok()?
+                                } else {
+                                    text.parse::<u64>().ok()?
+                                };
+                                Some(crate::lmp3::Lmp3Capabilities::from_bits_truncate(bits))
+                            });
+                        if let Some(caps) = parsed {
+                            self.negotiated_lmp3_caps = caps;
+                        }
+                    }
+                    if name == crate::lmp3::EVENT_LMP3_SERVER_RESTARTING
+                        && let Some(notice) = crate::lmp3::ServerRestarting::decode(&payload)
+                    {
+                        self.last_server_restarting = Some(notice);
                     }
                 }
                 events.push(ClientEvent::NetEvent {
@@ -3280,6 +3894,18 @@ impl ClientTransport {
         self.vehicles.clear();
         self.vehicle_last_seen.clear();
         self.removed_vehicles.clear();
+        self.negotiated_lmp3_caps = crate::lmp3::Lmp3Capabilities::NONE;
+        self.entity_owner_epochs.clear();
+        self.vehicle_extended.clear();
+        self.shared_npcs.clear();
+        self.shared_npc_last_tick.clear();
+        self.pending_npc_assignments.clear();
+        self.pending_npc_despawns.clear();
+        self.pending_npc_damage.clear();
+        self.pending_script_audio.clear();
+        self.pending_npc_ownership_transfers.clear();
+        self.rx_wire_bytes = 0;
+        self.replay_window_drops = 0;
         self.doors.clear();
         self.world_env = WorldEnvState::default();
         self.instance_env_fence.reset();
@@ -5260,6 +5886,7 @@ mod tests {
             steer_angle: 0.0,
             flags: 0,
             seat_occupants: vec![(0, PlayerId(2)), (1, PlayerId(1))],
+            inputs: None,
         };
 
         // Tick 20 arrives first.
@@ -5428,6 +6055,7 @@ mod tests {
             steer_angle: 0.0,
             flags: 0,
             seat_occupants: Vec::new(),
+            inputs: None,
         };
         let snap = |seq: u32, server_tick: u32, vehicles: Vec<VehicleState>| Packet {
             header: PacketHeader {
@@ -6069,6 +6697,11 @@ mod tests {
         let mut events = Vec::new();
         assert!(client.server_build_info().is_none());
         assert!(!client.server_compat().tolerates_unknown());
+        let driven = VehicleState {
+            inputs: Some(VehicleInputs::from_f32(0.5, 1.0, 0.0, 0.0)),
+            ..VehicleState::default()
+        };
+        assert_eq!(client.sendable_inputs(&driven), None);
         assert!(client.server_compat().is_compatible());
 
         let build_event = |sender_id: PlayerId, payload: Vec<u8>| ReliableMsg::NetEvent {
@@ -6103,11 +6736,287 @@ mod tests {
         assert_eq!(client.server_build_info(), Some(&BuildInfo::local()));
         assert!(client.server_compat().tolerates_unknown());
         assert!(client.server_compat().same_release);
+        assert_eq!(client.sendable_inputs(&driven), driven.inputs);
         assert!(
             !events
                 .iter()
                 .any(|e| matches!(e, ClientEvent::NetEvent { .. })),
             "build descriptor must not surface as a script NetEvent"
         );
+    }
+
+    #[test]
+    fn p0_3_slim_seated_hydration_fallbacks_and_3d_quat_yaw() {
+        let mut client = connected_client_with_peers(&[2]);
+        client.negotiated_lmp3_caps = crate::lmp3::Lmp3Capabilities::IMPLEMENTED;
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let vid = NetEntityId(77);
+
+        // 1. Cache miss with no prior snapshot falls back to player pos/heading (NEVER [0,0,0]).
+        let slim_no_veh = PlayerState {
+            player_id: PlayerId(2),
+            seq: 1,
+            pos: [120.0, 240.0, 15.0],
+            heading: 1.25,
+            flags: crate::types::player_flags::IN_VEHICLE,
+            veh_net_id: vid,
+            veh_model: 0,
+            veh_pos: [0.0, 0.0, 0.0],
+            veh_heading: 0.0,
+            ..PlayerState::default()
+        };
+        let pkt1 = Packet {
+            header: PacketHeader {
+                version: PROTOCOL_VERSION,
+                seq: 1,
+                ack: 0,
+                ack_bits: 0,
+                flags: 0,
+            },
+            payload: PacketPayload::Unreliable(UnreliableMsg::StateSnapshot {
+                server_tick: 10,
+                server_time_ms: 500,
+                states: vec![slim_no_veh],
+            }),
+        };
+        client.handle_packet(pkt1, now, 500, &mut events);
+        let st1 = client
+            .remote_players
+            .get(&PlayerId(2))
+            .unwrap()
+            .latest_state()
+            .unwrap()
+            .clone();
+        assert_eq!(st1.veh_pos, [120.0, 240.0, 15.0]);
+        assert!((st1.veh_heading - 1.25).abs() < 1e-5);
+
+        // 2. Vehicle arrives with 3D pitch + yaw quaternion AND negated double-cover sign.
+        let yaw = 0.75_f32;
+        let pitch = 0.35_f32;
+        let roll = -0.20_f32;
+        let (sy, cy) = (yaw * 0.5).sin_cos();
+        let (sp, cp) = (pitch * 0.5).sin_cos();
+        let (sr, cr) = (roll * 0.5).sin_cos();
+        // ZYX quaternion [x, y, z, w], negated to test double-cover invariance!
+        let q = [
+            -(sr * cp * cy - cr * sp * sy),
+            -(cr * sp * cy + sr * cp * sy),
+            -(cr * cp * sy - sr * sp * cy),
+            -(cr * cp * cy + sr * sp * sy),
+        ];
+        client.vehicles.insert(
+            vid,
+            VehicleState {
+                net_id: vid,
+                model: 0xDEAD_BEEF,
+                pos: [125.0, 245.0, 16.0],
+                rot_quat: q,
+                ..VehicleState::default()
+            },
+        );
+        let slim_with_veh = PlayerState {
+            player_id: PlayerId(2),
+            seq: 2,
+            pos: [125.0, 245.0, 16.0],
+            heading: 0.0,
+            flags: crate::types::player_flags::IN_VEHICLE,
+            veh_net_id: vid,
+            veh_model: 0,
+            veh_pos: [0.0, 0.0, 0.0],
+            veh_heading: 0.0,
+            ..PlayerState::default()
+        };
+        let pkt2 = Packet {
+            header: PacketHeader {
+                version: PROTOCOL_VERSION,
+                seq: 2,
+                ack: 0,
+                ack_bits: 0,
+                flags: 0,
+            },
+            payload: PacketPayload::Unreliable(UnreliableMsg::StateSnapshot {
+                server_tick: 11,
+                server_time_ms: 550,
+                states: vec![slim_with_veh],
+            }),
+        };
+        client.handle_packet(pkt2, now, 550, &mut events);
+        let st2 = client
+            .remote_players
+            .get(&PlayerId(2))
+            .unwrap()
+            .latest_state()
+            .unwrap()
+            .clone();
+        assert_eq!(st2.veh_model, 0xDEAD_BEEF);
+        assert_eq!(st2.veh_pos, [125.0, 245.0, 16.0]);
+        assert!(
+            (st2.veh_heading - yaw).abs() < 1e-4,
+            "3D ZYX quat yaw extraction failed: got {}, expected {}",
+            st2.veh_heading,
+            yaw
+        );
+
+        // 3. Vehicle drops from cache; next slim snapshot preserves prior cached veh_model/veh_pos/veh_heading.
+        client.vehicles.remove(&vid);
+        let slim_after_drop = PlayerState {
+            player_id: PlayerId(2),
+            seq: 3,
+            pos: [130.0, 250.0, 16.0],
+            heading: 0.0,
+            flags: crate::types::player_flags::IN_VEHICLE,
+            veh_net_id: vid,
+            veh_model: 0,
+            veh_pos: [0.0, 0.0, 0.0],
+            veh_heading: 0.0,
+            ..PlayerState::default()
+        };
+        let pkt3 = Packet {
+            header: PacketHeader {
+                version: PROTOCOL_VERSION,
+                seq: 3,
+                ack: 0,
+                ack_bits: 0,
+                flags: 0,
+            },
+            payload: PacketPayload::Unreliable(UnreliableMsg::StateSnapshot {
+                server_tick: 12,
+                server_time_ms: 600,
+                states: vec![slim_after_drop],
+            }),
+        };
+        client.handle_packet(pkt3, now, 600, &mut events);
+        let st3 = client
+            .remote_players
+            .get(&PlayerId(2))
+            .unwrap()
+            .latest_state()
+            .unwrap()
+            .clone();
+        assert_eq!(st3.veh_model, 0xDEAD_BEEF);
+        assert_eq!(st3.veh_pos, [125.0, 245.0, 16.0]);
+        assert!((st3.veh_heading - yaw).abs() < 1e-4);
+    }
+
+    #[test]
+    fn p1_2_vehicle_extended_and_owner_epochs_pruned_on_remove_and_bag_prune() {
+        let mut client = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let v1 = NetEntityId(101);
+        let v2 = NetEntityId(102);
+
+        client
+            .vehicle_extended
+            .insert(v1, crate::vehicle_ext::VehicleExtendedState::new(v1));
+        client.entity_owner_epochs.insert(v1, 5);
+        client
+            .vehicle_extended
+            .insert(v2, crate::vehicle_ext::VehicleExtendedState::new(v2));
+        client.entity_owner_epochs.insert(v2, 9);
+
+        // EVENT_VEHICLE_REMOVED prunes v1.
+        client.drop_removed_vehicles(10, &[v1], now);
+        assert!(client.vehicle_extended(v1).is_none());
+        assert!(client.entity_owner_epoch(v1).is_none());
+        assert!(client.vehicle_extended(v2).is_some());
+
+        // EVENT_LMP3_BAG_PRUNE for Entity(v2) prunes v2.
+        let prune_payload =
+            crate::lmp3::encode_scoped_bag_prune_payloads(&[BagTarget::Entity(v2)])
+                .pop()
+                .unwrap();
+        client.handle_reliable(
+            ReliableMsg::NetEvent {
+                target: EventTarget::Player(PlayerId(1)),
+                sender_id: PlayerId::SERVER,
+                name: crate::lmp3::EVENT_LMP3_BAG_PRUNE.to_owned(),
+                payload: prune_payload,
+            },
+            now,
+            100,
+            &mut events,
+        );
+        assert!(client.vehicle_extended(v2).is_none());
+        assert!(client.entity_owner_epoch(v2).is_none());
+    }
+
+    #[test]
+    fn t007_send_local_state_preserves_capture_tick_ms_and_fills_zero() {
+        let srv_sock = UdpSocket::bind("127.0.0.1:0").expect("bind loopback sink");
+        srv_sock.set_nonblocking(false).unwrap();
+        srv_sock
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let srv_addr = srv_sock.local_addr().unwrap();
+
+        let cli_sock = UdpSocket::bind("127.0.0.1:0").expect("bind client sock");
+        cli_sock.set_nonblocking(true).unwrap();
+
+        let mut client = ClientTransport::new();
+        client.started_at = Instant::now() - Duration::from_secs(5);
+        client.local_player_id = Some(PlayerId(1));
+        client.status = ConnectionStatus::Connected;
+        client.server_addr = Some(srv_addr);
+        client.socket = Some(ClientSocket::Raw(cli_sock));
+        client.handshake =
+            HandshakeState::Established(Box::new(SessionCipher::from_keys(10, [1; 32], [2; 32])));
+        let mut peer_cipher = SessionCipher::from_keys(10, [2; 32], [1; 32]);
+
+        // Never returns 0 even right at `started_at`.
+        assert!(client.local_tick_ms_at(client.started_at) >= 1);
+
+        // 1. Non-zero capture stamp (e.g. captured 180 ms before send) MUST be preserved.
+        let capture_stamp = client.local_tick_ms().saturating_sub(180).max(1);
+        let captured = PlayerState {
+            pos: [10.0, 20.0, 1.0],
+            vel: [5.5, 0.0, 0.0],
+            tick_ms: capture_stamp,
+            ..PlayerState::default()
+        };
+        client.send_local_state(&captured).unwrap();
+
+        let mut buf = [0u8; 2048];
+        let mut clear = Vec::new();
+        let (n, _) = srv_sock.recv_from(&mut buf).expect("recv captured state");
+        peer_cipher
+            .decrypt_into(&buf[..n], &mut clear)
+            .expect("decrypt captured state");
+        let pkt = crate::decode_packet(&clear).expect("decode captured state");
+        match pkt.payload {
+            PacketPayload::Unreliable(UnreliableMsg::LocalStateAcked { state, .. }) => {
+                assert_eq!(
+                    state.tick_ms, capture_stamp,
+                    "send_local_state must preserve non-zero capture tick_ms"
+                );
+            }
+            other => panic!("expected LocalStateAcked, got {other:?}"),
+        }
+
+        // 2. Zero tick_ms falls back to a non-zero send-time stamp.
+        let unstamped = PlayerState {
+            pos: [11.0, 20.0, 1.0],
+            tick_ms: 0,
+            ..PlayerState::default()
+        };
+        let min_send_ms = client.local_tick_ms();
+        client.send_local_state(&unstamped).unwrap();
+        let (n2, _) = srv_sock.recv_from(&mut buf).expect("recv unstamped state");
+        clear.clear();
+        peer_cipher
+            .decrypt_into(&buf[..n2], &mut clear)
+            .expect("decrypt unstamped state");
+        let pkt2 = crate::decode_packet(&clear).expect("decode unstamped state");
+        match pkt2.payload {
+            PacketPayload::Unreliable(UnreliableMsg::LocalStateAcked { state, .. }) => {
+                assert!(
+                    state.tick_ms >= min_send_ms,
+                    "zero tick_ms must fall back to send time (>= {min_send_ms}), got {}",
+                    state.tick_ms
+                );
+            }
+            other => panic!("expected LocalStateAcked, got {other:?}"),
+        }
     }
 }

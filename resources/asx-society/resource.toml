@@ -1,0 +1,37 @@
+[resource]
+api_version = 2
+name = "asx-society"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX companies: boss menu with staff, ranks, wages and company storage, and payday from the company account."
+dependencies = ["americasm-mysql", "americasm-lib", "asx-core", "asx-inventory"]
+
+[capabilities]
+db = true
+nui = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+server = ["@americasm-mysql/lib/MySQL.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "RunPayday", params = [], returns = "boolean", description = "Starts a payday now (it also runs on its own timer). Workers are paid over the next ticks. asx-* only." },
+    { name = "GetWage", params = ["job: string", "grade: integer"], returns = "integer", description = "Current wage of a rank, after any change by the boss." },
+]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "safe"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]

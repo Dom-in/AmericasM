@@ -1089,7 +1089,7 @@ fn f02_full_nonce_cache_rejects_replay_of_oldest_active_nonce_and_codex_helpers_
         Err(WhitelistAppError::ReplayDetected)
     );
 
-    // Verify exported Codex helper codecs & parsers.
+    // Verify exported helper codecs & parsers.
     let err_json = encode_error_json(r#"bad "quote" \ path"#);
     assert_eq!(err_json, r#"{"error":"bad \"quote\" \\ path"}"#);
 

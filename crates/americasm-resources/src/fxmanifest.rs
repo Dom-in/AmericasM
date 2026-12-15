@@ -71,10 +71,6 @@ const DEPENDENCY_ALIASES: &[(&str, &str, &[(&str, &str)])] = &[
 /// FiveM resources with no drop-in replacement, and what to use instead.
 const UNAVAILABLE_DEPENDENCY_HINTS: &[(&str, &str)] = &[
     (
-        "pma-voice",
-        "voice is built in; remove the dependency and use the americasm-voice-ui exports",
-    ),
-    (
         "spawnmanager",
         "use americasm-spawnmanager (exports requestRespawn / getSpawnPoints)",
     ),
@@ -1114,6 +1110,7 @@ pub fn convert_fxmanifest(
         imports_server.push(format!("@{COMPAT_RESOURCE}/server/compat.lua"));
         imports_server.push(format!("@{COMPAT_RESOURCE}/server/install.lua"));
         imports_client.push(format!("@{COMPAT_RESOURCE}/client/compat.lua"));
+        imports_client.push(format!("@{COMPAT_RESOURCE}/client/natives_named.lua"));
         imports_client.push(format!("@{COMPAT_RESOURCE}/client/install.lua"));
     }
     for (list, target) in [
@@ -1523,6 +1520,8 @@ pub fn render_resource_toml(
         ("entity_spawn", c.entity_spawn),
         ("routing_buckets", c.routing_buckets),
         ("ace_mutate", c.ace_mutate),
+        ("audio", c.audio),
+        ("ped_damage", c.ped_damage),
     ] {
         out.push_str(&format!("{key} = {on}\n"));
     }

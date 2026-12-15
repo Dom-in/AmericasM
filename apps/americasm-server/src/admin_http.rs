@@ -149,6 +149,12 @@ pub struct SwitchesPatch {
     pub block_platform_online: Option<bool>,
     pub server_controls_time_weather: Option<bool>,
     pub server_controls_population: Option<bool>,
+    pub disable_highlight_mode: Option<bool>,
+    pub disable_alarm_highlight: Option<bool>,
+    pub disable_focus_mode: Option<bool>,
+    pub disable_native_weapon_wheel: Option<bool>,
+    pub disable_native_radio_panel: Option<bool>,
+    pub disable_native_phone: Option<bool>,
 }
 
 impl SwitchesPatch {
@@ -186,6 +192,12 @@ impl SwitchesPatch {
         apply_field!(block_platform_online);
         apply_field!(server_controls_time_weather);
         apply_field!(server_controls_population);
+        apply_field!(disable_highlight_mode);
+        apply_field!(disable_alarm_highlight);
+        apply_field!(disable_focus_mode);
+        apply_field!(disable_native_weapon_wheel);
+        apply_field!(disable_native_radio_panel);
+        apply_field!(disable_native_phone);
         changed
     }
 
@@ -3650,7 +3662,7 @@ fn upload_pack_digest_hex(pack: &UploadedPack) -> String {
 }
 
 fn switches_patch_digest_hex(p: &SwitchesPatch) -> String {
-    let fields: [(&str, Option<bool>); 21] = [
+    let fields: [(&str, Option<bool>); 27] = [
         ("disable_story_missions", p.disable_story_missions),
         ("disable_cutscenes", p.disable_cutscenes),
         ("disable_intro_prologue", p.disable_intro_prologue),
@@ -3672,6 +3684,12 @@ fn switches_patch_digest_hex(p: &SwitchesPatch) -> String {
         ("block_platform_online", p.block_platform_online),
         ("server_controls_time_weather", p.server_controls_time_weather),
         ("server_controls_population", p.server_controls_population),
+        ("disable_highlight_mode", p.disable_highlight_mode),
+        ("disable_alarm_highlight", p.disable_alarm_highlight),
+        ("disable_focus_mode", p.disable_focus_mode),
+        ("disable_native_weapon_wheel", p.disable_native_weapon_wheel),
+        ("disable_native_radio_panel", p.disable_native_radio_panel),
+        ("disable_native_phone", p.disable_native_phone),
     ];
     let mut h = blake3::Hasher::new();
     h.update(b"americasm-f18-switches-v1\0");
@@ -4959,6 +4977,12 @@ fn parse_switches_patch(json: &str) -> SwitchesPatch {
         block_platform_online: parse_json_bool(json, "block_platform_online"),
         server_controls_time_weather: parse_json_bool(json, "server_controls_time_weather"),
         server_controls_population: parse_json_bool(json, "server_controls_population"),
+        disable_highlight_mode: parse_json_bool(json, "disable_highlight_mode"),
+        disable_alarm_highlight: parse_json_bool(json, "disable_alarm_highlight"),
+        disable_focus_mode: parse_json_bool(json, "disable_focus_mode"),
+        disable_native_weapon_wheel: parse_json_bool(json, "disable_native_weapon_wheel"),
+        disable_native_radio_panel: parse_json_bool(json, "disable_native_radio_panel"),
+        disable_native_phone: parse_json_bool(json, "disable_native_phone"),
     }
 }
 

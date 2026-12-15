@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>New character</title>
+  <link rel="stylesheet" href="https://americasm-nui.local/asx-identity/ui/style.css">
+</head>
+<body>
+  <main id="screen" class="screen hidden" aria-label="New character">
+    <div class="panel">
+      <aside class="side">
+        <div class="brand"><span class="brand-dot"></span>AmericasM Roleplay</div>
+        <h1 class="side-title">A new life starts here</h1>
+        <p class="side-text">Who you are stays with this character: name, birthday and the money you earn. Choose carefully.</p>
+        <ol class="steps">
+          <li id="step-1" class="step active"><span class="step-num">1</span><span>Identity</span></li>
+          <li id="step-2" class="step"><span class="step-num">2</span><span>Arrival</span></li>
+        </ol>
+      </aside>
+
+      <section id="form-view" class="content">
+        <h2 class="content-title">Who are you?</h2>
+        <form id="form" novalidate autocomplete="off">
+          <div class="row">
+            <label class="field">
+              <span class="field-label">First name</span>
+              <input id="firstname" class="input" type="text" maxlength="24" spellcheck="false">
+            </label>
+            <label class="field">
+              <span class="field-label">Last name</span>
+              <input id="lastname" class="input" type="text" maxlength="24" spellcheck="false">
+            </label>
+          </div>
+
+          <div class="field">
+            <span class="field-label">Date of birth</span>
+            <div class="row dob">
+              <input id="dob-d" class="input" type="text" inputmode="numeric" maxlength="2" placeholder="DD" aria-label="Day">
+              <input id="dob-m" class="input" type="text" inputmode="numeric" maxlength="2" placeholder="MM" aria-label="Month">
+              <input id="dob-y" class="input" type="text" inputmode="numeric" maxlength="4" placeholder="YYYY" aria-label="Year">
+            </div>
+          </div>
+
+          <div class="field">
+            <span class="field-label">Sex</span>
+            <div id="sex" class="segmented" role="radiogroup" aria-label="Sex">
+              <button type="button" class="seg" data-value="m" role="radio" aria-checked="false">Male</button>
+              <button type="button" class="seg" data-value="f" role="radio" aria-checked="false">Female</button>
+              <button type="button" class="seg" data-value="x" role="radio" aria-checked="false">Other</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <span class="field-label">Height <b id="height-value" class="height-value">175 cm</b></span>
+            <div class="range-wrap"><input id="height" class="range" type="range" min="120" max="230" value="175"></div>
+          </div>
+
+          <p id="error" class="error" role="alert"></p>
+
+          <div class="actions">
+            <button id="cancel" class="btn btn-ghost" type="button">Back</button>
+            <button id="submit" class="btn btn-primary" type="submit">Continue</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="spawn-view" class="content hidden">
+        <h2 class="content-title">Where do you arrive?</h2>
+        <p class="content-text">Pick where your story starts. After this, you continue wherever you leave off.</p>
+        <div id="spawns" class="spawns" role="radiogroup" aria-label="Arrival point"></div>
+        <p id="spawn-error" class="error" role="alert"></p>
+        <div class="actions">
+          <button id="arrive" class="btn btn-primary" type="button" disabled>Arrive</button>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script src="https://americasm-nui.local/americasm-lib/ui/theme.js"></script>
+  <script src="https://americasm-nui.local/asx-identity/ui/app.js"></script>
+</body>
+</html>

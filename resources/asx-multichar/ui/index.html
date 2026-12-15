@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Characters</title>
+  <link rel="stylesheet" href="https://americasm-nui.local/asx-multichar/ui/style.css">
+</head>
+<body>
+  <main id="screen" class="screen hidden" aria-label="Character selection">
+    <header class="top">
+      <div class="brand"><span class="brand-dot"></span>AmericasM Roleplay</div>
+      <h1 class="title">Choose your character</h1>
+      <p id="subtitle" class="subtitle"></p>
+    </header>
+
+    <section id="cards" class="cards" role="listbox" aria-label="Characters"></section>
+
+    <footer class="hints">
+      <span><kbd>&larr;</kbd><kbd>&rarr;</kbd> choose</span>
+      <span><kbd>Enter</kbd> play</span>
+      <span><kbd>Del</kbd> delete</span>
+    </footer>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </main>
+
+  <div id="modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal">
+      <h2 id="modal-title" class="modal-title"></h2>
+      <p class="modal-text">This removes the character with their money, items, vehicles and keys. It cannot be undone.</p>
+      <label class="field">
+        <span id="modal-label" class="field-label"></span>
+        <input id="modal-input" class="input" type="text" autocomplete="off" spellcheck="false" maxlength="64">
+      </label>
+      <div class="modal-actions">
+        <button id="modal-cancel" class="btn btn-ghost" type="button">Keep character</button>
+        <button id="modal-confirm" class="btn btn-danger" type="button" disabled>Delete forever</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://americasm-nui.local/americasm-lib/ui/theme.js"></script>
+  <script src="https://americasm-nui.local/asx-multichar/ui/app.js"></script>
+</body>
+</html>

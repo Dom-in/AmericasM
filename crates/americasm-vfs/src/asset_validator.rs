@@ -40,6 +40,28 @@ const WAVE_MAGIC: &[u8; 4] = b"WAVE";
 const SPIRV_MAGIC_LE: [u8; 4] = [0x03, 0x02, 0x23, 0x07];
 const SPIRV_MAGIC_BE: [u8; 4] = [0x07, 0x23, 0x02, 0x03];
 
+/// RAGE9 RSC8 loose-file magic (`"RSC8"`).
+pub const RSC8_MAGIC: &[u8; 4] = b"RSC8";
+/// RAGE9 RSC8 unencrypted loose-asset flag byte (`+5`).
+pub const RSC8_FLAG_UNENCRYPTED: u8 = 0x1F;
+/// Conservative upper bound on a single RSC8 system segment (`256 MiB`).
+pub const MAX_RSC8_SYS_BYTES: u64 = 256 * 1024 * 1024;
+/// Conservative upper bound on a single RSC8 graphics segment (`512 MiB`).
+pub const MAX_RSC8_GFX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// RAGE9 `.ttpf` outer container magic (`"RDS5"`).
+pub const RDS5_MAGIC: &[u8; 4] = b"RDS5";
+/// RAGE9 `.ttpf` inner texture index magic (`"ETPF"`).
+pub const ETPF_MAGIC: &[u8; 4] = b"ETPF";
+/// Expected top byte of the 64-bit `RDS5` virtual-space word (`0x16`).
+const RDS5_VSPACE_TOP_BYTE: u8 = 0x16;
+/// Maximum textures allowed in a single `.ttpf` pool (`sub_143BDD340`).
+pub const MAX_TTPF_TEXTURES_PER_POOL: usize = 65_535;
+/// Maximum chunk table entries accepted in an `RDS5` `.ttpf` container.
+pub const MAX_TTPF_CHUNKS: usize = 65_536;
+/// Hard virtual-space sanity ceiling for a single `.ttpf` container (`4 GiB`).
+const MAX_TTPF_VIRTUAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 /// Errors returned when a streamable asset fails pre-mount validation.
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum AssetValidationError {
@@ -73,6 +95,10 @@ pub enum AssetValidationError {
     InvalidOggHeader { path: String, reason: String },
     #[error("invalid or truncated WAV audio header in '{path}': {reason}")]
     InvalidWavHeader { path: String, reason: String },
+    #[error("invalid or truncated RSC8 resource header in '{path}': {reason}")]
+    InvalidRsc8Header { path: String, reason: String },
+    #[error("invalid or truncated TTPF texture pool header in '{path}': {reason}")]
+    InvalidTtpfHeader { path: String, reason: String },
 }
 
 /// Texture semantic usage class for dimension cap enforcement.
@@ -178,6 +204,72 @@ impl AssetBudgetConfig {
     }
 }
 
+/// Known RAGE9 RSC8 resource types classified by `.z*` extension.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Rsc8ResourceKind {
+    Drawable,
+    Fragment,
+    DrawableDictionary,
+    TextureDictionary,
+    StaticBounds,
+    MapTypes,
+    MapData,
+    Other,
+}
+
+impl Rsc8ResourceKind {
+    /// Classifies a RAGE9 `.z*` file extension into an [`Rsc8ResourceKind`].
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        match ext.to_ascii_lowercase().as_str() {
+            "zdr" => Some(Self::Drawable),
+            "zft" => Some(Self::Fragment),
+            "zdd" => Some(Self::DrawableDictionary),
+            "ztd" => Some(Self::TextureDictionary),
+            "zbn" => Some(Self::StaticBounds),
+            "ztyp" => Some(Self::MapTypes),
+            "zmap" => Some(Self::MapData),
+            "zvr" | "zmt" | "zld" | "znv" | "zcd" | "zpt" => Some(Self::Other),
+            _ => None,
+        }
+    }
+
+    /// Expected RAGE9 RSC8 store version byte for strict resource types (`None` = any non-zero).
+    pub const fn expected_version(self) -> Option<u8> {
+        match self {
+            Self::Drawable | Self::DrawableDictionary => Some(177),
+            Self::Fragment => Some(98),
+            Self::TextureDictionary => Some(3),
+            Self::StaticBounds => Some(47),
+            Self::MapTypes | Self::MapData | Self::Other => None,
+        }
+    }
+}
+
+/// Validated RAGE9 RSC8 (`.zdr`/`.ztd`/`.zbn`/`.zmap`/`.ztyp`/etc.) header metadata & VRAM estimate.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Rsc8HeaderInfo {
+    pub kind: Rsc8ResourceKind,
+    pub version: u8,
+    pub flags: u8,
+    pub sys_size_bytes: u64,
+    pub gfx_size_bytes: u64,
+    pub sys_chunk_count: u8,
+    pub gfx_chunk_count: u8,
+    pub zlib_compressed: bool,
+    pub estimated_vram_bytes: u64,
+}
+
+/// Validated RAGE9 `.ttpf` (`RDS5` + `ETPF`) texture pool header metadata & conservative VRAM estimate.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct TtpfHeaderInfo {
+    pub chunk_count: u32,
+    pub texture_count: u32,
+    pub virtual_size_bytes: u64,
+    pub max_texture_width: u32,
+    pub max_texture_height: u32,
+    pub estimated_vram_bytes: u64,
+}
+
 /// Summary returned after an asset passes pre-mount validation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ValidatedAssetReport {
@@ -185,6 +277,8 @@ pub struct ValidatedAssetReport {
     pub estimated_vram_bytes: u64,
     pub dds: Option<DdsHeaderInfo>,
     pub audio: Option<AudioHeaderInfo>,
+    pub rsc8: Option<Rsc8HeaderInfo>,
+    pub ttpf: Option<TtpfHeaderInfo>,
 }
 
 /// Validates a virtual asset path against traversal (`..`), NTFS alternate data streams (`::` / `:`),
@@ -559,8 +653,465 @@ fn parse_dxgi_format(dxgi: u32) -> Option<DdsFormat> {
         }),
         // R8 (1 B/px)
         60..=65 => Some(DdsFormat::Uncompressed { bytes_per_pixel: 1 }),
+        // R16_FLOAT / R16_UNORM (2 B/px)
+        53..=56 => Some(DdsFormat::Uncompressed { bytes_per_pixel: 2 }),
         _ => None,
     }
+}
+
+#[inline]
+fn read_le_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice = bytes.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+#[inline]
+fn read_le_u64(bytes: &[u8], off: usize) -> Option<u64> {
+    let slice = bytes.get(off..off.checked_add(8)?)?;
+    Some(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+#[inline]
+fn align_up_usize(val: usize, align: usize) -> Option<usize> {
+    let mask = align.checked_sub(1)?;
+    val.checked_add(mask).map(|v| v & !mask)
+}
+
+#[inline]
+fn align_up_u64(val: u64, align: u64) -> Option<u64> {
+    let mask = align.checked_sub(1)?;
+    val.checked_add(mask).map(|v| v & !mask)
+}
+
+/// Validates a RAGE9 `RSC8` loose resource header (`.zdr`, `.ztd`, `.zbn`, `.zmap`, `.ztyp`, etc.):
+/// - Checks forbidden magic smuggling (`MZ`/`DXBC`/`SPIR-V`/`ELF`/`Mach-O`)
+/// - Validates 16-byte `RSC8` magic, non-zero version + extension version table, unencrypted flags
+///   (`0x1F`), reserved header bytes, and `d0`/`d1` version nibble consistency
+/// - Rejects zero-size, truncated, oversized, or decompression-bomb segment claims
+/// - Computes conservative GPU VRAM footprint (`gfx_size_bytes`) against `config`.
+pub fn validate_rsc8_header(
+    path: &str,
+    bytes: &[u8],
+    config: &AssetBudgetConfig,
+) -> Result<Rsc8HeaderInfo, AssetValidationError> {
+    reject_forbidden_magic(path, bytes)?;
+    let bad = |reason: String| AssetValidationError::InvalidRsc8Header {
+        path: path.to_owned(),
+        reason,
+    };
+
+    if bytes.len() < 16 {
+        return Err(bad(format!(
+            "buffer too small ({} bytes, need >= 16)",
+            bytes.len()
+        )));
+    }
+    if &bytes[0..4] != RSC8_MAGIC {
+        return Err(bad("missing 'RSC8' magic".to_owned()));
+    }
+
+    let version = bytes[4];
+    let flags = bytes[5];
+    if version == 0 {
+        return Err(bad("RSC8 version byte is 0".to_owned()));
+    }
+    if flags != RSC8_FLAG_UNENCRYPTED {
+        return Err(bad(format!(
+            "unsupported RSC8 resource flags 0x{flags:02x} (expected unencrypted 0x{RSC8_FLAG_UNENCRYPTED:02x})"
+        )));
+    }
+    if bytes[6] != 0 || bytes[7] != 0 {
+        return Err(bad(format!(
+            "non-zero reserved RSC8 header bytes [{:#04x}, {:#04x}]",
+            bytes[6], bytes[7]
+        )));
+    }
+
+    let ext = path
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let kind = Rsc8ResourceKind::from_extension(&ext).unwrap_or(Rsc8ResourceKind::Other);
+    if let Some(expected_ver) = kind.expected_version()
+        && version != expected_ver
+    {
+        return Err(bad(format!(
+            "RSC8 version {version} does not match expected version {expected_ver} for '.{ext}'"
+        )));
+    }
+
+    let d0 = read_le_u32(bytes, 8).ok_or_else(|| bad("truncated d0 descriptor".to_owned()))?;
+    let d1 = read_le_u32(bytes, 12).ok_or_else(|| bad("truncated d1 descriptor".to_owned()))?;
+    if (d0 & 0x8000_0000) != 0 {
+        return Err(bad(
+            "reserved bit 31 set in RSC8 system descriptor d0".to_owned(),
+        ));
+    }
+    let check_ver = (((d0 & 0xF) << 4) | (d1 & 0xF)) as u8;
+    if check_ver != version {
+        return Err(bad(format!(
+            "version nibble mismatch (header byte +4={version}, d0/d1 nibbles={check_ver})"
+        )));
+    }
+
+    let sys_big = u64::from(d0 & 0x7FFF_0000);
+    let sys_tail = u64::from(d0 & 0xFFF0);
+    let gfx_big = u64::from(d1 & 0xFFFF_0000);
+    let gfx_tail = u64::from(d1 & 0xFFF0);
+    let sys_size_bytes = sys_big
+        .checked_add(sys_tail)
+        .ok_or_else(|| bad("system segment size overflow".to_owned()))?;
+    let gfx_size_bytes = gfx_big
+        .checked_add(gfx_tail)
+        .ok_or_else(|| bad("graphics segment size overflow".to_owned()))?;
+
+    if sys_size_bytes == 0 && gfx_size_bytes == 0 {
+        return Err(bad("both system and graphics segment sizes are 0".to_owned()));
+    }
+    if sys_size_bytes > MAX_RSC8_SYS_BYTES {
+        return Err(bad(format!(
+            "system segment size {sys_size_bytes} exceeds cap ({MAX_RSC8_SYS_BYTES})"
+        )));
+    }
+    if gfx_size_bytes > MAX_RSC8_GFX_BYTES {
+        return Err(bad(format!(
+            "graphics segment size {gfx_size_bytes} exceeds cap ({MAX_RSC8_GFX_BYTES})"
+        )));
+    }
+
+    let sys_chunk_count = u8::from(sys_big > 0) + u8::from(sys_tail > 0);
+    let gfx_chunk_count = u8::from(gfx_big > 0) + u8::from(gfx_tail > 0);
+    let total_chunks = usize::from(sys_chunk_count) + usize::from(gfx_chunk_count);
+    let payload_len = bytes.len() - 16;
+    if payload_len == 0 {
+        return Err(bad("missing RSC8 payload after 16-byte header".to_owned()));
+    }
+
+    let uncompressed_total = sys_size_bytes
+        .checked_add(gfx_size_bytes)
+        .ok_or_else(|| bad("combined RSC8 segment size overflow".to_owned()))?;
+
+    let looks_zlib = bytes.len() >= 18
+        && bytes[16] == 0x78
+        && (((u16::from(bytes[16]) << 8) | u16::from(bytes[17])) % 31 == 0);
+    let matches_uncompressed = 16u64
+        .checked_add(uncompressed_total)
+        .is_some_and(|need| (bytes.len() as u64) >= need);
+
+    let zlib_compressed = if looks_zlib && !matches_uncompressed {
+        // Every non-empty zlib stream has at least a 2-byte header + 4-byte Adler32 trailer.
+        let min_zlib_payload = total_chunks.saturating_mul(6);
+        if payload_len < min_zlib_payload {
+            return Err(bad(format!(
+                "truncated zlib-compressed RSC8 payload ({payload_len} bytes, need >= {min_zlib_payload} for {total_chunks} chunks)"
+            )));
+        }
+        // Guard against extreme decompression-bomb header claims from tiny buffers.
+        let max_inflated = (payload_len as u64)
+            .saturating_mul(1024)
+            .max(256 * 1024);
+        if uncompressed_total > max_inflated {
+            return Err(bad(format!(
+                "implausible RSC8 compressed expansion ({payload_len} B payload claiming {uncompressed_total} B)"
+            )));
+        }
+        true
+    } else if !matches_uncompressed {
+        return Err(bad(format!(
+            "truncated uncompressed RSC8 payload ({} bytes, need >= {})",
+            bytes.len(),
+            16u64.saturating_add(uncompressed_total)
+        )));
+    } else {
+        false
+    };
+
+    // Graphics segment maps directly into GPU VRAM (vertex/index buffers, embedded textures).
+    let estimated_vram_bytes = gfx_size_bytes;
+    let _ = config;
+
+    Ok(Rsc8HeaderInfo {
+        kind,
+        version,
+        flags,
+        sys_size_bytes,
+        gfx_size_bytes,
+        sys_chunk_count,
+        gfx_chunk_count,
+        zlib_compressed,
+        estimated_vram_bytes,
+    })
+}
+
+/// Validates a RAGE9 `.ttpf` (`RDS5` + `ETPF`) texture pool container header:
+/// - Rejects smuggled executable/shader magic bytes
+/// - Parses and bounds-checks the `RDS5` container header, virtual-space tag (`0x16`), and
+///   monotonic chunk table (codecs `0..=8`, physical ranges within buffer)
+/// - Parses the `ETPF` index header (magic, version/flags byte-5 bit 1, texture count `<= 65,535`),
+///   validates every 16-byte texture record (dimensions against `max_diffuse_dim`/`max_normal_dim`,
+///   mip count, DXGI format, depth, virtual page bounds), and verifies strictly ascending sorted
+///   64-bit asset keys
+/// - Computes a conservative VRAM footprint estimate (4 KiB page-aligned texture mip sum vs pool
+///   virtual data size).
+pub fn validate_ttpf_header(
+    path: &str,
+    bytes: &[u8],
+    config: &AssetBudgetConfig,
+) -> Result<TtpfHeaderInfo, AssetValidationError> {
+    reject_forbidden_magic(path, bytes)?;
+    let bad = |reason: String| AssetValidationError::InvalidTtpfHeader {
+        path: path.to_owned(),
+        reason,
+    };
+
+    if bytes.len() < 32 {
+        return Err(bad(format!(
+            "buffer too small ({} bytes, need >= 32)",
+            bytes.len()
+        )));
+    }
+    if &bytes[0..4] != RDS5_MAGIC {
+        return Err(bad("missing 'RDS5' magic".to_owned()));
+    }
+
+    let entry_count =
+        read_le_u32(bytes, 4).ok_or_else(|| bad("truncated RDS5 entry_count".to_owned()))? as usize;
+    if !(2..=MAX_TTPF_CHUNKS).contains(&entry_count) {
+        return Err(bad(format!(
+            "RDS5 entry_count {entry_count} outside 2..={MAX_TTPF_CHUNKS}"
+        )));
+    }
+
+    let vspace_q =
+        read_le_u64(bytes, 8).ok_or_else(|| bad("truncated RDS5 virtual_size".to_owned()))?;
+    let top_byte = (vspace_q >> 56) as u8;
+    if top_byte != RDS5_VSPACE_TOP_BYTE {
+        return Err(bad(format!(
+            "unexpected RDS5 virtual-space top byte 0x{top_byte:02x} (expected 0x{RDS5_VSPACE_TOP_BYTE:02x})"
+        )));
+    }
+    let virtual_size = vspace_q & ((1u64 << 56) - 1);
+    if virtual_size == 0 || virtual_size > MAX_TTPF_VIRTUAL_BYTES {
+        return Err(bad(format!(
+            "RDS5 virtual_size {virtual_size} outside 1..={MAX_TTPF_VIRTUAL_BYTES}"
+        )));
+    }
+
+    let table_bytes = entry_count
+        .checked_mul(8)
+        .ok_or_else(|| bad("RDS5 chunk table size overflow".to_owned()))?;
+    let table_end = 16usize
+        .checked_add(table_bytes)
+        .ok_or_else(|| bad("RDS5 chunk table end overflow".to_owned()))?;
+    if table_end > bytes.len() {
+        return Err(bad(format!(
+            "truncated RDS5 chunk table ({} bytes, need >= {table_end})",
+            bytes.len()
+        )));
+    }
+
+    let mut prev_phys: u64 = 0;
+    let mut prev_virt: u64 = 0;
+    let mut prev_pad: u64 = 0;
+    let mut first_data_virt: u64 = 0;
+    for i in 0..entry_count {
+        let off = 16 + i * 8;
+        let word = read_le_u64(bytes, off).ok_or_else(|| bad("truncated RDS5 entry".to_owned()))?;
+        let phys_offset = (word & 0x03FF_FFFF) * 256;
+        let codec = ((word >> 26) & 0xF) as u8;
+        let virt_offset = ((word >> 30) & 0x003F_FFFF) * 4096;
+        let padding = (word >> 52) & 0xFFF;
+        if codec > 8 {
+            return Err(bad(format!(
+                "unsupported RDS5 chunk[{i}] codec {codec} (expected 0..=8)"
+            )));
+        }
+        if i == 1 {
+            first_data_virt = virt_offset;
+        }
+        if i > 0 {
+            if virt_offset < prev_virt || phys_offset < prev_phys {
+                return Err(bad(format!(
+                    "RDS5 chunk[{i}] offsets not monotonic (prev phys={prev_phys:#x}/virt={prev_virt:#x}, curr phys={phys_offset:#x}/virt={virt_offset:#x})"
+                )));
+            }
+            let min_next_phys = prev_phys
+                .checked_add(prev_pad)
+                .ok_or_else(|| bad("RDS5 chunk physical padding overflow".to_owned()))?;
+            if phys_offset < min_next_phys || phys_offset > bytes.len() as u64 {
+                return Err(bad(format!(
+                    "RDS5 chunk[{}] physical range [{prev_phys:#x}..{phys_offset:#x}] (pad {prev_pad}) out of bounds (file len={})",
+                    i - 1,
+                    bytes.len()
+                )));
+            }
+        }
+        if virt_offset > virtual_size {
+            return Err(bad(format!(
+                "RDS5 chunk[{i}] virtual offset {virt_offset:#x} exceeds virtual_size {virtual_size:#x}"
+            )));
+        }
+        prev_phys = phys_offset;
+        prev_virt = virt_offset;
+        prev_pad = padding;
+    }
+
+    let raw_etpf_off = (entry_count - 1)
+        .checked_mul(8)
+        .and_then(|v| v.checked_add(0x18))
+        .ok_or_else(|| bad("ETPF offset overflow".to_owned()))?;
+    let etpf_offset =
+        align_up_usize(raw_etpf_off, 0x100).ok_or_else(|| bad("ETPF align overflow".to_owned()))?;
+    let etpf_hdr_end = etpf_offset
+        .checked_add(16)
+        .ok_or_else(|| bad("ETPF header end overflow".to_owned()))?;
+    if etpf_hdr_end > bytes.len() {
+        return Err(bad(format!(
+            "ETPF header offset {etpf_offset:#x} out of bounds (file len={})",
+            bytes.len()
+        )));
+    }
+    if &bytes[etpf_offset..etpf_offset + 4] != ETPF_MAGIC {
+        return Err(bad(format!(
+            "missing 'ETPF' magic at offset {etpf_offset:#x}"
+        )));
+    }
+
+    let etpf_flags = read_le_u32(bytes, etpf_offset + 4)
+        .ok_or_else(|| bad("truncated ETPF flags".to_owned()))?;
+    if ((etpf_flags >> 8) & 0x2) == 0 {
+        return Err(bad(format!(
+            "ETPF byte-5 flag bit 1 not set (flags={etpf_flags:#x})"
+        )));
+    }
+    let tex_count = read_le_u32(bytes, etpf_offset + 8)
+        .ok_or_else(|| bad("truncated ETPF texture count".to_owned()))? as usize;
+    if tex_count > MAX_TTPF_TEXTURES_PER_POOL {
+        return Err(bad(format!(
+            "ETPF texture count {tex_count} exceeds engine limit ({MAX_TTPF_TEXTURES_PER_POOL})"
+        )));
+    }
+
+    let records_bytes = tex_count
+        .checked_mul(16)
+        .ok_or_else(|| bad("ETPF records size overflow".to_owned()))?;
+    let keys_bytes = tex_count
+        .checked_mul(8)
+        .ok_or_else(|| bad("ETPF keys size overflow".to_owned()))?;
+    let records_start = etpf_hdr_end;
+    let keys_start = records_start
+        .checked_add(records_bytes)
+        .ok_or_else(|| bad("ETPF keys start overflow".to_owned()))?;
+    let keys_end = keys_start
+        .checked_add(keys_bytes)
+        .ok_or_else(|| bad("ETPF keys end overflow".to_owned()))?;
+    if keys_end > bytes.len() {
+        return Err(bad(format!(
+            "ETPF records/keys truncated (need >= {keys_end} bytes, got {})",
+            bytes.len()
+        )));
+    }
+
+    let mut max_w = 0u32;
+    let mut max_h = 0u32;
+    let mut tex_vram_sum = 0u64;
+
+    for i in 0..tex_count {
+        let off = records_start + i * 16;
+        let a = read_le_u32(bytes, off).ok_or_else(|| bad("truncated ETPF record".to_owned()))?;
+        let b =
+            read_le_u32(bytes, off + 4).ok_or_else(|| bad("truncated ETPF record".to_owned()))?;
+        let c =
+            read_le_u32(bytes, off + 8).ok_or_else(|| bad("truncated ETPF record".to_owned()))?;
+
+        let width = (a & 0x3FFF) + 1;
+        let height = ((a >> 14) & 0x3FFF) + 1;
+        let mips_packed = (a >> 28) & 0xF;
+        let non_tail = b & 0x7;
+        let total_mips = mips_packed + non_tail;
+        let dxgi_code = (b >> 3) & 0x7F;
+        let depth = ((b >> 10) & 0x7FF) + 1;
+        let virt_page = c & 0x001F_FFFF;
+        let virt_off = u64::from(virt_page) * 4096;
+
+        let Some(fmt) = parse_dxgi_format(dxgi_code) else {
+            return Err(bad(format!(
+                "ETPF texture[{i}] has unsupported DXGI format {dxgi_code}"
+            )));
+        };
+
+        let (max_dim, kind_label) = if fmt == DdsFormat::Bc5 {
+            (config.max_normal_dim, "normal")
+        } else {
+            (config.max_diffuse_dim, "diffuse")
+        };
+        if width > max_dim || height > max_dim {
+            return Err(AssetValidationError::TextureDimensionsExceeded {
+                path: path.to_owned(),
+                kind: kind_label,
+                width,
+                height,
+                max_dim,
+            });
+        }
+
+        let max_possible_mips = 32 - width.max(height).leading_zeros();
+        if total_mips == 0 || total_mips > max_possible_mips {
+            return Err(bad(format!(
+                "ETPF texture[{i}] mip count {total_mips} outside 1..={max_possible_mips} for {width}x{height}"
+            )));
+        }
+        if depth == 0 || depth > MAX_DDS_LAYERS {
+            return Err(bad(format!(
+                "ETPF texture[{i}] depth {depth} outside 1..={MAX_DDS_LAYERS}"
+            )));
+        }
+        if virt_off >= virtual_size {
+            return Err(bad(format!(
+                "ETPF texture[{i}] virtual offset {virt_off:#x} out of pool bounds ({virtual_size:#x})"
+            )));
+        }
+
+        let surface_bytes = estimate_dds_vram_bytes_3d(width, height, depth, total_mips, fmt)
+            .and_then(|v| align_up_u64(v, 4096))
+            .ok_or_else(|| bad(format!("ETPF texture[{i}] VRAM estimate overflow")))?;
+        tex_vram_sum = tex_vram_sum
+            .checked_add(surface_bytes)
+            .ok_or_else(|| bad("ETPF cumulative VRAM estimate overflow".to_owned()))?;
+        max_w = max_w.max(width);
+        max_h = max_h.max(height);
+    }
+
+    // Verify strictly ascending unique 64-bit asset keys (required by RAGE9 binary search).
+    let mut prev_key = 0u64;
+    for i in 0..tex_count {
+        let off = keys_start + i * 8;
+        let key = read_le_u64(bytes, off).ok_or_else(|| bad("truncated ETPF key".to_owned()))?;
+        if i > 0 && key <= prev_key {
+            return Err(bad(format!(
+                "ETPF asset keys not strictly ascending at index {i} (prev={prev_key:#x}, curr={key:#x})"
+            )));
+        }
+        prev_key = key;
+    }
+
+    let data_virtual_bytes = if entry_count > 2 {
+        virtual_size.saturating_sub(first_data_virt)
+    } else {
+        0
+    };
+    let estimated_vram_bytes = tex_vram_sum.max(data_virtual_bytes);
+
+    Ok(TtpfHeaderInfo {
+        chunk_count: entry_count as u32,
+        texture_count: tex_count as u32,
+        virtual_size_bytes: virtual_size,
+        max_texture_width: max_w,
+        max_texture_height: max_h,
+        estimated_vram_bytes,
+    })
 }
 
 /// Estimates VRAM bytes of one layer of a (possibly volume) DDS texture across its mip chain;
@@ -789,20 +1340,29 @@ pub fn validate_stream_asset(
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let (dds, audio, estimated_vram_bytes) = match ext.as_str() {
+    let (dds, audio, rsc8, ttpf, estimated_vram_bytes) = match ext.as_str() {
         "dds" => {
             let info = validate_dds_header(&normalized, bytes, None, config)?;
-            (Some(info), None, info.estimated_vram_bytes)
+            (Some(info), None, None, None, info.estimated_vram_bytes)
         }
         "ogg" => {
             let info = validate_ogg_header(&normalized, bytes)?;
-            (None, Some(info), 0)
+            (None, Some(info), None, None, 0)
         }
         "wav" => {
             let info = validate_wav_header(&normalized, bytes)?;
-            (None, Some(info), 0)
+            (None, Some(info), None, None, 0)
         }
-        _ => (None, None, 0),
+        "ttpf" => {
+            let info = validate_ttpf_header(&normalized, bytes, config)?;
+            (None, None, None, Some(info), info.estimated_vram_bytes)
+        }
+        "zdr" | "ztd" | "zbn" | "zmap" | "ztyp" | "zft" | "zdd" | "zvr" | "zmt" | "zld" | "znv"
+        | "zcd" | "zpt" => {
+            let info = validate_rsc8_header(&normalized, bytes, config)?;
+            (None, None, Some(info), None, info.estimated_vram_bytes)
+        }
+        _ => (None, None, None, None, 0),
     };
 
     let budget_bytes = config.max_vram_bytes();
@@ -819,6 +1379,8 @@ pub fn validate_stream_asset(
         estimated_vram_bytes,
         dds,
         audio,
+        rsc8,
+        ttpf,
     })
 }
 

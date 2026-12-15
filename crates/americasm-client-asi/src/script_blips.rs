@@ -159,7 +159,7 @@ impl ScriptBlipSync {
 
     /// Makes the game's blips match `blips`. `natives` maps script ids to game handles (owned
     /// by the runtime, which also removes them on teardown); `player_pos` gives a player's
-    /// position for blips that follow one. Returns the blips no game blip could be made for,
+    /// position for blips that follow one and `vehicle_pos` a vehicle's (by network id). Returns the blips no game blip could be made for,
     /// to draw on the overlay's radar instead.
     ///
     /// # Safety
@@ -171,6 +171,7 @@ impl ScriptBlipSync {
         natives: &mut HashMap<u32, u32>,
         blips: &[ScriptBlip],
         player_pos: &dyn Fn(u16) -> Option<[f32; 3]>,
+        vehicle_pos: &dyn Fn(u32) -> Option<[f32; 3]>,
     ) -> Vec<RadarBlipRender> {
         let live: HashSet<u32> = blips.iter().map(|b| b.id).collect();
         natives.retain(|sid, handle| {
@@ -211,16 +212,19 @@ impl ScriptBlipSync {
 
         let mut fallback = Vec::new();
         for b in blips {
-            // A blip that follows a player is where the player is, or stays where it was while
-            // the player is not known; one never placed waits for the player.
-            let pos = match b.look.entity {
+            // A blip that follows a player or a vehicle is where it is, or stays where it was while
+            // it is not known; one never placed waits for it.
+            let followed = match (b.look.entity, b.look.vehicle) {
+                (Some(pid), _) => Some(player_pos(pid)),
+                (None, Some(net)) => Some(vehicle_pos(net)),
+                (None, None) => None,
+            };
+            let pos = match followed {
                 None => b.pos,
-                Some(pid) => {
-                    match player_pos(pid).or_else(|| self.applied.get(&b.id).map(|a| a.pos)) {
-                        Some(p) => p,
-                        None => continue,
-                    }
-                }
+                Some(now) => match now.or_else(|| self.applied.get(&b.id).map(|a| a.pos)) {
+                    Some(p) => p,
+                    None => continue,
+                },
             };
             let want = Want {
                 style: b.sprite,

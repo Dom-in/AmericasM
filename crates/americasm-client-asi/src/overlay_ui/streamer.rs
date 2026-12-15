@@ -22,6 +22,7 @@ pub enum StreamerHitAction {
     CyclePrivateChatPolicy,
     ToggleSuppressSensitiveNotifications,
     ToggleHideUnclassifiedNui,
+    ToggleMuteCarRadio,
     AcknowledgeDisclaimer,
 }
 
@@ -142,6 +143,10 @@ impl StandaloneOverlayUi {
             StreamerHitAction::ToggleHideUnclassifiedNui => {
                 let next = !self.streamer_mode.config().hide_unclassified_nui;
                 self.streamer_mode.set_hide_unclassified_nui(next);
+            }
+            StreamerHitAction::ToggleMuteCarRadio => {
+                let next = !self.streamer_mode.config().mute_car_radio;
+                self.streamer_mode.set_mute_car_radio(next);
             }
             StreamerHitAction::AcknowledgeDisclaimer => {
                 self.streamer_ui.acknowledged_third_party_revision =
@@ -328,7 +333,7 @@ impl StandaloneOverlayUi {
         let w = canvas.width as i32;
         let h = canvas.height as i32;
         let pw = 360.min((w - 40).max(260));
-        let ph = 334;
+        let ph = 372;
         let px = ((w - pw) / 2).max(20);
         let py = 92.min((h - ph - 16).max(16));
 
@@ -394,7 +399,7 @@ impl StandaloneOverlayUi {
         ));
 
         let cfg = self.streamer_mode.config().clone();
-        let rows: [(&str, &str, bool, StreamerHitAction); 6] = [
+        let rows: [(&str, &str, bool, StreamerHitAction); 7] = [
             (
                 "Hide Server IPs & Invites",
                 if cfg.hide_server_addresses { "ON" } else { "OFF" },
@@ -438,6 +443,12 @@ impl StandaloneOverlayUi {
                 },
                 cfg.hide_unclassified_nui,
                 StreamerHitAction::ToggleHideUnclassifiedNui,
+            ),
+            (
+                "Mute Car Radio (DMCA)",
+                if cfg.mute_car_radio { "ON" } else { "OFF" },
+                cfg.mute_car_radio,
+                StreamerHitAction::ToggleMuteCarRadio,
             ),
         ];
 

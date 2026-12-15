@@ -50,6 +50,16 @@ pub fn entity_player(v: &Value) -> Option<u16> {
     blip_id(v).and_then(|id| u16::try_from(id).ok())
 }
 
+/// Vehicle handles in client scripts: the network id plus this (see the compat layer).
+pub const VEHICLE_HANDLE_BASE: u32 = 0x10_0000;
+
+/// The network id behind a vehicle handle (`AddBlipForEntity(vehicle)`).
+pub fn entity_vehicle(v: &Value) -> Option<u32> {
+    blip_id(v)
+        .and_then(|h| h.checked_sub(VEHICLE_HANDLE_BASE))
+        .filter(|&net| net > 0)
+}
+
 /// A whole number from a script value (`SetBlipDisplay(blip, 4)`), floats with no fraction too.
 fn whole(v: &Value) -> Option<i64> {
     match v {
@@ -112,6 +122,30 @@ fn edit(bridge: &Bridge, res: &str, id: &Value, f: impl FnOnce(&mut ScriptBlip) 
 fn valid_coords(pos: [f32; 3]) -> bool {
     pos.iter()
         .all(|v| v.is_finite() && v.abs() <= MAX_ACTION_COORD_ABS)
+}
+
+/// Adds a text component to the open blip name command (`BeginTextCommandSetBlipName`).
+/// `false` when no blip name command is open, so the component belongs to another command.
+pub(crate) fn push_name_part(lua: &Lua, text: &Value) -> mlua::Result<bool> {
+    let Ok(Value::Table(cmd)) = lua.named_registry_value::<Value>(TEXT_COMMAND_KEY) else {
+        return Ok(false);
+    };
+    let text = match text {
+        Value::String(s) => cap_text_piece(&s.to_string_lossy()),
+        Value::Integer(i) => i.to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => return Ok(true),
+    };
+    let parts: Table = cmd.get("parts")?;
+    if parts.raw_len() < MAX_TEXT_PARTS {
+        parts.raw_push(text)?;
+    }
+    Ok(true)
+}
+
+/// Closes an open blip name command without naming a blip: another text command began.
+pub(crate) fn close_name_command(lua: &Lua) -> mlua::Result<()> {
+    lua.set_named_registry_value(TEXT_COMMAND_KEY, Value::Nil)
 }
 
 /// Caps one text-command piece so a script cannot park unbounded strings in the Lua registry.
@@ -185,9 +219,19 @@ fn new_blip(res: &str, pos: [f32; 3]) -> ScriptBlip {
 
 /// Where a blip is now: the followed player's position for an entity blip.
 fn blip_pos(br: &BridgeState, blip: &ScriptBlip) -> [f32; 3] {
+    let vehicle = || {
+        let net = blip.look.vehicle?;
+        br.local_player
+            .as_ref()?
+            .vehicles
+            .iter()
+            .find(|v| v.net_id == net)
+            .map(|v| v.pos)
+    };
     blip.look
         .entity
         .and_then(|pid| br.player_positions.get(&PlayerId(pid)).copied())
+        .or_else(vehicle)
         .unwrap_or(blip.pos)
 }
 
@@ -247,6 +291,17 @@ pub fn install(lua: &Lua, globals: &Table, res: &Arc<str>, bridge: &Bridge) -> m
         globals.set(
             "AddBlipForEntity",
             lua.create_function(move |_, entity: Value| {
+                if let Some(net) = entity_vehicle(&entity) {
+                    let pos = bridge
+                        .lock_recover()
+                        .local_player
+                        .as_ref()
+                        .and_then(|l| l.vehicles.iter().find(|v| v.net_id == net))
+                        .map_or([0.0; 3], |v| v.pos);
+                    let mut blip = new_blip(&res, pos);
+                    blip.look.vehicle = Some(net);
+                    return Ok(i64::from(add(&bridge, &res, blip)));
+                }
                 let Some(pid) = entity_player(&entity) else {
                     return Ok(0i64);
                 };
@@ -446,8 +501,9 @@ pub fn install(lua: &Lua, globals: &Table, res: &Arc<str>, bridge: &Bridge) -> m
                 }
                 Ok(edit(&bridge, &res, &id, |blip| {
                     blip.pos = pos;
-                    // A blip given a place stops following its entity.
+                    // A blip given a place stops following its entity or vehicle.
                     blip.look.entity = None;
+                    blip.look.vehicle = None;
                     true
                 }))
             })?,
@@ -517,20 +573,7 @@ pub fn install(lua: &Lua, globals: &Table, res: &Arc<str>, bridge: &Bridge) -> m
         globals.set(
             name,
             lua.create_function(|lua, text: Value| {
-                let text = match text {
-                    Value::String(s) => cap_text_piece(&s.to_string_lossy()),
-                    Value::Integer(i) => i.to_string(),
-                    Value::Number(n) => n.to_string(),
-                    _ => return Ok(()),
-                };
-                let Ok(Value::Table(cmd)) = lua.named_registry_value::<Value>(TEXT_COMMAND_KEY)
-                else {
-                    return Ok(());
-                };
-                let parts: Table = cmd.get("parts")?;
-                if parts.raw_len() < MAX_TEXT_PARTS {
-                    parts.raw_push(text)?;
-                }
+                push_name_part(lua, &text)?;
                 Ok(())
             })?,
         )?;

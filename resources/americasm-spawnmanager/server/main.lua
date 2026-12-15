@@ -286,7 +286,10 @@ AddEventHandler("onResourceStart", function(resName)
         local join = getJoinSpawn()
         GlobalState.default_spawn_id = join and join.id or SpawnConfig.locations[1].id
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
-            lib.callback.register("americasm:spawn:list", function(_src)
+            lib.callback.register("americasm:spawn:list", function(src)
+                if src and src > 0 and type(lib.throttle) == "function" and not lib.throttle("spawn:list", src, 6, 2) then
+                    return {}
+                end
                 return SpawnConfig.locations
             end)
         end

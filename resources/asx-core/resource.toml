@@ -1,0 +1,83 @@
+[resource]
+api_version = 2
+name = "asx-core"
+version = "0.2.0"
+author = "AmericasM"
+description = "ASX roleplay framework core: players, characters, accounts, jobs, groups, metadata, callbacks, commands, usable items and transactional persistence."
+dependencies = ["americasm-mysql", "americasm-lib"]
+
+[capabilities]
+db = true
+routing_buckets = true
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
+server = ["@americasm-mysql/lib/MySQL.lua"]
+
+[scripts]
+shared = ["shared/config.lua", "shared/json.lua", "shared/validate.lua", "shared/lib_compat.lua", "imports.lua"]
+server = [
+    "server/schema.lua",
+    "server/migrate.lua",
+    "server/schema_selftest.lua",
+    "server/state.lua",
+    "server/jobs.lua",
+    "server/characters.lua",
+    "server/money.lua",
+    "server/society.lua",
+    "server/api.lua",
+    "server/commands.lua",
+    "server/main.lua",
+]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "SchemaState", params = [], returns = "table", description = "Migration status: { status, version, latest, error }." },
+    { name = "SchemaSelfTest", params = [], returns = "boolean", description = "Starts the schema constraint self-test once the schema is ready; false while one runs." },
+    { name = "SchemaSelfTestResult", params = [], returns = "table?", description = "Result of the last schema self-test: { ok, checks, failures }." },
+    { name = "IsReady", params = [], returns = "boolean", description = "True once the schema is migrated and jobs are seeded." },
+    { name = "GetPlayerData", params = ["src: integer"], returns = "table?", description = "The loaded character of a player as plain data." },
+    { name = "GetPlayerByCitizenId", params = ["citizenid: string"], returns = "table?", description = "Player data of an online character." },
+    { name = "GetPlayerByIdentifier", params = ["identifier: string"], returns = "table?", description = "Player data of the online character of an identity." },
+    { name = "GetPlayers", params = ["key?: string", "value?: any"], returns = "table[]", description = "Loaded players, optionally filtered (\"job\", \"police\")." },
+    { name = "IsPlayerLoaded", params = ["src: integer"], returns = "boolean", description = "True while the player has a character loaded." },
+    { name = "GetMoney", params = ["src: integer", "account: string"], returns = "integer?", description = "Balance of cash, bank or black_money." },
+    { name = "AddMoney", params = ["src: integer", "account: string", "amount: integer", "reason?: string"], returns = "boolean, integer|string", description = "Credits an account in one transaction with ledger and audit." },
+    { name = "RemoveMoney", params = ["src: integer", "account: string", "amount: integer", "reason?: string"], returns = "boolean, integer|string", description = "Debits an account; refuses overdrafts." },
+    { name = "SetMoney", params = ["src: integer", "account: string", "amount: integer", "reason?: string"], returns = "boolean, integer|string", description = "Sets an account balance." },
+    { name = "ChangeMoneyWith", params = ["src: integer", "account: string", "delta: integer", "reason: string", "steps: table"], returns = "table", description = "Changes an account and writes asx_inventory/asx_stashes statements in the same transaction (asx-* only)." },
+    { name = "MoveMoney", params = ["src: integer", "from: string", "to: string", "amount: integer", "reason?: string"], returns = "table", description = "Moves money between two of a player's accounts in one transaction (asx-* only)." },
+    { name = "GetSocietyMoney", params = ["society: string"], returns = "integer?", description = "A company account's balance." },
+    { name = "SocietyDeposit", params = ["src: integer", "society: string", "account: string", "amount: integer", "reason?: string", "steps?: table"], returns = "table", description = "Player pays a company in one transaction (asx-* only)." },
+    { name = "SocietyWithdraw", params = ["src: integer", "society: string", "account: string", "amount: integer", "reason?: string", "steps?: table"], returns = "table", description = "Company pays a player in one transaction (asx-* only)." },
+    { name = "AddSocietyMoney", params = ["society: string", "amount: integer", "reason?: string"], returns = "table", description = "Adds company money (asx-* only)." },
+    { name = "RemoveSocietyMoney", params = ["society: string", "amount: integer", "reason?: string"], returns = "table", description = "Takes company money (asx-* only)." },
+    { name = "TransferMoney", params = ["fromSrc: integer", "toCitizenId: string", "account: string", "amount: integer", "reason?: string"], returns = "boolean, integer|string", description = "Moves money to any character, online or offline, atomically." },
+    { name = "SetJob", params = ["src: integer", "job: string", "grade: integer"], returns = "boolean, string?", description = "Sets job and grade (off duty)." },
+    { name = "SetJobByCitizenId", params = ["citizenid: string", "name: string", "grade: integer"], returns = "table", description = "Sets the job of a loaded or offline character (asx-* only)." },
+    { name = "GetLedger", params = ["accountId: string", "limit?: integer", "beforeId?: integer"], returns = "table[]", description = "Bank history of a character or company, newest first." },
+    { name = "SetDuty", params = ["src: integer", "onDuty: boolean"], returns = "boolean, string?", description = "Clocks in or out." },
+    { name = "GetJobs", params = [], returns = "table", description = "Every job with its grades." },
+    { name = "GetGroup", params = ["src: integer"], returns = "string?", description = "user, mod, admin or superadmin." },
+    { name = "HasGroup", params = ["src: integer", "group: string"], returns = "boolean", description = "True when the player's group ranks at or above group." },
+    { name = "IsAllowed", params = ["src: integer", "perm: string"], returns = "boolean", description = "Platform permission check." },
+    { name = "GetMetadata", params = ["src: integer", "key?: string"], returns = "any", description = "One metadata value, or all of them." },
+    { name = "SetMetadata", params = ["src: integer", "key: string", "value: any"], returns = "boolean, string?", description = "Stores a metadata value (saved on the next flush)." },
+    { name = "RegisterUsableItem", params = ["item: string"], returns = "boolean", description = "Routes uses of the item to the calling resource." },
+    { name = "IsItemUsable", params = ["item: string"], returns = "boolean", description = "True when a resource registered the item." },
+    { name = "UseItem", params = ["src: integer", "item: string", "slotData?: table"], returns = "boolean", description = "Sends a use of the item to the resource that registered it." },
+    { name = "ListCharacters", params = ["src: integer"], returns = "table?", description = "Character cards of the player's identity: { maxSlots, characters }." },
+    { name = "CreateCharacter", params = ["src: integer", "data: table"], returns = "boolean, string", description = "Creates a character in a free slot; returns its citizenid." },
+    { name = "DeleteCharacter", params = ["src: integer", "citizenid: string"], returns = "boolean, string?", description = "Deletes one of the player's characters that is not loaded." },
+    { name = "LoadCharacter", params = ["src: integer", "citizenid: string", "spawn?: table"], returns = "boolean, table|string", description = "Selects a character and places the player." },
+    { name = "UnloadCharacter", params = ["src: integer", "reason?: string"], returns = "boolean, string?", description = "Saves and unloads the player's character." },
+    { name = "SavePlayer", params = ["src: integer"], returns = "boolean, string?", description = "Writes the player's character to the database now." },
+    { name = "SavePlayers", params = [], returns = "boolean, integer", description = "Writes every loaded character now; the count saved." },
+    { name = "AsxTestLeakLock", params = ["key: string"], returns = "boolean", description = "Headless tests only: holds a lock as a stopped call would." },
+    { name = "SetSkin", params = ["src: integer", "skin: table"], returns = "boolean, string?", description = "Saves and applies the character's appearance." },
+]
+client = [
+    { name = "GetPlayerData", params = [], returns = "table?", description = "The local character as last sent by the server." },
+    { name = "IsPlayerLoaded", params = [], returns = "boolean", description = "True while a character is loaded." },
+]

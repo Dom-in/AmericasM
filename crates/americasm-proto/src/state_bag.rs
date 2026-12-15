@@ -101,12 +101,14 @@ static NEXT_MUTATION_EPOCH: AtomicU64 = AtomicU64::new(1);
 /// Server-authoritative entries draw from a dedicated [`MAX_STATE_BAG_ENTRIES`] pool isolated
 /// from untrusted client-written keys ([`MAX_CLIENT_KEYS_PER_PLAYER`] per player /
 /// [`MAX_CLIENT_STATE_BAG_ENTRIES`] global) so a client can never starve server bags.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct StateBagStore {
     next_revision: u64,
     total_entries: usize,
     total_server_entries: usize,
     total_client_entries: usize,
+    server_cap: usize,
+    client_cap: usize,
     client_entry_counts: BTreeMap<PlayerId, usize>,
     entries: BTreeMap<BagTarget, BTreeMap<String, StoredEntry>>,
     tombstones: BTreeMap<(BagTarget, String), u64>,
@@ -114,18 +116,60 @@ pub struct StateBagStore {
     mutation_epoch: u64,
 }
 
+impl Default for StateBagStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StateBagStore {
     pub fn new() -> Self {
+        Self::with_caps(MAX_STATE_BAG_ENTRIES, MAX_CLIENT_STATE_BAG_ENTRIES)
+    }
+
+    /// Creates a store with explicit server-authoritative and global client entry caps
+    /// (floored at [`MAX_STATE_BAG_ENTRIES`] and [`MAX_CLIENT_STATE_BAG_ENTRIES`]).
+    pub fn with_caps(server_cap: usize, client_cap: usize) -> Self {
         Self {
             next_revision: 1,
             total_entries: 0,
             total_server_entries: 0,
             total_client_entries: 0,
+            server_cap: server_cap.max(MAX_STATE_BAG_ENTRIES),
+            client_cap: client_cap.max(MAX_CLIENT_STATE_BAG_ENTRIES),
             client_entry_counts: BTreeMap::new(),
             entries: BTreeMap::new(),
             tombstones: BTreeMap::new(),
             mutation_epoch: 0,
         }
+    }
+
+    /// Creates a store scaled dynamically for `max_players` (`server_cap = (max_players * 32).max(4096)`,
+    /// `client_cap = (max_players * 16).max(1024)`).
+    pub fn for_max_players(max_players: usize) -> Self {
+        let server_cap = max_players.saturating_mul(32).max(MAX_STATE_BAG_ENTRIES);
+        let client_cap = max_players
+            .saturating_mul(16)
+            .max(MAX_CLIENT_STATE_BAG_ENTRIES);
+        Self::with_caps(server_cap, client_cap)
+    }
+
+    /// Updates the store's server-authoritative and global client caps (floored at defaults).
+    pub fn set_caps(&mut self, server_cap: usize, client_cap: usize) {
+        self.server_cap = server_cap.max(MAX_STATE_BAG_ENTRIES);
+        self.client_cap = client_cap.max(MAX_CLIENT_STATE_BAG_ENTRIES);
+    }
+
+    /// Returns the configured server-authoritative entry capacity.
+    #[inline]
+    pub fn server_cap(&self) -> usize {
+        self.server_cap
+    }
+
+    /// Returns the configured global client entry capacity.
+    #[inline]
+    pub fn client_cap(&self) -> usize {
+        self.client_cap
     }
 
     /// Opaque value that changes whenever this store is mutated, and is never shared by two
@@ -237,7 +281,8 @@ impl StateBagStore {
             }
             return;
         }
-        if self.tombstones.len() >= MAX_TOMBSTONES
+        let tombstone_cap = self.server_cap.max(MAX_TOMBSTONES);
+        if self.tombstones.len() >= tombstone_cap
             && let Some(oldest_key) = self
                 .tombstones
                 .iter()
@@ -350,7 +395,7 @@ impl StateBagStore {
                 .get(&target)
                 .and_then(|bag| bag.get(key.as_str()))
                 .is_some_and(|e| e.client_owner.is_none());
-            if !is_existing_server_key && self.total_server_entries >= MAX_STATE_BAG_ENTRIES {
+            if !is_existing_server_key && self.total_server_entries >= self.server_cap {
                 return None;
             }
         }
@@ -402,7 +447,7 @@ impl StateBagStore {
                 .and_then(|bag| bag.get(key.as_str()))
                 .map(|e| e.client_owner);
             let can_write = matches!(existing_owner, Some(None))
-                || self.total_server_entries < MAX_STATE_BAG_ENTRIES;
+                || self.total_server_entries < self.server_cap;
             if can_write {
                 self.tombstones.remove(&(target, key.clone()));
                 if let Some(prev_owner) = existing_owner {
@@ -535,9 +580,9 @@ impl StateBagStore {
                     limit: max_per_player,
                 });
             }
-            if needs_new_global_slot && self.total_client_entries >= MAX_CLIENT_STATE_BAG_ENTRIES {
+            if needs_new_global_slot && self.total_client_entries >= self.client_cap {
                 return Err(StateBagError::GlobalClientPoolFull {
-                    limit: MAX_CLIENT_STATE_BAG_ENTRIES,
+                    limit: self.client_cap,
                 });
             }
             self.touch();
@@ -572,9 +617,9 @@ impl StateBagStore {
                 limit: max_per_player,
             });
         }
-        if self.total_client_entries >= MAX_CLIENT_STATE_BAG_ENTRIES {
+        if self.total_client_entries >= self.client_cap {
             return Err(StateBagError::GlobalClientPoolFull {
-                limit: MAX_CLIENT_STATE_BAG_ENTRIES,
+                limit: self.client_cap,
             });
         }
 
@@ -689,8 +734,7 @@ impl StateBagStore {
                 .entries
                 .get(&delta.target)
                 .is_some_and(|bag| bag.contains_key(delta.key.as_str()));
-            if !exists && self.total_entries >= MAX_STATE_BAG_ENTRIES + MAX_CLIENT_STATE_BAG_ENTRIES
-            {
+            if !exists && self.total_entries >= self.server_cap.saturating_add(self.client_cap) {
                 return false;
             }
             self.tombstones.remove(&(delta.target, delta.key.clone()));
@@ -789,6 +833,49 @@ impl StateBagStore {
         }
         self.tombstones.retain(|(t, _), _| *t != target);
         removed
+    }
+
+    /// Returns all replicated entries for a single [`BagTarget`] in O(log N + K),
+    /// avoiding a full-table scan during `V3_SCOPED_STATE_BAGS` lazy enter-scope delivery.
+    pub fn replicated_for_target(&self, target: BagTarget) -> Vec<StateBagDelta> {
+        let Some(bag) = self.entries.get(&target) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(bag.len());
+        for (key, e) in bag {
+            if e.replicated {
+                out.push(StateBagDelta {
+                    target,
+                    key: key.clone(),
+                    value: e.value.clone(),
+                    revision: e.revision,
+                    replicated: true,
+                });
+            }
+        }
+        out
+    }
+
+    /// Prunes cached client entries for a remote `Player` or `Entity` target that left scope
+    /// without inserting delete tombstones, so re-entering scope at the same revision repopulates
+    /// cleanly. `BagTarget::Global` is never pruned.
+    pub fn prune_scoped_target(&mut self, target: BagTarget) -> usize {
+        if matches!(target, BagTarget::Global) {
+            return 0;
+        }
+        self.touch();
+        let removed_count = if let Some(removed) = self.entries.remove(&target) {
+            let n = removed.len();
+            self.total_entries = self.total_entries.saturating_sub(n);
+            for entry in removed.values() {
+                self.decrement_owner_counters(entry.client_owner);
+            }
+            n
+        } else {
+            0
+        };
+        self.tombstones.retain(|(t, _), _| *t != target);
+        removed_count
     }
 
     /// Removes all keys belonging to a despawned networked entity in O(log N).
@@ -1023,5 +1110,51 @@ mod tests {
                 ("world:pop_mode", &BagValue::Str("full".into())),
             ]
         );
+    }
+
+    #[test]
+    fn p1_9_dynamic_512p_caps_scale_server_and_client_pools() {
+        let mut store = StateBagStore::for_max_players(512);
+        assert_eq!(store.server_cap(), 512 * 32);
+        assert_eq!(store.client_cap(), 512 * 16);
+
+        // Exceed legacy 4096 server cap cleanly.
+        for i in 0..4200u32 {
+            assert!(
+                store
+                    .try_apply_authoritative(
+                        BagTarget::Entity(NetEntityId(i + 1)),
+                        "prop:meta",
+                        BagValue::Int(i64::from(i)),
+                        true,
+                    )
+                    .is_some(),
+                "server entry {i} should succeed under 512p cap"
+            );
+        }
+
+        // Exceed legacy 1024 global client cap across 40 players * 30 keys = 1200 keys.
+        for p in 1..=40u16 {
+            let pid = PlayerId(p);
+            for k in 0..30u32 {
+                assert!(
+                    store
+                        .apply_client_write_with_quota(
+                            pid,
+                            BagTarget::Player(pid),
+                            format!("k{k}"),
+                            BagValue::Int(i64::from(k)),
+                            MAX_CLIENT_KEYS_PER_PLAYER,
+                            MAX_CLIENT_BAG_VALUE_BYTES,
+                        )
+                        .is_ok(),
+                    "client write p={p} k={k} should succeed under 512p cap"
+                );
+            }
+        }
+        // Default constructor still uses legacy defaults.
+        let def = StateBagStore::default();
+        assert_eq!(def.server_cap(), MAX_STATE_BAG_ENTRIES);
+        assert_eq!(def.client_cap(), MAX_CLIENT_STATE_BAG_ENTRIES);
     }
 }

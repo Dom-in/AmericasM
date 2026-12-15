@@ -27,9 +27,15 @@ pub mod player_block;
 pub mod presentation;
 pub mod quant;
 pub mod reliability;
+pub mod script_audio;
+pub mod shared_npc;
 pub mod state_bag;
 pub mod sync;
 pub mod types;
+pub mod explosion_sync;
+pub mod vehicle_condition;
+pub mod vehicle_ext;
+pub mod weapon_drops;
 
 pub use action_sync::{
     ActionSyncError, ENTITY_ATTACHMENT_EDGE_WIRE_SIZE, EntityAttachmentEdge, HitReaction,
@@ -61,7 +67,8 @@ pub use client::{
 pub use codec::{
     CodecError, DecodedPacket, MAX_COMPACT_STATES_PER_PACKET, MAX_COMPACT_VEHICLES_PER_PACKET,
     MAX_STATE_BAGS_PER_BATCH, SkippedPacket, append_compact_player_state_wire,
-    append_compact_vehicle_state_wire, append_player_state_wire, begin_compact_state_snapshot,
+    append_compact_player_state_wire_v3, append_compact_vehicle_state_wire,
+    append_player_state_wire, begin_compact_state_snapshot, begin_compact_state_snapshot_v3,
     begin_compact_vehicle_snapshot, decode_packet, decode_packet_compat, encode_ack_only_into,
     encode_packet, encode_packet_into, encode_reliable_msg_into, encode_state_snapshot_into,
     encode_state_snapshot_preencoded_into, encode_vehicle_snapshot_indexed_into,
@@ -70,6 +77,7 @@ pub use codec::{
     patch_packet_header_in_place, reliable_tag_known, unpack_pos_compact_7b, unpack_pos_submm_10b,
     unpack_quat35_5b, unreliable_tag_known,
 };
+pub use codec::{append_vehicle_inputs_ext, vehicle_inputs_ext_len};
 pub use compat::{
     BUILD_INFO_MAGIC, BuildInfo, CompatReport, EVENT_COMPAT_BUILD, FORK_ID, HOST_ENV,
     MAX_BUILD_INFO_LEN, MAX_BUILD_INFO_STR_LEN, WIRE_SCHEMA_REV, WIRE_SCHEMA_REV_TOLERANT,
@@ -81,11 +89,12 @@ pub use crypto::{
     LMP2_DATA_HEADER_SIZE, LMP2_MAGIC, LMP2_TAG_SIZE, LMP2_VERSION, Lmp2Frame,
     MAX_WIRE_PACKET_SIZE, MIN_DISCOVER_FRAME_BYTES, RELEASE_VERSION, ReplayWindow,
     ServerHandshakeContext, ServerHandshakeResult, SessionCipher, TofuError, TofuOutcome,
-    client_finish_handshake, decode_ed25519_pubkey_hex, encode_client_auth, encode_client_hello,
+    client_finish_handshake, decode_ed25519_pubkey_hex, encode_client_auth,
+    encode_client_auth_with_reconnect_token, encode_client_hello,
     encode_discover_request, encode_discover_response, encode_ed25519_pubkey_hex,
     encode_handshake_reject, encode_server_challenge, encode_server_hello, generate_random_8,
     generate_x25519_keypair, handshake_transcript_hash, handshake_transcript_hash_with_context,
-    parse_lmp2_frame, server_hello_digest,
+    parse_client_auth_reconnect_token, parse_lmp2_frame, server_hello_digest,
 };
 pub use identity::{
     IDENTITY_PREFIX, IdentityError, PlayerIdentity, PlayerIdentityId, verify_ed25519_strict,
@@ -98,8 +107,32 @@ pub use interp::{
     RemotePlayer, lerp_angle,
 };
 pub use lmp3::{
-    LMP3_CAP_TLV_LEN, LMP3_CAP_TLV_MAGIC, LMP3_VERSION, Lmp3Capabilities, ProtocolNegotiation,
-    decode_capability_tlv, encode_capability_tlv, negotiate_capabilities, negotiate_protocol,
+    EVENT_LMP3_BAG_PRUNE, EVENT_LMP3_ENTITY_SPAWN_ACK, EVENT_LMP3_OWNERSHIP_EPOCH,
+    EVENT_LMP3_RECONNECT_TOKEN, EVENT_LMP3_SERVER_RESTARTING, EVENT_LMP3_VEHICLE_EPOCH_UPDATE,
+    LMP3_CAP_TLV_LEN, LMP3_CAP_TLV_MAGIC, LMP3_RECONNECT_TOKEN_TRAILER_MAGIC, LMP3_VERSION,
+    Lmp3Capabilities,
+    MAX_BAG_PRUNE_TARGETS_PER_EVENT, MAX_ENTITY_SPAWN_ACKS_PER_EVENT,
+    MAX_RECONNECT_TOKEN_IDENTITY_LEN, MAX_SERVER_RESTART_REASON_LEN, OwnershipEpochWire,
+    ProtocolNegotiation, RECONNECT_TOKEN_DOMAIN, ReconnectPriorityToken, ServerRestarting,
+    VehicleEpochUpdateWire, decode_capability_tlv, decode_entity_spawn_ack_payload,
+    decode_scoped_bag_prune_payload, encode_capability_tlv, encode_entity_spawn_ack_payloads,
+    encode_scoped_bag_prune_payloads, negotiate_capabilities, negotiate_protocol,
+};
+pub use vehicle_ext::{
+    EVENT_LMP3_VEHICLE_EXT, MAX_VEHICLE_PLATE_LEN, VehicleExtendedDelta, VehicleExtendedState,
+    VehicleLookRecipe, normalize_rage9_vehicle_health, sanitize_vehicle_plate, veh_ext_dirty,
+};
+pub use weapon_drops::{
+    DEFAULT_WEAPON_DROP_EXPIRY_SECS, DEFAULT_WEAPON_DROP_PROP_MODEL_NAME,
+    EVENT_WEAPON_DROP_REMOVE, EVENT_WEAPON_DROP_REQUEST, EVENT_WEAPON_DROP_SPAWN,
+    EVENT_WEAPON_DROP_SYNC, EVENT_WEAPON_PICKUP_DENIED, EVENT_WEAPON_PICKUP_REQUEST,
+    MAX_WEAPON_DROP_AMMO,
+    MAX_WEAPON_DROP_ATTACHMENTS, MAX_WEAPON_DROP_SYNC_CHUNK_BYTES, MIN_WEAPON_DROP_EXPIRY_SECS,
+    WEAPON_DROP_TAG_DIST_M, WEAPON_DROP_WIRE_VERSION, WEAPON_PICKUP_RANGE_M, WeaponDrop,
+    WeaponDropRemove, WeaponDropRemoveReason, WeaponDropRequest, WeaponDropSyncChunk,
+    WeaponPickupDenied, WeaponPickupDeniedReason, WeaponPickupRequest,
+    default_weapon_drop_prop_model, encode_weapon_drop_sync_chunks,
+    is_within_pickup_range, sanitize_attachments,
 };
 pub use net_timeline::{
     MAX_RELAY_EXTRAPOLATION_MS, RENDER_DELAY_MAX_MS, RENDER_DELAY_MIN_MS, RenderClock,
@@ -139,6 +172,21 @@ pub use reliability::{
     DEFAULT_RESEND_INTERVAL, MAX_IN_FLIGHT, MAX_IN_FLIGHT_BYTES, MAX_RETRANSMITS_PER_TICK,
     ReliableChannel, ReliableError,
 };
+pub use script_audio::{
+    EVENT_SCRIPT_AUDIO, EVENT_SERVER_PED_DAMAGE, MAX_SCRIPT_AUDIO_FADE_SECS, MAX_SCRIPT_AUDIO_STR,
+    ScriptAudioCmd,
+};
+pub use shared_npc::{
+    EVENT_LMP3_NPC_ASSIGN, EVENT_LMP3_NPC_DAMAGE, EVENT_LMP3_NPC_DESPAWN, LocalNpcBatch,
+    LocalNpcEntry, MAX_NPC_ASSIGNS_PER_EVENT, MAX_NPC_COORD_ABS, MAX_NPC_DESPAWNS_PER_EVENT,
+    MAX_NPC_SPEED_MPS, MAX_NPCS_PER_LOCAL_BATCH, MAX_NPCS_PER_SNAPSHOT_PACKET,
+    MAX_OWNED_NPCS_PER_PLAYER, NpcAssignment, NpcDamageWire, SHARED_NPC_MIGRATION_HYSTERESIS_M,
+    SHARED_NPC_OWNER_STALE_SECS,
+    SHARED_NPC_SCOPE_RADIUS_M, SharedNpcState, decode_npc_assignments, decode_npc_despawns,
+    encode_npc_assignments, encode_npc_despawns, npc_flags, npc_vel_is_nonzero,
+    pack_npc_heading_i16, pack_npc_pos_9b, pack_npc_vel_6b, unpack_npc_heading_i16,
+    unpack_npc_pos_9b, unpack_npc_vel_6b,
+};
 pub use state_bag::{
     BagTarget, BagValue, MAX_BAG_BYTES_LEN, MAX_BAG_KEY_LEN, MAX_BAG_STR_LEN,
     MAX_CLIENT_BAG_VALUE_BYTES, MAX_CLIENT_KEYS_PER_PLAYER, MAX_CLIENT_STATE_BAG_ENTRIES,
@@ -148,7 +196,8 @@ pub use sync::{
     AnimSync, CharacterAppearance, CharacterCreateRequest, CharacterResult, DamageAck, DoorState,
     MAX_VEHICLE_SEATS, MAX_VEHICLES_PER_SNAPSHOT_PACKET, MAX_VOICE_PAYLOAD_BYTES,
     OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, ShopKind, ShopZone,
-    VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState, vehicle_flags,
+    VehicleInputs, VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState,
+    vehicle_flags,
 };
 pub use types::{
     BotMode, DEFAULT_MAX_PLAYERS, DEFAULT_PORT, EVENT_ADMIN_BOT_ADD, EVENT_ADMIN_BOT_CLEAR,
@@ -159,10 +208,10 @@ pub use types::{
     MAX_VEHICLES_REMOVED_PER_EVENT, MIN_SUPPORTED_PROTOCOL_VERSION, NPC_MODELS, NetEntityId,
     PACKET_HEADER_SIZE, PLAYER_STATE_WIRE_SIZE, PROTOCOL_MAGIC, PROTOCOL_VERSION, Packet,
     PacketHeader, PacketPayload, PeerInfo, PlayerId, PlayerState, ReliableLane, ReliableMsg,
-    ResourceManifestFile, ResourceManifestPacket, STANDARD_DEFAULT_MAX_PLAYERS, ServerInfo,
-    ServerProfile, SpDisableSwitches, UnreliableMsg, decode_admin_bot_add, decode_vehicle_removed,
-    encode_admin_bot_add, encode_vehicle_removed, header_flags, npc_model_for_index,
-    npc_model_name, player_flags, protocol_version_supported,
+    ResourceManifestFile, ResourceManifestPacket, STANDARD_DEFAULT_MAX_PLAYERS,
+    STORY_SWITCHES_BAG_KEY, ServerInfo, ServerProfile, SpDisableSwitches, UnreliableMsg,
+    decode_admin_bot_add, decode_vehicle_removed, encode_admin_bot_add, encode_vehicle_removed,
+    header_flags, npc_model_for_index, npc_model_name, player_flags, protocol_version_supported,
 };
 
 /// Where the Character Creator stands a new player's ped while they make their character:

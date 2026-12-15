@@ -4,6 +4,8 @@ local clientBalances = {
     cash = EconomyConfig.startingAccounts.cash,
     bank = EconomyConfig.startingAccounts.bank,
 }
+local bankBlips = {}
+local bankZoneIds = {}
 
 local function notifyEconomy(title, desc, kind)
     if type(lib) == "table" and type(lib.notify) == "function" then
@@ -64,10 +66,10 @@ local function registerBankZones()
     for i = 1, #EconomyConfig.banks do
         local b = EconomyConfig.banks[i]
         if type(lib.blips) == "table" and type(lib.blips.add) == "function" then
-            lib.blips.add({ x = b.x, y = b.y, z = b.z, label = b.label })
+            bankBlips[#bankBlips + 1] = lib.blips.add({ x = b.x, y = b.y, z = b.z, label = b.label })
         end
         if type(lib.target) == "table" and type(lib.target.addSphereZone) == "function" then
-            lib.target.addSphereZone({
+            local zid = lib.target.addSphereZone({
                 coords = { x = b.x, y = b.y, z = b.z },
                 radius = b.radius or 2.2,
                 distance = 3.0,
@@ -84,6 +86,9 @@ local function registerBankZones()
                     },
                 },
             })
+            if zid ~= nil then
+                bankZoneIds[#bankZoneIds + 1] = zid
+            end
         end
     end
 end
@@ -127,5 +132,30 @@ AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-economy" then
         registerBankZones()
         print("americasm-economy client v2 HUD & Bank/ATM zones ready")
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-economy" then
+        for i = 1, #bankBlips do
+            if bankBlips[i] and type(bankBlips[i].remove) == "function" then
+                pcall(function() bankBlips[i]:remove() end)
+            end
+        end
+        bankBlips = {}
+        if type(lib) == "table" and type(lib.target) == "table" and type(lib.target.removeZone) == "function" then
+            for i = 1, #bankZoneIds do
+                pcall(lib.target.removeZone, bankZoneIds[i])
+            end
+        end
+        bankZoneIds = {}
+        if type(lib) == "table" then
+            if type(lib.getOpenContextMenu) == "function" and lib.getOpenContextMenu() == "americasm_bank_atm" then
+                pcall(lib.hideContext, false)
+            end
+            if type(lib.closeInputDialog) == "function" then
+                pcall(lib.closeInputDialog)
+            end
+        end
     end
 end)

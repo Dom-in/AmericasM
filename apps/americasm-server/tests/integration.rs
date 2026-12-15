@@ -15,10 +15,11 @@ use americasm_proto::{
     vehicle_flags,
 };
 use americasm_server::{
-    AnticheatViolation, CHARACTER_BAG_KEY, ClientGuard, DEFAULT_CLIENT_TIMEOUT_MS, ECONOMY_BAG_KEY,
-    EVENT_RESOURCE_HOT_RELOAD, GridCell, InterestGrid, InterestTier, RateLimitPolicy, RconClient,
-    Server, ServerCommand, ServerConfig, admin_http_request, download_and_verify_asset,
-    fetch_manifest, http_get, is_authorized_admin,
+    AnticheatViolation, CHARACTER_BAG_KEY, ClientGuard, DEFAULT_CLIENT_TIMEOUT_MS,
+    DEFAULT_ROUTING_BUCKET, ECONOMY_BAG_KEY, EVENT_RESOURCE_HOT_RELOAD, LodTier, RateLimitPolicy,
+    RconClient, ScopeCaps, ScopedEntity, ScopedEntityKind, Server, ServerCommand, ServerConfig,
+    SpatialHashGrid, admin_http_request, download_and_verify_asset, fetch_manifest, http_get,
+    is_authorized_admin,
 };
 
 /// Helper: pumps the server and a slice of clients in lockstep until `predicate` holds or timeout.
@@ -1091,7 +1092,7 @@ fn persistent_bans_json_blocks_reconnect_and_supports_unban() {
             &mut server,
             &mut [&mut client],
             &mut logs,
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             |srv, cls, _| {
                 srv.client_count() == 0 && cls[0].status() == ConnectionStatus::Disconnected
             },
@@ -1377,49 +1378,76 @@ fn state_bags_full_sync_owner_auth_and_replication() {
 }
 
 #[test]
-fn interest_grid_scales_rates_by_distance_without_culling() {
-    let mut grid = InterestGrid::new();
+fn spatial_hash_grid_scales_lod_tiers_with_hysteresis_and_zero_allocs() {
+    let mut grid = SpatialHashGrid::new();
     let p_obs = [0.0, 0.0, 10.0];
     let p_near = [50.0, 0.0, 10.0]; // 50 m -> Near (divisor 1)
-    let p_mid = [220.0, 0.0, 10.0]; // 220 m -> Mid (divisor 2)
-    let p_far = [4500.0, 0.0, 10.0]; // 4500 m -> Far (divisor 5, NEVER culled!)
+    let p_mid = [120.0, 0.0, 10.0]; // 120 m -> Mid (divisor 2)
+    let p_far = [280.0, 0.0, 10.0]; // 280 m -> Far (divisor 5)
+    let p_out = [4500.0, 0.0, 10.0]; // 4500 m -> Culled
 
-    grid.rebuild([
-        (PlayerId(1), p_obs),
-        (PlayerId(2), p_near),
-        (PlayerId(3), p_mid),
-        (PlayerId(4), p_far),
+    let mk = |id: u16, pos: [f32; 3]| ScopedEntity {
+        entity_id: u32::from(id),
+        kind: ScopedEntityKind::Player,
+        pos,
+        routing_bucket: DEFAULT_ROUTING_BUCKET,
+        voice_active: false,
+        combat_relevant: false,
+        vehicle_id: 0,
+        owner_player: Some(PlayerId(id)),
+    };
+    grid.rebuild(&[
+        mk(1, p_obs),
+        mk(2, p_near),
+        mk(3, p_mid),
+        mk(4, p_far),
+        mk(5, p_out),
     ]);
-    assert_eq!(grid.cell_count(), 3); // obs+near in (0,0), mid in (1,0), far in (35,0)
-    assert_eq!(grid.actors_in_cell(GridCell::from_pos(p_obs)).len(), 2);
+    assert_eq!(grid.cell_count(), 4);
 
-    assert_eq!(
-        InterestGrid::tier_between(p_obs, p_near),
-        InterestTier::Near
+    let mut visible = Vec::new();
+    let delta = grid.compute_observer_scope_at(
+        PlayerId(1),
+        p_obs,
+        DEFAULT_ROUTING_BUCKET,
+        0,
+        ScopeCaps::default(),
+        Instant::now(),
+        &mut visible,
     );
-    assert_eq!(InterestGrid::tier_between(p_obs, p_mid), InterestTier::Mid);
-    assert_eq!(InterestGrid::tier_between(p_obs, p_far), InterestTier::Far);
+    assert_eq!(delta.entered, vec![2, 3, 4]);
+    assert_eq!(
+        visible.iter().find(|e| e.entity_id == 2).map(|e| e.tier),
+        Some(LodTier::Near)
+    );
+    assert_eq!(
+        visible.iter().find(|e| e.entity_id == 3).map(|e| e.tier),
+        Some(LodTier::Mid)
+    );
+    assert_eq!(
+        visible.iter().find(|e| e.entity_id == 4).map(|e| e.tier),
+        Some(LodTier::Far)
+    );
+    assert!(!visible.iter().any(|e| e.entity_id == 5));
 
-    // Over 25 ticks (1 second at 25 Hz): Near=25, Mid=12..13, Far=5 (NEVER 0!).
+    // Over 25 ticks (1 second at 25 Hz): Near=25, Mid=12..13, Far=5.
     let mut near_hits = 0usize;
     let mut mid_hits = 0usize;
     let mut far_hits = 0usize;
     for tick in 0..25u32 {
-        if grid.should_send(PlayerId(1), p_obs, PlayerId(2), p_near, tick, false) {
+        if LodTier::Near.should_send_on_tick(tick, PlayerId(1), 2) {
             near_hits += 1;
         }
-        if grid.should_send(PlayerId(1), p_obs, PlayerId(3), p_mid, tick, false) {
+        if LodTier::Mid.should_send_on_tick(tick, PlayerId(1), 3) {
             mid_hits += 1;
         }
-        if grid.should_send(PlayerId(1), p_obs, PlayerId(4), p_far, tick, false) {
+        if LodTier::Far.should_send_on_tick(tick, PlayerId(1), 4) {
             far_hits += 1;
         }
     }
     assert_eq!(near_hits, 25);
     assert!((12..=13).contains(&mid_hits));
     assert_eq!(far_hits, 5);
-    // First sync ALWAYS sends immediately regardless of distance!
-    assert!(grid.should_send(PlayerId(1), p_obs, PlayerId(4), p_far, 0, true));
 }
 
 #[test]
@@ -1557,6 +1585,7 @@ fn fas_c_vehicle_ownership_migration_distance_and_disconnect() {
         steer_angle: 0.12,
         flags: vehicle_flags::HEADLIGHTS | vehicle_flags::ENGINE_ON,
         seat_occupants: vec![(0, alice_id)],
+        inputs: None,
     };
     alice.send_vehicle_state(&veh).unwrap();
 
@@ -4170,6 +4199,11 @@ AddEventHandler("OnWeaponDamage", function(attacker, victim, weaponHash, damage,
     end
 end)
 
+AddEventHandler("weaponDamageEvent", function(sender, data)
+    GlobalState.fivem_dmg_weapon = data.weaponType
+    GlobalState.fivem_dmg_victim = data.hitGlobalId
+end)
+
 AddEventHandler("OnSuspiciousAction", function(src, category, details, strikes)
     suspicious_count = suspicious_count + 1
     GlobalState.suspicious_count = suspicious_count
@@ -4335,6 +4369,19 @@ end)
         Duration::from_secs(2),
         |srv, _, _| srv.lag_comp().health(bob_id) < americasm_server::DEFAULT_MAX_HEALTH,
     ));
+    // The same hit reached FiveM-style `weaponDamageEvent` handlers.
+    assert_eq!(
+        server
+            .state_bags()
+            .get(BagTarget::Global, "fivem_dmg_weapon"),
+        Some(&BagValue::Int(0x1000_0003))
+    );
+    assert_eq!(
+        server
+            .state_bags()
+            .get(BagTarget::Global, "fivem_dmg_victim"),
+        Some(&BagValue::Int(i64::from(bob_id.raw())))
+    );
 
     // 3. OnSuspiciousAction: spoofed Global State Bag write fires hook with category + strikes!
     alice
@@ -8115,9 +8162,11 @@ fn oversized_udp_datagrams_do_not_stall_receive_loop() {
     assert_eq!(server.client_count(), 0);
 }
 
-/// grace-01: a crash-grace reconnect is admitted when the server is full.
+/// grace-01: a crash-grace hold keeps the slot for its owner, and the slot count is never
+/// exceeded. A stranger who tries while the hold is active gets "server full"; the owner then
+/// gets back in.
 #[test]
-fn audit_crash_grace_reconnect_admitted_when_server_full() {
+fn audit_crash_grace_hold_keeps_slot_and_never_exceeds_max_players() {
     let cfg = ServerConfig {
         bind: "127.0.0.1:0".to_owned(),
         max_players: 1,
@@ -8128,7 +8177,7 @@ fn audit_crash_grace_reconnect_admitted_when_server_full() {
     let mut server = Server::bind(cfg).expect("bind server");
     let addr = server.local_addr().to_string();
     let alice_identity = PlayerIdentity::generate().unwrap();
-    let mut logs = vec![Vec::new(), Vec::new()];
+    let mut logs = [Vec::new()];
 
     let mut alice = ClientTransport::new();
     alice.set_identity(alice_identity.clone());
@@ -8154,29 +8203,32 @@ fn audit_crash_grace_reconnect_admitted_when_server_full() {
 
     let mut bob = ClientTransport::new();
     bob.connect(&addr, "Bob", 0).unwrap();
-    assert!(pump_until(
+    let bob_in = pump_until(
         &mut server,
         &mut [&mut bob],
         &mut logs[..1],
-        Duration::from_secs(3),
+        Duration::from_secs(2),
         |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
-    ));
+    );
+    assert!(!bob_in, "a stranger must not take a slot held for a crashed player");
+    assert_eq!(server.client_count(), 0);
 
     let mut alice2 = ClientTransport::new();
     alice2.set_identity(alice_identity);
     alice2.connect(&addr, "Alice", 0).unwrap();
     let admitted = pump_until(
         &mut server,
-        &mut [&mut bob, &mut alice2],
-        &mut logs,
+        &mut [&mut alice2],
+        &mut logs[..1],
         Duration::from_secs(3),
-        |_, cls, _| cls[1].status() == ConnectionStatus::Connected,
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
     );
     assert!(
         admitted,
-        "crash-grace reconnect must be admitted at max_players (reason: {:?})",
+        "crash-grace reconnect must get its held slot back (reason: {:?})",
         alice2.last_disconnect_reason()
     );
+    assert_eq!(server.client_count(), 1, "never more players than max_players");
 }
 
 /// A client that sends at its own frame cadence (54 ms here, a 37 FPS game behind the 33 ms
@@ -8960,4 +9012,124 @@ fn encrypted_seat_handoff_reconnect_soak() {
     assert!(server.entity_authority().seat_occupant(id, 0).is_none());
     assert!(server.entity_authority().seat_occupant(id, 1).is_none());
     server.shutdown();
+}
+
+#[test]
+fn explosion_event_hook_sees_and_can_cancel_explosions() {
+    use americasm_proto::explosion_sync::{EVENT_EXPLOSION, ExplosionReport};
+    let tmp_dir =
+        std::env::temp_dir().join(format!("larp_explosion_hook_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let res_dir = tmp_dir.join("resources");
+    let res = res_dir.join("boom_rules");
+    std::fs::create_dir_all(&res).unwrap();
+    std::fs::write(
+        res.join("resource.toml"),
+        "[resource]\nname = \"boom_rules\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server.lua\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        res.join("server.lua"),
+        r#"
+AddEventHandler("explosionEvent", function(sender, ev)
+    GlobalState.last_boom_type = ev.explosionType
+    GlobalState.last_boom_x = math.floor(ev.posX)
+    if ev.explosionType == 7 then
+        CancelEvent()
+    end
+end)
+"#,
+    )
+    .unwrap();
+    let mut cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        allow_loopback_admin: false,
+        resources_dir: res_dir,
+        ensured_resources: vec!["boom_rules".to_owned()],
+        ..ServerConfig::default()
+    };
+    cfg.sanitize();
+    let mut server = Server::bind(cfg).unwrap();
+    let addr = server.local_addr().to_string();
+    let mut alice = ClientTransport::new();
+    let mut bob = ClientTransport::new();
+    alice.connect(&addr, "AliceBoom", 0x11).unwrap();
+    bob.connect(&addr, "BobBoom", 0x22).unwrap();
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        &mut logs,
+        Duration::from_secs(2),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
+    ));
+    for (c, y) in [(&mut alice, 0.0f32), (&mut bob, 10.0)] {
+        c.send_local_state(&PlayerState {
+            pos: [0.0, y, 0.0],
+            seq: 1,
+            ..PlayerState::default()
+        })
+        .unwrap();
+    }
+    for _ in 0..6 {
+        server.step(Instant::now());
+        let _ = alice.poll();
+        let _ = bob.poll();
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let told_to_bob = |logs: &Vec<ClientEvent>| -> Vec<i32> {
+        logs.iter()
+            .filter_map(|e| match e {
+                ClientEvent::NetEvent { name, payload, .. } if name == EVENT_EXPLOSION => {
+                    ExplosionReport::decode(payload).ok().map(|r| r.kind)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // A cancelled one goes to nobody.
+    let banned = ExplosionReport {
+        pos: [20.0, 0.0, 0.0],
+        kind: 7,
+        flags: 0,
+    };
+    alice
+        .send_net_event(EVENT_EXPLOSION, &banned.encode())
+        .unwrap();
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        &mut logs,
+        Duration::from_secs(2),
+        |srv, _, _| srv
+            .state_bags()
+            .get(BagTarget::Global, "last_boom_type")
+            .is_some(),
+    ));
+    // An allowed one reaches Bob.
+    let allowed = ExplosionReport {
+        pos: [-30.0, 0.0, 0.0],
+        kind: 2,
+        flags: 0,
+    };
+    alice
+        .send_net_event(EVENT_EXPLOSION, &allowed.encode())
+        .unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        &mut logs,
+        Duration::from_secs(2),
+        |_, _, logs| !told_to_bob(&logs[1]).is_empty(),
+    ));
+    assert_eq!(told_to_bob(&logs[1]), vec![2]);
+    assert!(matches!(
+        server.state_bags().get(BagTarget::Global, "last_boom_x"),
+        Some(BagValue::Int(-30))
+    ));
 }

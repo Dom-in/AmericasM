@@ -26,4 +26,6 @@ files = [
     "ui/hud_editor.js",
     "ui/assets/outfit-latin.woff2",
     "ui/assets/outfit-latin-ext.woff2",
+    "ui/assets/logo.svg",
+    "ui/steppers.js",
 ]

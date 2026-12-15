@@ -169,7 +169,7 @@ test("RAD-05: car radio wheel sends ready/rendered acks, commits hovered station
     Date.now = realNow;
   }
 
-  // Client Lua strictly gates +americasm_car_radio on IsPlayerInVehicle().
-  assert.match(mainLua, /RegisterKeyMapping\s*\(\s*"\+americasm_car_radio"/);
+  // Q in a car is left to the game's own radio wheel.
+  assert.doesNotMatch(mainLua, /RegisterKeyMapping\s*\(\s*"\+americasm_car_radio"/);
   assert.match(mainLua, /IsPlayerInVehicle/);
 });

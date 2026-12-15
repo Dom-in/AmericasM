@@ -1,0 +1,97 @@
+# ASX roleplay starter. Copy this folder next to the server binary, copy the resources folder
+# beside it, and start the server: the database tables are created on first start.
+
+[server]
+name = "ASX Roleplay"
+bind = "0.0.0.0:30210"
+asset_http_bind = "0.0.0.0:30212"
+profile = "high"
+max_players = 64
+tick_rate_hz = 25
+tags = ["rp", "roleplay", "asx"]
+
+[visibility]
+visibility = "private"
+whitelist_enabled = false
+whitelist_ids = []
+
+[world]
+preset = "freeroam"
+enable_police = false
+enable_wanted_police = false
+police_chatter = false
+enable_npc_encounters = true
+traffic_density = 1.0
+ped_density = 1.0
+onesync_population_mode = "vehicles"
+enable_pvp = true
+purge_story_hud = true
+weather = "CLEAR"
+time_hour = 12
+time_minute = 0
+freeze_clock = false
+# ASX keeps every balance in its own tables; the built-in economy stays off.
+enable_economy = false
+enable_voice = true
+
+[resources]
+resources_dir = "resources"
+enabled_resources = [
+    "americasm-lib",
+    "americasm-mysql",
+    "americasm-permissions",
+    "americasm-core-ui",
+    "americasm-loadingscreen",
+    "americasm-spawnmanager",
+    "americasm-chat",
+    "americasm-admin",
+    "americasm-admin-menu",
+    "americasm-character-creator",
+    "americasm-voice-ui",
+    "americasm-death-respawn",
+    "americasm-resmon",
+    "americasm-queue",
+    "americasm-emotes",
+    "americasm-weaponwheel",
+    "asx-core",
+    "asx-compat-esx",
+    "asx-multichar",
+    "asx-identity",
+    "asx-inventory",
+    "asx-shops",
+    "asx-banking",
+    "asx-billing",
+    "asx-society",
+    "asx-vehicles",
+    "asx-garages",
+    "asx-housing",
+    "asx-jobs",
+    "asx-police",
+    "asx-ems",
+    "asx-mechanic",
+    "asx-gathering",
+]
+disabled_resources = []
+
+[admin]
+enable_anticheat = true
+ac_movement_speed = "snapback"
+ac_teleport = "snapback"
+allow_loopback_admin = false
+admin_identities = []
+admin_api_bind = "127.0.0.1:30213"
+rcon_bind = "127.0.0.1:30211"
+web_panel_bind = "127.0.0.1:40210"
+
+[ace]
+principals = []
+rules = []
+
+[capabilities]
+allow_http_resources = []
+allow_ace_mutate_resources = ["americasm-permissions", "asx-jobs"]
+allow_csharp_resources = []
+
+[characters]
+game_characters = true
+locked_groups = []

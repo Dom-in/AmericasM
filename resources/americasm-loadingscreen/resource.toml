@@ -27,4 +27,5 @@ files = [
     "ui/rules_gate.html",
     "ui/rules_gate.css",
     "ui/rules_gate.js",
+    "ui/assets/logo.svg",
 ]

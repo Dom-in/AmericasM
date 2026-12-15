@@ -1,0 +1,39 @@
+[resource]
+api_version = 2
+name = "asx-jobs"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX jobs: on-duty permissions (EMS may /revive), paid route jobs, and the taxi meter."
+dependencies = ["americasm-lib", "asx-core", "asx-billing"]
+
+[capabilities]
+ace_mutate = true
+nui = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua", "server/taxi_meter.lua"]
+client = ["client/main.lua", "client/taxi_meter.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "hud"
+cursor_allowed = true
+privacy = "safe"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]
+
+[exports]
+server = [
+    { name = "Can", params = ["src: integer", "permission: string"], returns = "boolean", description = "True when the player holds a permission, duty permissions included." },
+    { name = "GetRoute", params = ["src: integer"], returns = "table?", description = "The player's current route shift of any kind: kind, next stop, what it pays, stops done, earned." },
+    { name = "GetDelivery", params = ["src: integer"], returns = "table?", description = "The player's current delivery shift: next stop, drops done, earned." },
+    { name = "CalculateTaxiFare", params = ["distance: number", "elapsed: number"], returns = "integer", description = "Server taxi fare from distance (metres) and running time (seconds) using the taxi job's rates." },
+    { name = "GetTaxiMeter", params = ["src: integer"], returns = "table?", description = "Active taxi meter snapshot for a driver or attached passenger, or nil." },
+]

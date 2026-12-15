@@ -1,0 +1,39 @@
+[resource]
+api_version = 2
+name = "asx-police"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX police: cuffs, escort, search, fines, jail, dispatch calls and the MDT (people, plates, warrants, reports). Only on-duty police may act; the server checks every step."
+dependencies = ["americasm-mysql", "americasm-lib", "asx-core", "asx-inventory", "asx-billing"]
+
+[capabilities]
+db = true
+nui = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+server = ["@americasm-mysql/lib/MySQL.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "RecentCalls", params = [], returns = "table", description = "The last ten dispatch calls, newest last: id, kind, text, x, y, z, at." },
+    { name = "Alert", params = ["kind: string", "x: number", "y: number", "z: number", "text: string"], returns = "integer", description = "Sends a dispatch call to every on-duty officer (for example a shop robbery). Returns how many officers got it." },
+    { name = "IsCuffed", params = ["src: integer"], returns = "boolean", description = "True while the player is in cuffs." },
+    { name = "JailedUntil", params = ["src: integer"], returns = "integer", description = "Unix time the player's jail time ends, or 0." },
+]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "safe"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]

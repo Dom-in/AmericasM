@@ -9,6 +9,8 @@ local pttKeyDown = false
 local transmitting = false
 local activeCarStation = "off"
 local lastRadioError = nil
+local streamerMuted = false
+local preStreamerCarStation = nil
 
 local carWheelOpen = false
 local carUiReady = false
@@ -287,7 +289,6 @@ end
 
 RegisterKeyMapping("+americasm_voice_range", "Cycle Voice Proximity Range", "keyboard", "F11")
 RegisterKeyMapping("+americasm_radio", "Open Handheld Radio", "keyboard", "P")
-RegisterKeyMapping("+americasm_car_radio", "Vehicle Radio Wheel", "keyboard", "Q")
 
 RegisterCommand("+americasm_voice_range", function(_src, _args)
     local nextIdx = (effectiveRangeIdx() % #VoiceUiConfig.ranges) + 1
@@ -314,16 +315,7 @@ end, false)
 
 RegisterCommand("-americasm_radio", function(_src, _args) end, false)
 
--- Strictly gated on IsPlayerInVehicle(): on-foot Q cover/combat stays 100% untouched.
-RegisterCommand("+americasm_car_radio", function(_src, _args)
-    if not isInVehicle() then
-        return
-    end
-    if not carWheelOpen and nowMs() - carClosedAt >= CAR_REOPEN_GUARD_MS then
-        openCarRadioWheel()
-    end
-end, false)
-
+-- In a car, Q opens the game's own radio wheel; this resource binds no car radio key.
 RegisterNetEvent("cta:voice:requestRange", function(rangeId)
     requestRangeById(rangeId)
 end)
@@ -332,18 +324,70 @@ RegisterNetEvent("cta:voice:txState", function(active)
     transmitting = (active == true)
 end)
 
-RegisterCommand("-americasm_car_radio", function(_src, _args)
-    if not carWheelOpen then
+local function isCoreUiStreamerActive()
+    if type(exports) == "table" and exports["americasm-core-ui"] ~= nil then
+        local ok, active = pcall(function()
+            return exports["americasm-core-ui"]:IsStreamerModeActive()
+        end)
+        if ok and active == true then
+            return true
+        end
+    end
+    return false
+end
+
+local function selectCarStation(id)
+    local station = FindVehicleStationById(id)
+    if station == nil or station.action == "comms" then
+        return false
+    end
+    if station.id ~= "off" and (streamerMuted or isCoreUiStreamerActive()) then
+        streamerMuted = true
+        preStreamerCarStation = station.id
+        activeCarStation = "off"
+        TriggerServerEvent("cta:voice:setCarStation", "off")
+        notify("Car Radio muted by Streamer Mode.", "warn")
+        return false
+    end
+    if station.id == "off" then
+        preStreamerCarStation = nil
+    end
+    activeCarStation = station.id
+    TriggerServerEvent("cta:voice:setCarStation", station.id)
+    if station.id == "off" then
+        notify("Car Radio: OFF", "info")
+    else
+        notify("Car Radio: " .. station.label .. " (" .. station.freq .. ")", "success")
+    end
+    return true
+end
+
+local function applyStreamerModeState(enabled)
+    local nextMuted = enabled == true
+    if streamerMuted == nextMuted then
         return
     end
-    if carPendingOpen ~= nil and carRenderedSeq ~= carPendingOpen.seq then
-        closeCarRadioWheel("release_before_ready")
-        return
+    streamerMuted = nextMuted
+    if streamerMuted then
+        if activeCarStation ~= "off" then
+            preStreamerCarStation = activeCarStation
+            activeCarStation = "off"
+            TriggerServerEvent("cta:voice:setCarStation", "off")
+            notify("Car Radio muted (Streamer Mode ON)", "info")
+        end
+        if carWheelOpen then
+            closeCarRadioWheel("streamer_mode")
+        end
+    else
+        if preStreamerCarStation ~= nil and preStreamerCarStation ~= "off" and isInVehicle() then
+            local restoreId = preStreamerCarStation
+            preStreamerCarStation = nil
+            selectCarStation(restoreId)
+        else
+            preStreamerCarStation = nil
+        end
     end
-    if type(SendNUIMessage) == "function" then
-        pcall(SendNUIMessage, { action = "carRadioRelease", seq = carRenderedSeq })
-    end
-end, false)
+end
 
 if type(RegisterNUICallback) == "function" then
     RegisterNUICallback("carRadioReady", function(_data, cb)
@@ -395,28 +439,33 @@ if type(RegisterNUICallback) == "function" then
     end)
 
     RegisterNUICallback("carRadioPick", function(data, cb)
+        local seq = type(data) == "table" and tonumber(data.seq) or nil
+        if not carWheelOpen or (seq ~= nil and seq ~= carOpenSeq) then
+            if type(cb) == "function" then
+                cb({ ok = false, reason = "stale_seq" })
+            end
+            return
+        end
         local id = type(data) == "table" and tostring(data.id or "") or ""
         closeCarRadioWheel("pick")
         if id == "comms_radio" then
             openRadioUi()
         else
-            local station = FindVehicleStationById(id)
-            if station ~= nil then
-                activeCarStation = station.id
-                TriggerServerEvent("cta:voice:setCarStation", station.id)
-                if station.id == "off" then
-                    notify("Car Radio: OFF", "info")
-                else
-                    notify("Car Radio: " .. station.label .. " (" .. station.freq .. ")", "success")
-                end
-            end
+            selectCarStation(id)
         end
         if type(cb) == "function" then
             cb({ ok = true })
         end
     end)
 
-    RegisterNUICallback("carRadioClose", function(_data, cb)
+    RegisterNUICallback("carRadioClose", function(data, cb)
+        local seq = type(data) == "table" and tonumber(data.seq) or nil
+        if seq ~= nil and seq ~= carOpenSeq then
+            if type(cb) == "function" then
+                cb({ ok = false, reason = "stale_seq" })
+            end
+            return
+        end
         closeCarRadioWheel("ui_close")
         if type(cb) == "function" then
             cb({ ok = true })
@@ -433,9 +482,20 @@ if type(OnTick) == "function" then
 end
 
 if type(AddEventHandler) == "function" then
+    AddEventHandler("americasm:streamer:changed", function(enabled)
+        applyStreamerModeState(enabled)
+    end)
     AddEventHandler("onResourceStop", function(resName)
         if resName == "americasm-voice-ui" then
             closeCarRadioWheel("resource_stop")
+            if type(lib) == "table" then
+                if type(lib.getOpenContextMenu) == "function" and lib.getOpenContextMenu() == "americasm_radio_menu" then
+                    lib.hideContext(false)
+                end
+                if type(lib.closeInputDialog) == "function" then
+                    pcall(lib.closeInputDialog)
+                end
+            end
         end
     end)
 end
@@ -456,6 +516,31 @@ RegisterNetEvent("cta:voice:radioResult", function(ok, msg)
     local reason = tostring(msg or "Unable to tune radio channel")
     lastRadioError = reason
     notify(reason, "error")
+end)
+
+-- Phone calls: the server routes call audio; here the other party is heard directly (not
+-- placed in the world) while the call is connected.
+local callPeer = nil
+
+local function setCallListen(peer)
+    if callPeer ~= nil and callPeer ~= peer then
+        TriggerEvent("__americasm:voice:listen", callPeer, -1.0, false)
+    end
+    callPeer = peer
+    if peer ~= nil then
+        TriggerEvent("__americasm:voice:listen", peer, 1.0, false)
+    end
+end
+
+RegisterNetEvent("cta:voice:callState", function(st)
+    if type(st) ~= "table" then
+        return
+    end
+    setCallListen(st.state == "active" and tonumber(st.peer) or nil)
+    TriggerEvent("americasm:voice:callState", st)
+    if st.state == "ringing" and st.outgoing ~= true then
+        pcall(TriggerEvent, "cta:ui:chatMessage", "Phone", "Incoming call from " .. tostring(st.peer) .. " - /answer or /hangup")
+    end
 end)
 
 RegisterNetEvent("cta:voice:stateUpdated", function(st)
@@ -493,7 +578,13 @@ RegisterNetEvent("cta:voice:stateUpdated", function(st)
         end
     end
     if type(st.car_station) == "string" and st.car_station ~= "" then
-        activeCarStation = st.car_station
+        if streamerMuted and st.car_station ~= "off" then
+            preStreamerCarStation = st.car_station
+            activeCarStation = "off"
+            TriggerServerEvent("cta:voice:setCarStation", "off")
+        else
+            activeCarStation = st.car_station
+        end
     end
 end)
 
@@ -545,13 +636,21 @@ exports("GetVoiceHudState", function()
         talking = transmitting,
         active_car_station = activeCarStation,
         car_wheel_open = carWheelOpen,
+        streamer_muted = streamerMuted,
         last_radio_error = lastRadioError,
     }
 end)
 
+exports("SelectCarStation", function(stationId)
+    return selectCarStation(stationId)
+end)
+
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-voice-ui" then
+        if isCoreUiStreamerActive() then
+            applyStreamerModeState(true)
+        end
         TriggerServerEvent("cta:voice:requestSync")
-        print("americasm-voice-ui client v2 HUD ready (F11 range cycle, P comms radio, Q in-car radio wheel, /radio)")
+        print("americasm-voice-ui client v2 HUD ready (F11 range cycle, P comms radio, /radio; Q in a car opens the game radio)")
     end
 end)

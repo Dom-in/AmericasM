@@ -147,11 +147,20 @@ if type(RegisterNUICallback) == "function" then
     end)
 end
 
+if type(AddEventHandler) == "function" then
+    AddEventHandler("onResourceStop", function(resName)
+        if resName == "americasm-core-ui" and hudEditorOpen then
+            CloseHudEditor()
+        end
+    end)
+end
+
 if type(exports) == "function" or type(exports) == "table" then
     exports("RegisterHudWidget", RegisterHudWidget)
     exports("UnregisterHudWidget", UnregisterHudWidget)
     exports("OpenHudEditor", OpenHudEditor)
     exports("CloseHudEditor", CloseHudEditor)
     exports("ToggleHudEditor", ToggleHudEditor)
+    exports("IsHudEditorOpen", function() return hudEditorOpen end)
     exports("GetRegisteredHudWidgets", GetRegisteredHudWidgets)
 end

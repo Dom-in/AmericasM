@@ -574,19 +574,9 @@ function Compat.PerformHttpRequest(url, cbOrMethod, method, data, headers)
     if type(nativeHttp) ~= "function" then
         return Compat.Unsupported("PerformHttpRequest", "enable [capabilities] http and allow_http_resources")
     end
-    if type(cbOrMethod) ~= "function" then
-        return nativeHttp(url, cbOrMethod, method, data)
-    end
-    local cb = cbOrMethod
-    Compat.CreateThread(function()
-        local ok, body = nativeHttp(url, method or "GET", data, headers)
-        if ok then
-            cb(200, body, {}, nil)
-        else
-            cb(0, nil, {}, tostring(body))
-        end
-    end)
-    return true
+    -- The native call takes both forms and hands the callback the real status, body and
+    -- headers, so every argument goes straight through.
+    return nativeHttp(url, cbOrMethod, method, data, headers)
 end
 
 -- ============================================================================
@@ -711,8 +701,8 @@ if type(GetCurrentResourceName) == "function" and GetCurrentResourceName() == "a
         end
         Compat.HandleClientAppearance(pid, patch)
     end)
-    AddEventHandler("playerDropped", function()
-        local pid = toPlayerId(source)
+    AddEventHandler("playerDropped", function(playerId)
+        local pid = toPlayerId(playerId) or toPlayerId(source)
         if pid ~= nil then
             refusedLookWarned[pid] = nil
             lastAppearanceAt[pid] = nil
@@ -792,10 +782,36 @@ if type(GetCurrentResourceName) == "function" and GetCurrentResourceName() == "a
     end)
 end
 
+-- `msgpack.pack_args(...)` + `TriggerClientEventInternal(name, target, payload, len)`: scripts
+-- that pack event arguments once for many players. The "payload" keeps the values as they are.
+Compat.msgpack = {
+    pack_args = function(...)
+        local packed = table.pack(...)
+        return setmetatable({ args = packed }, {
+            __index = { len = function() return 0 end },
+        })
+    end,
+    unpack_args = function(payload)
+        if type(payload) == "table" and type(payload.args) == "table" then
+            return table.unpack(payload.args, 1, payload.args.n)
+        end
+    end,
+}
+
+function Compat.TriggerClientEventInternal(eventName, target, payload, _len)
+    if type(payload) ~= "table" or type(payload.args) ~= "table" then
+        return
+    end
+    Compat.TriggerClientEvent(eventName, target, table.unpack(payload.args, 1, payload.args.n))
+end
+
 -- Register non-destructive server global aliases for Compat.InstallGlobals()
 Compat._registerSideInstaller(function(installIfMissing)
     local added = {}
     local fivemNatives = {
+        { "msgpack", Compat.msgpack },
+        { "TriggerClientEventInternal", Compat.TriggerClientEventInternal },
+        { "MumbleCreateChannel", function() end },
         { "SetPlayerModel", Compat.SetPlayerModelServer },
         { "SetPedComponentVariation", Compat.SetPedComponentVariationServer },
         { "SetPedHeadOverlay", Compat.SetPedHeadOverlayServer },

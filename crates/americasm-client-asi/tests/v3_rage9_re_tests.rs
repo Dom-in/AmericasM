@@ -544,3 +544,335 @@ fn diag_log_rotates_prev_session_and_records_lockfree_crash_breadcrumbs() {
     assert!(text.contains("bc_marker_alpha"));
     assert!(text.contains("bc_marker_beta"));
 }
+
+#[test]
+fn script_allow_list_parses_and_survives_add_remove() {
+    use americasm::boot_spawn::{
+        allow_extra_script, disallow_extra_script, is_allowlisted_script, parse_script_hash_list,
+    };
+    assert_eq!(
+        parse_script_hash_list(" 0xE435BF6C, 48391b87,zz,,0x0 "),
+        vec![0xE435_BF6C, 0x4839_1B87]
+    );
+    assert!(parse_script_hash_list("").is_empty());
+
+    let h = 0x7A11_0001;
+    assert!(!is_allowlisted_script(h));
+    assert!(allow_extra_script(h));
+    assert!(allow_extra_script(h), "adding twice is fine");
+    assert!(is_allowlisted_script(h));
+    disallow_extra_script(h);
+    assert!(!is_allowlisted_script(h));
+    assert!(!allow_extra_script(0));
+    assert!(!is_allowlisted_script(0));
+    // The built-in render-init script stays allowed.
+    assert!(is_allowlisted_script(0xb407_af85));
+}
+
+#[test]
+fn observe_mode_logs_each_script_once() {
+    use americasm::boot_spawn::note_script_seen;
+    assert!(note_script_seen(0x5EE0_0001));
+    assert!(!note_script_seen(0x5EE0_0001));
+    assert!(note_script_seen(0x5EE0_0002));
+    assert!(!note_script_seen(0));
+}
+
+/// A hook on a native's entry drops the story script's calls and lets the client's through. It
+/// tells them apart by a mark the client sets around every call of its own, whichever way the
+/// call is made: seen live, a server script's seating call was taken for the story script's.
+#[test]
+fn every_call_the_client_makes_is_marked_as_its_own() {
+    use americasm::native_invoker::{NativeCallArgs, NativeIndex, in_own_call, invoke_sync_with};
+
+    let handler_addr = 0x0000_0001_4300_0000usize;
+    let hash: u64 = 0x61E3_F9C2_08A4_F29D;
+    assert!(!in_own_call());
+
+    // A direct call, with whatever closure the caller brings.
+    let index = NativeIndex::from_map(0x0001_4000_0000, HashMap::from([(hash, handler_addr)]));
+    let mut args = NativeCallArgs::new();
+    args.push_u64(7);
+    let mut seen = false;
+    invoke_sync_with(hash, &mut args, &index, true, 11, 11, |_addr, _ctx| {
+        seen = in_own_call();
+    })
+    .expect("call");
+    assert!(seen, "a direct call is the client's own");
+    assert!(!in_own_call());
+
+    // A queued call, run later on the script thread.
+    let mem = FakeMemory::new();
+    let mut q = NativeCallQueue::new();
+    q.enqueue_native(true, handler_addr, None, &[1]).expect("enqueue");
+    let mut seen = false;
+    let ran = q.drain_with(true, MAX_DRAIN_PER_TICK, &mem, |_addr, _ctx| {
+        seen = in_own_call();
+    });
+    assert_eq!(ran, 1);
+    assert!(seen, "a queued call is the client's own");
+    assert!(!in_own_call());
+}
+
+/// A return address is named by the native whose handler starts closest below it.
+#[test]
+fn a_code_address_is_named_by_the_native_handler_below_it() {
+    use americasm::native_invoker::NativeIndex;
+
+    let index = NativeIndex::from_map(
+        0x0001_4000_0000,
+        HashMap::from([(0xAAAA, 0x0001_4300_0000usize), (0xBBBB, 0x0001_4300_0100)]),
+    );
+    assert_eq!(index.handler_below(0x0001_4300_0000), Some((0xAAAA, 0)));
+    assert_eq!(index.handler_below(0x0001_4300_00ff), Some((0xAAAA, 0xff)));
+    assert_eq!(index.handler_below(0x0001_4300_0123), Some((0xBBBB, 0x23)));
+    assert_eq!(index.handler_below(0x0001_42ff_ffff), None);
+}
+
+/// A return address in the function a native's handler hands over to is named by that native;
+/// a helper two natives share names neither.
+#[test]
+fn a_code_address_is_named_by_the_native_whose_command_it_lies_in() {
+    use americasm::native_invoker::{HANDLER_SCAN, NativeIndex, call_targets};
+
+    const BASE: usize = 0x0001_4000_0000;
+    let image = BASE..BASE + 0x1000_0000;
+    // `call +0x100`, then bytes that look like a call out of the image, then `jmp -0x40`.
+    let mut code = vec![0x48, 0x89, 0xCB, 0xE8, 0x00, 0x01, 0x00, 0x00];
+    code.extend([0xE8, 0xFF, 0xFF, 0xFF, 0x7F]);
+    code.extend([0xE9, 0xC0, 0xFF, 0xFF, 0xFF]);
+    let at = BASE + 0x30_0000;
+    assert_eq!(
+        call_targets(at, &code, &image),
+        vec![at + 8 + 0x100, at + 18 - 0x40]
+    );
+
+    let (a, b) = (BASE + 0x30_0000, BASE + 0x30_1000);
+    let (shared, cmd_a, cmd_b) = (BASE + 0x50_0000, BASE + 0x60_0000, BASE + 0x60_4000);
+    let index = NativeIndex::from_map(BASE, HashMap::from([(0xAAAA, a), (0xBBBB, b)]));
+    let call = |from: usize, to: usize| {
+        let mut c = vec![0xE8];
+        c.extend(((to as i64 - (from as i64 + 5)) as i32).to_le_bytes());
+        c
+    };
+    let entries = index.command_entries(|handler| {
+        let own = if handler == a { cmd_a } else { cmd_b };
+        let mut bytes = call(handler, shared);
+        bytes.extend(call(handler + 5, own));
+        let mut code = [0x90u8; HANDLER_SCAN];
+        code[..bytes.len()].copy_from_slice(&bytes);
+        Some(code)
+    });
+    assert_eq!(entries, vec![(cmd_a, 0xAAAA), (cmd_b, 0xBBBB)]);
+}
+
+#[test]
+fn the_main_story_script_runs_behind_its_guard_unless_the_test_setting_turns_it_off() {
+    use americasm::boot_spawn::{
+        MP_SCRIPT_ALLOWLIST, STORY_MAIN_SCRIPT, allow_extra_script, disallow_extra_script,
+        is_allowlisted_script, story_main_script_on, story_script_may_run,
+    };
+    assert!(story_main_script_on(""));
+    assert!(story_main_script_on("1"));
+    assert!(story_main_script_on("on"));
+    assert!(!story_main_script_on("0"));
+    assert!(!story_main_script_on(" OFF "));
+
+    // Never unguarded: until its guard is in place it may not run. Other scripts are not
+    // this rule's business.
+    assert!(!story_script_may_run(STORY_MAIN_SCRIPT, false));
+    assert!(story_script_may_run(STORY_MAIN_SCRIPT, true));
+    assert!(story_script_may_run(0xb407_af85, false));
+
+    // It is let through at start-up, not built in, so the test setting can keep it out.
+    assert_eq!(STORY_MAIN_SCRIPT, 0x5b5e_effe);
+    assert!(!MP_SCRIPT_ALLOWLIST.contains(&STORY_MAIN_SCRIPT));
+    assert!(allow_extra_script(STORY_MAIN_SCRIPT));
+    assert!(is_allowlisted_script(STORY_MAIN_SCRIPT));
+    // The scripts it starts stay out: intro and credits, for one.
+    assert!(!is_allowlisted_script(0xf024_c932));
+    disallow_extra_script(STORY_MAIN_SCRIPT);
+    assert!(!is_allowlisted_script(STORY_MAIN_SCRIPT));
+}
+
+#[test]
+fn stopped_scripts_are_counted_per_program_most_stopped_first() {
+    use americasm::ability_probe::format_stopped;
+    use americasm::boot_spawn::{note_script_stopped, stopped_script_counts};
+    // Hashes no other test stops, so the counts are this test's own.
+    let (a, b) = (0x57A9_0001_u32, 0x57A9_0002_u32);
+    for _ in 0..3 {
+        note_script_stopped(a);
+    }
+    note_script_stopped(b);
+    note_script_stopped(0);
+    let counts = stopped_script_counts();
+    let mine: Vec<(u32, u64)> = counts
+        .iter()
+        .copied()
+        .filter(|(h, _)| *h == a || *h == b)
+        .collect();
+    assert_eq!(mine, vec![(a, 3), (b, 1)]);
+    assert!(counts.iter().all(|(h, _)| *h != 0));
+    assert_eq!(
+        format_stopped(&[(a, 3), (b, 1)]),
+        "0x57a90001=3 0x57a90002=1"
+    );
+    assert_eq!(format_stopped(&[]), "");
+    // Only the twelve most stopped are named.
+    let many: Vec<(u32, u64)> = (1..=20).map(|k| (k, 100 - u64::from(k))).collect();
+    assert_eq!(format_stopped(&many).split(' ').count(), 12);
+}
+
+#[test]
+fn a_parked_script_is_skipped_but_its_thread_is_left_alive() {
+    use americasm::boot_spawn::{
+        SCR_THREAD_PROG_HASH_OFF, SCR_THREAD_STATE_KILLED, SCR_THREAD_STATE_OFF,
+        SCR_VM_CTX_OWNER_THREAD_OFF, SCR_VM_CTX_STATE_OFF, SCR_VM_STATE_SUPPRESSED,
+        park_vm_context_if_blocked, suppress_vm_context_if_blocked,
+    };
+    let mut thread = [0u8; 0x3A0];
+    thread[SCR_THREAD_PROG_HASH_OFF..SCR_THREAD_PROG_HASH_OFF + 4]
+        .copy_from_slice(&0xCAFE_F00D_u32.to_le_bytes());
+    thread[SCR_THREAD_STATE_OFF] = 1;
+    let mut vm_ctx = [0u8; 0x40];
+    vm_ctx[SCR_VM_CTX_OWNER_THREAD_OFF..SCR_VM_CTX_OWNER_THREAD_OFF + 8]
+        .copy_from_slice(&(thread.as_ptr() as usize).to_le_bytes());
+    vm_ctx[SCR_VM_CTX_STATE_OFF] = 1;
+    let addr = vm_ctx.as_ptr() as usize;
+
+    // Off (singleplayer): nothing is touched.
+    assert_eq!(park_vm_context_if_blocked(addr, false), None);
+    assert_eq!(vm_ctx[SCR_VM_CTX_STATE_OFF], 1);
+
+    // The memory checks behind the rest only answer on Windows.
+    if !cfg!(windows) {
+        return;
+    }
+    // Parked: this run is skipped, the thread keeps its state.
+    assert_eq!(park_vm_context_if_blocked(addr, true), Some(0xCAFE_F00D));
+    assert_eq!(vm_ctx[SCR_VM_CTX_STATE_OFF], SCR_VM_STATE_SUPPRESSED);
+    assert_eq!(thread[SCR_THREAD_STATE_OFF], 1);
+    // Ended, as before: the thread is marked for the game to recycle.
+    vm_ctx[SCR_VM_CTX_STATE_OFF] = 1;
+    assert_eq!(
+        suppress_vm_context_if_blocked(addr, true),
+        Some(0xCAFE_F00D)
+    );
+    assert_eq!(vm_ctx[SCR_VM_CTX_STATE_OFF], SCR_VM_STATE_SUPPRESSED);
+    assert_eq!(thread[SCR_THREAD_STATE_OFF], SCR_THREAD_STATE_KILLED);
+}
+
+#[test]
+fn ability_switches_pick_the_slots_to_turn_off() {
+    use americasm::story_abilities::{FOCUS_SLOT, HIGHLIGHT_SLOT, slots_off};
+    use americasm_proto::SpDisableSwitches;
+
+    // The game's own modes are on unless the server hides them.
+    let mut sw = SpDisableSwitches::default();
+    assert_eq!(slots_off(&sw), [false, false]);
+
+    sw.disable_highlight_mode = true;
+    let off = slots_off(&sw);
+    assert!(off[HIGHLIGHT_SLOT] && !off[FOCUS_SLOT]);
+
+    sw.disable_focus_mode = true;
+    assert_eq!(slots_off(&sw), [true, true]);
+
+    sw.disable_highlight_mode = false;
+    let off = slots_off(&sw);
+    assert!(!off[HIGHLIGHT_SLOT] && off[FOCUS_SLOT]);
+    assert_ne!(FOCUS_SLOT, HIGHLIGHT_SLOT);
+}
+
+#[test]
+fn a_shown_ability_is_handed_out_and_a_hidden_one_never_is() {
+    use americasm::story_abilities::{Call, KINDS, SLOTS, plan};
+
+    // Shown and missing: handed out. Shown and there: left alone.
+    assert_eq!(plan(false, false, false), Some(Call::Give));
+    assert_eq!(plan(false, true, false), None);
+    // Hidden and missing: nothing, so a press of both sticks finds no ability to start.
+    assert_eq!(plan(true, false, false), None);
+    assert_eq!(plan(true, false, true), None);
+    // Hidden but there (handed out before the switch changed): told off, again and again.
+    assert_eq!(plan(true, true, false), Some(Call::Off));
+    assert_eq!(plan(true, true, true), Some(Call::Off));
+    // Shown again after being held off: turned back on once.
+    assert_eq!(plan(false, true, true), Some(Call::On));
+
+    // The two kinds the game's story script hands out, one per slot.
+    assert_eq!(KINDS.len(), SLOTS);
+    assert_eq!(KINDS, [2, 9]);
+}
+
+#[test]
+fn abilities_follow_the_switches_the_character_and_the_clock() {
+    use americasm::story_abilities::{CHECK_EVERY, Call, Keeper};
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let shown = [false, false];
+    let mut k = Keeper::new();
+
+    // A new character has no abilities: asked at once, then both are handed out.
+    assert!(k.busy(shown, t0));
+    assert!(k.check_due(t0));
+    k.checked([false, false], t0);
+    assert_eq!(k.due(shown, true), [Some(Call::Give), Some(Call::Give)]);
+    assert!(k.made(0, Call::Give), "the first hand-out is logged");
+    assert!(k.made(1, Call::Give));
+
+    // Then nothing until the next check, which finds them in place.
+    let soon = t0 + CHECK_EVERY / 2;
+    assert!(!k.busy(shown, soon));
+    let later = t0 + CHECK_EVERY + Duration::from_millis(1);
+    assert!(k.busy(shown, later));
+    k.checked([true, true], later);
+    assert_eq!(k.due(shown, true), [None, None]);
+
+    // The server hides highlight mode: told off on every tick, check or not.
+    let hide = [false, true];
+    let tick = later + Duration::from_millis(50);
+    assert!(k.busy(hide, tick));
+    assert_eq!(k.due(hide, false), [None, Some(Call::Off)]);
+    assert!(!k.made(1, Call::Off));
+    assert_eq!(k.due(hide, false), [None, Some(Call::Off)]);
+
+    // A respawn brings a character without abilities: only the shown one is handed out, and
+    // only on a tick that just checked, so a character that cannot take one is not asked
+    // every tick.
+    let respawn = tick + CHECK_EVERY + Duration::from_millis(1);
+    k.checked([false, false], respawn);
+    assert_eq!(k.due(hide, false), [None, None]);
+    assert_eq!(k.due(hide, true), [Some(Call::Give), None]);
+    assert!(!k.made(0, Call::Give), "a repeat hand-out is not logged each time");
+    assert!(!k.busy(hide, respawn + Duration::from_millis(50)));
+
+    // The server shows highlight mode again: handed out at the next check, and since it was
+    // held off before, turned on again once.
+    let again = respawn + CHECK_EVERY + Duration::from_millis(1);
+    k.checked([true, false], again);
+    assert_eq!(k.due(shown, true), [None, Some(Call::Give)]);
+    k.made(1, Call::Give);
+    assert_eq!(k.due(shown, false), [None, Some(Call::On)]);
+    k.made(1, Call::On);
+    assert_eq!(k.due(shown, false), [None, None]);
+    assert!(!k.busy(shown, again + Duration::from_millis(50)));
+}
+
+#[test]
+fn ability_switches_reach_the_client_through_the_server_bag() {
+    use americasm::story_abilities::slots_off;
+    use americasm_proto::SpDisableSwitches;
+    let sw = SpDisableSwitches {
+        disable_highlight_mode: true,
+        disable_focus_mode: true,
+        ..SpDisableSwitches::default()
+    };
+    let mut client = SpDisableSwitches::default();
+    client.apply_bits(&sw.to_bits());
+    assert_eq!(slots_off(&client), [true, true]);
+    client.apply_bits(&SpDisableSwitches::default().to_bits());
+    assert_eq!(slots_off(&client), [false, false]);
+}

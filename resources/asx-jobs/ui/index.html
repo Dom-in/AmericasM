@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Taxi Meter</title>
+  <link rel="stylesheet" href="https://americasm-nui.local/asx-jobs/ui/style.css">
+</head>
+<body>
+  <div id="hud" class="hud hidden" aria-live="polite">
+    <section id="meter" class="meter" role="region" aria-label="Taxi meter">
+      <header class="head">
+        <div class="title-wrap">
+          <span class="eyebrow">Taxi Meter</span>
+          <span id="status" class="pill">Standby</span>
+        </div>
+        <button id="close" class="icon-btn hidden" type="button" aria-label="Release cursor">&times;</button>
+      </header>
+
+      <div class="fare-box">
+        <span class="fare-label">Fare</span>
+        <div id="fare" class="fare-value">$0</div>
+      </div>
+
+      <div class="metrics">
+        <div class="metric">
+          <span class="metric-label">Distance</span>
+          <span id="distance" class="metric-value">0 m</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Time</span>
+          <span id="elapsed" class="metric-value">00:00</span>
+        </div>
+      </div>
+
+      <div id="meta" class="meta"></div>
+
+      <div id="controls" class="controls hidden">
+        <button id="btn-start" class="btn primary" type="button">Start</button>
+        <button id="btn-pause" class="btn ghost hidden" type="button">Pause</button>
+        <button id="btn-resume" class="btn primary hidden" type="button">Resume</button>
+        <button id="btn-reset" class="btn ghost hidden" type="button">Reset</button>
+        <button id="btn-stop" class="btn danger hidden" type="button">Stop</button>
+      </div>
+
+      <div id="footer" class="footer"></div>
+      <div id="toast" class="toast hidden" role="status"></div>
+    </section>
+  </div>
+  <script src="https://americasm-nui.local/americasm-lib/ui/theme.js"></script>
+  <script src="https://americasm-nui.local/asx-jobs/ui/app.js"></script>
+</body>
+</html>

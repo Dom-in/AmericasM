@@ -1177,3 +1177,256 @@ td .btn { white-space: nowrap; }
   .info-row .badge { max-width: 100%; white-space: normal; }
   .announce-form .btn { flex: 1 0 auto; }
 }
+
+/* Map markers management (Flat dark style, #68A829 accent, 0 gradients) */
+:root {
+  --mm-accent: #68A829;
+  --mm-accent-hover: #76BD32;
+  --mm-accent-pressed: #589021;
+  --mm-accent-tint: #1B2B17;
+  --mm-accent-text: #C4E89B;
+}
+
+.mm-nav-btn.active {
+  color: var(--mm-accent-text);
+  background-color: var(--mm-accent-tint);
+  border-left: 3px solid var(--mm-accent);
+  padding-left: 7px;
+}
+
+.mm-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  margin-bottom: 16px;
+}
+
+.mm-kpi-card {
+  padding: clamp(14px, 1.4vw, 22px);
+  border-right: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.mm-kpi-card:last-child {
+  border-right: none;
+}
+
+.mm-kpi-accent {
+  border-top: 3px solid var(--mm-accent);
+}
+
+.mm-kpi-accent .kpi-value {
+  color: var(--mm-accent-text);
+}
+
+.btn-mm-accent {
+  background-color: var(--mm-accent);
+  border-color: var(--mm-accent);
+  color: #0B1209;
+  font-weight: 700;
+}
+
+.btn-mm-accent:hover {
+  background-color: var(--mm-accent-hover);
+  border-color: var(--mm-accent-hover);
+}
+
+.btn-mm-accent:active {
+  background-color: var(--mm-accent-pressed);
+  border-color: var(--mm-accent-pressed);
+}
+
+.btn-mm-outline {
+  background-color: var(--mm-accent-tint);
+  border-color: var(--mm-accent);
+  color: var(--mm-accent-text);
+}
+
+.btn-mm-outline:hover {
+  background-color: var(--mm-accent);
+  border-color: var(--mm-accent);
+  color: #0B1209;
+}
+
+.mm-badge-runtime {
+  background-color: var(--mm-accent-tint);
+  border-color: var(--mm-accent);
+  color: var(--mm-accent-text);
+}
+
+.mm-badge-config {
+  background-color: var(--bg-inset);
+  border-color: var(--border);
+  color: var(--text-secondary);
+}
+
+.mm-badge-3d {
+  background-color: var(--bg-surface-hover);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.mm-cell-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mm-marker-label {
+  font-weight: 620;
+  color: var(--text-primary);
+}
+
+.mm-marker-id {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.mm-tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.mm-readonly-note {
+  font-size: 12px;
+}
+
+.mm-alert {
+  background-color: #2C1619;
+  border: 1px solid var(--status-danger);
+  border-radius: var(--radius-sm);
+  color: #FCA5A5;
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.45;
+}
+
+.mm-table-alert {
+  margin: 0 18px 14px;
+}
+
+.mm-editor-card {
+  margin-top: 16px;
+}
+
+.mm-inset-box {
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mm-coords-box {
+  border-left: 3px solid var(--mm-accent);
+}
+
+.mm-inset-head {
+  gap: 10px;
+}
+
+.mm-pos-status:empty {
+  display: none;
+}
+
+.mm-xyz-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mm-fields-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mm-rgba-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mm-check-box {
+  background-color: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+  min-height: 39px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.mm-check-field {
+  justify-content: flex-start;
+}
+
+@media (max-width: 960px) {
+  .mm-fields-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .mm-view,
+  .mm-view .card,
+  .mm-inset-box,
+  .mm-inset-head,
+  .mm-inset-head .action-group {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .mm-inset-head .action-group {
+    width: 100%;
+  }
+  .mm-inset-head .action-group > * {
+    flex: 1 1 100%;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .mm-kpi-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mm-kpi-card {
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .mm-kpi-card:last-child {
+    border-bottom: none;
+  }
+  .mm-xyz-grid,
+  .mm-fields-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mm-rgba-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mm-toolbar-controls {
+    width: 100%;
+    min-width: 0;
+  }
+  .mm-toolbar-controls .search-input {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+  .mm-toolbar-controls > * {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .mm-cell-stack,
+  .mm-cell-stack > * {
+    min-width: 0;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}

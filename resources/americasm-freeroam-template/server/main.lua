@@ -32,7 +32,10 @@ end)
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-freeroam-template" then
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
-            lib.callback.register("americasm:freeroam:info", function(_src)
+            lib.callback.register("americasm:freeroam:info", function(src)
+                if src and src > 0 and type(lib.throttle) == "function" and not lib.throttle("freeroam:info", src, 6, 2) then
+                    return {}
+                end
                 return {
                     mode = FreeroamConfig.mode,
                     motd = FreeroamConfig.welcomeMessage,

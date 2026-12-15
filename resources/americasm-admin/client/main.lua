@@ -53,3 +53,9 @@ AddEventHandler("onResourceStart", function(resName)
         print("americasm-admin client listener v2 ready")
     end
 end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-admin" then
+        isFrozen = false
+    end
+end)

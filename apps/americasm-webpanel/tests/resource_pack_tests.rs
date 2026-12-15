@@ -3599,7 +3599,7 @@ fn freeroam_death_lies_downed_briefly_by_default() {
         &host,
     )
     .unwrap();
-    // The player lies on the floor (Lucas, 2026-12-10), with the short freeroam wait.
+    // The player lies on the floor (playtest 2026-12-10), with the short freeroam wait.
     rt.tick(3_100, &host).expect("server tick");
     assert_eq!(
         rt.call_export(
@@ -4582,52 +4582,14 @@ fn m4_in_car_q_radio_wheel_gated_on_vehicle() {
     server_host.set_player_snapshot(online.clone());
     server_rt.sync_host_cache(online.into_iter().collect(), std::iter::empty());
 
-    // RAD-05: "Q" keymapping must be registered for +americasm_car_radio.
+    // RAD-05: Q in a car belongs to the game's own radio wheel, so this resource binds no car
+    // radio key and has no car radio command.
     let mappings = client_host.key_mappings();
     assert!(
-        mappings.iter().any(|m| {
-            m.resource == "americasm-voice-ui"
-                && m.command == "+americasm_car_radio"
-                && m.key.eq_ignore_ascii_case("Q")
-        }),
-        "RAD-05: americasm-voice-ui must bind +americasm_car_radio to Q, got {mappings:?}"
+        !mappings.iter().any(|m| m.resource == "americasm-voice-ui"
+            && (m.command == "+americasm_car_radio" || m.key.eq_ignore_ascii_case("Q"))),
+        "RAD-05: americasm-voice-ui must leave Q to the game's radio wheel, got {mappings:?}"
     );
-
-    // On foot (in_vehicle = false): pressing Q must NOT open the car radio wheel.
-    let snap_foot = americasm_scripting::LocalPlayerSnapshot {
-        player_id: p1,
-        pos: [0.0, 0.0, 70.0],
-        heading: 0.0,
-        in_vehicle: false,
-        ..Default::default()
-    };
-    client_host.set_local_player_snapshot(snap_foot.clone());
-    client_rt.sync_local_player_snapshot(snap_foot);
-    let _ = client_host.drain_nui_messages();
-    assert!(
-        client_rt
-            .dispatch_command(
-                p1,
-                "+americasm_car_radio",
-                &[],
-                "+americasm_car_radio",
-                &client_host
-            )
-            .expect("+americasm_car_radio on foot")
-    );
-    let hud_foot = client_rt
-        .call_export("americasm-voice-ui", "GetVoiceHudState", vec![], &client_host)
-        .expect("GetVoiceHudState on foot");
-    let ScriptValue::Map(m_foot) = hud_foot else {
-        panic!("expected hud map");
-    };
-    assert_eq!(
-        m_foot.get("car_wheel_open"),
-        Some(&ScriptValue::Bool(false)),
-        "RAD-05: pressing Q on foot must NOT open car radio wheel"
-    );
-
-    // Inside a vehicle (in_vehicle = true): pressing Q MUST open the car radio wheel.
     let snap_car = americasm_scripting::LocalPlayerSnapshot {
         player_id: p1,
         pos: [0.0, 0.0, 70.0],
@@ -4637,16 +4599,12 @@ fn m4_in_car_q_radio_wheel_gated_on_vehicle() {
     };
     client_host.set_local_player_snapshot(snap_car.clone());
     client_rt.sync_local_player_snapshot(snap_car);
-    assert!(
-        client_rt
-            .dispatch_command(
-                p1,
-                "+americasm_car_radio",
-                &[],
-                "+americasm_car_radio",
-                &client_host
-            )
-            .expect("+americasm_car_radio in vehicle")
+    let _ = client_rt.dispatch_command(
+        p1,
+        "+americasm_car_radio",
+        &[],
+        "+americasm_car_radio",
+        &client_host,
     );
     let hud_car = client_rt
         .call_export("americasm-voice-ui", "GetVoiceHudState", vec![], &client_host)
@@ -4656,31 +4614,8 @@ fn m4_in_car_q_radio_wheel_gated_on_vehicle() {
     };
     assert_eq!(
         m_car.get("car_wheel_open"),
-        Some(&ScriptValue::Bool(true)),
-        "RAD-05: pressing Q inside a vehicle must open car radio wheel"
-    );
-
-    // Leaving vehicle while wheel is open auto-closes it on tick.
-    let snap_exit = americasm_scripting::LocalPlayerSnapshot {
-        player_id: p1,
-        pos: [0.0, 0.0, 70.0],
-        heading: 0.0,
-        in_vehicle: false,
-        ..Default::default()
-    };
-    client_host.set_local_player_snapshot(snap_exit.clone());
-    client_rt.sync_local_player_snapshot(snap_exit);
-    client_rt.tick(50, &client_host).expect("tick after exit");
-    let hud_after_exit = client_rt
-        .call_export("americasm-voice-ui", "GetVoiceHudState", vec![], &client_host)
-        .expect("GetVoiceHudState after exit");
-    let ScriptValue::Map(m_exit) = hud_after_exit else {
-        panic!("expected hud map");
-    };
-    assert_eq!(
-        m_exit.get("car_wheel_open"),
         Some(&ScriptValue::Bool(false)),
-        "RAD-05: exiting vehicle must auto-close car radio wheel"
+        "RAD-05: nothing of ours opens over the game's radio wheel in a car"
     );
 
     // Server validates and syncs cta:voice:setCarStation.

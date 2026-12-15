@@ -175,3 +175,19 @@ AddEventHandler("onResourceStart", function(resName)
         print("americasm-admin-menu client v2 ready (Home/End Flat Industrial NUI, server-enforced ACE)")
     end
 end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-admin-menu" then
+        clientAdminState.menuOpen = false
+        clientAdminState.noclip = false
+        clientAdminState.spectateTarget = 0
+        if type(lib) == "table" then
+            if type(lib.getOpenContextMenu) == "function" and lib.getOpenContextMenu() == "americasm_admin_menu" then
+                pcall(lib.hideContext, false)
+            end
+            if type(lib.closeInputDialog) == "function" then
+                pcall(lib.closeInputDialog)
+            end
+        end
+    end
+end)

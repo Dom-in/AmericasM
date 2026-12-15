@@ -1,0 +1,44 @@
+[resource]
+api_version = 2
+name = "asx-vehicles"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX owned vehicles: dealership, plates, keys and locks. The server spawns every owned car and checks keys by distance; payment and ownership are one transaction."
+dependencies = ["americasm-mysql", "americasm-lib", "asx-core"]
+
+[capabilities]
+db = true
+nui = true
+entity_spawn = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+server = ["@americasm-mysql/lib/MySQL.lua"]
+
+[scripts]
+shared = ["shared/vehicles.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "GetCatalog", params = [], returns = "table", description = "Vehicle models with label, class, seats and price." },
+    { name = "GetOwned", params = ["citizenid: string"], returns = "table", description = "Vehicles a character owns: plate, model, label, state, garage, impound fee." },
+    { name = "HasKey", params = ["citizenid: string", "plate: string"], returns = "boolean", description = "True for the owner and anyone given a key." },
+    { name = "CreateOwned", params = ["citizenid: string", "model: string", "garage: string", "job?: string"], returns = "table", description = "Adds a vehicle to a character without payment. Result { ok, value = plate, error }. asx-* only." },
+    { name = "Spawn", params = ["src: integer", "plate: string", "x: number", "y: number", "z: number", "heading: number"], returns = "table", description = "Spawns a stored owned vehicle and marks it out. Result { ok, value = net id, error }. asx-* only." },
+    { name = "Despawn", params = ["plate: string", "state: string", "garage?: string", "fee?: integer"], returns = "table", description = "Removes a spawned vehicle and sets it stored or impounded. Result { ok, error }. asx-* only." },
+    { name = "GetSpawned", params = ["plate: string"], returns = "table?", description = "Net id and position of a spawned owned vehicle." },
+    { name = "NearestSpawned", params = ["src: integer", "radius: number"], returns = "table?", description = "The closest spawned owned vehicle to a player within the radius: plate, net id, owner, distance." },
+]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "safe"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]

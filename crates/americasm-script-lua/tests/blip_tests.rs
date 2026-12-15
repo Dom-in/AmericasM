@@ -40,11 +40,18 @@ fn load_client(name: &str, lua: &str) -> (LuaScriptRuntime, InMemoryHostApi) {
             ..LuaSandboxConfig::default()
         },
     );
-    rt.sync_local_player_snapshot(LocalPlayerSnapshot {
+    let snap = LocalPlayerSnapshot {
         player_id: PlayerId(3),
         pos: [10.0, 20.0, 5.0],
+        vehicles: vec![americasm_scripting::ScriptVehicle {
+            net_id: 42,
+            pos: [70.0, 80.0, 9.0],
+            ..Default::default()
+        }],
         ..LocalPlayerSnapshot::default()
-    });
+    };
+    host.set_local_player_snapshot(snap.clone());
+    rt.sync_local_player_snapshot(snap);
     rt.load_resource(&bundle, &host).unwrap();
     (rt, host)
 }
@@ -234,4 +241,93 @@ GlobalState.blip_id = b
     let report = rt.unload_resource_with_host("blips-hardening", &host).unwrap();
     assert!(report.total_disposed() >= 1);
     assert!(host.blips().is_empty());
+}
+
+#[test]
+fn a_vehicle_blip_follows_the_vehicle() {
+    let (_rt, host) = load_client(
+        "blips-vehicle",
+        r#"
+local v = AddBlipForEntity(0x100000 + 42)
+local c = GetBlipCoords(v)
+GlobalState.vx = c.x
+GlobalState.unknown = AddBlipForEntity(0x100000 + 7)
+"#,
+    );
+    let blips = host.blips();
+    let veh = blips.iter().find(|b| b.look.vehicle == Some(42)).unwrap();
+    assert_eq!((veh.look.entity, veh.pos), (None, [70.0, 80.0, 9.0]));
+    assert_eq!(bag(&host, "vx"), Some(BagValue::Float(70.0)));
+    // A vehicle not known yet still gets its blip; the client places it once it is seen.
+    assert!(blips.iter().any(|b| b.look.vehicle == Some(7)));
+}
+
+#[test]
+fn a_vehicle_blip_reads_where_the_vehicle_is_now() {
+    let (mut rt, host) = load_client(
+        "blips-vehicle-moves",
+        r#"
+local v = AddBlipForEntity(0x100000 + 42)
+RegisterCommand("where", function()
+    GlobalState.wx = GetBlipCoords(v).x
+end, false)
+"#,
+    );
+    let moved = LocalPlayerSnapshot {
+        player_id: PlayerId(3),
+        vehicles: vec![americasm_scripting::ScriptVehicle {
+            net_id: 42,
+            pos: [75.0, 80.0, 9.0],
+            ..Default::default()
+        }],
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(moved.clone());
+    rt.sync_local_player_snapshot(moved);
+    rt.dispatch_command(PlayerId(3), "where", &[], "where", &host)
+        .unwrap();
+    assert_eq!(bag(&host, "wx"), Some(BagValue::Float(75.0)));
+}
+
+#[test]
+fn set_blip_coords_detaches_vehicle_blip() {
+    let (mut rt, host) = load_client(
+        "blips-vehicle-detach",
+        r#"
+local v = AddBlipForEntity(0x100000 + 42)
+GlobalState.before_x = GetBlipCoords(v).x
+GlobalState.moved = SetBlipCoords(v, 123.0, 456.0, 7.0)
+GlobalState.after_x = GetBlipCoords(v).x
+RegisterCommand("check_detached", function()
+    local c = GetBlipCoords(v)
+    GlobalState.after_move_x = c.x
+    GlobalState.after_move_y = c.y
+end, false)
+"#,
+    );
+    assert_eq!(bag(&host, "before_x"), Some(BagValue::Float(70.0)));
+    assert_eq!(bag(&host, "moved"), Some(BagValue::Bool(true)));
+    assert_eq!(bag(&host, "after_x"), Some(BagValue::Float(123.0)));
+    let blips = host.blips();
+    assert_eq!(blips.len(), 1);
+    assert_eq!(blips[0].look.vehicle, None);
+    assert_eq!(blips[0].look.entity, None);
+    assert_eq!(blips[0].pos, [123.0, 456.0, 7.0]);
+
+    // Even after the vehicle moves, the detached blip stays at the fixed coordinates.
+    let moved = LocalPlayerSnapshot {
+        player_id: PlayerId(3),
+        vehicles: vec![americasm_scripting::ScriptVehicle {
+            net_id: 42,
+            pos: [999.0, 888.0, 9.0],
+            ..Default::default()
+        }],
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(moved.clone());
+    rt.sync_local_player_snapshot(moved);
+    rt.dispatch_command(PlayerId(3), "check_detached", &[], "check_detached", &host)
+        .unwrap();
+    assert_eq!(bag(&host, "after_move_x"), Some(BagValue::Float(123.0)));
+    assert_eq!(bag(&host, "after_move_y"), Some(BagValue::Float(456.0)));
 }

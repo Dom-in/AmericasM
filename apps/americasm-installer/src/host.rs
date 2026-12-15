@@ -457,7 +457,13 @@ pub struct ProgramTraits {
 /// uses most.
 pub fn scan_host_program(bytes: &[u8]) -> Option<ProgramTraits> {
     let data = runs_before(bytes, b"_DATA_DIR");
+    if data.is_empty() {
+        return None;
+    }
     let cache = runs_before(bytes, b"_CACHE_DIR");
+    if cache.is_empty() {
+        return None;
+    }
     let mut best: Option<(usize, &[u8])> = None;
     for d in &data {
         for c in &cache {
@@ -516,11 +522,16 @@ fn count_left_bounded(haystack: &[u8], needle: &[u8]) -> usize {
     if needle.is_empty() || haystack.len() < needle.len() {
         return 0;
     }
-    haystack
-        .windows(needle.len())
-        .enumerate()
-        .filter(|&(i, w)| w == needle && (i == 0 || !is_env_ident_byte(haystack[i - 1])))
-        .count()
+    let mut count = 0usize;
+    let mut from = 0usize;
+    while let Some(rel) = find(&haystack[from..], needle) {
+        let i = from + rel;
+        if i == 0 || !is_env_ident_byte(haystack[i - 1]) {
+            count += 1;
+        }
+        from = i + 1;
+    }
+    count
 }
 
 /// Whether `bytes` carries a folder-based mod loader variable for `prefix`:
@@ -639,7 +650,48 @@ pub(crate) fn run_flags(exe: &Path) -> RunFlags {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let n = needle.len();
+    if n == 0 {
+        return Some(0);
+    }
+    if haystack.len() < n {
+        return None;
+    }
+    let first = needle[0];
+    let last = needle[n - 1];
+    let search = &haystack[..=haystack.len() - n];
+
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let splat = u64::from(first).wrapping_mul(ONES);
+
+    let mut base = 0usize;
+    let chunks = search.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        let x = word ^ splat;
+        if (x.wrapping_sub(ONES) & !x & HIGHS) != 0 {
+            for (k, &b) in chunk.iter().enumerate() {
+                if b == first {
+                    let pos = base + k;
+                    if haystack[pos + n - 1] == last && &haystack[pos..pos + n] == needle {
+                        return Some(pos);
+                    }
+                }
+            }
+        }
+        base += 8;
+    }
+    for (k, &b) in rem.iter().enumerate() {
+        if b == first {
+            let pos = base + k;
+            if haystack[pos + n - 1] == last && &haystack[pos..pos + n] == needle {
+                return Some(pos);
+            }
+        }
+    }
+    None
 }
 
 /// The spec a detected program gets. A folder-based loader (the larp line) reads `.asi` files
@@ -681,6 +733,44 @@ pub fn spec_from_traits(exe_name: &str, traits: &ProgramTraits) -> HostSpec {
 // Resolution
 // -----------------------------------------------------------------------------
 
+/// All known host runtime specs from user profile files (`%LOCALAPPDATA%\AmericasM\americasm-hosts.toml`),
+/// Ed25519-verified signed catalog (`%LOCALAPPDATA%\AmericasM\host-profiles.toml`), and compiled
+/// [`builtin_specs`]. Pure metadata/TOML lookup (never scans binary executables).
+pub fn known_host_specs(local_appdata: Option<&Path>) -> Vec<HostSpec> {
+    let mut specs = Vec::new();
+    if let Some(la) = local_appdata {
+        let user_file = la.join("AmericasM").join(HOSTS_FILE_NAME);
+        if let Some(bytes) = read_capped(&user_file, MAX_HOSTS_FILE_BYTES)
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            specs.extend(parse_profiles(&text));
+        }
+        if let Ok(pubkey_hex) = crate::locator::resolve_release_pubkey(None)
+            && let Some(pubkey) = americasm_proto::decode_ed25519_pubkey_hex(pubkey_hex.trim())
+        {
+            let (catalog, src) = crate::host_profiles::HostProfileCatalog::load_verified_or_fallback(
+                &la.join("AmericasM"),
+                &pubkey,
+            );
+            if matches!(
+                src,
+                crate::host_profiles::CatalogLoadSource::SignedCatalog { .. }
+            ) {
+                specs.extend(catalog.specs().iter().cloned());
+            }
+        }
+    }
+    for builtin in builtin_specs() {
+        if !specs
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(&builtin.name))
+        {
+            specs.push(builtin);
+        }
+    }
+    specs
+}
+
 /// Finds the host runtime of `target_dir` (see the module docs for the order).
 pub fn detect_host(target_dir: &Path) -> Option<HostProfile> {
     let local_appdata = std::env::var_os("LOCALAPPDATA")
@@ -695,13 +785,37 @@ pub fn detect_host_in(target_dir: &Path, local_appdata: Option<&Path>) -> Option
         find_by_name(target_dir, &specs, |p| p.is_file())
             .map(|(spec, exe)| profile(spec, exe, source))
     };
+    // Consult Ed25519-verified signed `host-profiles.toml` catalog (when present alongside
+    // `%LOCALAPPDATA%\AmericasM` or `target_dir`) ahead of compiled builtins.
+    let signed_catalog_specs = || -> Option<Vec<HostSpec>> {
+        let pubkey_hex = crate::locator::resolve_release_pubkey(None).ok()?;
+        let pubkey = americasm_proto::decode_ed25519_pubkey_hex(pubkey_hex.trim())?;
+        let mut search_dirs: Vec<PathBuf> = Vec::with_capacity(2);
+        if let Some(la) = local_appdata {
+            search_dirs.push(la.join("AmericasM"));
+        }
+        search_dirs.push(target_dir.to_path_buf());
+        for dir in search_dirs {
+            let (catalog, src) =
+                crate::host_profiles::HostProfileCatalog::load_verified_or_fallback(&dir, &pubkey);
+            if matches!(
+                src,
+                crate::host_profiles::CatalogLoadSource::SignedCatalog { .. }
+            ) {
+                return Some(catalog.specs().to_vec());
+            }
+        }
+        None
+    };
     by_name(
         load_profile_specs(target_dir, local_appdata),
         HostSource::ProfileFile,
     )
+    .or_else(|| {
+        signed_catalog_specs().and_then(|specs| by_name(specs, HostSource::ProfileFile))
+    })
     .or_else(|| by_name(builtin_specs(), HostSource::BuiltIn))
-    .or_else(|| detect_by_content(target_dir))
-    .or_else(|| guess_host(target_dir))
+    .or_else(|| detect_by_content_or_guess(target_dir))
 }
 
 fn profile(spec: HostSpec, exe: PathBuf, source: HostSource) -> HostProfile {
@@ -736,9 +850,13 @@ pub fn find_by_name(
     })
 }
 
-/// Program names that are never the host: our own tools, launchers, installers, crash reporters.
+/// Program names that are never the host: the title executable itself, our own tools, launchers,
+/// installers, crash reporters.
 fn is_helper_program(file_name: &str) -> bool {
     let name = file_name.to_ascii_lowercase();
+    if name == crate::game_dir::GAME_EXE_FILENAME {
+        return true;
+    }
     [
         "americasm",
         "cta-",
@@ -753,26 +871,7 @@ fn is_helper_program(file_name: &str) -> bool {
     .any(|part| name.contains(part))
 }
 
-/// Last resort for a host that is not of the larp line: the largest program in `bin\` or the
-/// folder itself that imports Direct3D 12 or DXGI. Nothing is known about its mod loader or its
-/// save folder, so it gets the pass-through library and moved per-user folders.
-fn guess_host(target_dir: &Path) -> Option<HostProfile> {
-    let mut best: Option<(u64, PathBuf)> = None;
-    for path in programs_in(target_dir) {
-        let Some(bytes) = read_capped(&path, MAX_SCAN_BYTES)
-            .filter(|bytes| !is_americasm_program(bytes))
-        else {
-            continue;
-        };
-        let renders = imported_libraries(&bytes)
-            .iter()
-            .any(|lib| lib == "d3d12.dll" || lib == "dxgi.dll");
-        let size = bytes.len() as u64;
-        if renders && best.as_ref().is_none_or(|(s, _)| size > *s) {
-            best = Some((size, path));
-        }
-    }
-    let (_, exe) = best?;
+fn guessed_profile(exe: PathBuf) -> Option<HostProfile> {
     let file = exe.file_name()?.to_string_lossy().to_ascii_lowercase();
     let spec = HostSpec {
         name: file.trim_end_matches(".exe").to_owned(),
@@ -787,6 +886,77 @@ fn guess_host(target_dir: &Path) -> Option<HostProfile> {
         isolation_known: false,
     };
     Some(profile(spec, exe, HostSource::Guessed))
+}
+
+/// Last resort for a host that is not of the larp line: the largest program in `bin\` or the
+/// folder itself that imports Direct3D 12 or DXGI. Nothing is known about its mod loader or its
+/// save folder, so it gets the pass-through library and moved per-user folders.
+#[cfg_attr(not(test), allow(dead_code))]
+fn guess_host(target_dir: &Path) -> Option<HostProfile> {
+    let mut best: Option<(u64, PathBuf)> = None;
+    for path in programs_in(target_dir) {
+        let Some(bytes) = read_capped(&path, MAX_SCAN_BYTES) else {
+            continue;
+        };
+        let renders = imported_libraries(&bytes)
+            .iter()
+            .any(|lib| lib == "d3d12.dll" || lib == "dxgi.dll");
+        if !renders || is_americasm_program(&bytes) {
+            continue;
+        }
+        let size = bytes.len() as u64;
+        if best.as_ref().is_none_or(|(s, _)| size > *s) {
+            best = Some((size, path));
+        }
+    }
+    let (_, exe) = best?;
+    guessed_profile(exe)
+}
+
+/// Single-pass fallback combining [`detect_by_content`] and [`guess_host`] so each candidate
+/// executable is read from disk at most once and non-host binaries skip redundant scans.
+fn detect_by_content_or_guess(target_dir: &Path) -> Option<HostProfile> {
+    let mut best_content: Option<(ProgramTraits, PathBuf)> = None;
+    let mut best_guess: Option<(u64, PathBuf)> = None;
+    for path in programs_in(target_dir) {
+        let Some(bytes) = read_capped(&path, MAX_SCAN_BYTES) else {
+            continue;
+        };
+        if let Some(traits) = scan_host_program(&bytes)
+            && traits.variables >= MIN_HOST_VARIABLES
+        {
+            if !is_americasm_program(&bytes)
+                && best_content
+                    .as_ref()
+                    .is_none_or(|(b, _)| traits.variables > b.variables)
+            {
+                best_content = Some((traits, path));
+            }
+            continue;
+        }
+        if best_content.is_none() {
+            let renders = imported_libraries(&bytes)
+                .iter()
+                .any(|lib| lib == "d3d12.dll" || lib == "dxgi.dll");
+            let size = bytes.len() as u64;
+            if renders
+                && best_guess.as_ref().is_none_or(|(s, _)| size > *s)
+                && !is_americasm_program(&bytes)
+            {
+                best_guess = Some((size, path));
+            }
+        }
+    }
+    if let Some((traits, exe)) = best_content {
+        let name = exe.file_name()?.to_string_lossy().into_owned();
+        return Some(profile(
+            spec_from_traits(&name, &traits),
+            exe,
+            HostSource::Detected,
+        ));
+    }
+    let (_, exe) = best_guess?;
+    guessed_profile(exe)
 }
 
 /// The `.exe` files of `bin\` and of the folder itself.
@@ -1662,5 +1832,60 @@ mod tests {
         );
         assert!(!rv_env.contains_key("LOCALAPPDATA"));
         assert!(!rv_env.contains_key("APPDATA"));
+    }
+
+    #[test]
+    fn detect_host_skips_game_title_exe_and_stays_fast_on_large_binaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_large_game_exe_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Simulate a real 120 MB title executable (`game_scarlett_master.exe`) inside a game folder.
+        let game_exe = dir.join(crate::game_dir::GAME_EXE_FILENAME);
+        let f = fs::File::create(&game_exe).unwrap();
+        f.set_len(120 * 1024 * 1024).unwrap();
+        drop(f);
+
+        let started = std::time::Instant::now();
+        let found = detect_host_in(&dir, None);
+        let elapsed = started.elapsed();
+
+        assert!(
+            found.is_none(),
+            "game_scarlett_master.exe must never be misclassified as a host runtime; got {found:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "detect_host on a folder holding 120 MB game_scarlett_master.exe took {elapsed:?} (must be <100ms to never stall UI)"
+        );
+
+        // Also verify SWAR `find` + single-pass fallback stay fast on a 16 MB unknown `.exe`.
+        let unknown_exe = dir.join("other_big_app.exe");
+        let f2 = fs::File::create(&unknown_exe).unwrap();
+        f2.set_len(16 * 1024 * 1024).unwrap();
+        drop(f2);
+        let t_big = std::time::Instant::now();
+        let found_unknown = detect_host_in(&dir, None);
+        let big_elapsed = t_big.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(found_unknown.is_none());
+        assert!(
+            big_elapsed < std::time::Duration::from_millis(750),
+            "detect_host on 16 MB unknown binary took {big_elapsed:?}"
+        );
+
+        // Alignment boundary checks for SWAR `find` across all 0..16 byte offsets.
+        for offset in 0..16 {
+            let mut buf = vec![b'x'; 48];
+            let needle = b"LARP_DATA_DIR";
+            buf[offset..offset + needle.len()].copy_from_slice(needle);
+            assert_eq!(find(&buf, needle), Some(offset));
+        }
+        assert_eq!(find(b"short", b"longer_needle"), None);
+        assert_eq!(find(b"abc", b"c"), Some(2));
     }
 }

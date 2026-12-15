@@ -264,3 +264,102 @@ pub fn build_detour_stub(
     emit_abs_jmp(&mut out, resume_addr);
     out
 }
+
+/// Builds a skippable entry-detour trampoline: runs `callback`, then either executes the copied
+/// `prologue_bytes` and jumps to `resume_addr` (`target_fn + prologue_bytes.len()`), or, when
+/// the callback set `regs.skip_call != 0`, returns straight to the function's caller, so the
+/// hooked function does not run at all. The stack is as it was at the function's entry, so the
+/// `ret` takes the caller's return address; `rax` is whatever the callback left in it.
+///
+/// `prologue_bytes` must be short enough for a one-byte branch over it (it is at most 32).
+pub fn build_skippable_detour_stub(
+    prologue_bytes: &[u8],
+    resume_addr: usize,
+    callback: HookCallback,
+    user_data: usize,
+) -> Vec<u8> {
+    // The skippable call-site stub with a null target: everything up to and including the
+    // restore of the registers is the same, and so is its skip path.
+    let before = build_skippable_before_stub(0, callback, user_data);
+    // Its tail: cmp (6) + jne (2) + add rsp (7) + abs jmp (14) + add rsp (7) + ret (1).
+    let head_len = before.len() - 37;
+    let normal_len = 7 + prologue_bytes.len() + 14;
+    assert!(normal_len <= 127, "prologue too long for a short branch");
+    let mut out = Vec::with_capacity(before.len() + prologue_bytes.len());
+    out.extend_from_slice(&before[..head_len]);
+    out.extend_from_slice(&[0x48, 0x83, 0x7C, 0x24, 0x58, 0x00]); // cmp qword ptr [rsp+0x58], 0
+    out.extend_from_slice(&[0x75, normal_len as u8]); // jne skip
+    // Normal path: restore RSP, run the copied prologue, go on in the function.
+    out.extend_from_slice(&[0x48, 0x81, 0xC4, 0xC8, 0x00, 0x00, 0x00]); // add rsp, 0xC8
+    out.extend_from_slice(prologue_bytes);
+    emit_abs_jmp(&mut out, resume_addr);
+    // Skip path: restore RSP and return to the function's caller.
+    out.extend_from_slice(&[0x48, 0x81, 0xC4, 0xC8, 0x00, 0x00, 0x00]); // add rsp, 0xC8
+    out.push(0xC3); // ret
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+
+    extern "C" fn nop_cb(_regs: *mut HookRegs, _user: usize) {}
+
+    #[test]
+    fn skippable_detour_stub_branches_to_a_plain_return_and_else_runs_the_prologue() {
+        let prologue = [0x56u8, 0x57, 0x48, 0x83, 0xEC, 0x20]; // push rsi; push rdi; sub rsp, 0x20
+        let resume = 0x1400_1006usize;
+        let base = 0x1400_0000u64;
+        let stub = build_skippable_detour_stub(&prologue, resume, nop_cb, 0x1234);
+
+        // Same head as the skippable call-site stub, which is in use on live call sites.
+        let before = build_skippable_before_stub(0, nop_cb, 0x1234);
+        let head_len = before.len() - 37;
+        assert_eq!(stub[..head_len], before[..head_len]);
+
+        // Decode the tail: cmp, jne, then the two paths.
+        let mut d = Decoder::with_ip(
+            64,
+            &stub[head_len..],
+            base + head_len as u64,
+            DecoderOptions::NONE,
+        );
+        let cmp = d.decode();
+        assert_eq!(cmp.mnemonic(), Mnemonic::Cmp);
+        assert_eq!(cmp.memory_base(), Register::RSP);
+        assert_eq!(cmp.memory_displacement64(), 0x58);
+        let jne = d.decode();
+        assert_eq!(jne.mnemonic(), Mnemonic::Jne);
+        let skip_at = jne.near_branch_target();
+
+        // Normal path: add rsp, the prologue byte for byte, then the jump to the resume address.
+        let add = d.decode();
+        assert_eq!(add.mnemonic(), Mnemonic::Add);
+        assert_eq!(add.op0_register(), Register::RSP);
+        assert_eq!(add.immediate32(), 0xC8);
+        let pro_at = (d.ip() - base) as usize;
+        assert_eq!(stub[pro_at..pro_at + prologue.len()], prologue);
+        for _ in 0..3 {
+            assert!(!d.decode().is_invalid());
+        }
+        let jmp = d.decode();
+        assert_eq!(jmp.mnemonic(), Mnemonic::Jmp);
+        assert_eq!(jmp.op0_kind(), OpKind::Memory);
+        let slot = (jmp.next_ip() - base) as usize;
+        assert_eq!(
+            u64::from_le_bytes(stub[slot..slot + 8].try_into().unwrap()),
+            resume as u64
+        );
+
+        // Skip path: exactly where the branch lands, add rsp and ret, and nothing after.
+        assert_eq!(skip_at, base + slot as u64 + 8);
+        let mut d = Decoder::with_ip(64, &stub[slot + 8..], skip_at, DecoderOptions::NONE);
+        let add = d.decode();
+        assert_eq!(add.mnemonic(), Mnemonic::Add);
+        assert_eq!(add.op0_register(), Register::RSP);
+        assert_eq!(add.immediate32(), 0xC8);
+        assert_eq!(d.decode().mnemonic(), Mnemonic::Ret);
+        assert!(!d.can_decode());
+    }
+}

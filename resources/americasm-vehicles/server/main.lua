@@ -592,6 +592,10 @@ RegisterCommand("vlights", function(src, _args)
     if pid == nil then
         return
     end
+    if not lib.throttle("vehicles:controls", pid, 5, 1) then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "[DENIED] Slow down.")
+        return
+    end
     local netId = playerOwnedVehicle[pid]
     local veh = netId and vehiclesById[netId]
     if not canManage(pid, veh) then
@@ -607,6 +611,10 @@ end, false)
 RegisterCommand("vengine", function(src, _args)
     local pid = parsePlayerId(src)
     if pid == nil then
+        return
+    end
+    if not lib.throttle("vehicles:controls", pid, 5, 1) then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "[DENIED] Slow down.")
         return
     end
     local netId = playerOwnedVehicle[pid]
@@ -625,6 +633,9 @@ AddEventHandler("onResourceStart", function(resName)
         GlobalState.active_vehicles = 0
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:vehicles:mine", function(src)
+                if src and src > 0 and type(lib.throttle) == "function" and not lib.throttle("vehicles:mine", src, 6, 2) then
+                    return nil
+                end
                 return personalVehicle(src)
             end)
         end

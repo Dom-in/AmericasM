@@ -17,19 +17,20 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
+use std::sync::mpsc;
 use std::thread;
 
 use americasm_installer::{
-    AppDataLayout, ConnectTarget, FolderValidation, FriendlyError, LauncherConfig,
-    PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, SignedInstallState, WizardAction,
-    WizardMode, WizardOutcome, WizardPage, WizardState, auto_detect_install_dirs,
+    AppDataLayout, ConnectTarget, FolderInspection, FolderValidation, FriendlyError,
+    LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, SignedInstallState,
+    WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState, auto_detect_install_dirs,
     build_game_launch_spec_with_appdata, build_shortcut_specs, cleanup_stale_old_files,
-    default_saved_path_file, friendly_error, inspect_install, inspect_signed_install_state,
-    launch_watch, load_saved_install_path, perform_signed_github_update_with_progress,
-    prepare_isolated_launch_dirs_with_appdata, program, read_appdata_launcher_config,
-    read_launcher_config, refresh_keeps_shortcut, resolve_active_appdata_for_target,
-    resolve_effective_launch_settings, resolve_release_pubkey, save_install_path,
-    shortcut_belongs_to, uninstall, write_launcher_config,
+    default_saved_path_file, friendly_error, host_display_name, inspect_folder_for_wizard,
+    inspect_install, inspect_signed_install_state, launch_watch, load_saved_install_path,
+    perform_signed_github_update_with_progress, prepare_isolated_launch_dirs_with_appdata, program,
+    read_appdata_launcher_config, read_launcher_config, refresh_keeps_shortcut,
+    resolve_active_appdata_for_target, resolve_effective_launch_settings, resolve_release_pubkey,
+    save_install_path, shortcut_belongs_to, uninstall, write_launcher_config,
 };
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND as WinHwnd;
@@ -80,36 +81,39 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
     WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
-    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP,
 };
 
 // -----------------------------------------------------------------------------
-// Color tokens (flat fills only: no gradients, no glow)
+// Color tokens (unified AmericasM Logo Palette derived from americasm-logo.svg)
 // -----------------------------------------------------------------------------
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-const COL_BG_TOPBAR: COLORREF = rgb(16, 24, 33);
-const COL_BG_CANVAS: COLORREF = rgb(22, 34, 48);
-const COL_BG_SURFACE: COLORREF = rgb(32, 48, 66);
-const COL_BG_SURFACE_HOVER: COLORREF = rgb(43, 64, 85);
-const COL_BG_INSET: COLORREF = rgb(13, 22, 32);
-const COL_BORDER: COLORREF = rgb(59, 80, 100);
-const COL_BORDER_SUBTLE: COLORREF = rgb(38, 57, 76);
-const COL_TEXT_PRIMARY: COLORREF = rgb(244, 247, 251);
-const COL_TEXT_SECONDARY: COLORREF = rgb(196, 210, 223);
-const COL_TEXT_MUTED: COLORREF = rgb(165, 185, 203);
-const COL_ACCENT_PLAY: COLORREF = rgb(173, 226, 100);
-const COL_ACCENT_PLAY_HOVER: COLORREF = rgb(193, 238, 133);
-const COL_ACCENT_PLAY_PRESS: COLORREF = rgb(154, 207, 83);
-const COL_ACCENT_BLUE: COLORREF = rgb(149, 198, 240);
-const COL_STATUS_OK: COLORREF = rgb(138, 220, 171);
-const COL_STATUS_WARN: COLORREF = rgb(255, 202, 114);
-const COL_STATUS_DANGER: COLORREF = rgb(255, 149, 135);
-const COL_STATUS_DANGER_HOVER: COLORREF = rgb(255, 173, 158);
+const COL_BG_TOPBAR: COLORREF = rgb(23, 26, 33);
+const COL_BG_CANVAS: COLORREF = rgb(27, 34, 44);
+const COL_BG_SURFACE: COLORREF = rgb(35, 44, 57);
+const COL_BG_SURFACE_HOVER: COLORREF = rgb(42, 53, 69);
+const COL_BG_INSET: COLORREF = rgb(14, 19, 25);
+const COL_BORDER: COLORREF = rgb(46, 58, 75);
+const COL_BORDER_SUBTLE: COLORREF = rgb(35, 44, 58);
+const COL_WHITE: COLORREF = rgb(255, 255, 255);
+const COL_TEXT_PRIMARY: COLORREF = rgb(240, 244, 248);
+const COL_TEXT_SECONDARY: COLORREF = rgb(206, 218, 230);
+const COL_TEXT_MUTED: COLORREF = rgb(154, 176, 196);
+const COL_BRAND_GREEN: COLORREF = rgb(91, 142, 28);
+const COL_BRAND_GREEN_HI: COLORREF = rgb(115, 179, 36);
+const COL_ACCENT_PLAY: COLORREF = rgb(76, 122, 23);
+const COL_ACCENT_PLAY_HOVER: COLORREF = rgb(91, 142, 28);
+const COL_ACCENT_PLAY_PRESS: COLORREF = rgb(62, 102, 18);
+const COL_ACCENT_BLUE: COLORREF = rgb(112, 184, 240);
+const COL_STATUS_OK: COLORREF = rgb(88, 206, 130);
+const COL_STATUS_WARN: COLORREF = rgb(236, 180, 62);
+const COL_STATUS_DANGER: COLORREF = rgb(245, 134, 128);
+const COL_STATUS_DANGER_HOVER: COLORREF = rgb(252, 158, 152);
 
 #[path = "cover.rs"]
 mod cover;
@@ -139,7 +143,11 @@ const ICON_COMPLETED: &str = "\u{E930}";
 const ICON_ERROR: &str = "\u{E783}";
 
 const WM_APP_WORKER_EVENT: u32 = WM_APP + 1;
+const WM_APP_VALIDATION_DONE: u32 = WM_APP + 2;
+const WM_APP_DETECT_DONE: u32 = WM_APP + 3;
 const TIMER_SMOOTH_PROGRESS: usize = 1;
+const TIMER_VALIDATE_DEBOUNCE: usize = 2;
+const VALIDATE_DEBOUNCE_MS: u32 = 160;
 const EDIT_PATH_ID: i32 = 1001;
 
 // -----------------------------------------------------------------------------
@@ -396,6 +404,18 @@ impl std::fmt::Display for GameAlreadyRunning {
 }
 
 impl std::error::Error for GameAlreadyRunning {}
+
+/// Pure in-memory case-insensitive path comparison (never touches disk during `WM_PAINT`).
+fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
 
 /// `true` when two program paths name the same file (case and slashes ignored).
 fn same_program_path(a: &Path, b: &Path) -> bool {
@@ -1045,7 +1065,7 @@ unsafe fn draw_brand_mark(hdc: *mut core::ffi::c_void, icon: HICON, x: i32, y: i
     for (color, points) in [
         (rgb(67, 108, 18), &[(148, 44), (126, 96), (138, 122)][..]),
         (
-            COL_ACCENT_PLAY,
+            COL_BRAND_GREEN,
             &[(148, 44), (182, 122), (138, 122), (126, 96)],
         ),
         (
@@ -1128,14 +1148,14 @@ unsafe fn paint_button(
     } else {
         match kind {
             BtnKind::Primary => {
-                let f = if st.pressed {
-                    COL_ACCENT_PLAY_PRESS
+                let (f, b) = if st.pressed {
+                    (COL_ACCENT_PLAY_PRESS, COL_ACCENT_PLAY_PRESS)
                 } else if st.hovered {
-                    COL_ACCENT_PLAY_HOVER
+                    (COL_ACCENT_PLAY_HOVER, COL_BRAND_GREEN_HI)
                 } else {
-                    COL_ACCENT_PLAY
+                    (COL_ACCENT_PLAY, COL_BRAND_GREEN)
                 };
-                (Some(f), f, COL_BG_INSET)
+                (Some(f), b, COL_WHITE)
             }
             BtnKind::Danger => {
                 let f = if st.hovered || st.pressed {
@@ -1422,9 +1442,16 @@ struct WizardWindowState {
     launch_after_close: bool,
     launch_just_updated: bool,
     open_hub_after_close: bool,
-    candidate_tags: Vec<&'static str>,
+    candidate_tags: Vec<String>,
     details_copied: bool,
     shortcut_summary: String,
+    validation_gen: u64,
+    validation_pending: bool,
+    pending_validate_dir: Option<PathBuf>,
+    validation_tx: Option<mpsc::Sender<(u64, PathBuf)>>,
+    detect_running: bool,
+    auto_prefill_eligible: bool,
+    user_edited_path: bool,
 }
 
 impl WizardWindowState {
@@ -1528,6 +1555,167 @@ impl WizardWindowState {
             SendMessageW(self.edit_hwnd, EM_SETSEL, 0, -1);
         }
         self.invalidate();
+    }
+
+    fn start_validation_worker(&mut self) {
+        if self.validation_tx.is_some() || self.hwnd.is_null() {
+            return;
+        }
+        let hwnd_raw = self.hwnd as usize;
+        let (tx, rx) = mpsc::channel::<(u64, PathBuf)>();
+        if thread::Builder::new()
+            .name("wizard-folder-check".to_owned())
+            .spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    // Coalesce burst edits to only the latest pending path.
+                    while let Ok(newer) = rx.try_recv() {
+                        job = newer;
+                    }
+                    let (gen_id, dir) = job;
+                    let inspection = inspect_folder_for_wizard(&dir);
+                    let boxed = Box::into_raw(Box::new((gen_id, inspection)));
+                    unsafe {
+                        if PostMessageW(
+                            hwnd_raw as HWND,
+                            WM_APP_VALIDATION_DONE,
+                            0,
+                            boxed as LPARAM,
+                        ) == 0
+                        {
+                            drop(Box::from_raw(boxed));
+                            break;
+                        }
+                    }
+                }
+            })
+            .is_ok()
+        {
+            self.validation_tx = Some(tx);
+        }
+    }
+
+    fn start_detect_worker(&mut self) {
+        if !self.detect_running || self.hwnd.is_null() {
+            return;
+        }
+        let hwnd_raw = self.hwnd as usize;
+        let _ = thread::Builder::new()
+            .name("wizard-auto-detect".to_owned())
+            .spawn(move || {
+                let detected = auto_detect_install_dirs();
+                let tags = compute_candidate_tags(&detected);
+                let boxed = Box::into_raw(Box::new((detected, tags)));
+                unsafe {
+                    if PostMessageW(hwnd_raw as HWND, WM_APP_DETECT_DONE, 0, boxed as LPARAM) == 0 {
+                        drop(Box::from_raw(boxed));
+                    }
+                }
+            });
+    }
+
+    fn schedule_folder_validation(&mut self, dir: PathBuf, debounce: bool) {
+        self.validation_gen = self.validation_gen.wrapping_add(1).max(1);
+        if dir.as_os_str().is_empty() {
+            self.pending_validate_dir = None;
+            self.validation_pending = false;
+            if !self.hwnd.is_null() {
+                unsafe { KillTimer(self.hwnd, TIMER_VALIDATE_DEBOUNCE) };
+            }
+            self.wizard.apply_folder_inspection(FolderInspection {
+                target_dir: PathBuf::new(),
+                validation: FolderValidation::Invalid {
+                    summary: "Choose the folder where your game is installed.".to_owned(),
+                },
+                mode: WizardMode::FreshInstall,
+                auto_update_on_launch: None,
+            });
+            return;
+        }
+        self.wizard.target_dir = dir.clone();
+        self.validation_pending = true;
+        if debounce && !self.hwnd.is_null() {
+            self.pending_validate_dir = Some(dir);
+            unsafe {
+                SetTimer(
+                    self.hwnd,
+                    TIMER_VALIDATE_DEBOUNCE,
+                    VALIDATE_DEBOUNCE_MS,
+                    None,
+                );
+            }
+        } else {
+            self.pending_validate_dir = None;
+            if !self.hwnd.is_null() {
+                unsafe { KillTimer(self.hwnd, TIMER_VALIDATE_DEBOUNCE) };
+            }
+            if let Some(tx) = &self.validation_tx {
+                let _ = tx.send((self.validation_gen, dir));
+            }
+        }
+    }
+
+    fn flush_debounced_validation(&mut self) {
+        if !self.hwnd.is_null() {
+            unsafe { KillTimer(self.hwnd, TIMER_VALIDATE_DEBOUNCE) };
+        }
+        if let Some(dir) = self.pending_validate_dir.take()
+            && let Some(tx) = &self.validation_tx
+        {
+            let _ = tx.send((self.validation_gen, dir));
+        }
+    }
+
+    fn apply_validation_result(&mut self, gen_id: u64, inspection: FolderInspection) {
+        if gen_id != self.validation_gen {
+            return;
+        }
+        self.validation_pending = false;
+        self.wizard.apply_folder_inspection(inspection);
+        self.maybe_auto_prefill_detected();
+        self.invalidate();
+    }
+
+    fn apply_detected_candidates(&mut self, candidates: Vec<PathBuf>, tags: Vec<String>) {
+        self.detect_running = false;
+        self.wizard.detected_candidates = candidates;
+        self.candidate_tags = tags;
+        self.maybe_auto_prefill_detected();
+        self.invalidate();
+    }
+
+    /// Pre-fills the first detected valid host runner folder when the initial default path has no
+    /// valid host (e.g. empty, missing, or pointing at raw game files) and the user hasn't
+    /// explicitly passed `--target` or edited the folder input yet.
+    fn maybe_auto_prefill_detected(&mut self) {
+        if !self.auto_prefill_eligible
+            || self.user_edited_path
+            || self.validation_pending
+            || self.detect_running
+        {
+            return;
+        }
+        let has_valid_host = matches!(
+            self.wizard.validation,
+            FolderValidation::Valid {
+                has_larp_exe: true,
+                ..
+            }
+        );
+        if has_valid_host {
+            self.auto_prefill_eligible = false;
+            return;
+        }
+        if let Some(best) = self
+            .wizard
+            .detected_candidates
+            .iter()
+            .find(|p| !paths_equal_ignore_case(p, &self.wizard.target_dir))
+            .cloned()
+        {
+            self.auto_prefill_eligible = false;
+            self.schedule_folder_validation(best, false);
+            self.sync_edit();
+        }
     }
 
     fn after_page_change(&mut self) {
@@ -1742,6 +1930,9 @@ impl WizardWindowState {
     fn primary_action(&mut self) {
         match self.wizard.page {
             WizardPage::Welcome | WizardPage::Options => {
+                if self.validation_pending {
+                    return;
+                }
                 if self.wizard.start_now() {
                     self.after_page_change();
                     self.trigger_worker();
@@ -1752,6 +1943,9 @@ impl WizardWindowState {
                 }
             }
             WizardPage::InstallFolder => {
+                if self.validation_pending {
+                    return;
+                }
                 if self.wizard.confirm_folder() {
                     self.after_page_change();
                 }
@@ -1810,13 +2004,12 @@ impl WizardWindowState {
                 self.focus_edit();
             }
             ControlId::BtnBrowse => {
-                let init = self
-                    .wizard
-                    .target_dir
-                    .is_dir()
+                let raw_path = self.wizard.target_dir.to_string_lossy();
+                let init = (!raw_path.starts_with(r"\\") && self.wizard.target_dir.is_dir())
                     .then_some(self.wizard.target_dir.as_path());
                 if let Some(chosen) = pick_folder_modern(self.hwnd, init) {
-                    self.wizard.set_target_dir(chosen);
+                    self.user_edited_path = true;
+                    self.schedule_folder_validation(chosen, false);
                     self.sync_edit();
                     self.invalidate();
                 }
@@ -1871,7 +2064,8 @@ impl WizardWindowState {
             }
             ControlId::Candidate(idx) => {
                 if let Some(path) = self.wizard.detected_candidates.get(idx).cloned() {
-                    self.wizard.set_target_dir(path);
+                    self.user_edited_path = true;
+                    self.schedule_folder_validation(path, false);
                     self.sync_edit();
                     self.invalidate();
                 }
@@ -2003,6 +2197,7 @@ impl WizardWindowState {
 
             // Header: brand, version, steps
             fill_solid(hdc, &mk_rect(0, 0, w, header_h), COL_BG_TOPBAR);
+            fill_solid(hdc, &mk_rect(0, 0, w, self.s(2)), COL_BRAND_GREEN);
             draw_hline(hdc, 0, w, header_h - 1, COL_BORDER);
             let pad = self.s(WIZARD_PAD);
             draw_brand_mark(hdc, self.icon_small, pad, self.s(18), self.s(28));
@@ -2207,16 +2402,24 @@ impl WizardWindowState {
             }
             let line_y = r.top + self.s(54);
             let dot = self.s(8);
+            let (status_col, status_txt) = if self.validation_pending {
+                (COL_ACCENT_BLUE, "Checking folder…")
+            } else {
+                (
+                    validation_color(&self.wizard.validation),
+                    self.wizard.validation.summary(),
+                )
+            };
             fill_solid(
                 hdc,
                 &mk_rect(inner_l, line_y + (self.s(18) - dot) / 2, dot, dot),
-                validation_color(&self.wizard.validation),
+                status_col,
             );
             draw_text(
                 hdc,
                 self.fonts.small,
                 COL_TEXT_SECONDARY,
-                self.wizard.validation.summary(),
+                status_txt,
                 mk_rect(
                     inner_l + self.s(16),
                     line_y,
@@ -2433,7 +2636,7 @@ impl WizardWindowState {
                 top,
                 cw,
                 "Choose your game folder",
-                "Pick the folder your game runs from. It holds larp.exe (in bin) or vodka.exe.",
+                "Pick your host runtime folder (VODKA, larp, Hyperport, OceanDrive, or Ravana).",
             );
 
             let f = self.edit_frame_rect(w);
@@ -2446,6 +2649,24 @@ impl WizardWindowState {
                 COL_BORDER
             };
             draw_flat_box(hdc, &f, COL_BG_INSET, frame_border);
+            // The live window shows the path in its edit control on top of this frame; the
+            // offscreen test captures have no child window, so they draw the path here instead.
+            #[cfg(test)]
+            if self.edit_hwnd.is_null() {
+                draw_text(
+                    hdc,
+                    self.fonts.mono,
+                    COL_TEXT_PRIMARY,
+                    &self.wizard.target_dir.to_string_lossy(),
+                    mk_rect(
+                        f.left + self.s(12),
+                        f.top,
+                        f.right - f.left - self.s(22),
+                        f.bottom - f.top,
+                    ),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
             self.hits.push(HitRegion {
                 id: ControlId::EditPath,
                 rect: f,
@@ -2462,16 +2683,24 @@ impl WizardWindowState {
 
             let val_y = f.bottom + self.s(14);
             let dot = self.s(8);
+            let (val_col, val_txt) = if self.validation_pending {
+                (COL_ACCENT_BLUE, "Checking folder…")
+            } else {
+                (
+                    validation_color(&self.wizard.validation),
+                    self.wizard.validation.summary(),
+                )
+            };
             fill_solid(
                 hdc,
                 &mk_rect(pad, val_y + (self.s(20) - dot) / 2, dot, dot),
-                validation_color(&self.wizard.validation),
+                val_col,
             );
             draw_text(
                 hdc,
                 self.fonts.body,
                 COL_TEXT_PRIMARY,
-                self.wizard.validation.summary(),
+                val_txt,
                 mk_rect(pad + self.s(16), val_y, cw - self.s(16), self.s(40)),
                 DT_LEFT | DT_WORDBREAK,
             );
@@ -2487,11 +2716,16 @@ impl WizardWindowState {
             );
             let rows_top = label_y + self.s(22);
             if self.wizard.detected_candidates.is_empty() {
+                let empty_msg = if self.detect_running {
+                    "Scanning this PC for your game folder…"
+                } else {
+                    "Setup didn't find a game on this PC. Use Browse… to pick the folder."
+                };
                 draw_text(
                     hdc,
                     self.fonts.small,
                     COL_TEXT_SECONDARY,
-                    "Setup didn't find a game on this PC. Use Browse… to pick the folder.",
+                    empty_msg,
                     mk_rect(pad, rows_top, cw, self.s(20)),
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
@@ -2505,7 +2739,7 @@ impl WizardWindowState {
             for (i, cand) in candidates.iter().take(max_rows).enumerate() {
                 let id = ControlId::Candidate(i);
                 let r = mk_rect(pad, rows_top + (i as i32) * step, cw, row_h);
-                let selected = *cand == self.wizard.target_dir;
+                let selected = paths_equal_ignore_case(cand, &self.wizard.target_dir);
                 let hovered = self.hovered == Some(id);
                 let fill = if selected || hovered {
                     COL_BG_SURFACE_HOVER
@@ -2530,12 +2764,19 @@ impl WizardWindowState {
                     COL_ACCENT_BLUE,
                     hovered,
                 );
-                let tag = self.candidate_tags.get(i).copied().unwrap_or("");
+                let tag = self.candidate_tags.get(i).map(String::as_str).unwrap_or("");
+                let tag_col = if tag.contains("Installed") || tag.contains("installed") {
+                    COL_STATUS_OK
+                } else if !tag.is_empty() && !tag.starts_with("Possible") {
+                    COL_ACCENT_BLUE
+                } else {
+                    COL_TEXT_MUTED
+                };
                 let tag_w = measure_text(hdc, self.fonts.small, tag);
                 draw_text(
                     hdc,
                     self.fonts.small,
-                    COL_TEXT_MUTED,
+                    tag_col,
                     tag,
                     mk_rect(r.right - self.s(14) - tag_w, r.top, tag_w + 2, row_h),
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -2912,7 +3153,7 @@ impl WizardWindowState {
         foot_top: i32,
         foot_h: i32,
     ) {
-        let can = self.wizard.validation.can_proceed();
+        let can = !self.validation_pending && self.wizard.validation.can_proceed();
         let existing = matches!(self.wizard.mode, WizardMode::ExistingInstall { .. });
         let needs_attention = matches!(
             self.wizard.validation,
@@ -2922,7 +3163,9 @@ impl WizardWindowState {
         let (buttons, note): (Vec<(ControlId, &str, BtnKind, bool)>, &str) = match self.wizard.page
         {
             WizardPage::Welcome | WizardPage::Options => {
-                let primary = if !can {
+                let primary = if self.validation_pending {
+                    (ControlId::BtnPrimary, "Checking…", BtnKind::Secondary, false)
+                } else if !can {
                     (
                         ControlId::BtnPrimary,
                         "Choose folder…",
@@ -3059,6 +3302,25 @@ impl WizardWindowState {
     }
 }
 
+fn compute_candidate_tags(candidates: &[PathBuf]) -> Vec<String> {
+    candidates
+        .iter()
+        .map(|p| {
+            let installed = inspect_install(p, None)
+                .map(|s| s.installed)
+                .unwrap_or(false);
+            let runner = americasm_installer::host::detect_host(p)
+                .map(|h| host_display_name(&h.name));
+            match (runner, installed) {
+                (Some(name), true) => format!("{name} · Installed"),
+                (Some(name), false) => name,
+                (None, true) => "AmericasM installed".to_owned(),
+                (None, false) => "Possible host".to_owned(),
+            }
+        })
+        .collect()
+}
+
 /// Opens Setup: one click installs into the detected game folder; an existing install offers
 /// Update, Repair and Uninstall.
 pub fn run_setup_wizard(
@@ -3069,16 +3331,26 @@ pub fn run_setup_wizard(
     // A folder named with `--target` comes first, shown as it is even when no game is there,
     // so Setup never quietly works on another folder. Then Setup started from a game folder (or
     // its bin\) works on that folder, so a player with two installs manages the one they opened
-    // Setup from. Otherwise: the remembered folder.
+    // Setup from. Otherwise: the remembered folder. Heavy folder validation and drive auto-detect
+    // run off the UI thread after the window opens so Setup stays responsive immediately.
+    let explicit_target = target.is_some();
     let own_folder = std::env::current_exe()
         .ok()
         .and_then(|exe| program::own_install_folder(&exe));
     let remembered = default_saved_path_file()
         .as_deref()
         .and_then(load_saved_install_path);
-    let detected = auto_detect_install_dirs();
-    let wizard = WizardState::new(target.or(own_folder).or(remembered), detected);
-    run_setup_wizard_with(wizard, pubkey_override, force)
+    let initial_dir = target.or(own_folder).or(remembered).unwrap_or_default();
+    let needs_initial_check = !initial_dir.as_os_str().is_empty();
+    let wizard = WizardState::new_unvalidated(initial_dir, Vec::new());
+    run_setup_wizard_with(
+        wizard,
+        pubkey_override,
+        force,
+        needs_initial_check,
+        true,
+        !explicit_target,
+    )
 }
 
 /// Uninstall from Installed apps: Setup opens on `target_dir` with Uninstall chosen, so the
@@ -3106,16 +3378,25 @@ It was removed from Installed apps.",
     }
     let mut wizard = WizardState::new(Some(target_dir), Vec::new());
     wizard.select_action(WizardAction::Uninstall);
-    run_setup_wizard_with(wizard, None, false)
+    run_setup_wizard_with(wizard, None, false, false, false, false)
 }
 
 fn run_setup_wizard_with(
     wizard: WizardState,
     pubkey_override: Option<String>,
     force: bool,
+    needs_initial_validation: bool,
+    run_auto_detect: bool,
+    auto_prefill_eligible: bool,
 ) -> Result<()> {
-    let (launch_target, open_hub_target) =
-        run_wizard_window(wizard, pubkey_override.clone(), force)?;
+    let (launch_target, open_hub_target) = run_wizard_window(
+        wizard,
+        pubkey_override.clone(),
+        force,
+        needs_initial_validation,
+        run_auto_detect,
+        auto_prefill_eligible,
+    )?;
     if let Some(target_dir) = open_hub_target {
         return run_quick_play_hub(Some(target_dir));
     }
@@ -3131,23 +3412,12 @@ fn run_wizard_window(
     wizard: WizardState,
     pubkey_override: Option<String>,
     force_install: bool,
+    needs_initial_validation: bool,
+    run_auto_detect: bool,
+    auto_prefill_eligible: bool,
 ) -> Result<(Option<(PathBuf, bool)>, Option<PathBuf>)> {
-    let candidate_tags = wizard
-        .detected_candidates
-        .iter()
-        .map(|p| {
-            if inspect_install(p, None)
-                .map(|s| s.installed)
-                .unwrap_or(false)
-            {
-                "AmericasM installed"
-            } else if americasm_installer::host::detect_host(p).is_some() {
-                "Game found"
-            } else {
-                "Possible game"
-            }
-        })
-        .collect();
+    let _com = ComGuard::init();
+    let candidate_tags = compute_candidate_tags(&wizard.detected_candidates);
 
     unsafe {
         let hinstance = GetModuleHandleW(null());
@@ -3173,7 +3443,7 @@ fn run_wizard_window(
         RegisterClassExW(&wc);
 
         let sys_dpi = GetDpiForSystem().max(96);
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let (win_w, win_h) = outer_window_size(WIZARD_CLIENT_W, WIZARD_CLIENT_H, style, sys_dpi);
         let (x, y) = centered_origin(win_w, win_h);
 
@@ -3201,6 +3471,13 @@ fn run_wizard_window(
             candidate_tags,
             details_copied: false,
             shortcut_summary: String::new(),
+            validation_gen: 0,
+            validation_pending: needs_initial_validation,
+            pending_validate_dir: None,
+            validation_tx: None,
+            detect_running: run_auto_detect,
+            auto_prefill_eligible,
+            user_edited_path: false,
         });
         let state_ptr = Box::into_raw(state);
 
@@ -3312,6 +3589,14 @@ unsafe extern "system" fn wizard_wndproc(
                     SendMessageW(st.edit_hwnd, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
                 }
                 st.sync_edit();
+                st.start_validation_worker();
+                if st.validation_pending {
+                    let initial = st.wizard.target_dir.clone();
+                    st.schedule_folder_validation(initial, false);
+                }
+                if st.detect_running {
+                    st.start_detect_worker();
+                }
                 0
             }
             WM_DPICHANGED => {
@@ -3356,8 +3641,12 @@ unsafe extern "system" fn wizard_wndproc(
                     match code {
                         EN_CHANGE if !st.suppress_edit_change => {
                             let txt = st.read_edit_text();
-                            st.wizard.set_target_dir(PathBuf::from(txt.trim()));
-                            st.invalidate();
+                            let trimmed = PathBuf::from(txt.trim());
+                            st.user_edited_path = true;
+                            if trimmed != st.wizard.target_dir {
+                                st.schedule_folder_validation(trimmed, true);
+                                st.invalidate();
+                            }
                         }
                         EN_SETFOCUS => {
                             st.focus = Some(ControlId::EditPath);
@@ -3476,7 +3765,20 @@ unsafe extern "system" fn wizard_wndproc(
                         st.display_progress += (target - st.display_progress) * 0.2;
                         st.invalidate();
                     }
+                } else if wparam == TIMER_VALIDATE_DEBOUNCE {
+                    st.flush_debounced_validation();
                 }
+                0
+            }
+            WM_APP_VALIDATION_DONE => {
+                let (gen_id, inspection) = *Box::from_raw(lparam as *mut (u64, FolderInspection));
+                st.apply_validation_result(gen_id, inspection);
+                0
+            }
+            WM_APP_DETECT_DONE => {
+                let (candidates, tags) =
+                    *Box::from_raw(lparam as *mut (Vec<PathBuf>, Vec<String>));
+                st.apply_detected_candidates(candidates, tags);
                 0
             }
             WM_APP_WORKER_EVENT => {
@@ -3501,6 +3803,9 @@ unsafe extern "system" fn wizard_wndproc(
                 0
             }
             WM_DESTROY => {
+                KillTimer(hwnd, TIMER_SMOOTH_PROGRESS);
+                KillTimer(hwnd, TIMER_VALIDATE_DEBOUNCE);
+                st.validation_tx = None;
                 PostQuitMessage(0);
                 0
             }
@@ -3938,7 +4243,7 @@ impl SplashState {
                 if failed {
                     COL_STATUS_DANGER
                 } else {
-                    COL_ACCENT_PLAY
+                    COL_BRAND_GREEN
                 },
             );
             // Keep the full width for recovery actions and multi-line notices.
@@ -4042,7 +4347,7 @@ impl SplashState {
                     fill_solid(
                         hdc,
                         &mk_rect(bar.left + 1, bar.top + 1, fill_w, bar.bottom - bar.top - 2),
-                        COL_ACCENT_PLAY,
+                        COL_BRAND_GREEN,
                     );
                 }
                 // While the game starts, Close leaves it running and closes this window.
@@ -4471,6 +4776,7 @@ unsafe extern "system" fn splash_wndproc(
                 0
             }
             WM_DESTROY => {
+                KillTimer(hwnd, TIMER_SMOOTH_PROGRESS);
                 PostQuitMessage(0);
                 0
             }
@@ -4631,5 +4937,248 @@ mod gui_setup_tests {
         );
 
         let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn wizard_folder_validation_is_non_blocking_and_drops_stale_generations() {
+        let game_dir = temp_dir("wizard_non_blocking_game_dir");
+        let host_dir = temp_dir("wizard_non_blocking_host_dir");
+        std::fs::create_dir_all(host_dir.join("bin")).unwrap();
+        std::fs::write(host_dir.join("bin").join("larp.exe"), b"MZ").unwrap();
+        std::fs::write(host_dir.join("game-dir.txt"), format!("{}\n", game_dir.display())).unwrap();
+
+        // Create a 120 MB `game_scarlett_master.exe` matching a real game install folder.
+        let exe = game_dir.join(americasm_installer::game_dir::GAME_EXE_FILENAME);
+        let f = std::fs::File::create(&exe).unwrap();
+        f.set_len(120 * 1024 * 1024).unwrap();
+        drop(f);
+
+        let (tx, rx) = mpsc::channel();
+        let mut st = WizardWindowState {
+            hwnd: null_mut(),
+            edit_hwnd: null_mut(),
+            edit_bg_brush: null_mut(),
+            icon_small: null_mut(),
+            dpi: 96,
+            fonts: FontSet::create(96),
+            wizard: WizardState::new_unvalidated(PathBuf::new(), Vec::new()),
+            pubkey_override: None,
+            force_install: false,
+            display_progress: 0.0,
+            hits: Vec::new(),
+            hovered: None,
+            pressed: None,
+            focus: None,
+            focus_visible: false,
+            tracking_mouse: false,
+            suppress_edit_change: false,
+            launch_after_close: false,
+            launch_just_updated: false,
+            open_hub_after_close: false,
+            candidate_tags: Vec::new(),
+            details_copied: false,
+            shortcut_summary: String::new(),
+            validation_gen: 0,
+            validation_pending: false,
+            pending_validate_dir: None,
+            validation_tx: Some(tx),
+            detect_running: false,
+            auto_prefill_eligible: false,
+            user_edited_path: false,
+        };
+
+        // Scheduling validation on the UI thread must return immediately (< 5 ms) with zero disk scan.
+        let t0 = std::time::Instant::now();
+        st.schedule_folder_validation(game_dir.clone(), false);
+        let ui_elapsed = t0.elapsed();
+        assert!(
+            ui_elapsed < std::time::Duration::from_millis(5),
+            "schedule_folder_validation blocked UI thread for {ui_elapsed:?}"
+        );
+        assert!(st.validation_pending);
+        let (gen1, queued_dir1) = rx.try_recv().expect("first validation job queued");
+        assert_eq!(queued_dir1, game_dir);
+
+        // User picks a newer folder before job 1 finishes -> job 1's result must be ignored.
+        st.schedule_folder_validation(host_dir.clone(), false);
+        let (gen2, queued_dir2) = rx.try_recv().expect("second validation job queued");
+        assert_eq!(queued_dir2, host_dir);
+        assert_ne!(gen1, gen2);
+
+        // Run both inspections off-thread (proving `game_dir` with 120 MB exe is also instant).
+        let t_check = std::time::Instant::now();
+        let stale_insp = inspect_folder_for_wizard(&queued_dir1);
+        let check_elapsed = t_check.elapsed();
+        assert!(
+            check_elapsed < std::time::Duration::from_millis(100),
+            "inspect_folder_for_wizard on 120 MB game dir took {check_elapsed:?}"
+        );
+        assert!(
+            matches!(stale_insp.validation, FolderValidation::NeedsAttention { ref summary } if summary.contains("game_scarlett_master.exe")),
+            "expected helpful game-files guidance, got {:?}",
+            stale_insp.validation
+        );
+
+        // Delivering stale generation must NOT overwrite the newer target or clear pending state.
+        st.apply_validation_result(gen1, stale_insp);
+        assert!(st.validation_pending);
+        assert_eq!(st.wizard.target_dir, host_dir);
+
+        // Delivering the latest generation settles cleanly and enables proceeding.
+        let fresh_insp = inspect_folder_for_wizard(&queued_dir2);
+        st.apply_validation_result(gen2, fresh_insp);
+        assert!(!st.validation_pending);
+        assert!(st.wizard.validation.can_proceed());
+        assert!(matches!(st.wizard.validation, FolderValidation::Valid { .. }));
+
+        let _ = std::fs::remove_dir_all(&game_dir);
+        let _ = std::fs::remove_dir_all(&host_dir);
+    }
+
+    #[test]
+    fn wizard_auto_prefills_first_detected_runner_and_tags_all_supported_runners() {
+        let root = temp_dir("wizard_auto_prefill");
+        let raw_game = root.join("RawGame");
+        std::fs::create_dir_all(&raw_game).unwrap();
+        std::fs::write(
+            raw_game.join(americasm_installer::game_dir::GAME_EXE_FILENAME),
+            b"MZ",
+        )
+        .unwrap();
+
+        let vodka = root.join("VODKA");
+        std::fs::create_dir_all(vodka.join(MODS_SUBDIR)).unwrap();
+        std::fs::write(vodka.join("vodka.exe"), b"MZ").unwrap();
+        std::fs::write(vodka.join(MODS_SUBDIR).join(ASI_FILENAME), b"MZ").unwrap();
+
+        let larp = root.join("Larp");
+        std::fs::create_dir_all(larp.join("bin")).unwrap();
+        std::fs::write(larp.join("bin").join("larp.exe"), b"MZ").unwrap();
+
+        let hyperport = root.join("Hyperport");
+        std::fs::create_dir_all(&hyperport).unwrap();
+        std::fs::write(hyperport.join("hyperport.exe"), b"MZ").unwrap();
+
+        let oceandrive = root.join("OceanDrive");
+        std::fs::create_dir_all(&oceandrive).unwrap();
+        std::fs::write(oceandrive.join("victory.exe"), b"MZ").unwrap();
+
+        let ravana = root.join("Ravana");
+        std::fs::create_dir_all(&ravana).unwrap();
+        std::fs::write(ravana.join("ravana.exe"), b"MZ").unwrap();
+
+        let candidates = vec![
+            vodka.clone(),
+            larp.clone(),
+            hyperport.clone(),
+            oceandrive.clone(),
+            ravana.clone(),
+        ];
+        let tags = compute_candidate_tags(&candidates);
+        assert_eq!(
+            tags,
+            vec![
+                "VODKA · Installed",
+                "larp",
+                "Hyperport",
+                "OceanDrive",
+                "Ravana",
+            ]
+        );
+
+        // When default path points at raw game files (no valid host), arriving detected runners
+        // automatically pre-fill the top detected host runner folder.
+        let (tx, rx) = mpsc::channel();
+        let mut st = WizardWindowState {
+            hwnd: null_mut(),
+            edit_hwnd: null_mut(),
+            edit_bg_brush: null_mut(),
+            icon_small: null_mut(),
+            dpi: 96,
+            fonts: FontSet::create(96),
+            wizard: WizardState::new_unvalidated(raw_game.clone(), Vec::new()),
+            pubkey_override: None,
+            force_install: false,
+            display_progress: 0.0,
+            hits: Vec::new(),
+            hovered: None,
+            pressed: None,
+            focus: None,
+            focus_visible: false,
+            tracking_mouse: false,
+            suppress_edit_change: false,
+            launch_after_close: false,
+            launch_just_updated: false,
+            open_hub_after_close: false,
+            candidate_tags: Vec::new(),
+            details_copied: false,
+            shortcut_summary: String::new(),
+            validation_gen: 1,
+            validation_pending: true,
+            pending_validate_dir: None,
+            validation_tx: Some(tx),
+            detect_running: true,
+            auto_prefill_eligible: true,
+            user_edited_path: false,
+        };
+
+        // Detect finishes first while initial path is still validating -> waits for initial check.
+        st.apply_detected_candidates(candidates.clone(), tags.clone());
+        assert_eq!(st.wizard.target_dir, raw_game);
+        assert!(rx.try_recv().is_err());
+
+        // Initial validation returns NeedsAttention (raw game files, no host) -> auto-prefills VODKA!
+        st.apply_validation_result(1, inspect_folder_for_wizard(&raw_game));
+        assert_eq!(st.wizard.target_dir, vodka);
+        let (gen_prefill, queued) = rx.try_recv().expect("auto-prefill queued validation");
+        assert_eq!(queued, vodka);
+        st.apply_validation_result(gen_prefill, inspect_folder_for_wizard(&vodka));
+        assert!(matches!(
+            st.wizard.validation,
+            FolderValidation::Valid {
+                has_larp_exe: true,
+                ..
+            }
+        ));
+
+        // Explicit `--target` (`auto_prefill_eligible = false`) is never overwritten.
+        let (tx2, rx2) = mpsc::channel();
+        let mut explicit = WizardWindowState {
+            hwnd: null_mut(),
+            edit_hwnd: null_mut(),
+            edit_bg_brush: null_mut(),
+            icon_small: null_mut(),
+            dpi: 96,
+            fonts: FontSet::create(96),
+            wizard: WizardState::new(Some(raw_game.clone()), Vec::new()),
+            pubkey_override: None,
+            force_install: false,
+            display_progress: 0.0,
+            hits: Vec::new(),
+            hovered: None,
+            pressed: None,
+            focus: None,
+            focus_visible: false,
+            tracking_mouse: false,
+            suppress_edit_change: false,
+            launch_after_close: false,
+            launch_just_updated: false,
+            open_hub_after_close: false,
+            candidate_tags: Vec::new(),
+            details_copied: false,
+            shortcut_summary: String::new(),
+            validation_gen: 0,
+            validation_pending: false,
+            pending_validate_dir: None,
+            validation_tx: Some(tx2),
+            detect_running: true,
+            auto_prefill_eligible: false,
+            user_edited_path: false,
+        };
+        explicit.apply_detected_candidates(candidates, tags);
+        assert_eq!(explicit.wizard.target_dir, raw_game);
+        assert!(rx2.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

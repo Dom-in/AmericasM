@@ -674,6 +674,19 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
     if veh.state == "spawning" or veh.state == "storing" then
         return false, "vehicle transition already in progress"
     end
+    local existingNetId = spawnedNetIds[plate]
+    if existingNetId ~= nil then
+        local stillLive = true
+        if type(GetSpawnedVehicleState) == "function" then
+            stillLive = GetSpawnedVehicleState(existingNetId) ~= nil
+        end
+        if stillLive then
+            veh.stored = false
+            veh.state = "active"
+            return false, "vehicle is already spawned outside"
+        end
+        spawnedNetIds[plate] = nil
+    end
     local spot = GarageConfig.garages[garageId]
     local serverNetId = nil
     if type(SpawnServerVehicle) ~= "function" then
@@ -874,21 +887,30 @@ end, false)
 RegisterNetEvent("cta:garage:spawn", function(plate, garageId)
     local pid = parsePlayerId(source)
     if pid ~= nil and lib.throttle("garage:write", pid, 4, 1) then
-        spawnVehicle(pid, plate, garageId)
+        local ok, res = spawnVehicle(pid, plate, garageId)
+        if not ok then
+            TriggerClientEvent("cta:ui:chatMessage", pid, "Garage", "[DENIED] " .. tostring(res))
+        end
     end
 end)
 
 RegisterNetEvent("cta:garage:store", function(plate, garageId)
     local pid = parsePlayerId(source)
     if pid ~= nil and lib.throttle("garage:write", pid, 4, 1) then
-        storeVehicle(pid, plate, garageId)
+        local ok, res = storeVehicle(pid, plate, garageId)
+        if not ok then
+            TriggerClientEvent("cta:ui:chatMessage", pid, "Garage", "[DENIED] " .. tostring(res))
+        end
     end
 end)
 
 RegisterNetEvent("cta:garage:toggleLock", function(plate)
     local pid = parsePlayerId(source)
     if pid ~= nil and lib.throttle("garage:write", pid, 4, 1) then
-        toggleLock(pid, plate)
+        local ok, res = toggleLock(pid, plate)
+        if not ok then
+            TriggerClientEvent("cta:ui:chatMessage", pid, "Garage", "[DENIED] " .. tostring(res))
+        end
     end
 end)
 
@@ -899,8 +921,8 @@ AddEventHandler("playerDropped", function(playerId)
         if ctaId == nil and type(GetPlayerIdentifier) == "function" then
             ctaId = GetPlayerIdentifier(pid)
         end
-        if type(ctaId) == "string" and ctaId ~= "" and playerGarages[ctaId] ~= nil then
-            -- Evict memory cache only; persisted SQLite WAL vehicles keyed by owner_cta_id survive reconnects/restarts.
+        if storage == "sqlite" and type(ctaId) == "string" and ctaId ~= "" and playerGarages[ctaId] ~= nil then
+            -- Evict memory cache only when SQLite persistence is active; persisted rows keyed by owner_cta_id survive reconnects.
             for plate in pairs(playerGarages[ctaId]) do
                 if plateOwners[plate] == ctaId then
                     plateOwners[plate] = nil
@@ -909,6 +931,24 @@ AddEventHandler("playerDropped", function(playerId)
             playerGarages[ctaId] = nil
         end
         activeCtaByPid[pid] = nil
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-garage" then
+        if type(DeleteServerVehicle) == "function" then
+            for plate, netId in pairs(spawnedNetIds) do
+                if type(netId) == "number" and netId > 0 then
+                    pcall(DeleteServerVehicle, netId)
+                end
+                spawnedNetIds[plate] = nil
+            end
+        else
+            spawnedNetIds = {}
+        end
+        playerGarages = {}
+        plateOwners = {}
+        activeCtaByPid = {}
     end
 end)
 
@@ -968,10 +1008,16 @@ exports("GetPendingCompensations", function(src)
     return loadPendingTx(ctaId)
 end)
 
+exports("IsVehicleSpawned", function(plate)
+    local clean = SanitizePlate(plate)
+    return clean ~= nil and spawnedNetIds[clean] ~= nil
+end)
+
 AddEventHandler("playerJoining", function(playerId)
     local pid, ctaId = resolvePlayerIdentity(playerId or source)
     if pid ~= nil and ctaId ~= nil then
         reconcilePendingTx(pid, ctaId)
+        syncGarageSummary(pid, ctaId)
     end
 end)
 

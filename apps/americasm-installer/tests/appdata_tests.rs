@@ -393,13 +393,13 @@ fn appdata_launch_spec_and_prepare_dirs_share_cache_and_copy_settings_once_witho
 #[test]
 fn installer_sp_write_guard_allows_appdata_layout_and_rejects_sp_and_escapes() {
     let allowed = [
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\known_servers.json",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\kvp\player_stats.json",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\7952987A\settings.ini",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\logs\americasm-play.log",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\logs\americasm.log",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\AmericasM.app\AmericasM.exe",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\AmericasM.app\launcher-config.json",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\known_servers.json",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\kvp\player_stats.json",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\7952987A\settings.ini",
+        r"C:\Users\Player\AppData\Local\AmericasM\logs\americasm-play.log",
+        r"C:\Users\Player\AppData\Local\AmericasM\logs\americasm.log",
+        r"C:\Users\Player\AppData\Local\AmericasM\AmericasM.app\AmericasM.exe",
+        r"C:\Users\Player\AppData\Local\AmericasM\AmericasM.app\launcher-config.json",
         r"D:\Data\CustomRoot\AmericasM\AmericasM.app\launcher-config.json",
     ];
     for p in allowed {
@@ -416,12 +416,12 @@ fn installer_sp_write_guard_allows_appdata_layout_and_rejects_sp_and_escapes() {
         r"K:\Larp Game\data\AmericasM.app\AmericasM.exe",
         r"K:\Leonardo\game\AmericasM.app\AmericasM.exe",
         r"K:\Leonardo\game\logs\americasm.log",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\options.ini",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\controls.ini",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\AmericasM.app\options.ini.",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\logs\controls.ini ",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\data-mp\..\data\bad.json",
-        r"C:\Users\Lucas\AppData\Local\AmericasM\random.txt",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\options.ini",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\controls.ini",
+        r"C:\Users\Player\AppData\Local\AmericasM\AmericasM.app\options.ini.",
+        r"C:\Users\Player\AppData\Local\AmericasM\logs\controls.ini ",
+        r"C:\Users\Player\AppData\Local\AmericasM\data-mp\..\data\bad.json",
+        r"C:\Users\Player\AppData\Local\AmericasM\random.txt",
     ];
     for p in forbidden {
         assert!(

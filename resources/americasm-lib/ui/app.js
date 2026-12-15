@@ -14,6 +14,8 @@
     skill: null,
     skillRaf: 0,
     dialog: null,
+    alert: null,
+    radial: null,
     target: null,
   };
 
@@ -498,6 +500,15 @@
         });
       }
     });
+    byId("lib-alert-confirm").addEventListener("click", function () {
+      closeAlert("confirm");
+    });
+    byId("lib-alert-cancel").addEventListener("click", function () {
+      closeAlert("cancel");
+    });
+    byId("lib-radial-center").addEventListener("click", function () {
+      closeRadial(true);
+    });
     byId("lib-dialog-close").addEventListener("click", function () {
       closeInputDialog(true);
     });
@@ -553,6 +564,22 @@
         }
       }
 
+      if (state.alert && (e.key === "Escape" || e.key === "Enter")) {
+        e.preventDefault();
+        if (e.key === "Enter") {
+          closeAlert("confirm");
+        } else if (state.alert.cancel) {
+          closeAlert("cancel");
+        }
+        return;
+      }
+
+      if (state.radial && e.key === "Escape") {
+        e.preventDefault();
+        closeRadial(true);
+        return;
+      }
+
       if (state.dialog && e.key === "Escape") {
         e.preventDefault();
         closeInputDialog(true);
@@ -601,6 +628,87 @@
     });
   }
 
+  // --------------------------------------------------------------------------
+  // 8. Alert Dialog (lib.alertDialog)
+  // --------------------------------------------------------------------------
+  function closeAlert(result) {
+    const prev = state.alert;
+    state.alert = null;
+    byId("lib-alert-backdrop").classList.add("hidden");
+    if (result && prev) {
+      postNui("lib:alertResult", {
+        id: prev.id || 0,
+        caller: prev.caller || "",
+        result: result,
+      });
+    }
+  }
+
+  function openAlert(data) {
+    state.alert = {
+      id: Number(data.id || 0),
+      caller: String(data.caller || ""),
+      cancel: data.cancel === true,
+    };
+    const labels = data.labels && typeof data.labels === "object" ? data.labels : {};
+    byId("lib-alert-title").textContent = String(data.header || "Alert");
+    byId("lib-alert-content").textContent = String(data.content || "");
+    byId("lib-alert-confirm").textContent = String(labels.confirm || "Confirm");
+    const cancel = byId("lib-alert-cancel");
+    cancel.textContent = String(labels.cancel || "Cancel");
+    cancel.classList.toggle("hidden", !state.alert.cancel);
+    byId("lib-alert-backdrop").classList.remove("hidden");
+    byId("lib-alert-confirm").focus();
+  }
+
+  // --------------------------------------------------------------------------
+  // 9. Radial Menu (lib.registerRadial / lib.showRadial)
+  // --------------------------------------------------------------------------
+  const RADIAL_MAX_ITEMS = 12;
+  const RADIAL_RADIUS_PX = 130;
+
+  function closeRadial(notifyLua) {
+    const prev = state.radial;
+    state.radial = null;
+    byId("lib-radial").classList.add("hidden");
+    byId("lib-radial-ring").replaceChildren();
+    if (notifyLua && prev) {
+      postNui("lib:radialClose", { id: prev.id || "", caller: prev.caller || "" });
+    }
+  }
+
+  function openRadial(data) {
+    const items = (Array.isArray(data.items) ? data.items : []).slice(0, RADIAL_MAX_ITEMS);
+    state.radial = { id: String(data.id || ""), caller: String(data.caller || "") };
+    const ring = byId("lib-radial-ring");
+    ring.replaceChildren();
+    items.forEach(function (item, idx) {
+      // First item at the top, then clockwise.
+      const angle = (idx / items.length) * Math.PI * 2 - Math.PI / 2;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = item && item.menu ? "radial-item has-menu" : "radial-item";
+      btn.textContent = String((item && item.label) || "Option " + (idx + 1));
+      btn.style.left = String(170 + Math.cos(angle) * RADIAL_RADIUS_PX) + "px";
+      btn.style.top = String(170 + Math.sin(angle) * RADIAL_RADIUS_PX) + "px";
+      btn.addEventListener("click", function () {
+        const prev = state.radial;
+        if (!prev) {
+          return;
+        }
+        const keepOpen = Boolean(item && item.menu);
+        if (!keepOpen) {
+          closeRadial(false);
+        }
+        postNui("lib:radialSelect", { id: prev.id, caller: prev.caller, index: idx + 1 });
+      });
+      ring.appendChild(btn);
+    });
+    byId("lib-radial-center").textContent = data.back ? "Back" : "Close";
+    state.radial.back = Boolean(data.back);
+    byId("lib-radial").classList.remove("hidden");
+  }
+
   function handleMessage(msg) {
     if (!msg || typeof msg !== "object") {
       return;
@@ -644,6 +752,18 @@
         break;
       case "targetHide":
         hideTarget(false);
+        break;
+      case "openAlert":
+        openAlert(msg.data || {});
+        break;
+      case "closeAlert":
+        closeAlert(null);
+        break;
+      case "showRadial":
+        openRadial(msg.data || {});
+        break;
+      case "hideRadial":
+        closeRadial(false);
         break;
       default:
         break;

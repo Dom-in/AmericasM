@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 
 use americasm_proto::{
     AsiReleaseSignature, ClientEvent, ClientTransport, ConnectionStatus, Lmp3Capabilities,
-    NetEntityId, PlayerIdentity, PlayerState, VehicleState, sign_asi_file,
+    NetEntityId, PlayerIdentity, PlayerState, VehicleEpochUpdateWire, VehicleExtendedDelta,
+    VehicleLookRecipe, VehicleState, VoiceFrame, VoiceRange, player_flags, sign_asi_file,
+    veh_ext_dirty,
 };
 use americasm_scripting::ScriptValue;
 use americasm_server::{
@@ -361,7 +363,7 @@ fn anticheat_v2_live_hooks_grace_salted_bans_and_pcap() {
         "normal walking movement must suffer 0 false positives"
     );
 
-    // 2. Blatant teleport jump (> 600 m in one tick): triggers AC v2 Teleport finding in safe Warn mode!
+    // 2. Blatant teleport jump (> 600 m in one tick): triggers AC v3 Teleport finding in safe default Log mode!
     let tp_st = PlayerState {
         pos: [800.0, 800.0, 30.0],
         seq: 100,
@@ -371,12 +373,12 @@ fn anticheat_v2_live_hooks_grace_salted_bans_and_pcap() {
     let _ = step_pair(&mut server, &mut [&mut c1], 15, 5);
     assert!(
         !server.anticheat_findings().is_empty(),
-        "blatant 800m teleport must record an Anti-Cheat v2 finding"
+        "blatant 800m teleport must record an Anti-Cheat v3 finding"
     );
     let first = &server.anticheat_findings()[0];
     assert_eq!(first.player_id, p1);
     assert_eq!(first.rule, "Teleport");
-    assert_eq!(first.action, "Warn");
+    assert_eq!(first.action, "Log");
     assert!(
         first.clip_path.is_some(),
         "AC finding must attach auto-captured .ampcap clip metadata"
@@ -729,4 +731,867 @@ end)
     assert_eq!(parts[2], "2");
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+fn negotiate_v3(server: &mut Server, client: &mut ClientTransport) {
+    let hello_payload = encode_lmp3_caps_payload(Lmp3Capabilities::ALL_KNOWN);
+    client
+        .send_net_event(EVENT_LMP3_HELLO, &hello_payload)
+        .expect("send lmp3 hello");
+    let _ = step_pair(server, &mut [client], 25, 4);
+}
+
+#[test]
+fn v3_entity_spawn_ack_and_ownership_epoch_fencing_live() {
+    let tmp = unique_temp_dir("v3_epoch_spawn_ack");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        onesync_population_mode: OneSyncPopulationMode::Infinity,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+
+    let mut owner = connect_client(&mut server, addr, "EpochOwner");
+    let mut peer = connect_client(&mut server, addr, "EpochPeer");
+    negotiate_v3(&mut server, &mut owner);
+    negotiate_v3(&mut server, &mut peer);
+    let owner_pid = owner.local_player_id().expect("owner pid");
+    let peer_pid = peer.local_player_id().expect("peer pid");
+
+    // Owner starts at [0, 0, 10] and spawns a vehicle at [5, 0, 10].
+    let _ = owner.send_local_state(&PlayerState {
+        pos: [0.0, 0.0, 10.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    let _ = peer.send_local_state(&PlayerState {
+        pos: [120.0, 0.0, 10.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    let _ = owner.send_vehicle_state(&VehicleState {
+        net_id: NetEntityId::NONE,
+        owner: owner_pid,
+        model: americasm_server::rage9_archetype_hash("sultan"),
+        pos: [5.0, 0.0, 10.0],
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        ..VehicleState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut peer], 30, 5);
+    let veh_id = *owner
+        .vehicles()
+        .keys()
+        .chain(peer.vehicles().keys())
+        .next()
+        .expect("vehicle must be spawned and replicated");
+    assert_eq!(server.stats().active_vehicles, 1);
+
+    // Move owner past 220 m migration radius (245 m away) and peer right next to the car (6 m) WITHOUT spawn ACK.
+    server.grant_anticheat_teleport_grace(owner_pid, [250.0, 0.0, 10.0], Instant::now());
+    server.grant_anticheat_teleport_grace(peer_pid, [6.0, 0.0, 10.0], Instant::now());
+    let _ = owner.send_local_state(&PlayerState {
+        pos: [250.0, 0.0, 10.0],
+        seq: 2,
+        ..PlayerState::default()
+    });
+    let _ = peer.send_local_state(&PlayerState {
+        pos: [6.0, 0.0, 10.0],
+        seq: 2,
+        ..PlayerState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut peer], 30, 5);
+
+    // Without V3_ENTITY_SPAWN_ACK, ownership MUST NOT have migrated to peer!
+    assert!(
+        !server.client_spawned_entity(peer_pid, veh_id),
+        "peer has not sent spawn ACK yet"
+    );
+    assert_eq!(
+        peer.entity_owner_epoch(veh_id),
+        None,
+        "ownership must NOT migrate to V3 peer before EntitySpawnedAck"
+    );
+
+    // Now peer ACKs spawning the vehicle locally -> ownership migrates with monotonic epoch!
+    peer.send_entity_spawn_ack(&[veh_id])
+        .expect("send spawn ack");
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut peer], 35, 5);
+    assert!(server.client_spawned_entity(peer_pid, veh_id));
+    let new_epoch = peer
+        .entity_owner_epoch(veh_id)
+        .expect("peer must receive EVENT_LMP3_OWNERSHIP_EPOCH after migration");
+    assert!(new_epoch >= 2, "owner_epoch must increment monotonically: {new_epoch}");
+
+    // Old owner sends a stale-epoch update -> rejected cleanly and counted!
+    let _ = owner.send_vehicle_epoch_update(&VehicleEpochUpdateWire {
+        net_id: veh_id,
+        owner_epoch: new_epoch - 1,
+        model: americasm_server::rage9_archetype_hash("sultan"),
+        pos: [999.0, 999.0, 10.0],
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        vel: [0.0; 3],
+    });
+    // New owner sends a fresh-epoch update -> accepted!
+    let _ = peer.send_vehicle_epoch_update(&VehicleEpochUpdateWire {
+        net_id: veh_id,
+        owner_epoch: new_epoch,
+        model: americasm_server::rage9_archetype_hash("sultan"),
+        pos: [12.0, 3.0, 10.0],
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        vel: [1.0, 0.0, 0.0],
+    });
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut peer], 30, 5);
+
+    let pos = server.vehicle_pos(veh_id).expect("vehicle pos");
+    assert!(
+        (pos[0] - 12.0).abs() < 1.0 && (pos[1] - 3.0).abs() < 1.0,
+        "fresh epoch update must win over stale owner update; got {pos:?}"
+    );
+    let stats_json = server.onesync_stats_json();
+    assert!(
+        !stats_json.contains(r#""stale_epoch_rejects_total":0"#),
+        "stale epoch update must increment stale_epoch_rejects_total: {stats_json}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v3_vehicle_extended_change_only_relay_and_scope_enter_catchup() {
+    let tmp = unique_temp_dir("v3_veh_ext");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        onesync_population_mode: OneSyncPopulationMode::Infinity,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+
+    let mut owner = connect_client(&mut server, addr, "ExtOwner");
+    let mut near_v3 = connect_client(&mut server, addr, "ExtNearV3");
+    let mut far_v3 = connect_client(&mut server, addr, "ExtFarV3");
+    negotiate_v3(&mut server, &mut owner);
+    negotiate_v3(&mut server, &mut near_v3);
+    negotiate_v3(&mut server, &mut far_v3);
+
+    let owner_pid = owner.local_player_id().expect("owner pid");
+    let far_pid = far_v3.local_player_id().expect("far pid");
+
+    let _ = owner.send_local_state(&PlayerState {
+        pos: [0.0, 0.0, 10.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    let _ = near_v3.send_local_state(&PlayerState {
+        pos: [20.0, 0.0, 10.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    let _ = far_v3.send_local_state(&PlayerState {
+        pos: [900.0, 0.0, 10.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    let _ = owner.send_vehicle_state(&VehicleState {
+        net_id: NetEntityId::NONE,
+        owner: owner_pid,
+        model: americasm_server::rage9_archetype_hash("cheetah"),
+        pos: [5.0, 0.0, 10.0],
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        ..VehicleState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut near_v3, &mut far_v3], 30, 5);
+    let veh_id = *near_v3
+        .vehicles()
+        .keys()
+        .next()
+        .expect("near_v3 must see vehicle");
+
+    // Owner sends extended damage + plate + 5-category look recipe delta.
+    let delta = VehicleExtendedDelta {
+        net_id: veh_id,
+        dirty_mask: veh_ext_dirty::ENGINE_HEALTH
+            | veh_ext_dirty::TYRE_BURST_MASK
+            | veh_ext_dirty::PLATE
+            | veh_ext_dirty::LOOK_RECIPE,
+        engine_health: 0.45,
+        tyre_burst_mask: 0x05,
+        plate: "VICE 86".to_owned(),
+        look_recipe: VehicleLookRecipe {
+            paint1_colour: 27,
+            paint2_colour: 111,
+            paint3_colour: 12,
+            paint1_type: 1,
+            livery_hash: 0x1122_3344_5566_7788,
+        },
+        ..VehicleExtendedDelta::default()
+    };
+    owner
+        .send_vehicle_extended_delta(&delta)
+        .expect("send veh ext");
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut near_v3, &mut far_v3], 30, 5);
+
+    let near_ext = near_v3
+        .vehicle_extended(veh_id)
+        .expect("in-scope V3 peer must receive extended vehicle delta");
+    assert!((near_ext.engine_health - 0.45).abs() < 0.01);
+    assert_eq!(near_ext.tyre_burst_mask, 0x05);
+    assert_eq!(near_ext.plate, "VICE 86");
+    assert_eq!(near_ext.look_recipe.livery_hash, 0x1122_3344_5566_7788);
+    assert!(
+        far_v3.vehicle_extended(veh_id).is_none(),
+        "out-of-scope V3 peer must NOT receive extended vehicle delta"
+    );
+
+    // Non-owner tampering must be silently ignored.
+    let spoof = VehicleExtendedDelta {
+        net_id: veh_id,
+        dirty_mask: veh_ext_dirty::PLATE,
+        plate: "HACKED".to_owned(),
+        ..VehicleExtendedDelta::default()
+    };
+    let _ = near_v3.send_vehicle_extended_delta(&spoof);
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut near_v3, &mut far_v3], 20, 5);
+    assert_eq!(
+        server.vehicle_extended_state(veh_id).unwrap().plate,
+        "VICE 86",
+        "non-owner extended delta must be ignored"
+    );
+
+    // Far V3 peer enters scope -> lazily receives non-default extended state!
+    server.grant_anticheat_teleport_grace(far_pid, [25.0, 0.0, 10.0], Instant::now());
+    let _ = far_v3.send_local_state(&PlayerState {
+        pos: [25.0, 0.0, 10.0],
+        seq: 2,
+        ..PlayerState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut near_v3, &mut far_v3], 35, 5);
+    let far_ext = far_v3
+        .vehicle_extended(veh_id)
+        .expect("V3 peer entering scope must lazily receive extended vehicle state");
+    assert_eq!(far_ext.plate, "VICE 86");
+    assert_eq!(far_ext.tyre_burst_mask, 0x05);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v3_slim_seated_snapshot_hydrates_and_preserves_2_0_crossplay() {
+    let tmp = unique_temp_dir("v3_slim_seated");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        onesync_population_mode: OneSyncPopulationMode::Infinity,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+
+    let mut driver = connect_client(&mut server, addr, "SlimDriver");
+    let mut obs_v3 = connect_client(&mut server, addr, "SlimObsV3");
+    let mut obs_v2 = connect_client(&mut server, addr, "LegacyObsV2");
+    negotiate_v3(&mut server, &mut driver);
+    negotiate_v3(&mut server, &mut obs_v3);
+    // obs_v2 stays on legacy 2.0.0 (no EVENT_LMP3_HELLO).
+
+    let driver_pid = driver.local_player_id().expect("driver pid");
+    let sultan_hash = americasm_server::rage9_archetype_hash("sultan");
+
+    let _ = driver.send_local_state(&PlayerState {
+        pos: [10.0, 20.0, 30.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    let _ = obs_v3.send_local_state(&PlayerState {
+        pos: [15.0, 20.0, 30.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    let _ = obs_v2.send_local_state(&PlayerState {
+        pos: [18.0, 20.0, 30.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    let _ = driver.send_vehicle_state(&VehicleState {
+        net_id: NetEntityId::NONE,
+        owner: driver_pid,
+        model: sultan_hash,
+        pos: [10.0, 20.0, 30.0],
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        ..VehicleState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut driver, &mut obs_v3, &mut obs_v2], 30, 5);
+    let veh_id = *obs_v3
+        .vehicles()
+        .keys()
+        .next()
+        .expect("vehicle replicated");
+
+    // Driver enters the vehicle and drives smoothly.
+    let _ = driver.send_local_state(&PlayerState {
+        pos: [10.5, 20.0, 30.0],
+        flags: player_flags::IN_VEHICLE,
+        veh_net_id: veh_id,
+        seat_idx: 0,
+        veh_model: sultan_hash,
+        veh_pos: [10.5, 20.0, 30.0],
+        seq: 2,
+        ..PlayerState::default()
+    });
+    let _ = driver.send_vehicle_state(&VehicleState {
+        net_id: veh_id,
+        owner: driver_pid,
+        model: sultan_hash,
+        pos: [10.5, 20.0, 30.0],
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        ..VehicleState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut driver, &mut obs_v3, &mut obs_v2], 30, 5);
+
+    // Both V3 (slim TAG_COMPACT_STATE_SNAPSHOT_V3 hydrated from vehicles) and V2 (full) see exact seat & model!
+    let v3_view = obs_v3
+        .remote_players()
+        .get(&driver_pid)
+        .and_then(|rp| rp.latest_state())
+        .expect("V3 observer sees seated driver");
+    assert_eq!(v3_view.veh_net_id, veh_id);
+    assert_eq!(v3_view.seat_idx, 0);
+    assert_eq!(v3_view.veh_model, sultan_hash);
+
+    let v2_view = obs_v2
+        .remote_players()
+        .get(&driver_pid)
+        .and_then(|rp| rp.latest_state())
+        .expect("2.0 observer sees seated driver");
+    assert_eq!(v2_view.veh_net_id, veh_id);
+    assert_eq!(v2_view.seat_idx, 0);
+    assert_eq!(v2_view.veh_model, sultan_hash);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v3_graceful_restart_holding_and_signed_priority_reconnect_token_live() {
+    let tmp = unique_temp_dir("v3_graceful_restart");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        max_players: 2,
+        tick_rate_hz: 50,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+
+    let id_a = PlayerIdentity::generate().expect("id a");
+    let id_a_str = id_a.id().as_str().to_owned();
+    let mut client_a = ClientTransport::new();
+    client_a.set_identity(id_a.clone());
+    client_a.connect(&addr.to_string(), "PriorityA", 0x1001).expect("connect a");
+    for _ in 0..100 {
+        let _ = client_a.poll();
+        server.step(Instant::now());
+        if client_a.status() == ConnectionStatus::Connected {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(client_a.status(), ConnectionStatus::Connected);
+
+    let mut client_b = connect_client(&mut server, addr, "PeerB");
+    let _ = step_pair(&mut server, &mut [&mut client_a, &mut client_b], 15, 4);
+    assert_eq!(server.client_count(), 2);
+
+    // Announce graceful restart -> server signs per-player Ed25519 ReconnectPriorityToken.
+    let issued = server.announce_graceful_restart(15, "Scheduled hotfix", 300, Instant::now());
+    assert_eq!(issued.len(), 2);
+    let _ = step_pair(&mut server, &mut [&mut client_a, &mut client_b], 25, 5);
+
+    let notice = client_a
+        .last_server_restarting()
+        .expect("client A must receive ServerRestarting notice")
+        .clone();
+    assert_eq!(notice.reconnect_after_s, 15);
+    assert_eq!(notice.reason, "Scheduled hotfix");
+    let now_unix = americasm_server::bans::BanList::now_unix_secs();
+    assert!(
+        notice
+            .priority_token
+            .verify(&server.server_ed25519_pubkey(), &id_a_str, now_unix),
+        "issued ReconnectPriorityToken must verify against server Ed25519 pubkey"
+    );
+
+    // Tampered token and wrong identity must be rejected; single-use nonce prevents replay.
+    let mut forged = notice.priority_token.clone();
+    forged.signature[0] ^= 0x80;
+    assert!(!server.verify_and_grant_reconnect_token(&forged, &id_a_str, now_unix, Instant::now()));
+    assert!(!server.verify_and_grant_reconnect_token(
+        &notice.priority_token,
+        "cta:someone_else",
+        now_unix,
+        Instant::now()
+    ));
+    assert!(server.verify_and_grant_reconnect_token(
+        &notice.priority_token,
+        &id_a_str,
+        now_unix,
+        Instant::now()
+    ));
+    assert!(
+        !server.verify_and_grant_reconnect_token(
+            &notice.priority_token,
+            &id_a_str,
+            now_unix,
+            Instant::now()
+        ),
+        "replayed priority token nonce must be rejected"
+    );
+
+    // Player A disconnects cleanly; Stranger C fills the 2/2 server cap.
+    client_a.disconnect("restarting");
+    let _ = step_pair(&mut server, &mut [&mut client_b], 15, 5);
+    let mut stranger_c = connect_client(&mut server, addr, "StrangerC");
+    let _ = step_pair(&mut server, &mut [&mut client_b, &mut stranger_c], 15, 5);
+    assert_eq!(server.client_count(), 2);
+
+    // Stranger D (no priority token) is rejected because server is at 2/2 max_players!
+    let mut stranger_d = ClientTransport::new();
+    stranger_d.set_identity(PlayerIdentity::generate().expect("id d"));
+    stranger_d
+        .connect(&addr.to_string(), "StrangerD", 0x1001)
+        .expect("connect d");
+    for _ in 0..50 {
+        let _ = stranger_d.poll();
+        server.step(Instant::now());
+        if stranger_d.status() == ConnectionStatus::Disconnected {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_ne!(
+        stranger_d.status(),
+        ConnectionStatus::Connected,
+        "non-priority stranger must not bypass full 2/2 server"
+    );
+
+    // Returning Player A with its priority reconnect slot IS admitted despite full 2/2 cap!
+    let mut client_a2 = ClientTransport::new();
+    client_a2.set_identity(id_a);
+    client_a2
+        .connect(&addr.to_string(), "PriorityA", 0x1001)
+        .expect("reconnect a");
+    for _ in 0..100 {
+        let _ = client_a2.poll();
+        server.step(Instant::now());
+        if client_a2.status() == ConnectionStatus::Connected {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        client_a2.status(),
+        ConnectionStatus::Connected,
+        "returning player with verified ReconnectPriorityToken must get guaranteed priority slot"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v3_openmetrics_prometheus_endpoint_format_and_live_counters() {
+    let tmp = unique_temp_dir("v3_openmetrics");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        web_panel_bind: Some("127.0.0.1:0".to_owned()),
+        admin_api_token: Some("test_metrics_token_0123456789".to_owned()),
+        tick_rate_hz: 50,
+        onesync_population_mode: OneSyncPopulationMode::Infinity,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+    let admin_addr = server.admin_http_addr().expect("admin http addr");
+
+    let mut c1 = connect_client(&mut server, addr, "MetricsP1");
+    let mut c2 = connect_client(&mut server, addr, "MetricsP2");
+    let p1 = c1.local_player_id().expect("p1");
+
+    let _ = c1.send_local_state(&PlayerState {
+        pos: [10.0, 10.0, 20.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    let _ = c2.send_local_state(&PlayerState {
+        pos: [14.0, 10.0, 20.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    let _ = c1.send_voice_frame(&VoiceFrame {
+        speaker_id: p1,
+        seq: 1,
+        codec_id: 0,
+        sample_rate: 48_000,
+        channels: 1,
+        range: VoiceRange::Normal,
+        radio_freq: 0,
+        data: vec![0xAA; 64],
+    });
+    let _ = step_pair(&mut server, &mut [&mut c1, &mut c2], 30, 5);
+
+    // Query live admin HTTP `GET /metrics` while stepping server so admin queue is drained.
+    let token = "test_metrics_token_0123456789".to_owned();
+    let handle = thread::spawn(move || {
+        admin_http_request(admin_addr, "GET", "/metrics", Some(&token), None)
+    });
+    for _ in 0..80 {
+        server.step(Instant::now());
+        if handle.is_finished() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let (status, body) = handle.join().expect("join http").expect("GET /metrics");
+    assert_eq!(status, 200);
+    assert!(body.contains("# TYPE americasm_tick_duration_ms histogram"));
+    assert!(body.contains("americasm_tick_duration_ms_bucket{le=\"10\"}"));
+    assert!(body.contains("americasm_tick_duration_ms_count "));
+    assert!(body.contains("americasm_players_online 2"));
+    assert!(body.contains("# TYPE americasm_scoped_entities gauge"));
+    assert!(body.contains("americasm_scoped_entities "));
+    assert!(body.contains("# TYPE americasm_egress_bytes_total counter"));
+    assert!(body.contains("americasm_egress_bytes_total{kind=\"sync\"} "));
+    assert!(body.contains("americasm_egress_bytes_total{kind=\"voice\"} "));
+    assert!(body.contains("americasm_replay_drops_total 0"));
+    assert!(body.contains("# TYPE americasm_ac_events_total counter"));
+    assert!(body.contains("americasm_ac_events_total "));
+
+    let (sync_bytes, voice_bytes) = server.egress_bytes_totals();
+    assert!(sync_bytes > 0, "expected >0 sync egress bytes");
+    assert!(voice_bytes > 0, "expected >0 voice egress bytes");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v3_separate_voice_and_sync_egress_budgets_five_speakers_never_starve_movement() {
+    let tmp = unique_temp_dir("v3_voice_sync_budget");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        max_egress_bytes_per_sec: 16_384, // Tight sync cap to prove voice never drains it!
+        onesync_population_mode: OneSyncPopulationMode::Infinity,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+
+    let mut listener = connect_client(&mut server, addr, "Listener");
+    let listener_pid = listener.local_player_id().expect("listener pid");
+    let mut speakers: Vec<ClientTransport> = (0..5)
+        .map(|i| connect_client(&mut server, addr, &format!("Speaker{i}")))
+        .collect();
+    let speaker_pids: Vec<_> = speakers
+        .iter()
+        .map(|c| c.local_player_id().expect("speaker pid"))
+        .collect();
+
+    let _ = listener.send_local_state(&PlayerState {
+        pos: [0.0, 0.0, 20.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    for (i, sp) in speakers.iter_mut().enumerate() {
+        let _ = sp.send_local_state(&PlayerState {
+            pos: [5.0 + i as f32, 0.0, 20.0],
+            seq: 1,
+            ..PlayerState::default()
+        });
+    }
+    for _ in 0..25 {
+        server.step(Instant::now());
+        let _ = listener.poll();
+        for sp in &mut speakers {
+            let _ = sp.poll();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut total_voice_rx = 0usize;
+    let budget_before = server
+        .client_sync_egress_budget(listener_pid)
+        .expect("listener budget");
+    assert!(budget_before > 0.0);
+
+    // All 5 speakers blast voice frames AND move smoothly across 40 ticks!
+    for step in 2..42u32 {
+        for (i, sp) in speakers.iter_mut().enumerate() {
+            let _ = sp.send_voice_frame(&VoiceFrame {
+                speaker_id: speaker_pids[i],
+                seq: step,
+                codec_id: 0,
+                sample_rate: 48_000,
+                channels: 1,
+                range: VoiceRange::Normal,
+                radio_freq: 0,
+                data: vec![0x55; 96],
+            });
+            let _ = sp.send_local_state(&PlayerState {
+                pos: [5.0 + i as f32 + (step as f32) * 0.08, 0.0, 20.0],
+                vel: [4.0, 0.0, 0.0],
+                seq: step,
+                ..PlayerState::default()
+            });
+        }
+        server.step(Instant::now());
+        let _ = listener.poll();
+        total_voice_rx += listener.drain_voice_frames().len();
+        for sp in &mut speakers {
+            let _ = sp.poll();
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let (sync_bytes, voice_bytes) = server.egress_bytes_totals();
+    assert!(
+        total_voice_rx > 0 && voice_bytes > 0,
+        "5 speakers must deliver voice frames (rx={total_voice_rx}, voice_bytes={voice_bytes})"
+    );
+    assert!(sync_bytes > 0, "sync snapshots must keep flowing");
+    // Every single one of the 5 moving speakers must have updated movement on the listener!
+    for (i, &spid) in speaker_pids.iter().enumerate() {
+        let pos = listener
+            .remote_players()
+            .get(&spid)
+            .and_then(|rp| rp.latest_state())
+            .map(|s| s.pos)
+            .expect("listener must see speaker movement without voice starvation");
+        assert!(
+            pos[0] > 5.5 + i as f32,
+            "speaker {i} movement must progress smoothly under 5-speaker voice load; got {pos:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn p0_2_pre_join_reconnect_priority_token_admits_returning_player_on_full_restarted_server() {
+    let tmp = unique_temp_dir("p0_2_prejoin_reconnect_token");
+    let key_path = tmp.join("server_identity.key");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        max_players: 1,
+        tick_rate_hz: 50,
+        server_key_path: Some(key_path.clone()),
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+
+    // 1. First server process: VIP joins, server executes `graceful_restart`, issuing a signed token.
+    let mut server1 = Server::bind(cfg.clone()).expect("bind server1");
+    let addr1 = server1.local_addr();
+    let vip_identity_path = tmp.join("vip_identity.key");
+    let vip_identity = PlayerIdentity::load_or_generate(&vip_identity_path).unwrap();
+    let mut vip = ClientTransport::new();
+    vip.set_identity(vip_identity.clone());
+    vip.connect(&addr1.to_string(), "VipPlayer", 0x1001).unwrap();
+    for _ in 0..80 {
+        server1.step(Instant::now());
+        let _ = vip.poll();
+        if vip.status() == ConnectionStatus::Connected {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(vip.status(), ConnectionStatus::Connected);
+
+    let (cmd_out, _) = server1.execute_command(
+        ServerCommand::parse("graceful_restart 10 hotfix")
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(cmd_out.contains("issued 1 priority reconnect token"));
+    for _ in 0..40 {
+        server1.step(Instant::now());
+        let _ = vip.poll();
+        if vip.last_server_restarting().is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let notice = vip
+        .last_server_restarting()
+        .expect("VIP must receive ServerRestarting with signed ReconnectPriorityToken")
+        .clone();
+    assert_eq!(notice.priority_token.identity_id, vip_identity.id().as_str());
+    vip.disconnect("restarting");
+    server1.shutdown();
+    drop(server1);
+
+    // 2. Full server process restart (same persisted Ed25519 key, empty in-memory grace tables!),
+    //    and a newcomer fills the sole max_players=1 slot.
+    let mut server2 = Server::bind(cfg).expect("bind server2");
+    let addr2 = server2.local_addr();
+    let mut newcomer = connect_client(&mut server2, addr2, "Newcomer");
+    assert_eq!(server2.stats().real_players, 1);
+
+    // 3. VIP reconnects using pre-join ClientAuth ReconnectPriorityToken trailer -> admitted despite full!
+    let mut vip2 = ClientTransport::new();
+    vip2.set_identity(vip_identity);
+    vip2.set_reconnect_priority_token(Some(notice.priority_token));
+    vip2.connect(&addr2.to_string(), "VipPlayer", 0x1001).unwrap();
+    for _ in 0..80 {
+        server2.step(Instant::now());
+        let _ = vip2.poll();
+        let _ = newcomer.poll();
+        if vip2.status() == ConnectionStatus::Connected {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        vip2.status(),
+        ConnectionStatus::Connected,
+        "VIP with valid pre-join ReconnectPriorityToken must bypass full-server rejection after restart; summary={:?}",
+        vip2.summary()
+    );
+    assert_eq!(server2.stats().real_players, 2);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn p1_7_and_p2_7_epoch_update_rejects_unregistered_spawn_and_spawn_ack_rejects_out_of_scope() {
+    let tmp = unique_temp_dir("p1_7_p2_7_guards");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        onesync_population_mode: OneSyncPopulationMode::Infinity,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+    let mut cli = connect_client(&mut server, addr, "GuardClient");
+    negotiate_v3(&mut server, &mut cli);
+    let pid = cli.local_player_id().unwrap();
+    let _ = cli.send_local_state(&PlayerState {
+        pos: [0.0, 0.0, 10.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut cli], 20, 5);
+
+    // P1-7: Sending EVENT_LMP3_VEHICLE_EPOCH_UPDATE for a nonexistent net_id must NOT synthesize a vehicle!
+    let _ = cli.send_vehicle_epoch_update(&VehicleEpochUpdateWire {
+        net_id: NetEntityId(9999),
+        owner_epoch: 1,
+        model: americasm_server::rage9_archetype_hash("sultan"),
+        pos: [1.0, 2.0, 10.0],
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        vel: [0.0; 3],
+    });
+    // P2-7: Sending EVENT_LMP3_ENTITY_SPAWN_ACK for an out-of-scope / nonexistent net_id must be ignored!
+    let _ = cli.send_entity_spawn_ack(&[NetEntityId(8888)]);
+    let _ = step_pair(&mut server, &mut [&mut cli], 20, 5);
+
+    assert_eq!(
+        server.stats().active_vehicles,
+        0,
+        "unregistered vehicle must not be synthesized via EVENT_LMP3_VEHICLE_EPOCH_UPDATE"
+    );
+    assert!(
+        !server.client_spawned_entity(pid, NetEntityId(8888)),
+        "out-of-scope entity ID must not be inserted into spawned_entities"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn explosion_reaches_players_near_it_once() {
+    use americasm_proto::explosion_sync::{EVENT_EXPLOSION, ExplosionReport};
+    let tmp = unique_temp_dir("explosion_relay");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        onesync_population_mode: OneSyncPopulationMode::Infinity,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+    let mut seer = connect_client(&mut server, addr, "BoomSeer");
+    let mut near = connect_client(&mut server, addr, "BoomNear");
+    let mut far = connect_client(&mut server, addr, "BoomFar");
+    for (c, x) in [(&mut seer, 0.0f32), (&mut near, 30.0), (&mut far, 2_000.0)] {
+        let _ = c.send_local_state(&PlayerState {
+            pos: [x, 0.0, 10.0],
+            seq: 1,
+            ..PlayerState::default()
+        });
+    }
+    let _ = step_pair(&mut server, &mut [&mut seer, &mut near, &mut far], 20, 5);
+
+    let blast = ExplosionReport {
+        pos: [12.0, 3.0, 10.0],
+        kind: 7,
+        flags: 0,
+    };
+    seer.send_net_event(EVENT_EXPLOSION, &blast.encode())
+        .expect("send explosion");
+    // A second game that saw the same blast reports it too: it is one explosion.
+    near.send_net_event(EVENT_EXPLOSION, &blast.encode())
+        .expect("send explosion");
+    // Far from its sender: refused.
+    let far_off = ExplosionReport {
+        pos: [900.0, 0.0, 10.0],
+        ..blast
+    };
+    seer.send_net_event(EVENT_EXPLOSION, &far_off.encode())
+        .expect("send explosion");
+    let events = step_pair(&mut server, &mut [&mut seer, &mut near, &mut far], 30, 5);
+
+    let got = |evs: &Vec<ClientEvent>| -> Vec<ExplosionReport> {
+        evs.iter()
+            .filter_map(|e| match e {
+                ClientEvent::NetEvent { name, payload, .. } if name == EVENT_EXPLOSION => {
+                    ExplosionReport::decode(payload).ok()
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(got(&events[1]), vec![blast], "the near player sees it once");
+    assert!(
+        got(&events[0]).is_empty(),
+        "the reporter is not told its own"
+    );
+    assert!(got(&events[2]).is_empty(), "a player 2 km away is not told");
 }

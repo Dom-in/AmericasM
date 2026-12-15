@@ -248,14 +248,23 @@ local function selectById(id)
     return false
 end
 
+-- Tab and /weaponwheel open this wheel only when the server hides the game's own wheel with
+-- `disable_native_weapon_wheel = true` under [story]. Otherwise Tab stays with the game's wheel.
+local function keyWheelEnabled()
+    return type(GetStorySwitch) == "function" and GetStorySwitch("disable_native_weapon_wheel") == true
+end
+
 RegisterCommand("weaponwheel", function()
+    if not keyWheelEnabled() and not wheelOpen then
+        return
+    end
     setWheel(not wheelOpen)
 end)
 
 -- Press opens (or closes an open wheel). A release before ready/first-paint cancels the pending
 -- open immediately so no invisible wheel or stuck cursor can appear later.
 RegisterCommand("+weaponwheel", function()
-    if not wheelOpen and nowMs() - closedAt >= REOPEN_GUARD_MS then
+    if not wheelOpen and keyWheelEnabled() and nowMs() - closedAt >= REOPEN_GUARD_MS then
         setWheel(true)
     end
 end)
@@ -273,6 +282,20 @@ RegisterCommand("-weaponwheel", function()
     end
 end)
 RegisterKeyMapping("+weaponwheel", "Weapon wheel", "keyboard", WeaponWheelConfig.key)
+
+local function acceptPick(id, seq)
+    if not wheelOpen then
+        recordTrace("stale_pick", tonumber(seq) or 0, "wheel_closed")
+        return false
+    end
+    if seq ~= nil and tonumber(seq) ~= openSeq then
+        recordTrace("stale_pick", tonumber(seq) or 0, "seq_mismatch")
+        return false
+    end
+    local ok = selectById(id)
+    closeWheel("pick")
+    return ok
+end
 
 if type(RegisterNUICallback) == "function" then
     RegisterNUICallback("ready", function(_data, cb)
@@ -326,16 +349,43 @@ if type(RegisterNUICallback) == "function" then
     end)
     RegisterNUICallback("pick", function(data, cb)
         local id = type(data) == "table" and data.id or nil
-        local ok = selectById(id)
-        closeWheel("pick")
+        local seq = type(data) == "table" and data.seq or nil
+        local ok = acceptPick(id, seq)
         if type(cb) == "function" then
             cb({ ok = ok })
         end
     end)
-    RegisterNUICallback("close", function(_data, cb)
+    RegisterNUICallback("close", function(data, cb)
+        local seq = type(data) == "table" and tonumber(data.seq) or nil
+        if seq ~= nil and seq ~= openSeq then
+            if type(cb) == "function" then
+                cb({ ok = false, reason = "stale_seq" })
+            end
+            return
+        end
         closeWheel("ui_close")
         if type(cb) == "function" then
             cb({ ok = true })
+        end
+    end)
+end
+
+if type(RegisterNetEvent) == "function" then
+    RegisterNetEvent("cta:death:downed", function()
+        if wheelOpen or pendingOpen ~= nil or focusOwned then
+            closeWheel("player_downed")
+        end
+    end)
+end
+
+if type(AddStateBagChangeHandler) == "function" then
+    AddStateBagChangeHandler("player:downed", nil, function(bag, _key, val)
+        if val ~= true then
+            return
+        end
+        local me = type(GetLocalPlayerServerId) == "function" and GetLocalPlayerServerId() or nil
+        if me and bag == "player:" .. tostring(me) and (wheelOpen or pendingOpen ~= nil or focusOwned) then
+            closeWheel("player_downed")
         end
     end)
 end
@@ -348,6 +398,9 @@ if type(AddEventHandler) == "function" then
     end)
 end
 
+exports("IsKeyWheelEnabled", function()
+    return keyWheelEnabled()
+end)
 exports("OpenWheel", function()
     return setWheel(true)
 end)
@@ -386,4 +439,8 @@ end)
 
 exports("GetTrace", function()
     return trace
+end)
+
+exports("AcceptPickForSeq", function(id, seq)
+    return acceptPick(id, seq)
 end)

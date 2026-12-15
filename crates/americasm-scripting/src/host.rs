@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use americasm_proto::{
-    BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopAppearanceRequest, ShopZone,
-    StateBagStore,
+    BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, PlayerState, ShopAppearanceRequest,
+    ShopZone, StateBagStore, VehicleState,
 };
 use americasm_resources::{CapabilitiesManifest, ResourceCapability};
 
@@ -172,6 +172,27 @@ pub struct WorldEnvPatch {
     pub frozen: Option<bool>,
 }
 
+/// A client script's DUI change (`CreateDui` and friends), queued for the client mod.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DuiOp {
+    /// A new DUI `id` showing `url` (already mapped to the NUI host) at `w` x `h`.
+    Create { id: u32, url: String, w: u32, h: u32 },
+    Destroy { id: u32 },
+    SetUrl { id: u32, url: String },
+    /// A JSON message to the page (`SendDuiMessage`).
+    Message { id: u32, json: String },
+    /// Show the DUI this tick as a 2D sprite: centre `x, y`, size `w, h` (0..1 of the screen,
+    /// the `DrawSprite` convention) turned by `heading` degrees.
+    Sprite {
+        id: u32,
+        rect: [f32; 4],
+        heading: f32,
+    },
+    /// Show the DUI on a world quad: top-left, top-right, bottom-right, bottom-left corners.
+    World { id: u32, corners: [[f32; 3]; 4] },
+    ClearWorld { id: u32 },
+}
+
 /// Snapshot of the local client player's live engine state exposed to client Lua 5.4 natives.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalPlayerSnapshot {
@@ -185,6 +206,97 @@ pub struct LocalPlayerSnapshot {
     pub weapons: Vec<OwnedWeapon>,
     /// The item in the local ped's hands (0 = empty hands).
     pub held_weapon: u32,
+    /// Vehicles players sit in, the local player's included, by network id.
+    pub vehicles: Vec<ScriptVehicle>,
+    /// The game's pause menu, map or settings screen is up (`IsPauseMenuActive`).
+    pub game_paused: bool,
+}
+
+/// A vehicle client scripts can see: one a player sits in, as the players' own reports say.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptVehicle {
+    /// The vehicle's network id (never 0).
+    pub net_id: u32,
+    /// The game's model hash.
+    pub model: u64,
+    pub pos: [f32; 3],
+    /// Radians, as `LocalPlayerSnapshot::heading`.
+    pub heading: f32,
+    /// Metres per second.
+    pub speed: f32,
+    /// `(seat, player)`: seat 0 is the driver, 1 and up the passengers.
+    pub occupants: Vec<(i8, PlayerId)>,
+}
+
+/// Most vehicles handed to scripts per tick.
+pub const MAX_SCRIPT_VEHICLES: usize = 512;
+
+/// The vehicles scripts see: every vehicle in `world` (the server's cars; parked ones too, with
+/// their own speed and seats), then the players' reports of the vehicles they sit in, which add
+/// the ones `world` lacks and give the freshest place of a car its driver reports. Clients pass
+/// what the server sent them, the server its own cars.
+pub fn script_vehicles<'a>(
+    world: impl IntoIterator<Item = (NetEntityId, &'a VehicleState)>,
+    players: impl IntoIterator<Item = (PlayerId, &'a PlayerState)>,
+) -> Vec<ScriptVehicle> {
+    use americasm_proto::player_flags;
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let speed_of = |vel: &[f32; 3]| finite(vel.iter().map(|v| v * v).sum::<f32>().sqrt());
+    let mut out: Vec<ScriptVehicle> = world
+        .into_iter()
+        .filter(|(id, _)| id.0 != NetEntityId::NONE.0)
+        .take(MAX_SCRIPT_VEHICLES)
+        .map(|(id, st)| ScriptVehicle {
+            net_id: id.0,
+            model: st.model,
+            pos: st.pos,
+            heading: finite(heading_from_quat(st.rot_quat)),
+            speed: speed_of(&st.vel),
+            occupants: st.seat_occupants.iter().take(16).map(|&(s, p)| (s, p)).collect(),
+        })
+        .collect();
+    let from_world = out.len();
+    for (pid, st) in players {
+        let id = st.veh_net_id.0;
+        if st.flags & player_flags::IN_VEHICLE == 0 || id == NetEntityId::NONE.0 {
+            continue;
+        }
+        let i = match out.iter().position(|v| v.net_id == id) {
+            Some(i) => i,
+            None if out.len() < MAX_SCRIPT_VEHICLES => {
+                out.push(ScriptVehicle {
+                    net_id: id,
+                    ..Default::default()
+                });
+                out.len() - 1
+            }
+            None => continue,
+        };
+        let known = i < from_world;
+        let v = &mut out[i];
+        let driver = st.seat_idx == 0;
+        if driver || (!known && v.occupants.is_empty()) {
+            v.model = st.veh_model;
+            v.pos = st.veh_pos;
+            v.heading = finite(st.veh_heading);
+            if !known {
+                v.speed = speed_of(&st.vel);
+            }
+        }
+        // The player's own report of their seat wins over the server's list.
+        v.occupants.retain(|&(s, p)| p != pid && s != st.seat_idx);
+        if v.occupants.len() < 16 {
+            v.occupants.push((st.seat_idx, pid));
+        }
+    }
+    out
+}
+
+/// Heading (radians, about the up axis) of a `[x, y, z, w]` rotation.
+fn heading_from_quat(q: [f32; 4]) -> f32 {
+    let siny_cosp = 2.0 * (q[3] * q[2] + q[0] * q[1]);
+    let cosy_cosp = 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]);
+    siny_cosp.atan2(cosy_cosp)
 }
 
 /// One entry of [`LocalPlayerSnapshot::weapons`].
@@ -279,6 +391,56 @@ pub struct SpawnServerPedOpts {
     pub invincible: bool,
     pub scenario: String,
     pub meta_json: String,
+    /// Starting health (`opts.health`); `None` starts at the full pool.
+    pub health: Option<f32>,
+    /// Health pool size (`opts.max_health` / `opts.maxHealth`); `None` is 100.
+    pub max_health: Option<f32>,
+    /// Seconds a dead body stays (`opts.death_seconds` / `opts.deathSeconds`); `None` is 30,
+    /// `0` keeps it until the resource deletes it.
+    pub death_seconds: Option<u32>,
+    /// Set by the host, never by scripts: whether players can hurt this ped. True only when the
+    /// owning resource holds the `ped_damage` capability.
+    pub damageable: bool,
+}
+
+/// Options for server `PlayPlayerSound(src, file, opts)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaySoundOpts {
+    /// `0.0..=1.0` playback gain.
+    pub volume: f32,
+    pub looped: bool,
+    /// Fade-in length in seconds (`0.0..=30.0`).
+    pub fade_in: f32,
+}
+
+impl Default for PlaySoundOpts {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            looped: false,
+            fade_in: 0.0,
+        }
+    }
+}
+
+/// Longest fade-in `PlayPlayerSound` accepts, in seconds.
+pub const MAX_SOUND_FADE_IN_SECS: f32 = 30.0;
+
+/// Whether `file` may name a sound inside a resource: a relative `.ogg` or `.wav` path with
+/// forward slashes, no `..`, no drive or root, at most 200 bytes. The server also checks that the
+/// resource ships the file to clients.
+pub fn valid_sound_path(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    !file.is_empty()
+        && file.len() <= 200
+        && (lower.ends_with(".ogg") || lower.ends_with(".wav"))
+        && !file.starts_with('/')
+        && !file.contains('\\')
+        && !file.contains(':')
+        && file
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && file.chars().all(|c| !c.is_control())
 }
 
 /// Normalizes a control name (e.g. `"[E]"`, `"e"`, `"Tab"`, `"Alt"`) to a canonical uppercase key.
@@ -486,6 +648,51 @@ pub enum ServerWorldOp {
     },
     DeleteServerPed {
         net_id: NetEntityId,
+    },
+    /// `SetPedHealth`: owner-checked by the host. `0` kills, above `0` on a dead ped revives.
+    SetServerPedHealth {
+        resource: String,
+        net_id: NetEntityId,
+        health: f32,
+    },
+    SetServerPedMaxHealth {
+        resource: String,
+        net_id: NetEntityId,
+        max_health: f32,
+    },
+    SetServerPedInvincible {
+        resource: String,
+        net_id: NetEntityId,
+        invincible: bool,
+    },
+    /// Game sound volume (`0.0..=1.0`) for one player.
+    SetPlayerGameVolume {
+        resource: String,
+        target_id: PlayerId,
+        volume: f32,
+    },
+    SetPlayerAudioMuted {
+        resource: String,
+        target_id: PlayerId,
+        muted: bool,
+    },
+    /// Plays `file` from `resource`'s client files for one player under `sound_id`.
+    PlayPlayerSound {
+        resource: String,
+        target_id: PlayerId,
+        sound_id: u32,
+        file: String,
+        opts: PlaySoundOpts,
+    },
+    StopPlayerSound {
+        resource: String,
+        target_id: PlayerId,
+        sound_id: u32,
+    },
+    /// Stops every sound `resource` plays for the player.
+    StopAllPlayerSounds {
+        resource: String,
+        target_id: PlayerId,
     },
     SetEntityOrphanMode {
         net_id: NetEntityId,
@@ -715,6 +922,7 @@ struct HostState {
     deferral_actions: Vec<DeferralAction>,
     local_player: Option<LocalPlayerSnapshot>,
     world_env: Option<WorldEnvView>,
+    dui_ops: Vec<(String, DuiOp)>,
     blips: BTreeMap<u32, ScriptBlip>,
     next_blip_id: u32,
     world_markers: BTreeMap<u32, ScriptWorldMarker>,
@@ -768,6 +976,36 @@ impl Default for InMemoryHostApi {
 }
 
 impl InMemoryHostApi {
+    /// Queues a server world op, refusing once 512 are pending this tick.
+    fn push_world_op(&self, op: ServerWorldOp) -> Result<bool, ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() >= 512 {
+            return Ok(false);
+        }
+        st.world_ops.push(op);
+        Ok(true)
+    }
+
+    /// Queues `op` only when `resource` spawned `net_id` (`SpawnServerPed`) and still owns it.
+    fn push_owned_ped_op(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+        op: ServerWorldOp,
+    ) -> Result<bool, ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        let owns = st
+            .ownership
+            .handles_for(resource)
+            .iter()
+            .any(|(_, k)| matches!(k, OwnedKind::ServerPed(id) if *id == net_id));
+        if !owns || st.world_ops.len() >= 512 {
+            return Ok(false);
+        }
+        st.world_ops.push(op);
+        Ok(true)
+    }
+
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HostState {
@@ -793,6 +1031,7 @@ impl InMemoryHostApi {
                 deferral_actions: Vec::new(),
                 local_player: None,
                 world_env: None,
+                dui_ops: Vec::new(),
                 blips: BTreeMap::new(),
                 next_blip_id: 1,
                 world_markers: BTreeMap::new(),
@@ -1123,6 +1362,17 @@ impl InMemoryHostApi {
     /// Replaces the world clock and weather server scripts read (`GetWorldTime`, `GetWorldWeather`).
     pub fn set_world_env_snapshot(&self, env: WorldEnvView) {
         self.inner.lock().expect("host lock").world_env = Some(env);
+    }
+
+    /// Clears the world clock and weather snapshot on disconnect or when the server does not
+    /// control time/weather so stale values never leak across server switches (P2-2 / #103).
+    pub fn clear_world_env_snapshot(&self) {
+        self.inner.lock().expect("host lock").world_env = None;
+    }
+
+    /// Takes the DUI changes client scripts made since the last call, with their resource.
+    pub fn drain_dui_ops(&self) -> Vec<(String, DuiOp)> {
+        std::mem::take(&mut self.inner.lock().expect("host lock").dui_ops)
     }
 
     /// Replaces the connected `PlayerId -> cta:<hex>` identity map exposed to server Lua `GetPlayerIdentifier`.
@@ -1573,6 +1823,13 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn dui_op(&self, resource: &str, op: DuiOp) {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.dui_ops.len() < 4096 {
+            st.dui_ops.push((resource.to_owned(), op));
+        }
     }
 
     fn player_heading(&self, player_id: PlayerId) -> Option<f32> {
@@ -2471,6 +2728,9 @@ impl ScriptHostApi for InMemoryHostApi {
         }
         opts.scenario = truncate_utf8(opts.scenario.trim(), 96).to_owned();
         opts.meta_json = truncate_utf8(opts.meta_json.trim(), 1024).to_owned();
+        opts.damageable = self
+            .check_capability(resource, ResourceCapability::PedDamage)
+            .is_ok();
         let mut st = self.inner.lock().expect("host lock");
         let assigned = if net_id.is_valid() {
             net_id
@@ -2511,6 +2771,165 @@ impl ScriptHostApi for InMemoryHostApi {
             st.world_ops.push(ServerWorldOp::DeleteServerPed { net_id });
         }
         Ok(true)
+    }
+
+    fn set_server_ped_health(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+        health: f32,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::PedDamage)?;
+        if !net_id.is_valid() || !health.is_finite() {
+            return Ok(false);
+        }
+        self.push_owned_ped_op(
+            resource,
+            net_id,
+            ServerWorldOp::SetServerPedHealth {
+                resource: resource.to_owned(),
+                net_id,
+                health,
+            },
+        )
+    }
+
+    fn set_server_ped_max_health(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+        max_health: f32,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::PedDamage)?;
+        if !net_id.is_valid() || !max_health.is_finite() || max_health < 1.0 {
+            return Ok(false);
+        }
+        self.push_owned_ped_op(
+            resource,
+            net_id,
+            ServerWorldOp::SetServerPedMaxHealth {
+                resource: resource.to_owned(),
+                net_id,
+                max_health,
+            },
+        )
+    }
+
+    fn set_server_ped_invincible(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+        invincible: bool,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::PedDamage)?;
+        if !net_id.is_valid() {
+            return Ok(false);
+        }
+        self.push_owned_ped_op(
+            resource,
+            net_id,
+            ServerWorldOp::SetServerPedInvincible {
+                resource: resource.to_owned(),
+                net_id,
+                invincible,
+            },
+        )
+    }
+
+    fn set_player_game_volume(
+        &self,
+        resource: &str,
+        target_id: PlayerId,
+        volume: f32,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::Audio)?;
+        if !target_id.is_valid() || !volume.is_finite() {
+            return Ok(false);
+        }
+        self.push_world_op(ServerWorldOp::SetPlayerGameVolume {
+            resource: resource.to_owned(),
+            target_id,
+            volume: volume.clamp(0.0, 1.0),
+        })
+    }
+
+    fn set_player_audio_muted(
+        &self,
+        resource: &str,
+        target_id: PlayerId,
+        muted: bool,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::Audio)?;
+        if !target_id.is_valid() {
+            return Ok(false);
+        }
+        self.push_world_op(ServerWorldOp::SetPlayerAudioMuted {
+            resource: resource.to_owned(),
+            target_id,
+            muted,
+        })
+    }
+
+    fn play_player_sound(
+        &self,
+        resource: &str,
+        target_id: PlayerId,
+        sound_id: u32,
+        file: &str,
+        opts: PlaySoundOpts,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::Audio)?;
+        if !target_id.is_valid()
+            || sound_id == 0
+            || !valid_sound_path(file)
+            || !opts.volume.is_finite()
+            || !opts.fade_in.is_finite()
+        {
+            return Ok(false);
+        }
+        self.push_world_op(ServerWorldOp::PlayPlayerSound {
+            resource: resource.to_owned(),
+            target_id,
+            sound_id,
+            file: file.to_owned(),
+            opts: PlaySoundOpts {
+                volume: opts.volume.clamp(0.0, 1.0),
+                looped: opts.looped,
+                fade_in: opts.fade_in.clamp(0.0, MAX_SOUND_FADE_IN_SECS),
+            },
+        })
+    }
+
+    fn stop_player_sound(
+        &self,
+        resource: &str,
+        target_id: PlayerId,
+        sound_id: u32,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::Audio)?;
+        if !target_id.is_valid() || sound_id == 0 {
+            return Ok(false);
+        }
+        self.push_world_op(ServerWorldOp::StopPlayerSound {
+            resource: resource.to_owned(),
+            target_id,
+            sound_id,
+        })
+    }
+
+    fn stop_all_player_sounds(
+        &self,
+        resource: &str,
+        target_id: PlayerId,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::Audio)?;
+        if !target_id.is_valid() {
+            return Ok(false);
+        }
+        self.push_world_op(ServerWorldOp::StopAllPlayerSounds {
+            resource: resource.to_owned(),
+            target_id,
+        })
     }
 
     fn set_entity_orphan_mode(

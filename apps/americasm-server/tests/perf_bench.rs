@@ -13,7 +13,10 @@ use americasm_proto::{
     encode_client_hello, encode_packet_into, generate_random_8, generate_x25519_keypair,
     handshake_transcript_hash, parse_lmp2_frame,
 };
-use americasm_server::{InterestGrid, RateLimitPolicy, Server, ServerConfig, VoiceRouter};
+use americasm_server::{
+    BlipMode, DEFAULT_ROUTING_BUCKET, RateLimitPolicy, ScopeCaps, ScopeDelta, ScopedEntity,
+    ScopedEntityKind, Server, ServerConfig, SpatialHashGrid, VoiceRouter,
+};
 
 struct BenchClient {
     socket: UdpSocket,
@@ -391,6 +394,7 @@ fn run_server_scenario(
         tick_rate_hz: 30,
         client_timeout_ms: 60_000,
         enable_anticheat: true,
+        blip_mode: BlipMode::Global,
         rate_limit: RateLimitPolicy {
             handshake_burst: 10_000.0,
             handshakes_per_sec: 10_000.0,
@@ -467,6 +471,7 @@ fn run_server_scenario(
                     steer_angle: 0.1,
                     flags: 0,
                     seat_occupants: vec![(0, c.player_id)],
+                    inputs: None,
                 });
             }
 
@@ -565,24 +570,47 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 fn bench_micro_subsystems() {
-    // 1. InterestGrid rebuild + O(N^2) should_send @ 256 players (500 ticks)
-    let mut grid = InterestGrid::new();
+    // 1. Flat SpatialHashGrid rebuild + 256 observer scope queries (500 ticks)
+    let mut grid = SpatialHashGrid::new();
     let actors: Vec<(PlayerId, [f32; 3])> = (0..256usize)
         .map(|i| {
             let (pos, _, _) = player_pos(i, 256, 10);
             (PlayerId((i + 1) as u16), pos)
         })
         .collect();
+    let entities: Vec<ScopedEntity> = actors
+        .iter()
+        .map(|&(pid, pos)| ScopedEntity {
+            entity_id: u32::from(pid.raw()),
+            kind: ScopedEntityKind::Player,
+            pos,
+            routing_bucket: DEFAULT_ROUTING_BUCKET,
+            voice_active: false,
+            combat_relevant: false,
+            vehicle_id: 0,
+            owner_player: Some(pid),
+        })
+        .collect();
     let t0 = Instant::now();
     let mut sent_count = 0usize;
+    let mut visible = Vec::with_capacity(64);
+    let mut delta = ScopeDelta::default();
+    let caps = ScopeCaps::default();
     for tick in 0..500u32 {
-        grid.rebuild(actors.iter().copied());
+        let now_tick = t0 + Duration::from_millis(u64::from(tick) * 40);
+        grid.rebuild(&entities);
         for &(r_id, r_pos) in &actors {
-            for &(s_id, s_pos) in &actors {
-                if grid.should_send(r_id, r_pos, s_id, s_pos, tick, false) {
-                    sent_count += 1;
-                }
-            }
+            grid.compute_observer_scope_into(
+                r_id,
+                r_pos,
+                DEFAULT_ROUTING_BUCKET,
+                0,
+                caps,
+                now_tick,
+                &mut visible,
+                &mut delta,
+            );
+            sent_count += visible.len();
         }
     }
     let grid_us_per_tick = t0.elapsed().as_secs_f64() * 1_000_000.0 / 500.0;
@@ -636,7 +664,7 @@ fn bench_micro_subsystems() {
 
     println!("\n=== Micro-Benchmarks ===");
     println!(
-        "InterestGrid (256p rebuild + 65,536 queries): {grid_us_per_tick:.2} us/tick (sent={sent_count})"
+        "SpatialHashGrid (256p rebuild + 256 scope queries): {grid_us_per_tick:.2} us/tick (scoped={sent_count})"
     );
     println!("StateBagStore::get(): {bag_get_ns:.1} ns/op (hits={hits})");
     println!(
@@ -662,6 +690,7 @@ fn dropped_first_sync_recovers_vehicle_and_player_models_via_periodic_refresh() 
         tick_rate_hz: 30,
         client_timeout_ms: 60_000,
         enable_anticheat: true,
+        blip_mode: BlipMode::Global,
         ..ServerConfig::default()
     };
     let mut server = Server::bind(cfg).expect("bind server");
@@ -835,6 +864,7 @@ fn run_megascale_scenario(
         tick_rate_hz: 30,
         client_timeout_ms: 120_000,
         enable_anticheat: true,
+        blip_mode: BlipMode::Global,
         rate_limit: RateLimitPolicy {
             handshake_burst: 50_000.0,
             handshakes_per_sec: 50_000.0,
@@ -922,6 +952,7 @@ fn run_megascale_scenario(
                         steer_angle: 0.1,
                         flags: 0,
                         seat_occupants: vec![(0, c.player_id)],
+                        inputs: None,
                     });
                 }
                 if i % bag_stride == 0 {

@@ -1,0 +1,36 @@
+[resource]
+api_version = 2
+name = "americasm-map-markers"
+version = "1.0.0"
+author = "AmericasM Core"
+description = "Configurable and persistent custom map markers (blips, radius zones, and proximity 3D ground markers) with ACE-gated admin commands and server exports."
+dependencies = ["americasm-lib", "americasm-mysql"]
+
+[capabilities]
+db = true
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
+server = ["@americasm-mysql/lib/MySQL.lua"]
+
+[scripts]
+shared = ["shared/config.lua", "shared/validate.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "addMarker", params = ["def: table"], returns = "string?, string?", description = "Validates, persists, and broadcasts a new runtime map marker; returns its id (or nil, err)." },
+    { name = "removeMarker", params = ["id: string"], returns = "boolean, string?", description = "Removes a marker by id (and deletes its database row if runtime-created) and broadcasts the removal." },
+    { name = "updateMarker", params = ["id: string", "partial: table"], returns = "boolean, string?", description = "Updates fields on an existing marker, persists runtime changes, and broadcasts the delta." },
+    { name = "getMarkers", params = [], returns = "table[]", description = "Returns a copy of all active authoritative markers (config + runtime)." },
+    { name = "validateConfigList", params = ["entries: table"], returns = "table", description = "Validates a config marker array and returns { valid = table[], errors = string[] }." },
+    { name = "reloadFromStorage", params = [], returns = "integer", description = "Reloads authoritative markers from config and database and resyncs connected clients." },
+    { name = "runMarkerCommand", params = ["src: integer", "args: string[]"], returns = "table", description = "Runs /marker subcommand logic for a connected player after enforcing ACE command.marker permission; returns { ok, value?, reason? }." },
+]
+client = [
+    { name = "getActiveMarkerCount", params = [], returns = "integer", description = "Returns the number of markers currently rendered for the local player." },
+    { name = "getActiveMarkerIds", params = [], returns = "string[]", description = "Returns a sorted list of marker ids currently rendered for the local player." },
+    { name = "getRenderedMarker", params = ["id: string"], returns = "table?", description = "Returns live blip, radius blip, and 3D proximity state for a rendered marker id." },
+    { name = "getActiveBlipHandles", params = [], returns = "integer[]", description = "Returns all currently active blip handles owned by this resource." },
+]

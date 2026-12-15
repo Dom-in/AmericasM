@@ -4,6 +4,15 @@
 
 local BAG_KEY = "americasm:loading_screen"
 local isShutdown = false
+local rulesFocusOwned = false
+
+local function releaseRulesFocus(force)
+    local hadFocus = rulesFocusOwned
+    rulesFocusOwned = false
+    if (hadFocus or force == true) and type(SetNuiFocus) == "function" then
+        pcall(SetNuiFocus, false, false)
+    end
+end
 
 local function collectCompanionList(prefix)
     local items = {}
@@ -81,7 +90,12 @@ AddEventHandler("americasm:rules:prompt", function(rawJson)
         return
     end
     if type(SetNuiFocus) == "function" then
-        SetNuiFocus(true, true)
+        local okF, focused = pcall(SetNuiFocus, true, true)
+        if okF and focused ~= false then
+            rulesFocusOwned = true
+        end
+    else
+        rulesFocusOwned = true
     end
     SendNUIMessage({
         type = "rules:prompt",
@@ -95,10 +109,15 @@ AddEventHandler("americasm:rules:state", function(statusOrJson, payloadOrReason)
     end
     local raw = tostring(statusOrJson or "")
     local isJson = raw:sub(1, 1) == "{"
-    local isAccepted = raw == "accepted"
-        or (isJson and (raw:find('"status":"accepted"', 1, true) ~= nil or raw:find('"status": "accepted"', 1, true) ~= nil))
-    if isAccepted and type(SetNuiFocus) == "function" then
-        SetNuiFocus(false, false)
+    local isTerminal = raw == "accepted" or raw == "declined" or raw == "closed" or raw == "dismissed"
+        or (isJson and (
+            raw:find('"status":"accepted"', 1, true) ~= nil
+            or raw:find('"status": "accepted"', 1, true) ~= nil
+            or raw:find('"status":"declined"', 1, true) ~= nil
+            or raw:find('"status": "declined"', 1, true) ~= nil
+        ))
+    if isTerminal then
+        releaseRulesFocus(true)
     end
     SendNUIMessage({
         type = "rules:state",
@@ -156,4 +175,15 @@ AddEventHandler("onResourceStart", function(resName)
             TriggerServerEvent("americasm:rules:fetch")
         end
     end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-loadingscreen" then
+        releaseRulesFocus(true)
+        shutdownLoadingScreen()
+    end
+end)
+
+exports("IsRulesFocusActive", function()
+    return rulesFocusOwned
 end)

@@ -11,14 +11,14 @@
 
 <p align="center">
   <a href="https://americasm.tech/">Website</a> &nbsp;·&nbsp;
-  <a href="https://americasm.tech/servers.html">Servers</a> &nbsp;·&nbsp;
+  <a href="https://americasm.tech/servers">Servers</a> &nbsp;·&nbsp;
   <a href="https://discord.gg/8CRqESWxuS"><b>Discord</b></a> &nbsp;·&nbsp;
-  <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases (v2.0.0)</a> &nbsp;·&nbsp;
+  <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases (v3.0.0)</a> &nbsp;·&nbsp;
   <a href="#screenshots">Screenshots</a> &nbsp;·&nbsp;
   <a href="#documentation">Docs</a>
 </p>
 
-**AmericasM 2.0** is an open-source multiplayer mod and dedicated server written in Rust. You can [host a server](#host-a-server) on **Windows, Linux or macOS** with sandboxed **Lua 5.4**, **C# (.NET 8)**, **JavaScript**, and **WASM** scripts. Each server runs its own game mode and keeps player data isolated.
+**AmericasM 3.0** is an open-source multiplayer mod and dedicated server written in Rust. You can [host a server](#host-a-server) on **Windows, Linux or macOS** with sandboxed **Lua 5.4**, **C# (.NET 8)**, **JavaScript**, and **WASM** scripts. Each server runs its own game mode and keeps player data isolated.
 
 ## Play
 
@@ -47,26 +47,28 @@ On Linux and Steam Deck, the Windows client includes a fallback for on-screen me
 
 <table>
   <tr>
-    <td width="50%" valign="top"><a href="docs/media/launcher-home.png"><img src="docs/media/launcher-home.png" alt="AmericasM 2.0 Direct2D launcher Home with live stats and patch notes"></a><br><sub>AmericasM 2.0 Launcher · Home, live stats & patch notes</sub></td>
-    <td width="50%" valign="top"><a href="docs/media/launcher-servers.png"><img src="docs/media/launcher-servers.png" alt="AmericasM 2.0 launcher Servers browser with whitelist badges and filters"></a><br><sub>Servers · Internet, Favorites, Recent & LAN</sub></td>
+    <td width="50%" valign="top"><a href="docs/media/launcher-home.png"><img src="docs/media/launcher-home.png" alt="AmericasM launcher Home with live stats and patch notes"></a><br><sub>Launcher · Home, live stats & patch notes</sub></td>
+    <td width="50%" valign="top"><a href="docs/media/launcher-servers.png"><img src="docs/media/launcher-servers.png" alt="AmericasM launcher Servers browser with whitelist badges and filters"></a><br><sub>Servers · Internet, Favorites, Recent & LAN</sub></td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><a href="docs/media/launcher-server-detail.png"><img src="docs/media/launcher-server-detail.png" alt="AmericasM 2.0 Server Detail page with banner, description and whitelist info"></a><br><sub>Server profile · Banner, details, favorites & whitelist apply</sub></td>
-    <td width="50%" valign="top"><a href="docs/media/launcher-settings.png"><img src="docs/media/launcher-settings.png" alt="AmericasM 2.0 Settings with Host build folder and Game files folder"></a><br><sub>Settings · Two-folder setup, repair & player ID backup</sub></td>
+    <td width="50%" valign="top"><a href="docs/media/launcher-server-detail.png"><img src="docs/media/launcher-server-detail.png" alt="AmericasM Server Detail page with banner, description and whitelist info"></a><br><sub>Server profile · Banner, details, favorites & whitelist apply</sub></td>
+    <td width="50%" valign="top"><a href="docs/media/launcher-settings.png"><img src="docs/media/launcher-settings.png" alt="AmericasM Settings with Host build folder and Game files folder"></a><br><sub>Settings · Two-folder setup, repair & player ID backup</sub></td>
   </tr>
 </table>
 
 <details>
 <summary>First-run 3-step setup checklist</summary>
 
-![AmericasM 2.0 launcher Home showing the 3-step Get ready to play onboarding card](docs/media/launcher-onboarding.png)
+![AmericasM launcher Home showing the 3-step Get ready to play onboarding card](docs/media/launcher-onboarding.png)
 
 </details>
 
 <details>
 <summary>Admin web panel & gameplay screenshots (earlier build)</summary>
 
-![Server admin web panel dashboard](docs/media/webpanel.jpg)
+![Standalone staff panel (americasm-webpanel) dashboard](docs/media/webpanel.jpg)
+
+The screenshot is the standalone staff panel, [`americasm-webpanel`](apps/americasm-webpanel/README.md), with staff accounts and roles. The server's built-in panel at `http://127.0.0.1:40120/` is a simpler page.
 
 ![Two players outside the airport terminal](docs/media/two-players.jpg)
 
@@ -74,14 +76,16 @@ On Linux and Steam Deck, the Windows client includes a fallback for on-screen me
 
 </details>
 
-## What's new in AmericasM 2.0
+## What's new in AmericasM 3.0
 
 | Area | How it works |
 | --- | --- |
-| **Direct2D Launcher** | Hardware-accelerated Inter UI (~5.3 MB), live server stats & patch notes, custom server icons/banners/descriptions, favorite availability alerts (`F05`), in-launcher whitelist applications (`F02`), and 74/74 host fork support with automatic DLSS/FSR/XeSS & picture settings carry-over. |
-| **Players & HUD** | Proximity voice + **12-language in-game Voice settings page** (devices, volumes, live mic meter, headset recovery), **Tab** Weapon Wheel + top-right Ammo HUD, **Q** Car Radio + **P** Comms Radio + **F5** Emotes, movable HUD Editor (`F12` / `/hudedit`), Command Palette (`F3` / `Ctrl+K`), Notification Inbox (`F1`), Persistent Player Blocking (`F06`), Streamer Privacy Mode (`Page Down`), and trimmed Map/Settings pause menu with full mouse support. |
-| **Hosts & Security** | Browser admin panel + LAN/Docker `/setup`, 29 bundled resources, interactive server rules gate (`F08`), visual resource settings (`F16`), two-person admin approvals (`F18`), durable SQLite webhooks (`F19`), temporary staff shifts (`F20`), Anti-Cheat v2, and encrypted ChaCha20-Poly1305 / Ed25519 connections with key-change warnings. |
-| **Scripting** | Sandboxed **Lua 5.4**, **C# (.NET 8)** (opt-in via `allow_csharp_resources`), **JavaScript**, and **WASM** runtimes. Includes per-bucket instance worlds (`F09`/`F10`), presentation cues (`F11`), typed events (`F12`), restartable scheduled tasks (`F13`), 361 control natives, blip natives, server `/time` & `/weather` natives, and privacy-first player identifiers (`script_player_ips = false`). |
+| **Sync** | Car damage (doors, tyres, windows, body, engine), repairs, dirt and wrecks show for everyone, late joiners included. Parked cars are shared and keep the same paint, body and parts on every screen. Seats, shots, explosions, headlights and high beams are synced, nearby pedestrians are shared, and dropped weapons can be picked up by anyone. |
+| **Voice** | Built-in proximity voice with whisper, normal and shout, radio (`/radio`), phone calls (`/call`) and a Voice tab in Settings for devices, push-to-talk and volumes. |
+| **Joining** | Missing server files download in parallel (about 4x faster in tests), stalled downloads no longer fail the join, and the first start says when the game is building its graphics cache. |
+| **Players & HUD** | Bigger Character Creator in its own private world, customizable UI with a new dark look from 1080p to 4K and ultrawide, emote wheel (`F7`, `/e`), photo mode (`F6`), a new in-game server browser and loading screen, the radio wheel, highlight and focus mode in multiplayer, respawn countdown and camera fixes. Server scripts can no longer touch your game memory. |
+| **Hosts** | The ASX roleplay framework (characters, inventory, jobs, bank, shops, cars, apartments, deliveries) via `americasm-cli init --template roleplay`, 24 story switches in `[story]` or the admin panel, per-server colour themes, a [Pterodactyl egg](docs/PTERODACTYL.md), and 46 bundled resources. 3.0 servers accept 2.0.x and 1.1.x clients ([CROSSPLAY.md](docs/CROSSPLAY.md)). |
+| **Scripting** | About 2,100 named game natives for client scripts, `explosionEvent` and `weaponDamageEvent`, pma-voice support, `PerformHttpRequest` callbacks with status, body and headers, opt-in `private_backend_hosts`, a WebSocket client, and working script sounds. Share scripts on the [Scripts page](https://americasm.tech/scripts). Full notes: [PATCH_NOTES_3.0.0.md](docs/PATCH_NOTES_3.0.0.md). |
 
 <details>
 <summary>Can I bring over a FiveM server?</summary>
@@ -163,6 +167,7 @@ The [race example](examples/example-race/) shows client/server checkpoint sync. 
 | --- | --- |
 | [Server administration](docs/SERVER_ADMIN_GUIDE.md) | Permissions, moderation, RCON, admin API, PostgreSQL, and metrics |
 | [Hosting on a Linux VPS](docs/VPS_HOSTING.md) | Running the server, directory, and web panel under systemd |
+| [Hosting on Pterodactyl](docs/PTERODACTYL.md) | Running the server from a Pterodactyl or Pelican panel with the bundled egg |
 | [Modding & scripting](docs/MODDING_SDK.md) | Writing resources in Lua 5.4, JavaScript, and WASM |
 | [C# server scripting (.NET 8)](docs/CSHARP.md) | Building opt-in `.NET 8` C# resources with `AmericasM.Runtime` |
 | [Lua API reference](docs/AMERICASM_LUA_API.md) | Native functions and events generated from source |

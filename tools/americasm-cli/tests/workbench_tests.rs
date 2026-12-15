@@ -153,7 +153,8 @@ fn real_americasm_lib_resource_passes_once_strict_csp_audit() {
     let report = run_workbench(&cfg).expect("americasm-lib strict CSP workbench run");
     assert_eq!(report.resource_name, "americasm-lib");
     assert_eq!(report.nui_page, "ui/index.html");
-    assert_eq!(report.files_audited, 3);
+    // index.html, style.css, app.js, theme.js and the three Inter font files.
+    assert_eq!(report.files_audited, 7);
     assert_eq!(report.csp_error_count, 0);
     assert_eq!(report.messages_sent, 1);
     assert!(report.snapshot_json.contains(r#""preset":"21:9""#));
@@ -330,7 +331,7 @@ fn http_api_covers_viewports_focus_input_mocks_latency_timeout_and_console() {
         addr,
         "POST",
         "/api/callback",
-        Some(r#"{"callback":"ui:save","reqId":1,"payload":{"name":"Lucas"}}"#),
+        Some(r#"{"callback":"ui:save","reqId":1,"payload":{"name":"Player"}}"#),
     );
     assert_eq!(st, 200);
     assert!(body.contains(r#""status":"completed""#));

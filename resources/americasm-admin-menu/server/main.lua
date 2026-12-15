@@ -169,10 +169,7 @@ local function executeAdminAction(src, action, args)
             return false, "usage: /tpwp <x> <y> <z> (finite coordinates within +/-16000 XY, -500..5000 Z)"
         end
         if type(SetPlayerCoords) == "function" then
-            SetPlayerCoords(actorPid, x, y, z)
-        end
-        if type(SetPlayerCoords) == "function" then
-            pcall(SetPlayerCoords, actorPid, x, y, z, 0.0)
+            pcall(SetPlayerCoords, actorPid, x, y, z)
         end
         TriggerClientEvent("cta:adminmenu:teleport", actorPid, { x = x, y = y, z = z })
         appendAudit(actorPid, "tpwp", string.format("%.1f,%.1f,%.1f", x, y, z))
@@ -280,6 +277,28 @@ AddEventHandler("playerDropped", function(playerId)
     if pid ~= nil then
         noclipActive[pid] = nil
         spectateTarget[pid] = nil
+        for staffPid, targetPid in pairs(spectateTarget) do
+            if targetPid == pid then
+                spectateTarget[staffPid] = nil
+                SetStateBag("player:" .. tostring(staffPid), "admin:spectate", 0, true)
+                TriggerClientEvent("cta:adminmenu:setSpectate", staffPid, 0)
+            end
+        end
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-admin-menu" then
+        for pid in pairs(noclipActive) do
+            SetStateBag("player:" .. tostring(pid), "admin:noclip", false, true)
+            TriggerClientEvent("cta:adminmenu:setNoclip", pid, false)
+        end
+        for pid in pairs(spectateTarget) do
+            SetStateBag("player:" .. tostring(pid), "admin:spectate", 0, true)
+            TriggerClientEvent("cta:adminmenu:setSpectate", pid, 0)
+        end
+        noclipActive = {}
+        spectateTarget = {}
     end
 end)
 

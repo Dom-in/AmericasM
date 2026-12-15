@@ -1,4 +1,4 @@
-//! AmericasM 2.0 Launcher Patch Notes & News Feed.
+//! AmericasM Launcher Patch Notes & News Feed.
 //!
 //! - Zero external crates (`#![forbid(unsafe_code)]`).
 //! - Strict bounded JSON parser matching the `GET https://americasm.tech/v1/news` schema:
@@ -6,7 +6,7 @@
 //!      "sections": [{ "heading", "bullets": [...] }] }] }`.
 //! - Hard size cap (`<= 64 KiB`), strict nesting cap, control-char / BiDi / HTML-tag sanitization.
 //! - Local cache at `%LOCALAPPDATA%\AmericasM\news-cache.json` (atomic write, SP-safe).
-//! - Built-in AmericasM 2.0 player-friendly patch notes fallback so the Home screen looks rich
+//! - Built-in AmericasM 3.0 player-friendly patch notes fallback so the Home screen looks rich
 //!   and helpful even completely offline.
 
 #![forbid(unsafe_code)]
@@ -95,20 +95,81 @@ pub struct NewsFeed {
 }
 
 impl NewsFeed {
-    /// Returns the built-in AmericasM 2.0 offline fallback feed.
+    /// Returns the built-in AmericasM 3.0 offline fallback feed.
     pub fn builtin_fallback() -> Self {
         Self {
             schema: NEWS_SCHEMA_VERSION,
             source: NewsSource::BuiltIn,
-            items: builtin_americasm_2_0_notes(),
+            items: builtin_americasm_3_0_notes(),
         }
     }
 }
 
-/// Built-in player-friendly AmericasM 2.0 patch notes shipped inside the launcher so first-time
+/// Built-in player-friendly AmericasM 3.0 patch notes shipped inside the launcher so first-time
 /// and offline players always see clear, exciting release notes.
-pub fn builtin_americasm_2_0_notes() -> Vec<NewsItem> {
+pub fn builtin_americasm_3_0_notes() -> Vec<NewsItem> {
     vec![
+        NewsItem {
+            id: "americasm-3-0".to_owned(),
+            version: "AmericasM 3.0".to_owned(),
+            date: "2026-12-15".to_owned(),
+            tag: "Major Update".to_owned(),
+            title: "AmericasM 3.0: One city, the same for everyone".to_owned(),
+            summary: "Cars, damage, seats, gunfire and pedestrians now look the same on every screen. Built-in voice with radio and phone calls, faster joining, a bigger Character Creator, a customizable interface, and a full roleplay framework with jobs, banking, shops, cars and apartments.".to_owned(),
+            sections: vec![
+                NewsSection {
+                    heading: "What's New".to_owned(),
+                    bullets: vec![
+                        "Synced cars: dents, torn-off doors, burst tyres, smashed windows, repairs, dirt and wrecks look the same for everyone, and players who join later see them too.".to_owned(),
+                        "Parked cars are shared, and every car keeps the same paint, body and parts on every screen.".to_owned(),
+                        "Seats and shots: the driver keeps the wheel when someone climbs in from the passenger side, and gunfire, grenades and exploding cars show for everyone nearby.".to_owned(),
+                        "Headlights and high beams now sync to other players.".to_owned(),
+                        "Shared pedestrians: the people walking the streets near you are the same for everyone, and shooting one counts on every screen.".to_owned(),
+                        "Dropped weapons: a player who goes down drops their gun, everyone sees it on the ground, and the first to grab it gets it.".to_owned(),
+                        "Built-in voice chat: whisper, talk or shout, use the radio with /radio and make phone calls with /call. Pick your microphone, headphones and push-to-talk key in the new Voice tab in Settings.".to_owned(),
+                        "Story features in multiplayer: the radio wheel, highlight mode and focus mode now work, and each server decides whether they are on.".to_owned(),
+                        "A bigger Character Creator with its own private world, so you can build your look without anyone walking through it.".to_owned(),
+                        "Customizable interface: a new dark look for the HUD, chat, scoreboard, shops and menus that stays sharp from 1080p to 4K and ultrawide, laid out the way you like.".to_owned(),
+                        "New in-game server browser and loading screen, a refreshed launcher and Setup, and a new ammo counter on the HUD.".to_owned(),
+                        "New roleplay framework: several characters per player, inventory and hotbar, jobs and duty, bank and ATMs, shops, owned cars and garages, apartments with storage, and paid delivery routes.".to_owned(),
+                    ],
+                },
+                NewsSection {
+                    heading: "Improvements".to_owned(),
+                    bullets: vec![
+                        "Faster joining: missing server files download side by side, about four times quicker in our tests, and stalled downloads no longer fail the join.".to_owned(),
+                        "First start explained: when the game is building its graphics cache, the loading screen says so instead of looking stuck.".to_owned(),
+                        "Safer to join any server: a server's scripts can no longer read or change your game's memory.".to_owned(),
+                        "Smoother movement for other players and cars at low frame rates and on bad connections.".to_owned(),
+                        "Emote wheel on F7 (or /e in chat) and a photo mode on F6 that hides the HUD.".to_owned(),
+                        "Server owners get 24 story switches, so cutscenes, character switching, the radio wheel, highlight mode and more can be turned on or off for everyone from the admin panel.".to_owned(),
+                        "Server scripts can talk to your own website or bot: web requests now return the status, reply and headers, private backends can be allowed one by one, and scripts can keep a live WebSocket connection open.".to_owned(),
+                        "Script makers can call about 2,100 of the game's own functions by name, and FiveM-style resources run with little or no change.".to_owned(),
+                        "Find and share scripts on the new Scripts page at americasm.tech, with GitHub sign-in.".to_owned(),
+                        "Server owners can give the in-game menus and overlay their own colours, and host on Pterodactyl panels with a ready-made egg.".to_owned(),
+                        "Setup finds your game setup on its own, including every supported host build.".to_owned(),
+                        "Every roleplay inventory and shop item now has its own icon.".to_owned(),
+                    ],
+                },
+                NewsSection {
+                    heading: "Fixes".to_owned(),
+                    bullets: vec![
+                        "Respawning works again: a clear countdown, hospitals in sensible spots, and no more getting stuck where you died.".to_owned(),
+                        "Switching servers no longer puts you at the spot where you stood on the last server.".to_owned(),
+                        "Sounds played by server scripts work again.".to_owned(),
+                        "Other players' cars no longer flicker in and out, and no parked car shows up for only one player.".to_owned(),
+                        "Big inventories, long bank histories and other large server messages now arrive in full.".to_owned(),
+                        "Fewer snap-backs: when the server corrects your position you land where you last stood, not mid-fall.".to_owned(),
+                        "Tab opens the weapon wheel and Q in a car opens the game's own radio wheel again.".to_owned(),
+                        "Adding an accessory to a game character no longer strips its clothes.".to_owned(),
+                        "Camera fixes for scripted and relative camera angles.".to_owned(),
+                        "Your character walks from the first key press after joining, and typing in chat no longer moves you.".to_owned(),
+                        "Buying in shops works again.".to_owned(),
+                        "Menus and the welcome card load fully styled on your very first join.".to_owned(),
+                    ],
+                },
+            ],
+        },
         NewsItem {
             id: "americasm-2-0-launch".to_owned(),
             version: "AmericasM 2.0".to_owned(),
@@ -446,14 +507,31 @@ pub fn save_cached_news_bytes(path: &Path, raw: &[u8]) -> Result<(), InstallerEr
 }
 
 /// Loads initial news immediately without blocking on the network: returns valid cached news
-/// when present, or the built-in AmericasM 2.0 patch notes otherwise.
+/// when present, or the built-in AmericasM 3.0 patch notes otherwise.
 pub fn load_initial_news(cache_path: Option<&Path>) -> NewsFeed {
     if let Some(path) = cache_path
         && let Ok(cached) = load_cached_news(path)
     {
-        return cached;
+        return with_newer_builtin_notes(cached);
     }
     NewsFeed::builtin_fallback()
+}
+
+/// Puts the patch notes shipped with this launcher on top of a cached or live feed that is
+/// older than them (for example a cache saved before an update, or a site not updated yet),
+/// so players always see the notes for the version they have. Notes already in the feed
+/// (same id) are not repeated.
+pub fn with_newer_builtin_notes(mut feed: NewsFeed) -> NewsFeed {
+    let newest = feed.items.iter().map(|i| i.date.as_str()).max().unwrap_or("").to_owned();
+    let missing: Vec<NewsItem> = builtin_americasm_3_0_notes()
+        .into_iter()
+        .filter(|b| b.date.as_str() > newest.as_str())
+        .filter(|b| !feed.items.iter().any(|i| i.id == b.id))
+        .collect();
+    if !missing.is_empty() {
+        feed.items.splice(0..0, missing);
+    }
+    feed
 }
 
 /// Fetches the live news JSON over HTTPS (`https://americasm.tech/v1/news`), validates it,
@@ -474,7 +552,7 @@ pub fn fetch_live_news(
     if let Some(path) = cache_path {
         let _ = save_cached_news_bytes(path, &bytes);
     }
-    Ok(feed)
+    Ok(with_newer_builtin_notes(feed))
 }
 
 /// Starts a background news refresh thread that never blocks UI painting or clicking Play.

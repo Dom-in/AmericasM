@@ -16,21 +16,34 @@ pub mod engine;
 pub mod jitter;
 pub mod opus;
 pub mod ring;
+pub mod script_sound;
 pub mod spatial;
 pub mod tuning;
 pub mod wasapi;
 
 use thiserror::Error;
 
+/// Audio session GUID of AmericasM's own output streams (voice chat and script sounds), as
+/// passed to `IAudioClient::Initialize`. The game's sound stays in the process's default session,
+/// so per-session volume can tell the two apart: a session identifier that contains this GUID
+/// (`{6F1B2D0C-...}`) is ours.
+pub const AUX_AUDIO_SESSION_GUID: u128 = 0x6f1b2d0c_5a3e_4c71_9b8d_2e4f6a7c8d90;
+
+/// [`AUX_AUDIO_SESSION_GUID`] in registry form, upper case, as session identifiers spell it.
+pub const AUX_AUDIO_SESSION_GUID_STR: &str = "6F1B2D0C-5A3E-4C71-9B8D-2E4F6A7C8D90";
+
 pub use codec::{
     CODEC_IMA_ADPCM, CODEC_OPUS, CODEC_PCM16, ImaAdpcmCodec, Pcm16Codec, VOICE_FRAME_MS,
     VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE_HZ, VadGate, VoiceCodec, compute_rms_db,
 };
 pub use dsp::{
-    AcousticOcclusionFilter, CameraListenerPose, DSP_DEFAULT_SAMPLE_RATE_HZ, EnergyZcrVad,
-    MAX_PLAYER_VOLUME_GAIN, NoiseGate, OCCLUSION_CLOSED_HZ, OCCLUSION_OPEN_AIR_HZ,
-    PlayerVoiceOverride, RADIO_HPF_HZ, RADIO_LPF_HZ, RadioChannelInput, RadioDspConfig,
-    RadioDspProcessor, SpatialHrtfParams, SpatialVoiceMixer, compute_rms_f32, compute_zcr_f32,
+    AcousticOcclusionFilter, CabinAcousticResponse, CabinAcousticState, CameraListenerPose,
+    DSP_DEFAULT_SAMPLE_RATE_HZ, EnergyZcrVad, HEAD_SHADOW_OPEN_HZ, HEAD_SHADOW_SHADOWED_HZ,
+    HeadShadowFilter, MAX_ITD_SECONDS, MAX_PLAYER_VOLUME_GAIN, NoiseGate, OCCLUSION_CLOSED_HZ,
+    OCCLUSION_OPEN_AIR_HZ, PlayerVoiceOverride, RADIO_HPF_HZ, RADIO_LPF_HZ, RadioChannelInput,
+    RadioDspConfig, RadioDspProcessor, SpatialHrtfParams, SpatialVoiceMixer, SpatialVoiceProcessor,
+    SpeakerSpatializer3D, VoiceAcousticMode, VoiceZoneModifier, compute_rms_f32, compute_zcr_f32,
+    generate_ptt_squelch_chirp,
 };
 pub use engine::{
     DEFAULT_CAPTURE_RING_SAMPLES, DEFAULT_PLAYBACK_RING_SAMPLES, LiveAudioConfig, LiveAudioEngine,

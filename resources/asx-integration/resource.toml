@@ -1,0 +1,33 @@
+[resource]
+api_version = 2
+name = "asx-integration"
+version = "0.1.0"
+author = "AmericasM"
+description = "Development checks across ASX resources. Not needed on a live server."
+dependencies = ["americasm-lib", "americasm-mysql", "asx-core", "asx-compat-esx", "asx-inventory", "asx-vehicles", "asx-billing", "asx-police", "asx-mechanic"]
+
+[capabilities]
+db = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/imports.lua", "@asx-compat-esx/shared/esx.lua"]
+server = ["@americasm-mysql/lib/MySQL.lua"]
+
+[scripts]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "EsxItems", params = ["src: integer"], returns = "table", description = "Runs the ESX item methods for a loaded player and returns what each gave." },
+    { name = "EsxMore", params = ["src: integer"], returns = "table", description = "Runs the ESX weapon, place, name and save helpers and returns what each gave." },
+    { name = "DbItemCount", params = ["invId: string", "item: string"], returns = "integer", description = "How many of an item the database holds in a container, read past the inventory's memory." },
+    { name = "Drop", params = ["src: integer"], returns = "boolean", description = "Raises the server's player-left event for that player, as a disconnect does." },
+    { name = "WireSize", params = ["value: any"], returns = "integer", description = "Bytes the value takes in one engine event." },
+    { name = "PushBig", params = ["src: integer", "rows: integer"], returns = "boolean", description = "Sends an asx: event with that many rows to the player." },
+]
+client = [
+    { name = "Burst", params = ["calls: table"], returns = "boolean", description = "Sends every { name, args } server request at once, without waiting between them." },
+    { name = "BurstResults", params = [], returns = "table", description = "Replies of the last burst, in order; nil where none arrived yet." },
+    { name = "Received", params = [], returns = "table", description = "What the big reply and the big event delivered." },
+]

@@ -1,27 +1,47 @@
 /* AmericasM F04 HUD Layout Editor — Design #2: Flat Industrial Catalog
  * Zero CSS gradients, zero neon glow halos, crisp 1px borders, self-hosted fonts. */
 
+@font-face {
+  font-family: "Inter";
+  font-weight: 400;
+  font-display: swap;
+  src: local("Inter"), local("Inter Regular"), url("https://americasm-nui.local/americasm-lib/ui/assets/inter-regular.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-weight: 500;
+  font-display: swap;
+  src: local("Inter Medium"), url("https://americasm-nui.local/americasm-lib/ui/assets/inter-medium.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-weight: 600 700;
+  font-display: swap;
+  src: local("Inter SemiBold"), url("https://americasm-nui.local/americasm-lib/ui/assets/inter-semibold.woff2") format("woff2");
+}
+
 :root {
-  --bg-topbar: #171A21;
-  --bg-sidebar: #161C24;
-  --bg-canvas: #1B222C;
-  --bg-surface: #232C39;
-  --bg-surface-hover: #2A3545;
-  --bg-inset: #11161E;
-  --border: #2E3A4B;
-  --border-subtle: #232C3A;
-  --text-primary: #F0F4F8;
-  --text-secondary: #9AB0C4;
-  --text-muted: #6B7E91;
-  --accent-play: #4C7A17;
-  --accent-play-hover: #3F6513;
-  --accent-play-pressed: #375811;
-  --accent-blue: #4CA3E8;
-  --status-ok: #38B261;
+  /* AmericasM logo palette on obsidian surfaces (#171A21 is the logo tile). */
+  --bg-topbar: #12161C;
+  --bg-sidebar: #171A21;
+  --bg-canvas: #171A21;
+  --bg-surface: #1F242D;
+  --bg-surface-hover: #282E39;
+  --bg-inset: #0E1116;
+  --border: rgba(220, 226, 232, 0.16);
+  --border-subtle: rgba(220, 226, 232, 0.08);
+  --text-primary: #F2F5F8;
+  --text-secondary: #9AA5B1;
+  --text-muted: #687280;
+  --accent-play: #436C12;
+  --accent-play-hover: #4F7D17;
+  --accent-play-pressed: #385A0F;
+  --accent-blue: #6FA62A;
+  --status-ok: #7DBB3A;
   --status-warn: #E0A326;
-  --status-danger: #D94444;
-  --font-sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+  --status-danger: #E0524B;
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", ui-monospace, Consolas, monospace;
 }
 
 * {
@@ -216,9 +236,8 @@ body {
 .inspector-hint {
   color: var(--text-secondary);
   font-size: 12px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .sel-title {
@@ -355,9 +374,8 @@ body {
   font-weight: 600;
   font-size: 12px;
   color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .widget-preview-meta {
@@ -365,9 +383,8 @@ body {
   font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .resize-handle {

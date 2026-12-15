@@ -639,7 +639,18 @@ fn on_reading(state: &mut PadState) {
     let settings = crate::settings_mouse::current();
     // Never let script `DisableControlAction` / `DisableAllControlActions` block pad navigation
     // inside the pause menu, map, or settings screens.
+    // A test's held buttons go in first, so scripts and their blocks see them as a real press.
+    if now < TEST_HOLD_UNTIL.load(Ordering::Acquire) {
+        apply_test_hold(
+            state,
+            TEST_HOLD_BUTTONS.load(Ordering::Relaxed),
+            TEST_HOLD_LT.load(Ordering::Relaxed),
+            TEST_HOLD_RT.load(Ordering::Relaxed),
+        );
+    }
     script_reading(state, now, !(pause_up || map_open || settings.is_some()));
+    // What the game gets when nothing below adds to it (the mouse only adds on its own screens).
+    LAST_BUTTONS.store(state.buttons, Ordering::Relaxed);
     let Ok(mut taps) = TAPS.lock() else { return };
     if !pause_up && !map_open && settings.is_none() {
         taps.clear();
@@ -1319,6 +1330,8 @@ fn live_blips(blip_pool_global: usize) -> Vec<(u32, [f32; 3], u32)> {
 static SCRIPT_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static SCRIPT_LT: AtomicU32 = AtomicU32::new(0);
 static SCRIPT_RT: AtomicU32 = AtomicU32::new(0);
+/// Sticks for scripts: left X, left Y, right X, right Y (`f32` bits, up positive).
+static SCRIPT_STICKS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static SCRIPT_READ_AT: AtomicU64 = AtomicU64::new(0);
 /// Buttons and triggers client scripts disable, hidden from the game until `BLOCK_UNTIL`.
 static BLOCK_BUTTONS: AtomicU32 = AtomicU32::new(0);
@@ -1336,6 +1349,9 @@ fn script_reading(state: &mut PadState, now: u64, apply_blocks: bool) {
     SCRIPT_BUTTONS.store(state.buttons, Ordering::Relaxed);
     SCRIPT_LT.store(state.axes[AXIS_LT].to_bits(), Ordering::Relaxed);
     SCRIPT_RT.store(state.axes[AXIS_RT].to_bits(), Ordering::Relaxed);
+    for (slot, v) in SCRIPT_STICKS.iter().zip(&state.axes[AXIS_LX..]) {
+        slot.store(v.to_bits(), Ordering::Relaxed);
+    }
     SCRIPT_READ_AT.store(now.max(1), Ordering::Relaxed);
     if apply_blocks && now < BLOCK_UNTIL.load(Ordering::Acquire) {
         apply_script_block(
@@ -1345,6 +1361,38 @@ fn script_reading(state: &mut PadState, now: u64, apply_blocks: bool) {
             BLOCK_RT.load(Ordering::Relaxed),
         );
     }
+}
+
+/// Buttons and triggers a test holds down for the game until `TEST_HOLD_UNTIL`
+/// ([`crate::ability_probe`]).
+static TEST_HOLD_BUTTONS: AtomicU32 = AtomicU32::new(0);
+static TEST_HOLD_LT: AtomicBool = AtomicBool::new(false);
+static TEST_HOLD_RT: AtomicBool = AtomicBool::new(false);
+static TEST_HOLD_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Test only: holds pad buttons and triggers down for the game for `ms`, as if pressed on the
+/// pad. Needs a pad reading to add to, so it does nothing while the game reads no pad at all.
+pub fn hold_for_test(buttons: u32, lt: bool, rt: bool, ms: u64) {
+    TEST_HOLD_BUTTONS.store(buttons, Ordering::Relaxed);
+    TEST_HOLD_LT.store(lt, Ordering::Relaxed);
+    TEST_HOLD_RT.store(rt, Ordering::Relaxed);
+    TEST_HOLD_UNTIL.store(now_ms() + ms, Ordering::Release);
+}
+
+/// Adds held buttons and fully pressed triggers to a reading.
+pub fn apply_test_hold(state: &mut PadState, buttons: u32, lt: bool, rt: bool) {
+    state.buttons |= buttons;
+    if lt {
+        state.axes[AXIS_LT] = 1.0;
+    }
+    if rt {
+        state.axes[AXIS_RT] = 1.0;
+    }
+}
+
+/// The pad buttons the game was given at the last reading.
+pub fn last_buttons() -> u32 {
+    LAST_BUTTONS.load(Ordering::Relaxed)
 }
 
 /// Clears the blocked buttons and zeroes the blocked triggers of a reading.
@@ -1373,6 +1421,16 @@ pub fn script_pad() -> (u32, [f32; 2]) {
     )
 }
 
+/// The player's pad sticks for scripts (left X, left Y, right X, right Y; up positive), zero
+/// without a recent reading.
+pub fn script_sticks() -> [f32; 4] {
+    let at = SCRIPT_READ_AT.load(Ordering::Relaxed);
+    if at == 0 || now_ms().saturating_sub(at) > SCRIPT_READING_MAX_AGE_MS {
+        return [0.0; 4];
+    }
+    std::array::from_fn(|i| f32::from_bits(SCRIPT_STICKS[i].load(Ordering::Relaxed)))
+}
+
 /// Runtime tick: the pad buttons and triggers scripts disabled, hidden from the game for
 /// [`BLOCK_HOLD_MS`] unless published again.
 pub fn set_script_block(buttons: u32, lt: bool, rt: bool) {
@@ -1390,6 +1448,22 @@ pub fn set_script_block(buttons: u32, lt: bool, rt: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_hold_presses_buttons_and_triggers_and_a_script_block_still_hides_them() {
+        let mut state = PadState {
+            buttons: BTN_A,
+            axes: [0.0, 0.2, 0.5, 0.0, 0.0, 0.0],
+        };
+        apply_test_hold(&mut state, 0x3000, true, false);
+        assert_eq!(state.buttons, BTN_A | 0x3000);
+        assert_eq!(state.axes[AXIS_LT], 1.0);
+        assert_eq!(state.axes[AXIS_RT], 0.2);
+        assert_eq!(state.axes[AXIS_LX], 0.5);
+        // A script that disabled the right stick click hides the held one too.
+        apply_script_block(&mut state, 0x2000, false, false);
+        assert_eq!(state.buttons, BTN_A | BTN_LS);
+    }
 
     #[test]
     fn larp_mouse_and_keyboard_mode_is_read_from_either_variable() {

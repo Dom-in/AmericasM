@@ -24,7 +24,10 @@ use americasm_nui::{
     AssetResolver, NuiBackendMode, NuiError, NuiFocusState, NuiManager, VIRTUAL_HOST_PREFIX,
     VirtualHostMapper,
 };
-use americasm_proto::{BagTarget, BagValue, PlayerId, ServerProfile, ShopZone, StateBagStore};
+use americasm_proto::{
+    BagTarget, BagValue, NetEntityId, PlayerId, PlayerState, ServerProfile, ShopZone, StateBagStore,
+    VehicleState,
+};
 use americasm_resources::{
     CapabilitiesManifest, ExportsManifest, FileKind, ImportsManifest, IndexedFile, NuiLayer,
     NuiManifest, ResourceBundle, ResourceManifest, ResourceMeta, ScriptsManifest, StreamManifest,
@@ -52,6 +55,9 @@ pub const MAX_HELP_TEXT_CHARS: usize = 160;
 /// The longest notice title shown, in characters.
 pub const MAX_TOAST_TITLE_CHARS: usize = 48;
 
+/// Rounds of local events raised by local event handlers delivered in one flush.
+const MAX_LOCAL_EVENT_ROUNDS: usize = 8;
+
 #[derive(Clone, Debug)]
 pub struct LocalPlayerNativeState {
     pub pos: [f32; 3],
@@ -63,6 +69,12 @@ pub struct LocalPlayerNativeState {
     pub weapons: Vec<OwnedWeapon>,
     /// The item in the hands (0 = empty hands).
     pub held_weapon: u32,
+    /// Vehicles players sit in (`GetVehiclePedIsIn` and the like), see [`script_vehicles`].
+    pub vehicles: Vec<americasm_scripting::ScriptVehicle>,
+    /// The server's clock and weather while it controls them (client `GetWorldTime`).
+    pub world_env: Option<americasm_scripting::WorldEnvView>,
+    /// The game's pause menu, map or settings screen is up (`IsPauseMenuActive`).
+    pub game_paused: bool,
 }
 
 impl Default for LocalPlayerNativeState {
@@ -75,7 +87,60 @@ impl Default for LocalPlayerNativeState {
             current_shop: None,
             weapons: Vec::new(),
             held_weapon: 0,
+            vehicles: Vec::new(),
+            world_env: None,
+            game_paused: false,
         }
+    }
+}
+
+pub use americasm_scripting::MAX_SCRIPT_VEHICLES;
+
+/// The vehicles client scripts see (see [`americasm_scripting::script_vehicles`]).
+pub fn script_vehicles<'a>(
+    world: &'a [(NetEntityId, VehicleState)],
+    players: impl IntoIterator<Item = (PlayerId, &'a PlayerState)>,
+) -> Vec<americasm_scripting::ScriptVehicle> {
+    americasm_scripting::script_vehicles(world.iter().map(|(id, st)| (*id, st)), players)
+}
+
+/// The weather preset whose hash the server sends (`joaat` of the lower-case name), named the
+/// way server scripts' `GetWorldWeather` names it; other hashes as `0x...`.
+pub fn weather_preset_name(hash: u32) -> String {
+    const PRESETS: [&str; 10] = [
+        "EXTRASUNNY",
+        "CLEAR",
+        "CLOUDS",
+        "OVERCAST",
+        "RAIN",
+        "THUNDER",
+        "CLEARING",
+        "FOGGY",
+        "SMOG",
+        "SNOWLIGHT",
+    ];
+    PRESETS
+        .iter()
+        .find(|name| crate::metaped_wardrobe::joaat(name) == hash)
+        .map_or_else(|| format!("0x{hash:08X}"), |name| (*name).to_owned())
+}
+
+/// `env`'s clock after `elapsed` real time at the server's rate (one game minute every two
+/// seconds), unless it is frozen.
+pub fn clock_after(
+    env: &americasm_scripting::WorldEnvView,
+    elapsed: std::time::Duration,
+) -> americasm_scripting::WorldEnvView {
+    if env.frozen {
+        return env.clone();
+    }
+    let start = u64::from(env.hour) * 3600 + u64::from(env.minute) * 60 + u64::from(env.second);
+    let t = (start + elapsed.as_secs() * 30 + u64::from(elapsed.subsec_millis()) * 30 / 1000) % 86_400;
+    americasm_scripting::WorldEnvView {
+        hour: (t / 3600) as u8,
+        minute: (t / 60 % 60) as u8,
+        second: (t % 60) as u8,
+        ..env.clone()
     }
 }
 
@@ -290,11 +355,18 @@ pub struct ClientResourceManager {
     host: InMemoryHostApi,
     /// Which engine ground probe `GetGroundZAt` uses (see `ensure_ground_probe`).
     ground_probe_key: Option<(usize, usize)>,
+    /// Whether client scripts got the game native caller (`InvokeNative`).
+    native_host_set: bool,
     /// Which game screen effects `GetScreenEffects` and `StopScreenEffect` use.
     screen_effects_key: Option<crate::screen_effects::ScreenEffectAddrs>,
     vfs: MountTable,
     vfs_cache: Option<ResourceCacheStore>,
     nui: NuiManager,
+    /// Last `ui:theme` sent to the web UIs and how many frames were mounted then: a new frame
+    /// or a changed server theme sends it again.
+    theme_sent: Option<(String, usize)>,
+    /// Client scripts' DUIs (`CreateDui`) and where they are placed.
+    duis: crate::dui_place::DuiPlacer,
     nui_attached_hwnd: usize,
     nui_attached_dir: Option<PathBuf>,
     /// The last failed attach (window, profile dir, when to try again, failures so far). Only a
@@ -318,6 +390,9 @@ pub struct ClientResourceManager {
     downloaded_count: usize,
     cached_hit_count: usize,
     pending_notifications: Vec<HudNotice>,
+    /// Script errors, watchdog stops and start-time `print` lines, sent with the next flush.
+    pending_script_lines: Vec<(String, String)>,
+    script_errors: crate::script_log::ScriptErrorLog,
     pending_help_text: Option<String>,
     /// An owner or browser changed outside a script flush. Refresh input routing next time.
     nui_focus_dirty: bool,
@@ -332,6 +407,8 @@ pub struct ClientResourceManager {
     settings_saved_path: Option<PathBuf>,
     /// Tracks `host.commands().len()` so lazily registered Lua commands sync into F01 Palette.
     last_synced_command_count: usize,
+    /// What client scripts drew in the last tick (`DrawText`, `DrawRect`), shown until the next.
+    script_draws: Arc<americasm_scripting::draw::DrawFrame>,
 }
 
 impl Default for ClientResourceManager {
@@ -348,14 +425,19 @@ impl ClientResourceManager {
             hard_budget_us: CLIENT_LUA_HARD_BUDGET_US,
             gc_step_kb: 8,
         };
+        let runtime = LuaScriptRuntime::new(ScriptSide::Client, sandbox);
+        runtime.set_draw_host(Some(Arc::new(crate::script_draw::GameDrawHost::default())));
         Self {
-            runtime: LuaScriptRuntime::new(ScriptSide::Client, sandbox),
+            runtime,
             host: InMemoryHostApi::new(),
             ground_probe_key: None,
+            native_host_set: false,
             screen_effects_key: None,
             vfs: MountTable::new(),
             vfs_cache: None,
             nui: NuiManager::new_headless(),
+            theme_sent: None,
+            duis: Default::default(),
             nui_attached_hwnd: 0,
             nui_attached_dir: None,
             nui_attach_retry: None,
@@ -372,6 +454,8 @@ impl ClientResourceManager {
             sync_rx: None,
             syncing: false,
             last_lua_tick: None,
+            pending_script_lines: Vec::new(),
+            script_errors: crate::script_log::ScriptErrorLog::default(),
             downloaded_count: 0,
             cached_hit_count: 0,
             pending_notifications: Vec::new(),
@@ -383,6 +467,30 @@ impl ClientResourceManager {
             settings_saved: Default::default(),
             settings_saved_path: None,
             last_synced_command_count: 0,
+            script_draws: Arc::default(),
+        }
+    }
+
+    /// What client scripts drew in the last tick, for the HUD snapshot.
+    pub fn script_draws(&self) -> Arc<americasm_scripting::draw::DrawFrame> {
+        Arc::clone(&self.script_draws)
+    }
+
+    /// Takes the tick's drawing from the scripts; logs when scripts start or stop drawing.
+    fn swap_script_draws(&mut self) {
+        let frame = self.runtime.take_draw_frame();
+        if frame.is_empty() != self.script_draws.is_empty() {
+            crate::diag_log::log(
+                "script_draw",
+                &format!(
+                    "items={} anchored={}",
+                    frame.items.len(),
+                    frame.items.iter().filter(|i| i.anchor().is_some()).count()
+                ),
+            );
+        }
+        if !(frame.is_empty() && self.script_draws.is_empty()) {
+            self.script_draws = Arc::new(frame);
         }
     }
 
@@ -757,14 +865,19 @@ impl ClientResourceManager {
     /// Unloads a single client resource cleanly: fires `onClientResourceStop`, disposes all
     /// `ResourceOwnershipRegistry` handles, unmounts VFS, and unregisters its NUI frame/focus lease.
     pub fn unload_resource(&mut self, name: &str) {
-        let _ = self.runtime.dispatch_event(
+        for cmd in self.duis.drop_resource(name) {
+            self.nui.send_dui_cmd(cmd);
+        }
+        if let Err(e) = self.runtime.dispatch_event(
             &ScriptEvent {
                 name: "onClientResourceStop".to_owned(),
                 source: None,
                 args: vec![ScriptValue::Str(name.to_owned())],
             },
             &self.host,
-        );
+        ) {
+            self.note_script_error(&e);
+        }
         if self
             .runtime
             .unload_resource_with_host(name, &self.host)
@@ -773,6 +886,7 @@ impl ClientResourceManager {
             let _ = self.host.dispose_resource(name);
         }
         crate::settings_tabs::server_tabs::resource_stopped(name);
+        crate::script_audio::resource_stopped(name);
         crate::overlay_d3d12::on_palette_resource_stopped(name);
         crate::overlay_d3d12::unregister_resource_hud_widgets(name);
         let focus_released = self.nui.unregister_resource(name);
@@ -787,6 +901,13 @@ impl ClientResourceManager {
         }
         let _ = self.drain_flush();
         self.nui_focus_dirty |= focus_released;
+    }
+
+    /// The verified local copy of `file` from loaded `resource`, when the resource ships it as a
+    /// page file or streamed asset (the files `PlayPlayerSound` may play).
+    pub fn resource_sound_path(&self, resource: &str, file: &str) -> Option<PathBuf> {
+        let f = self.active_bundles.get(resource)?.files.get(file)?;
+        matches!(f.kind, FileKind::NuiFile | FileKind::StreamAsset).then(|| f.disk_path.clone())
     }
 
     /// Handles a server-originated `cta:resource_stopped` event by deterministically stopping and
@@ -885,6 +1006,24 @@ impl ClientResourceManager {
     /// so SP `data\` can NEVER be touched.
     /// Attaches the engine's ground probe behind client `GetGroundZAt` once (`key` identifies it:
     /// the game base and the probe's address).
+    /// Gives client scripts the game native caller once the native table is built.
+    pub fn ensure_native_host(&mut self) {
+        if self.native_host_set {
+            return;
+        }
+        let Some(count) = crate::native_table::active_count() else {
+            return;
+        };
+        self.native_host_set = true;
+        self.runtime.set_native_host(
+            Some(Arc::new(crate::native_table::invoke)),
+            Some(Arc::new(|hash| {
+                crate::native_table::active_count().map(|_| crate::native_table::lookup(hash).is_some())
+            })),
+            count,
+        );
+    }
+
     pub fn ensure_ground_probe(
         &mut self,
         key: (usize, usize),
@@ -895,6 +1034,11 @@ impl ClientResourceManager {
         }
         self.ground_probe_key = Some(key);
         self.runtime.set_ground_probe(Some(Arc::new(probe)));
+    }
+
+    /// Replaces the game handles client scripts see for synced cars and characters.
+    pub fn set_entity_handles(&self, handles: americasm_script_lua::EntityHandles) {
+        self.runtime.set_entity_handles(handles);
     }
 
     /// Attaches the game's screen effects behind client `GetScreenEffects`, `StopScreenEffect`
@@ -1047,7 +1191,38 @@ impl ClientResourceManager {
         }
     }
 
+    /// Places the DUIs for this tick (see [`crate::dui_place`]) with the live camera, if any.
+    pub fn place_duis(&mut self, camera: Option<&crate::overlay_ui::CameraProjectionSnapshot>) {
+        let cmds = self
+            .duis
+            .place_with_transitions(|p| camera.and_then(|c| crate::dui_place::project_with(c, p)));
+        for (cmd, visibility_changed) in cmds {
+            if visibility_changed
+                && let americasm_nui::NuiHostCmd::PlaceDui { id, matrix } = &cmd
+            {
+                crate::diag_log::log(
+                    "nui_dui_place",
+                    &format!("id={id} shown={} camera={}", matrix.is_some(), camera.is_some()),
+                );
+            }
+            self.nui.send_dui_cmd(cmd);
+        }
+        for status in americasm_nui::drain_dui_status() {
+            let size = status
+                .size
+                .map(|(w, h)| format!(" size={w}x{h}"))
+                .unwrap_or_default();
+            crate::diag_log::log(
+                "nui_dui_status",
+                &format!("id={} event={}{size}", status.id, status.event),
+            );
+        }
+    }
+
     pub fn unload_all(&mut self) {
+        for cmd in self.duis.drop_all() {
+            self.nui.send_dui_cmd(cmd);
+        }
         self.pending_sync.clear();
         self.generation = self.generation.wrapping_add(1);
         self.syncing = false;
@@ -1067,10 +1242,12 @@ impl ClientResourceManager {
         self.last_auth_manifest.clear();
         self.failed_resources.clear();
         self.last_lua_tick = None;
+        self.host.clear_world_env_snapshot();
         self.runtime.reset_controls();
         crate::script_controls::publish_blocks(
             &americasm_script_lua::controls::BlockMasks::default(),
         );
+        self.swap_script_draws();
     }
 
     pub fn poll_and_tick(
@@ -1081,6 +1258,9 @@ impl ClientResourceManager {
         shop_zones: &[ShopZone],
         local_native: Option<&LocalPlayerNativeState>,
     ) -> ClientScriptFlush {
+        // P1-4: Reset per-resource `InvokeNative*` per-tick call & watchdog-credit budgets once
+        // at the start of every client script tick.
+        self.runtime.reset_native_tick_budget();
         let mut completed: Option<SyncBatchResult> = None;
         let mut disconnected = false;
         if let Some(rx) = &self.sync_rx {
@@ -1111,6 +1291,9 @@ impl ClientResourceManager {
         }
 
         if self.active_bundles.is_empty() {
+            if !self.script_draws.is_empty() {
+                self.swap_script_draws();
+            }
             let (block_cbs, processed) = self.drain_standalone_block_nui_callbacks();
             if self.pending_notifications.is_empty()
                 && self.pending_help_text.is_none()
@@ -1140,6 +1323,19 @@ impl ClientResourceManager {
         self.last_lua_tick = Some(now);
 
         self.sync_host_snapshot(players, state_bags, shop_zones, local_native);
+
+        // Per-server UI theme (`ui_*` ConVars): the overlay draws with it and every web UI frame
+        // gets it, again whenever a frame mounts.
+        let theme = crate::ui_theme::UiTheme::from_state_bags(state_bags);
+        let json = theme.to_nui_json();
+        let frames = self.nui.mounted_frame_count();
+        if self.theme_sent.as_ref() != Some(&(json.clone(), frames)) {
+            crate::ui_theme::set_current(theme);
+            if frames > 0 {
+                let _ = self.nui.send_nui_message(&json);
+            }
+            self.theme_sent = Some((json, frames));
+        }
 
         // Drain up to MAX_NUI_CALLBACKS_PER_TICK (8) inbound JS->Lua NUI callbacks per 20 Hz tick,
         // each executed inside the 480 us client Lua watchdog budget so excess traffic backpressures cleanly.
@@ -1178,17 +1374,23 @@ impl ClientResourceManager {
                 &self.host,
             ) {
                 Ok((ok, json)) => (ok, json),
-                Err(_) => (
-                    false,
-                    r#"{"ok":false,"error":"dispatch_failed"}"#.to_owned(),
-                ),
+                Err(e) => {
+                    self.note_script_error(&e);
+                    (
+                        false,
+                        r#"{"ok":false,"error":"dispatch_failed"}"#.to_owned(),
+                    )
+                }
             };
             let _ = self
                 .nui
                 .reply_to_callback(&req.resource, req.req_id, ok, &reply_json);
         }
 
-        let _ = self.runtime.tick(dt_ms, &self.host);
+        if let Err(e) = self.runtime.tick(dt_ms, &self.host) {
+            self.note_script_error(&e);
+        }
+        self.swap_script_draws();
         let mut flush = self.drain_flush();
         flush.nui_callbacks_processed = nui_callbacks_processed;
         flush.player_block_nui_callbacks = player_block_nui_callbacks;
@@ -1246,7 +1448,9 @@ impl ClientResourceManager {
             source: None,
             args,
         };
-        let _ = self.runtime.dispatch_event(&ev, &self.host);
+        if let Err(e) = self.runtime.dispatch_event(&ev, &self.host) {
+            self.note_script_error(&e);
+        }
         self.drain_flush()
     }
 
@@ -1311,7 +1515,7 @@ impl ClientResourceManager {
                 ..Default::default()
             };
         }
-        let _ = self.runtime.dispatch_event(
+        let sent = self.runtime.dispatch_event(
             &ScriptEvent {
                 name: name.to_owned(),
                 source: Some(sender_id),
@@ -1319,6 +1523,9 @@ impl ClientResourceManager {
             },
             &self.host,
         );
+        if let Err(e) = sent {
+            self.note_script_error(&e);
+        }
         let mut flush = self.drain_flush_except_proximity(proximity_chat.as_deref());
         flush.proximity_chat = proximity_chat;
         flush
@@ -1339,7 +1546,10 @@ impl ClientResourceManager {
             .dispatch_command(local_player, cmd, args, raw, &self.host)
         {
             Ok(handled) => (handled, self.drain_flush()),
-            Err(_) => (true, self.drain_flush()),
+            Err(e) => {
+                self.note_script_error(&e);
+                (true, self.drain_flush())
+            }
         }
     }
 
@@ -1450,7 +1660,7 @@ impl ClientResourceManager {
                     ResourceCacheStore::open(&self.cache_dir, vfs_budget_bytes(self.profile)).ok();
             }
             for file in bundle.files.values() {
-                if file.kind == FileKind::StreamAsset {
+                if file.kind == FileKind::StreamAsset && is_vfs_stream_path(&file.rel_path) {
                     let res = if let Some(cache) = &mut self.vfs_cache {
                         self.vfs.mount_file_pinned(
                             &name,
@@ -1543,6 +1753,7 @@ impl ClientResourceManager {
                 bundle.manifest.resource.api_version,
                 bundle.manifest.capabilities,
             );
+            self.script_errors.restarted(&name);
             self.runtime
                 .load_resource(&bundle, &self.host)
                 .map_err(|e| {
@@ -1593,7 +1804,7 @@ impl ClientResourceManager {
         // (same as the server side); `onClientResourceStart` is kept for FiveM-style scripts.
         if has_scripts {
             for event in ["onClientResourceStart", "onResourceStart"] {
-                let _ = self.runtime.dispatch_event(
+                let sent = self.runtime.dispatch_event(
                     &ScriptEvent {
                         name: event.to_owned(),
                         source: None,
@@ -1601,11 +1812,15 @@ impl ClientResourceManager {
                     },
                     &self.host,
                 );
+                if let Err(e) = sent {
+                    self.note_script_error(&e);
+                }
             }
             // Sync F01 client commands BEFORE draining local events so start-time
             // `RegisterCommandMetadata` enriches the freshly registered entries immediately.
             self.sync_palette_commands_for_resource(&name);
             let startup = self.drain_flush();
+            self.pending_script_lines.extend(startup.logs);
             self.pending_notifications.extend(startup.notifications);
             self.pending_server_events.extend(startup.server_events);
             if let Some(h) = startup.help_text {
@@ -1615,22 +1830,56 @@ impl ClientResourceManager {
         Ok(())
     }
 
-    /// Synchronizes all mounted WebView2 NUI frames against live F07 Streamer Mode privacy policy,
-    /// hiding `Unclassified` (by default) and `Sensitive` frames and restoring them cleanly when
-    /// Streamer Mode turns off. Returns `true` if any frame's visibility changed.
+    /// Synchronizes all mounted WebView2 NUI frames and active DUIs against live F07 Streamer Mode
+    /// privacy policy, hiding `Unclassified` (by default) and `Sensitive` frames/DUIs and restoring
+    /// them cleanly when Streamer Mode turns off. Returns `true` if any frame/DUI visibility changed.
     pub fn sync_streamer_nui_visibility(&mut self) -> bool {
+        self.sync_streamer_nui_visibility_with(
+            crate::overlay_d3d12::is_streamer_mode_enabled(),
+            crate::overlay_d3d12::should_hide_nui_resource,
+        )
+    }
+
+    fn sync_streamer_nui_visibility_with(
+        &mut self,
+        streamer_enabled: bool,
+        should_hide: impl Fn(&str) -> bool,
+    ) -> bool {
         let frames = self.nui.mounted_frames();
         let mut changed = false;
         for frame in frames {
-            let hide = crate::overlay_d3d12::should_hide_nui_resource(&frame.resource);
+            let hide = should_hide(&frame.resource);
             if self.nui.set_frame_hidden(&frame.resource, hide) {
                 changed = true;
             }
         }
+        // P1-6: also enforce F07 Streamer Mode hiding on active `.dui-frame` elements, checking
+        // BOTH the owning resource AND the target resource in the DUI's URL so no resource can
+        // expose a Sensitive/Unclassified page via `CreateDui` during Streamer Mode.
+        for (id, owner_res, target_res) in self.duis.active_duis() {
+            let hide =
+                should_hide(&owner_res) || target_res.as_deref().is_some_and(&should_hide);
+            if self.nui.set_dui_hidden(id, hide) {
+                changed = true;
+            }
+        }
+        // Mute NUI & DUI WebView2 page audio while F07 Streamer Mode is active (PR #63),
+        // alongside L9 car-radio suppression, leaving game SFX and voice chat 100% live.
+        let _ = self.nui.set_audio_muted(streamer_enabled);
         if changed {
             self.nui_focus_dirty = true;
         }
         changed
+    }
+
+    /// Returns `true` if DUI `id` is currently hidden by F07 Streamer Mode.
+    pub fn is_nui_dui_hidden(&self, id: u32) -> bool {
+        self.nui.is_dui_hidden(id)
+    }
+
+    /// Returns `true` if WebView2 NUI/DUI page sound is currently muted (e.g. under Streamer Mode).
+    pub fn is_nui_audio_muted(&self) -> bool {
+        self.nui.is_audio_muted()
     }
 
     /// Returns `true` if `resource`'s mounted NUI frame is currently hidden by F07 Streamer Mode.
@@ -1706,7 +1955,13 @@ impl ClientResourceManager {
                 current_shop_zone: lp.current_shop.clone(),
                 weapons: lp.weapons.clone(),
                 held_weapon: lp.held_weapon,
+                vehicles: lp.vehicles.clone(),
+                game_paused: lp.game_paused,
             };
+            match &lp.world_env {
+                Some(env) => self.host.set_world_env_snapshot(env.clone()),
+                None => self.host.clear_world_env_snapshot(),
+            }
             self.host.set_local_player_snapshot(snap.clone());
             self.runtime.sync_local_player_snapshot(snap);
         }
@@ -1726,6 +1981,61 @@ impl ClientResourceManager {
         );
     }
 
+    /// Delivers one batch of script events: server events into `flush`, local events to every
+    /// client resource (except a chat echo of `line` and the core UI bridge events).
+    fn deliver_outbound_events(
+        &mut self,
+        events: Vec<OutboundEvent>,
+        line: Option<&str>,
+        flush: &mut ClientScriptFlush,
+    ) {
+        for ev in events {
+            match ev {
+                OutboundEvent::Server { name, args, .. } => {
+                    if let Ok(encoded) = encode_script_args(&args) {
+                        flush.server_events.push((name, encoded));
+                    }
+                }
+                OutboundEvent::Local {
+                    resource,
+                    name,
+                    args,
+                } => {
+                    if let Some(line) = line
+                        && resource == "americasm-chat"
+                        && name == "americasm:lib:nui:send"
+                        && let [ScriptValue::Str(action), ScriptValue::Map(options)] =
+                            args.as_slice()
+                        && action == "notify"
+                        && matches!(options.get("description"), Some(ScriptValue::Str(text)) if text == line)
+                    {
+                        continue;
+                    }
+                    if handle_core_ui_local_bridge_event(&resource, &name, &args) {
+                        continue;
+                    }
+                    if let Err(e) = self.runtime.dispatch_event(
+                        &ScriptEvent {
+                            name,
+                            source: None,
+                            args,
+                        },
+                        &self.host,
+                    ) {
+                        self.note_script_error(&e);
+                    }
+                }
+                OutboundEvent::Client { .. } => {}
+            }
+        }
+    }
+
+    fn note_script_error(&mut self, err: &ScriptError) {
+        let stopped = self.runtime.quarantined_resources();
+        self.pending_script_lines
+            .extend(self.script_errors.lines(err, &stopped, Instant::now()));
+    }
+
     fn drain_flush(&mut self) -> ClientScriptFlush {
         self.drain_flush_except_proximity(None)
     }
@@ -1735,12 +2045,13 @@ impl ClientResourceManager {
     // Filter only that resource's matching outputs during this dispatch.
     fn drain_flush_except_proximity(&mut self, line: Option<&str>) -> ClientScriptFlush {
         let mut flush = ClientScriptFlush {
-            logs: self.host.drain_logs(),
+            logs: std::mem::take(&mut self.pending_script_lines),
             notifications: std::mem::take(&mut self.pending_notifications),
             help_text: self.pending_help_text.take(),
             server_events: std::mem::take(&mut self.pending_server_events),
             ..Default::default()
         };
+        flush.logs.extend(self.host.drain_logs());
         for notice in self.host.drain_hud_notices() {
             if !notice.is_help
                 && notice.resource == "americasm-chat"
@@ -1770,41 +2081,35 @@ impl ClientResourceManager {
                 }
             }
         }
-        for ev in self.host.drain_outbound_events() {
-            match ev {
-                OutboundEvent::Server { name, args, .. } => {
-                    if let Ok(encoded) = encode_script_args(&args) {
-                        flush.server_events.push((name, encoded));
+        // A handler of a local event can raise local events of its own (a lib UI reply that
+        // opens another lib UI): deliver those too, in rounds, up to `MAX_LOCAL_EVENT_ROUNDS` and
+        // `MAX_LOCAL_EVENTS_PER_FLUSH` total local dispatches per tick (P2-6 / #73).
+        const MAX_LOCAL_EVENTS_PER_FLUSH: usize = 128;
+        let mut local_dispatched = 0usize;
+        let mut local_dropped = false;
+        for _round in 0..MAX_LOCAL_EVENT_ROUNDS {
+            let events = self.host.drain_outbound_events();
+            if events.is_empty() {
+                break;
+            }
+            let mut bounded = Vec::with_capacity(events.len());
+            for ev in events {
+                if matches!(ev, OutboundEvent::Local { .. }) {
+                    if local_dispatched < MAX_LOCAL_EVENTS_PER_FLUSH {
+                        local_dispatched += 1;
+                        bounded.push(ev);
+                    } else {
+                        local_dropped = true;
                     }
+                } else {
+                    bounded.push(ev);
                 }
-                OutboundEvent::Local {
-                    resource,
-                    name,
-                    args,
-                } => {
-                    if let Some(line) = line
-                        && resource == "americasm-chat"
-                        && name == "americasm:lib:nui:send"
-                        && let [ScriptValue::Str(action), ScriptValue::Map(options)] =
-                            args.as_slice()
-                        && action == "notify"
-                        && matches!(options.get("description"), Some(ScriptValue::Str(text)) if text == line)
-                    {
-                        continue;
-                    }
-                    if handle_core_ui_local_bridge_event(&resource, &name, &args) {
-                        continue;
-                    }
-                    let _ = self.runtime.dispatch_event(
-                        &ScriptEvent {
-                            name,
-                            source: None,
-                            args,
-                        },
-                        &self.host,
-                    );
-                }
-                OutboundEvent::Client { .. } => {}
+            }
+            if !bounded.is_empty() {
+                self.deliver_outbound_events(bounded, line, &mut flush);
+            }
+            if local_dropped {
+                break;
             }
         }
         for notice in self.host.drain_hud_notices() {
@@ -1831,11 +2136,25 @@ impl ClientResourceManager {
             }
         }
         for ev in self.host.drain_outbound_events() {
-            if let OutboundEvent::Server { name, args, .. } = ev
-                && let Ok(encoded) = encode_script_args(&args)
-            {
-                flush.server_events.push((name, encoded));
+            match ev {
+                OutboundEvent::Server { name, args, .. } => {
+                    if let Ok(encoded) = encode_script_args(&args) {
+                        flush.server_events.push((name, encoded));
+                    }
+                }
+                OutboundEvent::Local { .. } => {
+                    local_dropped = true;
+                }
+                OutboundEvent::Client { .. } => {}
             }
+        }
+        if local_dropped {
+            crate::diag_log::log(
+                "local_event_rounds",
+                &format!(
+                    "local events exceeded flush cap (dispatched={local_dispatched}, max={MAX_LOCAL_EVENTS_PER_FLUSH}, rounds={MAX_LOCAL_EVENT_ROUNDS}); trailing local events dropped"
+                ),
+            );
         }
         flush.state_bag_writes = self.host.drain_dirty_state_bags();
         flush.client_world_ops = self.host.drain_client_world_ops();
@@ -1848,6 +2167,24 @@ impl ClientResourceManager {
         // or focus grants so unclassified/sensitive frames stay hidden fail-closed.
         self.sync_streamer_nui_visibility();
 
+        // Script DUI changes (`CreateDui` and friends) go to the NUI host; placement follows in
+        // `place_duis`. Enforce F07 Streamer Mode immediately on newly created/re-targeted DUIs.
+        let mut dui_changed = false;
+        for (res, op) in self.host.drain_dui_ops() {
+            for cmd in self.duis.apply(&res, op) {
+                if matches!(
+                    cmd,
+                    americasm_nui::NuiHostCmd::MountDui { .. }
+                        | americasm_nui::NuiHostCmd::SetDuiUrl { .. }
+                ) {
+                    dui_changed = true;
+                }
+                self.nui.send_dui_cmd(cmd);
+            }
+        }
+        if dui_changed {
+            self.sync_streamer_nui_visibility();
+        }
         // Forward Lua NUI outbound messages, focus lease updates, and keep-input flags to NuiManager.
         for msg in self.host.drain_nui_messages() {
             if crate::overlay_d3d12::should_hide_nui_resource(&msg.resource) {
@@ -2074,6 +2411,10 @@ fn parse_hud_widget_spec_from_lua(
 fn handle_core_ui_local_bridge_event(resource: &str, name: &str, args: &[ScriptValue]) -> bool {
     let is_core_ui = resource == "americasm-core-ui";
     match name {
+        crate::voice_listen::EVENT_VOICE_LISTEN => {
+            crate::voice_listen::note_request(args);
+            true
+        }
         "am:palette:toggle" => {
             if is_core_ui {
                 crate::overlay_d3d12::toggle_command_palette();
@@ -2307,6 +2648,7 @@ fn run_sync_job(
             .flat_map(BTreeMap::values)
             .fold(0u64, |acc, &(_, size)| acc.saturating_add(size)),
     );
+    let prefetched = prefetch_missing_assets(asset_addr, &auth_manifests, &mut cache);
 
     for (res_name, auth_files) in &auth_manifests {
         if auth_files.len() > MAX_FILES_PER_RESOURCE {
@@ -2635,8 +2977,148 @@ fn run_sync_job(
             remaining = next_round;
         }
     }
+    // The sequential pass found the prefetched files in the cache: count them as downloads.
+    result.downloaded_files += prefetched;
+    result.cached_hits = result.cached_hits.saturating_sub(prefetched);
     live_end_batch();
     result
+}
+
+/// Connections used at once to fetch the files the cache lacks. The asset server holds up to 8
+/// open connections per IP; 4 leaves room for a second client behind the same address.
+const PREFETCH_WORKERS: usize = 4;
+
+/// One file the cache lacks: its authenticated hash and size, and whether it is a stream asset
+/// (fetched with range resume).
+struct MissingAsset {
+    hash: [u8; 32],
+    size: u64,
+    stream: bool,
+}
+
+/// The files of `auth_manifests` the cache lacks, each hash once, within the limits the
+/// sequential pass enforces (it reports what is skipped here).
+fn missing_assets(
+    auth_manifests: &AuthenticatedManifestMap,
+    cache: &ResourceCacheStore,
+) -> Vec<MissingAsset> {
+    let mut seen = HashSet::new();
+    let mut total: u64 = 0;
+    let mut missing = Vec::new();
+    for auth_files in auth_manifests.values() {
+        if auth_files.len() > MAX_FILES_PER_RESOURCE {
+            continue;
+        }
+        for (raw_path, &(hash, size)) in auth_files {
+            total = total.saturating_add(size);
+            if total > MAX_TOTAL_SYNC_BYTES {
+                return missing;
+            }
+            if size as usize > MAX_ASSET_BYTES || !seen.insert(hash) {
+                continue;
+            }
+            if cache.contains(blake3::Hash::from_bytes(hash).to_hex().as_str()) {
+                continue;
+            }
+            let stream = validate_relative_path(raw_path)
+                .is_ok_and(|p| matches!(infer_file_kind_from_path(&p), FileKind::StreamAsset));
+            missing.push(MissingAsset { hash, size, stream });
+        }
+    }
+    missing
+}
+
+/// Downloads the files the cache lacks over [`PREFETCH_WORKERS`] connections at once, so a first
+/// join waits about one round trip per [`PREFETCH_WORKERS`] files instead of one per file. Every
+/// file is checked against its authenticated BLAKE3 hash and size before it is stored, and kept
+/// (pinned) for the rest of this batch. Whatever fails here is left to the sequential pass that
+/// follows, which fetches it again and reports the error; the first connection error stops the
+/// prefetch so an unreachable server costs no extra waiting. Returns the files stored.
+fn prefetch_missing_assets(
+    asset_addr: SocketAddr,
+    auth_manifests: &AuthenticatedManifestMap,
+    cache: &mut ResourceCacheStore,
+) -> usize {
+    let missing = missing_assets(auth_manifests, cache);
+    if missing.len() < 2 {
+        return 0;
+    }
+    let missing_bytes = missing
+        .iter()
+        .fold(0u64, |acc, m| acc.saturating_add(m.size));
+    LIVE_FILE_RECEIVED.store(0, Ordering::Relaxed);
+    live_update(|p| {
+        p.current = format!("{} files", missing.len());
+        p.current_bytes = missing_bytes;
+    });
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut stored = 0;
+    thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(PREFETCH_WORKERS);
+        for _ in 0..PREFETCH_WORKERS.min(missing.len()) {
+            let tx = tx.clone();
+            let (next, stop, missing) = (&next, &stop, &missing);
+            scope.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(m) = missing.get(idx) else { break };
+                    let url_path = format!("/asset/{}", blake3::Hash::from_bytes(m.hash).to_hex());
+                    let fetch = fetch_with_throttle_retry(
+                        || {
+                            if m.stream {
+                                http_get_with_range_resume(
+                                    asset_addr,
+                                    &url_path,
+                                    m.size as usize,
+                                    MAX_ASSET_BYTES,
+                                )
+                            } else {
+                                http_get_bounded(asset_addr, &url_path, MAX_ASSET_BYTES)
+                            }
+                        },
+                        std::thread::sleep,
+                    );
+                    match fetch {
+                        Ok((200 | 206, bytes)) => {
+                            if tx.send((idx, bytes)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => stop.store(true, Ordering::Relaxed),
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (idx, bytes) in rx {
+            let m = &missing[idx];
+            if bytes.len() as u64 != m.size || *blake3::hash(&bytes).as_bytes() != m.hash {
+                continue;
+            }
+            let hex = blake3::Hash::from_bytes(m.hash).to_hex();
+            if cache.put_verified(hex.as_str(), &bytes).is_ok() {
+                cache.pin(hex.as_str());
+                stored += 1;
+            }
+        }
+    });
+
+    // Keep the bar where the downloads left it: the sequential pass then counts every file as
+    // done (bytes are capped at the batch total), so it never moves backwards.
+    let got = LIVE_FILE_RECEIVED.swap(0, Ordering::Relaxed);
+    live_update(|p| {
+        p.net_bytes = p.net_bytes.saturating_add(got);
+        p.bytes_done = p
+            .bytes_done
+            .saturating_add(got.min(p.current_bytes))
+            .min(p.bytes_total);
+        p.current.clear();
+        p.current_bytes = 0;
+    });
+    stored
 }
 
 /// Waits between retries of an asset fetch the server throttled. A first join asks for every
@@ -3290,6 +3772,74 @@ end)
         }
     }
 
+    fn load_temp_client_resource(
+        manager: &mut ClientResourceManager,
+        name: &str,
+        lua: &str,
+    ) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("amtest-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            format!(
+                "[resource]\napi_version = 2\nname = \"{name}\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"main.lua\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.lua"), lua).unwrap();
+        manager
+            .load_verified_bundle(ResourceBundle::load_from_dir(&dir).unwrap())
+            .unwrap();
+        dir
+    }
+
+    #[test]
+    fn local_events_raised_by_local_event_handlers_are_delivered() {
+        let mut manager = ClientResourceManager::new();
+        let a = load_temp_client_resource(
+            &mut manager,
+            "evchain-a",
+            r#"
+AddEventHandler("t:first", function() TriggerEvent("t:second") end)
+AddEventHandler("t:third", function() ShowNotification("third") end)
+"#,
+        );
+        let b = load_temp_client_resource(
+            &mut manager,
+            "evchain-b",
+            r#"
+AddEventHandler("t:second", function() ShowNotification("second"); TriggerEvent("t:third") end)
+"#,
+        );
+        let _ = manager.drain_flush();
+        let out = manager.dispatch_local_event("t:first", Vec::new());
+        std::fs::remove_dir_all(&a).unwrap();
+        std::fs::remove_dir_all(&b).unwrap();
+        assert_eq!(
+            out.notifications,
+            [HudNotice::text("second"), HudNotice::text("third")]
+        );
+    }
+
+    #[test]
+    fn a_local_event_loop_stops_after_the_last_round() {
+        let mut manager = ClientResourceManager::new();
+        let dir = load_temp_client_resource(
+            &mut manager,
+            "evloop",
+            r#"
+local n = 0
+AddEventHandler("t:loop", function() n = n + 1; ShowNotification("n" .. n); TriggerEvent("t:loop") end)
+"#,
+        );
+        let _ = manager.drain_flush();
+        let out = manager.dispatch_local_event("t:loop", Vec::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The first run plus one per round, then the loop is cut.
+        assert_eq!(out.notifications.len(), MAX_LOCAL_EVENT_ROUNDS + 1);
+    }
+
     #[test]
     fn native_proximity_keeps_the_whole_line_without_a_second_short_toast() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources");
@@ -3848,5 +4398,483 @@ mod throttle_retry_tests {
         crate::script_controls::publish_blocks(&masks);
         mgr.unload_all();
         assert!(mgr.control_block_masks(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn script_prints_errors_and_stops_reach_the_flush() {
+        let root = std::env::temp_dir().join(format!("am_script_log_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("resource.toml"),
+            "[resource]\napi_version = 2\nname = \"logdemo\"\nversion = \"1.0.0\"\n\n[scripts]\nclient = [\"main.lua\"]\n",
+        )
+        .unwrap();
+        let script = r#"
+print("hello", 7)
+AddEventHandler("t:fail", function() error("boom") end)
+AddEventHandler("t:spin", function() while true do end end)
+"#;
+        let mut mgr = ClientResourceManager::new();
+        std::fs::write(root.join("main.lua"), script).unwrap();
+        mgr.load_verified_bundle(ResourceBundle::load_from_dir(&root).unwrap())
+            .unwrap();
+        let flush = mgr.dispatch_local_event("t:fail", Vec::new());
+        let texts: Vec<&str> = flush.logs.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(texts.contains(&"hello\t7"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.starts_with("ERROR: ") && t.contains("boom")),
+            "{texts:?}"
+        );
+        let mut texts = Vec::new();
+        for _ in 0..16 {
+            let flush = mgr.dispatch_local_event("t:spin", Vec::new());
+            texts.extend(flush.logs.into_iter().map(|(_, t)| t));
+        }
+        assert_eq!(
+            texts.iter().filter(|t| t.starts_with("STOPPED: ")).count(),
+            1,
+            "{texts:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod script_problem_tests {
+    use super::*;
+
+    #[test]
+    fn lua_errors_and_watchdog_stops_reach_the_console_lines() {
+        let temp = std::env::temp_dir().join(format!(
+            "am_script_problems_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&temp).unwrap();
+        std::fs::write(
+            temp.join("resource.toml"),
+            "[resource]\napi_version = 2\nname = \"broken\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"main.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.join("main.lua"),
+            r#"
+RegisterCommand("boom", function() error("kaboom") end, false)
+RegisterCommand("spin", function() CreateThread(function() while true do end end) end, false)
+"#,
+        )
+        .unwrap();
+        let mut manager = ClientResourceManager::new();
+        manager
+            .load_verified_bundle(ResourceBundle::load_from_dir(&temp).unwrap())
+            .unwrap();
+        std::fs::remove_dir_all(&temp).unwrap();
+        let _ = manager.drain_flush();
+
+        let (handled, flush) = manager.dispatch_chat_command(PlayerId(1), "boom", &[], "boom");
+        assert!(handled);
+        assert!(
+            flush.logs.iter().any(|(res, line)| res == "broken"
+                && line.contains("ERROR:")
+                && line.contains("kaboom")),
+            "{:?}",
+            flush.logs
+        );
+
+        let _ = manager.dispatch_chat_command(PlayerId(1), "spin", &[], "spin");
+        let flush = manager.poll_and_tick(
+            Instant::now(),
+            BTreeMap::new(),
+            &StateBagStore::new(),
+            &[],
+            None,
+        );
+        assert!(
+            flush
+                .logs
+                .iter()
+                .any(|(res, line)| res == "broken"
+                    && line.contains("STOPPED:")
+                    && line.contains("ran too long")),
+            "{:?}",
+            flush.logs
+        );
+        // Reported once.
+        let flush = manager.drain_flush();
+        assert!(!flush.logs.iter().any(|(_, l)| l.contains("STOPPED:")));
+    }
+}
+
+/// Whether a downloaded `[stream]` file belongs in the engine's virtual file table. Only files
+/// under `stream/` with a game asset type go there; anything else a resource streams, such as
+/// the `.ogg` / `.wav` files `PlayPlayerSound` reads straight from the download cache, stays a
+/// plain downloaded file instead of being refused as an unsafe mount.
+fn is_vfs_stream_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    if !lower.starts_with("stream/") {
+        return false;
+    }
+    let is_sound = lower.ends_with(".ogg") || lower.ends_with(".wav");
+    !is_sound || americasm_vfs::AssetCategory::classify_path(rel_path).is_ok()
+}
+
+#[cfg(test)]
+mod vfs_stream_path_tests {
+    use super::is_vfs_stream_path;
+
+    #[test]
+    fn only_game_assets_under_stream_are_mounted() {
+        assert!(is_vfs_stream_path("stream/car.zft"));
+        assert!(is_vfs_stream_path("stream/audio/horn.ogg"));
+        assert!(!is_vfs_stream_path("sounds/ding.wav"));
+        assert!(!is_vfs_stream_path("sounds/loop.ogg"));
+        assert!(!is_vfs_stream_path("stream/sounds/ding.wav"));
+    }
+}
+
+#[cfg(test)]
+mod weather_name_tests {
+    #[test]
+    fn the_clock_runs_on_at_the_servers_rate_unless_frozen() {
+        use std::time::Duration;
+        let env = americasm_scripting::WorldEnvView {
+            hour: 23,
+            minute: 59,
+            second: 0,
+            weather: "CLEAR".to_owned(),
+            frozen: false,
+        };
+        let at = |ms: u64| {
+            let v = super::clock_after(&env, Duration::from_millis(ms));
+            (v.hour, v.minute, v.second)
+        };
+        assert_eq!(at(0), (23, 59, 0));
+        assert_eq!(at(1000), (23, 59, 30));
+        assert_eq!(at(2000), (0, 0, 0), "midnight wraps to hour 0");
+        assert_eq!(at(2_000 * 61), (1, 0, 0), "61 game minutes later");
+        let frozen = americasm_scripting::WorldEnvView {
+            frozen: true,
+            ..env.clone()
+        };
+        assert_eq!(
+            super::clock_after(&frozen, Duration::from_secs(600)),
+            frozen
+        );
+    }
+
+    #[test]
+    fn the_servers_weather_hash_names_its_preset() {
+        assert_eq!(
+            super::weather_preset_name(crate::metaped_wardrobe::joaat("rain")),
+            "RAIN"
+        );
+        assert_eq!(
+            super::weather_preset_name(crate::metaped_wardrobe::joaat("extrasunny")),
+            "EXTRASUNNY"
+        );
+        assert_eq!(super::weather_preset_name(0x1234_ABCD), "0x1234ABCD");
+    }
+}
+
+#[cfg(test)]
+mod script_vehicle_tests {
+    use super::*;
+    use americasm_proto::player_flags;
+
+    fn rider(veh: u32, seat: i8, pos: [f32; 3]) -> PlayerState {
+        PlayerState {
+            flags: player_flags::IN_VEHICLE,
+            veh_net_id: NetEntityId(veh),
+            veh_model: 0xAB,
+            veh_pos: pos,
+            veh_heading: 1.0,
+            seat_idx: seat,
+            ..PlayerState::default()
+        }
+    }
+
+    #[test]
+    fn world_vehicles_come_first_and_drivers_place_their_own() {
+        let parked = VehicleState {
+            net_id: NetEntityId(5),
+            model: 0x55,
+            pos: [1.0, 2.0, 3.0],
+            vel: [3.0, 4.0, 0.0],
+            ..VehicleState::default()
+        };
+        let driven = VehicleState {
+            model: 0x77,
+            pos: [100.0, 0.0, 0.0],
+            seat_occupants: vec![(0, PlayerId(9)), (1, PlayerId(8))],
+            ..VehicleState::default()
+        };
+        let world = [(NetEntityId(5), parked), (NetEntityId(7), driven)];
+        let me = rider(7, 0, [101.0, 0.0, 0.0]);
+        let unknown = rider(12, 1, [50.0, 0.0, 0.0]);
+        let on_foot = PlayerState::default();
+        let v = script_vehicles(
+            &world,
+            [(PlayerId(9), &me), (PlayerId(3), &unknown), (PlayerId(4), &on_foot)],
+        );
+        assert_eq!(v.iter().map(|v| v.net_id).collect::<Vec<_>>(), [5, 7, 12]);
+        // A parked car: the server's place, speed from its own velocity, nobody in it.
+        assert_eq!((v[0].model, v[0].pos, v[0].speed), (0x55, [1.0, 2.0, 3.0], 5.0));
+        assert!(v[0].occupants.is_empty());
+        // The local driver's report places the car; the server's passenger stays.
+        assert_eq!(v[1].pos, [101.0, 0.0, 0.0]);
+        let mut seats = v[1].occupants.clone();
+        seats.sort();
+        assert_eq!(seats, [(0, PlayerId(9)), (1, PlayerId(8))]);
+        // A car the server has not sent yet comes from its passenger's report.
+        assert_eq!((v[2].model, v[2].occupants.as_slice()), (0xAB, &[(1, PlayerId(3))][..]));
+    }
+
+    #[test]
+    fn p1_6_streamer_mode_hides_sensitive_and_cross_resource_dui_frames() {
+        let mut mgr = ClientResourceManager::new();
+        // 1. Safe resource owns a DUI showing its own safe page -> stays visible.
+        for cmd in mgr.duis.apply(
+            "safe_hud",
+            americasm_scripting::DuiOp::Create {
+                id: 1,
+                url: "https://americasm-nui.local/safe_hud/sign.html".to_owned(),
+                w: 512,
+                h: 256,
+            },
+        ) {
+            mgr.nui.send_dui_cmd(cmd);
+        }
+        // 2. Sensitive resource owns a DUI -> hidden when Streamer Mode is on.
+        for cmd in mgr.duis.apply(
+            "bank_phone",
+            americasm_scripting::DuiOp::Create {
+                id: 2,
+                url: "https://americasm-nui.local/bank_phone/pin.html".to_owned(),
+                w: 512,
+                h: 256,
+            },
+        ) {
+            mgr.nui.send_dui_cmd(cmd);
+        }
+        // 3. Safe resource creates a DUI pointing at a Sensitive resource's page -> ALSO hidden!
+        for cmd in mgr.duis.apply(
+            "safe_hud",
+            americasm_scripting::DuiOp::Create {
+                id: 3,
+                url: "https://americasm-nui.local/bank_phone/leak.html".to_owned(),
+                w: 512,
+                h: 256,
+            },
+        ) {
+            mgr.nui.send_dui_cmd(cmd);
+        }
+
+        let changed = mgr.sync_streamer_nui_visibility_with(true, |res| res == "bank_phone");
+        assert!(changed);
+        assert!(mgr.is_nui_audio_muted());
+        assert!(!mgr.is_nui_dui_hidden(1), "safe DUI must remain visible");
+        assert!(mgr.is_nui_dui_hidden(2), "sensitive-owned DUI must be hidden");
+        assert!(
+            mgr.is_nui_dui_hidden(3),
+            "safe-owned DUI targeting sensitive URL must be hidden"
+        );
+
+        // Turning Streamer Mode off restores visibility and unmutes audio.
+        let restored = mgr.sync_streamer_nui_visibility_with(false, |_| false);
+        assert!(restored);
+        assert!(!mgr.is_nui_audio_muted());
+        assert!(!mgr.is_nui_dui_hidden(1));
+        assert!(!mgr.is_nui_dui_hidden(2));
+        assert!(!mgr.is_nui_dui_hidden(3));
+    }
+
+    #[test]
+    fn p2_2_unload_all_and_none_world_env_clear_stale_clock_and_weather() {
+        let mut mgr = ClientResourceManager::new();
+        mgr.host
+            .set_world_env_snapshot(americasm_scripting::WorldEnvView {
+                hour: 22,
+                minute: 30,
+                second: 0,
+                weather: "RAIN".to_owned(),
+                frozen: true,
+            });
+        assert!(americasm_scripting::ScriptHostApi::world_env(&mgr.host).is_some());
+
+        // Disconnect / unload_all clears stale Server A world_env immediately.
+        mgr.unload_all();
+        assert!(
+            americasm_scripting::ScriptHostApi::world_env(&mgr.host).is_none(),
+            "unload_all must clear stale world_env snapshot"
+        );
+
+        // Re-populate and sync with `world_env: None` (Server B without server_controls_time_weather).
+        mgr.host
+            .set_world_env_snapshot(americasm_scripting::WorldEnvView {
+                hour: 14,
+                minute: 0,
+                second: 0,
+                weather: "CLEAR".to_owned(),
+                frozen: false,
+            });
+        let lp = LocalPlayerNativeState {
+            world_env: None,
+            ..LocalPlayerNativeState::default()
+        };
+        mgr.sync_host_snapshot(BTreeMap::new(), &StateBagStore::new(), &[], Some(&lp));
+        assert!(
+            americasm_scripting::ScriptHostApi::world_env(&mgr.host).is_none(),
+            "sync_host_snapshot with world_env=None must clear stale world_env"
+        );
+    }
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn unique_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "am_prefetch_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ))
+    }
+
+    /// Serves `/asset/<hex>` from `files`, one request per connection, each answer `delay` late
+    /// (the round trip to a remote server). Returns the address and the number of requests seen.
+    fn serve_assets(
+        files: HashMap<String, Vec<u8>>,
+        delay: Duration,
+    ) -> (SocketAddr, Arc<AtomicU64>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let files = Arc::new(files);
+        let seen = hits.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (files, seen) = (files.clone(), seen.clone());
+                thread::spawn(move || {
+                    let mut req = [0u8; 1024];
+                    let n = stream.read(&mut req).unwrap_or(0);
+                    let line = String::from_utf8_lossy(&req[..n]);
+                    let path = line.split_whitespace().nth(1).unwrap_or("");
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    thread::sleep(delay);
+                    let hex = path.strip_prefix("/asset/").unwrap_or("");
+                    let resp = match files.get(hex) {
+                        Some(body) => {
+                            let mut r = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                            .into_bytes();
+                            r.extend_from_slice(body);
+                            r
+                        }
+                        None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                    };
+                    let _ = stream.write_all(&resp);
+                });
+            }
+        });
+        (addr, hits)
+    }
+
+    fn manifest(count: usize) -> (AuthenticatedManifestMap, HashMap<String, Vec<u8>>) {
+        let mut served = HashMap::new();
+        let mut files = BTreeMap::new();
+        for i in 0..count {
+            let body = format!("-- file {i}\nprint({i})\n").into_bytes();
+            let hash = blake3::hash(&body);
+            files.insert(
+                format!("client/f{i}.lua"),
+                (*hash.as_bytes(), body.len() as u64),
+            );
+            served.insert(hash.to_hex().to_string(), body);
+        }
+        (BTreeMap::from([("res".to_owned(), files)]), served)
+    }
+
+    #[test]
+    fn prefetch_stores_every_missing_file_in_parallel() {
+        let (auth, served) = manifest(16);
+        // Long enough that scheduling noise on a loaded machine stays small next to it.
+        let delay = Duration::from_millis(200);
+        let (addr, hits) = serve_assets(served, delay);
+        let root = unique_dir("parallel");
+        let mut cache =
+            ResourceCacheStore::open(root.join("c"), vfs_budget_bytes(ServerProfile::default()))
+                .unwrap();
+        let started = Instant::now();
+        let stored = prefetch_missing_assets(addr, &auth, &mut cache);
+        let took = started.elapsed();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(stored, 16);
+        assert_eq!(hits.load(Ordering::Relaxed), 16);
+        // One file at a time would take 16 x 200 ms = 3.2 s.
+        assert!(took < delay * 10, "prefetch took {took:?}");
+        assert!(missing_assets(&auth, &cache).is_empty());
+    }
+
+    #[test]
+    fn prefetch_rejects_bytes_that_do_not_match_the_manifest() {
+        let (auth, mut served) = manifest(3);
+        for body in served.values_mut() {
+            body[0] = b'X';
+        }
+        let (addr, _) = serve_assets(served, Duration::ZERO);
+        let root = unique_dir("tampered");
+        let mut cache =
+            ResourceCacheStore::open(root.join("c"), vfs_budget_bytes(ServerProfile::default()))
+                .unwrap();
+        let stored = prefetch_missing_assets(addr, &auth, &mut cache);
+        let left = missing_assets(&auth, &cache).len();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(stored, 0);
+        assert_eq!(left, 3);
+    }
+
+    #[test]
+    fn prefetch_skips_cached_files_and_stops_when_the_server_is_down() {
+        let (auth, served) = manifest(8);
+        let root = unique_dir("down");
+        let mut cache =
+            ResourceCacheStore::open(root.join("c"), vfs_budget_bytes(ServerProfile::default()))
+                .unwrap();
+        let (hex, body) = served.iter().next().unwrap();
+        cache.put_verified(hex, body).unwrap();
+        assert_eq!(missing_assets(&auth, &cache).len(), 7);
+        // A server that hangs up on every connection: each worker's first failure ends the
+        // prefetch, so the 7 missing files cost at most one attempt per worker. Counting
+        // attempts instead of timing a refused connection keeps this independent of how long
+        // the OS takes to refuse one (about 2 s on Windows).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicU64::new(0));
+        let seen = attempts.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                seen.fetch_add(1, Ordering::Relaxed);
+                drop(stream);
+            }
+        });
+        let stored = prefetch_missing_assets(addr, &auth, &mut cache);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(stored, 0);
+        let attempts = attempts.load(Ordering::Relaxed);
+        assert!(
+            attempts <= PREFETCH_WORKERS as u64,
+            "{attempts} attempts after the server failed"
+        );
     }
 }

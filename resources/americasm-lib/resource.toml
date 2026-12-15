@@ -23,6 +23,10 @@ files = [
     "ui/index.html",
     "ui/style.css",
     "ui/app.js",
+    "ui/theme.js",
+    "ui/assets/inter-regular.woff2",
+    "ui/assets/inter-medium.woff2",
+    "ui/assets/inter-semibold.woff2",
 ]
 
 [exports]
@@ -42,4 +46,5 @@ client = [
     { name = "FindNearestZone", params = ["px: number", "py: number", "pz: number"], returns = "table?", description = "Finds the nearest legacy V1 interact zone." },
     { name = "Notify", params = ["text: string"], returns = "boolean", description = "Shows a client toast notification." },
     { name = "HelpText", params = ["text: string"], returns = "boolean", description = "Shows a client contextual help prompt." },
+    { name = "SelfTest", params = [], returns = "table", description = "Runs the lib.points, lib.timer, lib.addKeybind, radial and alert dialog checks and returns { ok, checks, failures }." },
 ]

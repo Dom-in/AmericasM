@@ -10,15 +10,19 @@
 //! - Strictly SP-dormant: performs ZERO filesystem writes until [`init_session`] is called by an
 //!   enabled MP session.
 //! - Bounded to [`MAX_LOG_BYTES`] (`256 KiB`) per file.
+//! - [`log`] never touches the disk on the caller's thread: lines go to a writer thread, which
+//!   writes whatever is waiting in one go. Opening, writing and closing a file per line cost
+//!   about 8 ms of the game thread each, enough to stutter whenever a few lines came together.
 //! - Strips control characters / newlines (prevents log forging) and redacts tokens/keys/passwords.
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use americasm_proto::PROTOCOL_VERSION;
 
@@ -327,6 +331,57 @@ pub fn append_line_bounded(path: &Path, line: &str) -> bool {
     writeln!(f, "{line}").is_ok()
 }
 
+/// Appends all of `lines` to `path` with one open and one write, if they all fit under
+/// [`MAX_LOG_BYTES`]. Nothing is written when they do not.
+pub fn append_lines_bounded(path: &Path, lines: &[String]) -> bool {
+    let Ok(safe_path) = crate::sp_isolation::guard_mp_write_path(path) else {
+        return false;
+    };
+    if let Some(parent) = safe_path.parent()
+        && !parent.as_os_str().is_empty()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    let total: u64 = lines.iter().map(|l| l.len() as u64 + 1).sum();
+    if let Ok(meta) = fs::metadata(&safe_path)
+        && meta.len().saturating_add(total) > MAX_LOG_BYTES
+    {
+        return false;
+    }
+    let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&safe_path)
+    else {
+        return false;
+    };
+    let mut text = String::with_capacity(total as usize);
+    for line in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    f.write_all(text.as_bytes()).is_ok()
+}
+
+/// [`append_line_rolling`] for several lines at once: one write to `path`, or to its tail once
+/// `path` is full, and line by line only when a file fills up or rolls over in between.
+/// Returns how many lines were written.
+pub fn append_lines_rolling(path: &Path, lines: &[String]) -> usize {
+    if lines.is_empty() || append_lines_bounded(path, lines) {
+        return lines.len();
+    }
+    if crate::sp_isolation::guard_mp_write_path(path).is_ok()
+        && append_lines_bounded(&tail_log_path(path), lines)
+    {
+        return lines.len();
+    }
+    lines
+        .iter()
+        .filter(|line| append_line_rolling(path, line))
+        .count()
+}
+
 /// The file that takes a session's lines once `path` is full: `americasm.log` →
 /// `americasm.tail.log`. `americasm.log` keeps the session's start (its header, the attach and
 /// hook lines); the tail keeps the latest lines, which matter most after a long session.
@@ -492,8 +547,108 @@ pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url
     }
 }
 
+/// What the writer thread is sent.
+pub enum WriterMsg {
+    /// A formatted line for these files.
+    Line { sinks: Vec<PathBuf>, line: String },
+    /// Answered once everything sent before it is on disk.
+    Flush(Sender<()>),
+}
+
+/// Lines that may wait for the writer thread. A line that finds the queue full is dropped and
+/// counted, so a stuck disk can never hold up the game.
+pub const WRITER_QUEUE_LINES: usize = 4096;
+/// Most messages the writer takes from the queue before it writes.
+pub const WRITER_BATCH: usize = 512;
+
+/// Lines dropped because the queue was full, not yet reported in the log.
+static DROPPED_LINES: AtomicU64 = AtomicU64::new(0);
+
+/// Writes one batch: the lines of each file in the order they were logged, with one call of
+/// `write` per file and stretch, and each flush answered after everything before it.
+pub fn write_batch(batch: Vec<WriterMsg>, write: &mut dyn FnMut(&Path, &[String])) {
+    let mut pending: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let mut write_pending = |pending: &mut Vec<(PathBuf, Vec<String>)>| {
+        for (path, lines) in pending.drain(..) {
+            write(&path, &lines);
+        }
+    };
+    for msg in batch {
+        match msg {
+            WriterMsg::Line { sinks, line } => {
+                for path in sinks {
+                    match pending.iter_mut().find(|(p, _)| *p == path) {
+                        Some((_, lines)) => lines.push(line.clone()),
+                        None => pending.push((path, vec![line.clone()])),
+                    }
+                }
+            }
+            WriterMsg::Flush(done) => {
+                write_pending(&mut pending);
+                let _ = done.send(());
+            }
+        }
+    }
+    write_pending(&mut pending);
+}
+
+fn writer_loop(rx: Receiver<WriterMsg>) {
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        while batch.len() < WRITER_BATCH
+            && let Ok(more) = rx.try_recv()
+        {
+            batch.push(more);
+        }
+        let dropped = DROPPED_LINES.swap(0, Ordering::Relaxed);
+        if dropped > 0
+            && let Some(sinks) = batch.iter().find_map(|m| match m {
+                WriterMsg::Line { sinks, .. } => Some(sinks.clone()),
+                WriterMsg::Flush(_) => None,
+            })
+        {
+            batch.push(WriterMsg::Line {
+                sinks,
+                line: format_log_line("log_dropped", &format!("lines={dropped}")),
+            });
+        }
+        write_batch(batch, &mut |path, lines| {
+            let _ = append_lines_rolling(path, lines);
+        });
+    }
+}
+
+/// The queue to the writer thread, which starts with the first line. `None` when the thread
+/// could not be started: lines are then written on the caller's thread, as they used to be.
+fn writer() -> Option<&'static SyncSender<WriterMsg>> {
+    static WRITER: OnceLock<Option<SyncSender<WriterMsg>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(WRITER_QUEUE_LINES);
+            std::thread::Builder::new()
+                .name("americasm-log".to_owned())
+                .spawn(move || writer_loop(rx))
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+/// Waits until every line logged so far is on disk, `timeout` at most. Returns whether it is.
+/// For code that reads the log files back; the game thread never needs it.
+pub fn flush(timeout: Duration) -> bool {
+    let Some(tx) = writer() else {
+        return true;
+    };
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    tx.send(WriterMsg::Flush(done_tx)).is_ok() && done_rx.recv_timeout(timeout).is_ok()
+}
+
 /// Appends a timestamped diagnostic event to all active `americasm.log` sinks and records it in
 /// the lock-free crash breadcrumb ring. No-op when MP session logging has not been initialized.
+///
+/// The files are written by the writer thread, a moment later; the breadcrumb ring and the
+/// recent lines are updated at once, so a crash report still has the last lines.
 pub fn log(category: &str, detail: &str) {
     let line = format_log_line(category, detail);
     let paths: Vec<PathBuf> = {
@@ -510,8 +665,23 @@ pub fn log(category: &str, detail: &str) {
         st.recent_lines.push_back(line.clone());
         st.sinks.clone()
     };
-    for path in paths {
-        let _ = append_line_rolling(&path, &line);
+    let Some(tx) = writer() else {
+        for path in paths {
+            let _ = append_line_rolling(&path, &line);
+        }
+        return;
+    };
+    match tx.try_send(WriterMsg::Line { sinks: paths, line }) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            DROPPED_LINES.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(TrySendError::Disconnected(WriterMsg::Line { sinks, line })) => {
+            for path in sinks {
+                let _ = append_line_rolling(&path, &line);
+            }
+        }
+        Err(TrySendError::Disconnected(WriterMsg::Flush(_))) => {}
     }
 }
 
@@ -781,5 +951,106 @@ mod tests {
         // Restore default so other tests in the same binary observe baseline state.
         set_active_protocol_version(PROTOCOL_VERSION);
         assert_eq!(active_protocol_version(), PROTOCOL_VERSION);
+    }
+
+    fn line(sinks: &[&str], text: &str) -> WriterMsg {
+        WriterMsg::Line {
+            sinks: sinks.iter().map(PathBuf::from).collect(),
+            line: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_batch_is_one_write_per_file_with_the_lines_in_order() {
+        let mut writes: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        write_batch(
+            vec![
+                line(&["a.log", "b.log"], "one"),
+                line(&["a.log", "b.log"], "two"),
+                line(&["a.log"], "three"),
+            ],
+            &mut |path, lines| writes.push((path.to_path_buf(), lines.to_vec())),
+        );
+        assert_eq!(
+            writes,
+            vec![
+                (
+                    PathBuf::from("a.log"),
+                    vec!["one".to_owned(), "two".to_owned(), "three".to_owned()]
+                ),
+                (
+                    PathBuf::from("b.log"),
+                    vec!["one".to_owned(), "two".to_owned()]
+                ),
+            ]
+        );
+        // Nothing to write: no call at all.
+        let mut calls = 0;
+        write_batch(Vec::new(), &mut |_, _| calls += 1);
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn a_flush_is_answered_after_the_lines_before_it_and_not_those_after() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut written: Vec<String> = Vec::new();
+        let mut seen_at_answer = None;
+        write_batch(
+            vec![
+                line(&["a.log"], "before"),
+                WriterMsg::Flush(done_tx),
+                line(&["a.log"], "after"),
+            ],
+            &mut |_, lines| {
+                if seen_at_answer.is_none() && done_rx.try_recv().is_ok() {
+                    seen_at_answer = Some(written.clone());
+                }
+                written.extend(lines.iter().cloned());
+            },
+        );
+        // The answer came between the two writes: "before" was written, "after" was not yet.
+        assert_eq!(seen_at_answer, Some(vec!["before".to_owned()]));
+        assert_eq!(written, vec!["before".to_owned(), "after".to_owned()]);
+    }
+
+    #[test]
+    fn lines_written_together_land_in_the_file_whole_and_roll_into_the_tail() {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm-log-batch-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("logs").join(DIAGNOSTIC_LOG_FILENAME);
+        if crate::sp_isolation::guard_mp_write_path(&path).is_err() {
+            // The write guard does not know this platform's temp folder.
+            return;
+        }
+        let lines: Vec<String> = (0..5).map(|k| format!("line {k}")).collect();
+        assert_eq!(append_lines_rolling(&path, &lines), 5);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "line 0\nline 1\nline 2\nline 3\nline 4\n"
+        );
+        assert_eq!(append_lines_rolling(&path, &[]), 0);
+
+        // A batch that still fits stays in the first file.
+        let big = vec!["x".repeat(999); 200];
+        assert_eq!(append_lines_rolling(&path, &big), 200);
+        let tail = tail_log_path(&path);
+        assert!(!tail.exists());
+        // One that no longer fits goes to the tail file, whole.
+        let more = vec!["y".repeat(999); 100];
+        assert_eq!(append_lines_rolling(&path, &more), 100);
+        assert!(fs::metadata(&path).unwrap().len() <= MAX_LOG_BYTES);
+        let tail_text = fs::read_to_string(&tail).unwrap();
+        assert_eq!(tail_text.lines().count(), 100);
+        assert!(tail_text.lines().all(|l| l.starts_with('y')));
+        // Lines small enough for the room left in the first file still go there, as single
+        // lines always did.
+        assert_eq!(append_lines_rolling(&path, &lines), 5);
+        assert!(fs::read_to_string(&path).unwrap().ends_with("line 4\n"));
+        assert_eq!(fs::read_to_string(&tail).unwrap().lines().count(), 100);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

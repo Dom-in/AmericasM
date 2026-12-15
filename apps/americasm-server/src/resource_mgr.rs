@@ -689,6 +689,14 @@ impl ResourceManager {
         self.runtime.set_http_bridge(bridge);
     }
 
+    /// Attaches (or clears) the outbound WebSocket client behind server-side `WebSocketConnect`.
+    pub fn set_websocket_bridge(
+        &self,
+        bridge: Option<Arc<dyn americasm_scripting::WebSocketBridge>>,
+    ) {
+        self.runtime.set_websocket_bridge(bridge);
+    }
+
     /// Attaches (or clears) a server-authoritative [`EconomyBridge`] for server-side Lua economy natives.
     pub fn set_economy_bridge(&self, bridge: Option<Arc<dyn EconomyBridge>>) {
         self.host.set_economy_bridge(bridge.clone());
@@ -1008,9 +1016,60 @@ impl ResourceManager {
         self.runtime.bag_cache_target_count()
     }
 
+    /// The server's cars and who sits in them, for server scripts' `IsPlayerInVehicle(id)`,
+    /// `GetPlayerVehicle(id)`, `GetVehicleState` and `GetKnownVehicles`.
+    pub fn sync_world_vehicles(&self, vehicles: Vec<americasm_scripting::ScriptVehicle>) {
+        self.runtime.sync_world_vehicles(vehicles);
+    }
+
     /// Synchronizes each connected player's server-authoritative health for `GetPlayerHealth(id)`.
     pub fn sync_player_healths(&self, healths: HashMap<PlayerId, f32>) {
         self.runtime.sync_player_healths(healths);
+    }
+
+    /// Server peds' health for `GetPedHealth` / `IsPedDead`, and forgets the audio settings of
+    /// players who left.
+    pub(crate) fn sync_server_peds_and_audio(
+        &self,
+        authority: &crate::entity_authority::EntityAuthority,
+        connected: impl FnMut(PlayerId) -> bool,
+    ) {
+        self.runtime.sync_server_peds(authority.server_peds().map(|p| {
+            (
+                p.net_id,
+                americasm_script_lua::ScriptServerPed {
+                    resource: Arc::from(p.owner_resource.as_str()),
+                    health: p.health,
+                    max_health: p.max_health,
+                    dead: p.dead,
+                    invincible: p.invincible,
+                },
+            )
+        }));
+        self.runtime.retain_player_audio(connected);
+    }
+
+    /// Sends a server-originated event (`source` = none, so no client can fake it) to one
+    /// resource only.
+    pub(crate) fn dispatch_event_to_resource(&mut self, resource: &str, ev: &ScriptEvent) {
+        if !self.catalog.running().contains_key(resource) {
+            return;
+        }
+        let _ = self.runtime.dispatch_event_to_resource(resource, ev, &self.host);
+    }
+
+    /// Whether running `resource` ships `file` to clients as a page file (`[nui] files`) or a
+    /// streamed asset (`[stream] assets`), so a client can play it.
+    pub(crate) fn resource_ships_client_file(&self, resource: &str, file: &str) -> bool {
+        self.catalog.running().get(resource).is_some_and(|bundle| {
+            bundle.files.get(file).is_some_and(|f| {
+                matches!(
+                    f.kind,
+                    americasm_resources::FileKind::NuiFile
+                        | americasm_resources::FileKind::StreamAsset
+                )
+            })
+        })
     }
 
     pub(crate) fn track_spawned_vehicle(
@@ -1826,11 +1885,17 @@ end)
             .unwrap();
         assert_eq!(mgr.drain_flush().dirty_state_bags.len(), 1);
         assert!(mgr.host().drain_abandoned_player_flags().is_empty());
-        let err = mgr
-            .dispatch_server_hook("playerDied", None, vec![ScriptValue::Int(2)])
-            .unwrap_err();
-        assert!(matches!(err, ScriptError::WatchdogTimeout { .. }));
-        assert!(mgr.runtime().is_quarantined("signed_demo"));
+        // One slow call is a strike, not a kill: quarantine needs 3 trips inside 60 s.
+        for strike in 1..=3 {
+            let err = mgr
+                .dispatch_server_hook("playerDied", None, vec![ScriptValue::Int(2)])
+                .unwrap_err();
+            assert!(matches!(err, ScriptError::WatchdogTimeout { .. }));
+            assert_eq!(mgr.runtime().is_quarantined("signed_demo"), strike == 3);
+            if strike < 3 {
+                assert!(mgr.host().drain_abandoned_player_flags().is_empty());
+            }
+        }
         let _ = mgr.drain_flush();
         let mut lost = mgr.host().drain_abandoned_player_flags();
         lost.sort();

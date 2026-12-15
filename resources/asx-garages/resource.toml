@@ -1,0 +1,31 @@
+[resource]
+api_version = 2
+name = "asx-garages"
+version = "0.1.0"
+author = "AmericasM"
+description = "ASX garages and impound: park and take out owned vehicles at surveyed spots, police impound, pay to release."
+dependencies = ["americasm-mysql", "americasm-lib", "asx-core", "asx-vehicles"]
+
+[capabilities]
+db = true
+nui = true
+
+[imports]
+shared = ["@americasm-lib/init.lua", "@asx-core/shared/config.lua", "@asx-core/imports.lua"]
+server = ["@americasm-mysql/lib/MySQL.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+privacy = "safe"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]

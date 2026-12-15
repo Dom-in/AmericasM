@@ -171,6 +171,64 @@ pub enum WizardOutcome {
     },
 }
 
+/// Result of inspecting a candidate install folder off the UI thread.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FolderInspection {
+    pub target_dir: PathBuf,
+    pub validation: FolderValidation,
+    pub mode: WizardMode,
+    pub auto_update_on_launch: Option<bool>,
+}
+
+/// Evaluates folder validation, existing install status, and saved launcher preferences in one
+/// pass (safe to run on a background worker thread so the UI thread never blocks on disk I/O).
+pub fn inspect_folder_for_wizard(dir: &Path) -> FolderInspection {
+    let validation = validate_install_folder(dir);
+    let existing_status = if dir.is_dir() {
+        inspect_install(dir, None).ok()
+    } else {
+        None
+    };
+
+    if let FolderValidation::Valid {
+        existing_version: Some(ver),
+        ..
+    } = &validation
+    {
+        let installed_version = Some(ver.clone());
+        let sig_ok = existing_status.as_ref().and_then(|st| st.signature_valid);
+        let auto_update = read_launcher_config(dir)
+            .ok()
+            .map(|cfg| cfg.auto_update_on_launch);
+        FolderInspection {
+            target_dir: dir.to_path_buf(),
+            validation,
+            mode: WizardMode::ExistingInstall {
+                installed_version,
+                signature_valid: sig_ok,
+            },
+            auto_update_on_launch: auto_update,
+        }
+    } else if let Some(st) = existing_status.filter(|s| s.installed) {
+        FolderInspection {
+            target_dir: dir.to_path_buf(),
+            validation,
+            mode: WizardMode::ExistingInstall {
+                installed_version: st.version,
+                signature_valid: st.signature_valid,
+            },
+            auto_update_on_launch: None,
+        }
+    } else {
+        FolderInspection {
+            target_dir: dir.to_path_buf(),
+            validation,
+            mode: WizardMode::FreshInstall,
+            auto_update_on_launch: None,
+        }
+    }
+}
+
 /// Deterministic, UI-framework-independent state machine for the 5-page Setup Wizard.
 #[derive(Clone, Debug)]
 pub struct WizardState {
@@ -195,11 +253,19 @@ impl WizardState {
             .or_else(|| detected_candidates.first().cloned())
             .unwrap_or_default();
 
-        let mut state = Self {
+        let mut state = Self::new_unvalidated(target_dir.clone(), detected_candidates);
+        state.set_target_dir(target_dir);
+        state
+    }
+
+    /// Initializes wizard state without blocking on filesystem/host inspection so GUI startup
+    /// can show the window immediately and validate on a background worker thread.
+    pub fn new_unvalidated(target_dir: PathBuf, detected_candidates: Vec<PathBuf>) -> Self {
+        Self {
             page: WizardPage::Welcome,
             mode: WizardMode::FreshInstall,
             action: WizardAction::Install,
-            target_dir: PathBuf::new(),
+            target_dir,
             detected_candidates,
             validation: FolderValidation::Invalid {
                 summary: NO_FOLDER_SUMMARY.to_owned(),
@@ -210,56 +276,38 @@ impl WizardState {
             log_lines: Vec::new(),
             outcome: None,
             operation_running: false,
-        };
-        state.set_target_dir(target_dir);
-        state
+        }
+    }
+
+    /// Applies an off-thread [`FolderInspection`] result without performing any disk I/O.
+    pub fn apply_folder_inspection(&mut self, inspection: FolderInspection) {
+        self.target_dir = inspection.target_dir;
+        self.validation = inspection.validation;
+        self.mode = inspection.mode;
+        match self.mode {
+            WizardMode::ExistingInstall { .. } => {
+                if self.action == WizardAction::Install {
+                    self.action = WizardAction::Update;
+                }
+                if let Some(auto_update) = inspection.auto_update_on_launch {
+                    self.options.auto_update_on_launch = auto_update;
+                }
+            }
+            WizardMode::FreshInstall => {
+                if matches!(
+                    self.action,
+                    WizardAction::Update | WizardAction::Repair | WizardAction::Uninstall
+                ) {
+                    self.action = WizardAction::Install;
+                }
+            }
+        }
     }
 
     /// Updates the target folder, re-runs live validation, and updates `mode` / default `action`.
     pub fn set_target_dir(&mut self, dir: PathBuf) {
-        self.target_dir = dir;
-        self.validation = validate_install_folder(&self.target_dir);
-
-        if let FolderValidation::Valid {
-            existing_version: Some(ver),
-            ..
-        } = &self.validation
-        {
-            let sig_ok = inspect_install(&self.target_dir, None)
-                .ok()
-                .and_then(|st| st.signature_valid);
-            self.mode = WizardMode::ExistingInstall {
-                installed_version: Some(ver.clone()),
-                signature_valid: sig_ok,
-            };
-            if self.action == WizardAction::Install {
-                self.action = WizardAction::Update;
-            }
-            if let Ok(cfg) = read_launcher_config(&self.target_dir) {
-                self.options.auto_update_on_launch = cfg.auto_update_on_launch;
-            }
-        } else if self.target_dir.is_dir()
-            && inspect_install(&self.target_dir, None)
-                .map(|s| s.installed)
-                .unwrap_or(false)
-        {
-            let st = inspect_install(&self.target_dir, None).ok();
-            self.mode = WizardMode::ExistingInstall {
-                installed_version: st.as_ref().and_then(|s| s.version.clone()),
-                signature_valid: st.and_then(|s| s.signature_valid),
-            };
-            if self.action == WizardAction::Install {
-                self.action = WizardAction::Update;
-            }
-        } else {
-            self.mode = WizardMode::FreshInstall;
-            if matches!(
-                self.action,
-                WizardAction::Update | WizardAction::Repair | WizardAction::Uninstall
-            ) {
-                self.action = WizardAction::Install;
-            }
-        }
+        let inspection = inspect_folder_for_wizard(&dir);
+        self.apply_folder_inspection(inspection);
     }
 
     pub fn select_action(&mut self, action: WizardAction) {
@@ -542,6 +590,8 @@ pub fn host_display_name(name: &str) -> String {
         "larp" => "larp".to_owned(),
         "vodka" => "VODKA".to_owned(),
         "oceandrive" => "OceanDrive".to_owned(),
+        "hyperport" => "Hyperport".to_owned(),
+        "ravana" => "Ravana".to_owned(),
         _ => name.to_owned(),
     }
 }
@@ -628,6 +678,13 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
             has_game_dir_txt,
             existing_version,
             summary,
+        };
+    }
+
+    if crate::game_dir::is_game_dir(dir) {
+        return FolderValidation::NeedsAttention {
+            summary: "This folder holds game_scarlett_master.exe (game files), not a host runtime. Pick your larp or VODKA folder instead."
+                .to_owned(),
         };
     }
 

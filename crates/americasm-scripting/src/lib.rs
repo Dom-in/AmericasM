@@ -13,6 +13,7 @@ pub mod convar;
 pub mod convars;
 pub mod db;
 pub mod docs;
+pub mod draw;
 pub mod host;
 pub mod instance_world_api;
 pub mod kvp;
@@ -23,6 +24,7 @@ pub mod persistent_scheduler;
 pub mod player_blocks_api;
 pub mod presentation_api;
 pub mod settings_tabs;
+pub mod shot_events;
 pub mod typed_events_runtime;
 pub mod value;
 
@@ -46,8 +48,8 @@ pub use convars::{
     validate_convar_key, validate_convar_value,
 };
 pub use db::{
-    DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_QUERY_ROWS, MAX_DB_SQL_LEN,
-    resource_db_table_prefix, validate_resource_sql,
+    ColumnChange, DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_QUERY_ROWS,
+    MAX_DB_SQL_LEN, TableSchema, resource_db_table_prefix, run_column_change, validate_resource_sql,
 };
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{
@@ -57,8 +59,10 @@ pub use host::{
     MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES, MAX_WORLD_TEXTS_PER_RESOURCE,
     NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent, OwnedWeapon,
     RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
+    ScriptVehicle, MAX_SCRIPT_VEHICLES, script_vehicles,
     ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
-    SpawnWorldPropOpts, WorldEnvPatch, WorldEnvView, normalize_control_name,
+    SpawnWorldPropOpts, DuiOp, MAX_SOUND_FADE_IN_SECS, PlaySoundOpts, valid_sound_path,
+    WorldEnvPatch, WorldEnvView, normalize_control_name,
 };
 pub use kvp::{
     InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpKind, KvpValue,
@@ -91,6 +95,9 @@ pub use player_blocks_api::{
 pub use presentation_api::{
     MAX_PRESENTATION_OPS_PER_TICK, PRESENTATION_API_DOCS, PresentationBridge, PresentationScriptOp,
     QueuedPresentationBridge, ScriptPresentationTarget,
+};
+pub use shot_events::{
+    EVENT_SHOT_FIRED, SHOT_FIRED_MIN_INTERVAL, ShotFiredCoalescer, ShotFiredEvent,
 };
 pub use typed_events_runtime::{
     FieldViolation, MAX_REPORTED_VIOLATIONS, TYPED_EVENT_ENVELOPE_ARGS_KEY,
@@ -172,6 +179,62 @@ pub trait HttpBridge: Send + Sync {
         body: &str,
         headers: &[(String, String)],
     ) -> Result<String, String>;
+
+    /// Sends one request off the tick thread and hands the answer to `done` (status, body and
+    /// headers), for the callback form of `PerformHttpRequest`. Returns at once.
+    fn request(
+        &self,
+        resource: &str,
+        url: &str,
+        method: &str,
+        body: &str,
+        headers: &[(String, String)],
+        done: Box<dyn FnOnce(HttpResponse) + Send>,
+    ) -> Result<(), String> {
+        let _ = (resource, url, method, body, headers, done);
+        Err("HTTP requests with a response callback are not supported on this server".to_owned())
+    }
+}
+
+/// Answer to a [`HttpBridge::request`]. `status` is 0 when no HTTP answer arrived (`error` says why).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
+    pub error: Option<String>,
+}
+
+/// Something that happened on a server-side WebSocket client connection, handed to the owning
+/// resource on its next tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebSocketEvent {
+    /// The handshake finished and the socket is ready for `WebSocketSend`.
+    Open { id: u64 },
+    /// One complete (reassembled) message from the backend.
+    Message { id: u64, data: Vec<u8>, binary: bool },
+    /// The connection ended. `code` is the close code (1006 when it dropped without one).
+    Close { id: u64, code: u16, reason: String },
+    /// A failure before or during the connection. A `Close` always follows.
+    Error { id: u64, message: String },
+}
+
+/// Host-supplied SSRF-safe outbound WebSocket client bridge for server-side resources.
+///
+/// All network I/O happens off the tick thread; the runtime pulls finished events with
+/// [`WebSocketBridge::drain_events`] once per tick and delivers them to the owning resource.
+pub trait WebSocketBridge: Send + Sync {
+    /// Starts connecting to `url` (`wss://` or `ws://`) and returns the connection id at once.
+    fn connect(&self, resource: &str, url: &str, headers: &[(String, String)])
+    -> Result<u64, String>;
+    /// Queues one text (`binary == false`) or binary message on an open connection.
+    fn send(&self, resource: &str, id: u64, data: &[u8], binary: bool) -> Result<(), String>;
+    /// Starts a clean close of one connection.
+    fn close(&self, resource: &str, id: u64, code: u16, reason: &str) -> Result<(), String>;
+    /// Closes every connection owned by `resource` and drops its undelivered events.
+    fn close_resource(&self, resource: &str);
+    /// Takes up to `max` pending events, oldest first, each tagged with its owning resource.
+    fn drain_events(&self, max: usize) -> Vec<(String, WebSocketEvent)>;
 }
 
 /// Host-supplied server-authoritative economy bridge invoked by Lua `GetPlayerMoney` /
@@ -316,6 +379,9 @@ pub trait ScriptHostApi: Send + Sync {
     fn set_world_env(&self, _resource: &str, _patch: WorldEnvPatch) -> Result<bool, ScriptError> {
         Ok(false)
     }
+
+    /// Queues a client script's DUI change for the client mod (client-side runtime).
+    fn dui_op(&self, _resource: &str, _op: DuiOp) {}
 
     /// Returns a player's heading in radians, if known.
     fn player_heading(&self, _player_id: PlayerId) -> Option<f32> {
@@ -718,6 +784,88 @@ pub trait ScriptHostApi: Send + Sync {
         &self,
         _resource: &str,
         _net_id: NetEntityId,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `SetPedHealth`: sets a `ServerPed`'s health. Only the resource that spawned the ped may
+    /// change it, and it needs the `ped_damage` capability.
+    fn set_server_ped_health(
+        &self,
+        _resource: &str,
+        _net_id: NetEntityId,
+        _health: f32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `SetPedMaxHealth`: resizes a `ServerPed`'s health pool (owner and `ped_damage` only).
+    fn set_server_ped_max_health(
+        &self,
+        _resource: &str,
+        _net_id: NetEntityId,
+        _max_health: f32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `SetPedInvincible`: whether players can hurt a `ServerPed` (owner and `ped_damage` only).
+    fn set_server_ped_invincible(
+        &self,
+        _resource: &str,
+        _net_id: NetEntityId,
+        _invincible: bool,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `SetPlayerGameVolume`: the game's own sound volume for one player (`audio` capability).
+    fn set_player_game_volume(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _volume: f32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `SetPlayerAudioMuted`: silences the game's own sound for one player (`audio` capability).
+    fn set_player_audio_muted(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _muted: bool,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `PlayPlayerSound`: plays one of the resource's own sound files for one player.
+    fn play_player_sound(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _sound_id: u32,
+        _file: &str,
+        _opts: PlaySoundOpts,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `StopPlayerSound`: stops one sound this resource started for the player.
+    fn stop_player_sound(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _sound_id: u32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// `StopAllPlayerSounds`: stops every sound this resource plays for the player.
+    fn stop_all_player_sounds(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
     ) -> Result<bool, ScriptError> {
         Ok(false)
     }
