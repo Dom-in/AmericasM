@@ -21087,6 +21087,9 @@ fn post_signed_heartbeat_http(base_url: &str, hb: &SignedHeartbeat) -> io::Resul
     let name = rustls::pki_types::ServerName::try_from(target.host.clone())
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // rustls 0.23.49 marks the ring provider deprecated for lacking post-quantum key exchange; it is still
+    // supported and switching to aws-lc-rs would add a C build dependency.
+    #[allow(deprecated)]
     let config = rustls::ClientConfig::builder_with_provider(
         rustls::crypto::ring::default_provider().into(),
     )
