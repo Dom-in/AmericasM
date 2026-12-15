@@ -217,3 +217,39 @@ fn node_scripts_run_over_the_lua_api() {
     let _ = fs::remove_dir_all(&root);
     let _: PathBuf = node;
 }
+
+#[test]
+fn node_resources_load_from_a_relative_resources_dir() {
+    // Servers usually set `resources_dir = "resources"`, so the resource folder is relative.
+    let node = americasm_script_node::node_command(
+        &std::env::var("AMERICASM_NODE").unwrap_or_default(),
+    );
+    if americasm_script_node::check_node(&node).is_err() {
+        assert!(
+            std::env::var_os("AMERICASM_NODE_TESTS").is_none(),
+            "Node.js 22+ is missing"
+        );
+        eprintln!("skipped: no Node.js 22+");
+        return;
+    }
+    let rel = PathBuf::from(format!("node-rel-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&rel);
+    let js = make_resource(
+        &rel.join("rel"),
+        "rel",
+        &[
+            ("server/main.js", "const { v } = require('./lib/v.cjs'); console.log(`rel up ${v}`);"),
+            ("lib/v.cjs", "exports.v = 7;"),
+        ],
+        &["server/main.js"],
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.set_node_loader(Some(Arc::new(NodeLoader { node })));
+    let loaded = rt.load_resource(&js, &host);
+    let mut out = Vec::new();
+    logs(&host, &mut out);
+    let _ = fs::remove_dir_all(&rel);
+    loaded.unwrap_or_else(|e| panic!("load: {e}"));
+    assert!(out.iter().any(|l| l.contains("rel up 7")), "{out:?}");
+}

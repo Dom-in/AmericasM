@@ -606,6 +606,13 @@ impl NodeResource {
         lua: &Lua,
         scripts: &[PathBuf],
     ) -> Result<Self, String> {
+        // Node runs in the resource's folder and resolves `require` from an absolute path, so a
+        // relative `resources_dir` (the usual `"resources"`) must not reach it as given.
+        let root = &std::path::absolute(root).map_err(|e| format!("resource folder: {e}"))?;
+        let scripts = &scripts
+            .iter()
+            .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
+            .collect::<Vec<_>>();
         let setup = Instant::now();
         let prepared = check_node(node).and_then(|_| npm_install(node, root));
         credit_trusted_native(setup);
