@@ -6191,6 +6191,19 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                     }
                     continue;
                 }
+                if sender_id == PlayerId::SERVER
+                    && name == americasm_proto::EVENT_WEAPON_PICKUP_DENIED
+                {
+                    // The weapon is still on the ground: say why the key press did nothing.
+                    if let Some(denied) = americasm_proto::WeaponPickupDenied::decode(&payload)
+                        && rt.weapon_drops.get(denied.drop_id).is_some()
+                    {
+                        crate::overlay_d3d12::push_toast(
+                            crate::weapon_drops::pickup_denied_notice(denied.reason).to_owned(),
+                        );
+                    }
+                    continue;
+                }
                 // F06: server-pushed opaque block roster & persisted block merge chunks.
                 if sender_id == PlayerId::SERVER
                     && name == americasm_proto::EVENT_PLAYER_BLOCK_ROSTER
@@ -9779,7 +9792,9 @@ fn run_script_tick_inner(paused: bool) {
                         max_dist: t.max_dist,
                     })
                     .collect();
-                world_texts.extend(rt_ref.weapon_drops.to_world_texts(lp.pos));
+                let can_pick_up = !rt_ref.local_downed
+                    && (lp.flags & (player_flags::DEAD | player_flags::IN_VEHICLE)) == 0;
+                world_texts.extend(rt_ref.weapon_drops.to_world_texts(lp.pos, can_pick_up));
                 let mut nametags = Vec::with_capacity(rt_ref.scratch_remote_peds.len());
                 let remote_meta = rt_ref.transport.remote_players();
                 let bags = rt_ref.transport.state_bags();

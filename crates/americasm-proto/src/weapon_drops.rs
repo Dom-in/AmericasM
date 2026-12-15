@@ -2,9 +2,9 @@
 //!
 //! # Backward-Compatibility & Wire Safety (`_COMMON.md` — Zero Wire Changes)
 //!
-//! All five `__americasm:weapon_drop:*` messages travel inside standard `ReliableMsg::NetEvent`
+//! All six `__americasm:weapon_drop:*` messages travel inside standard `ReliableMsg::NetEvent`
 //! frames with zero new packet tags, zero schema changes, and zero altered framing:
-//! - **New server -> old client** (`spawn`, `remove`, `sync`): old clients decode the
+//! - **New server -> old client** (`spawn`, `remove`, `sync`, `pickup_denied`): old clients decode the
 //!   `ReliableMsg::NetEvent` normally, do not match `__americasm:weapon_drop:*` in
 //!   `handle_client_events`, and fall through to `ClientResources::dispatch_server_net_event`
 //!   where `decode_script_args` safely wraps binary payloads as `ScriptValue::Bytes` and no
@@ -33,6 +33,9 @@ pub const EVENT_WEAPON_DROP_REMOVE: &str = "__americasm:weapon_drop:remove";
 
 /// Server -> client: chunked full active ground-drop list (sent on late join or bucket switch).
 pub const EVENT_WEAPON_DROP_SYNC: &str = "__americasm:weapon_drop:sync";
+
+/// Server -> one client: its pickup request was refused and the weapon is still on the ground.
+pub const EVENT_WEAPON_PICKUP_DENIED: &str = "__americasm:weapon_drop:pickup_denied";
 
 /// Maximum 3D distance in metres from which a player may pick up a ground weapon drop.
 pub const WEAPON_PICKUP_RANGE_M: f32 = 1.5;
@@ -444,6 +447,57 @@ impl WeaponDropRemove {
     }
 }
 
+/// Why the server refused a pickup although the weapon is still there to take.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WeaponPickupDeniedReason {
+    /// The server could not save the weapon to the player, so it did not hand it over.
+    NotSaved = 1,
+    /// The player sits in a vehicle. Weapons are picked up on foot.
+    InVehicle = 2,
+}
+
+impl WeaponPickupDeniedReason {
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::NotSaved),
+            2 => Some(Self::InVehicle),
+            _ => None,
+        }
+    }
+}
+
+/// Server -> client notice that a pickup was refused and the drop stays on the ground.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct WeaponPickupDenied {
+    pub drop_id: u32,
+    pub reason: WeaponPickupDeniedReason,
+}
+
+impl WeaponPickupDenied {
+    const WIRE_LEN: usize = 1 + 4 + 1;
+
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::WIRE_LEN);
+        out.push(WEAPON_DROP_WIRE_VERSION);
+        out.extend_from_slice(&self.drop_id.to_le_bytes());
+        out.push(self.reason as u8);
+        out
+    }
+
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::WIRE_LEN || bytes[0] != WEAPON_DROP_WIRE_VERSION {
+            return None;
+        }
+        let drop_id = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        let reason = WeaponPickupDeniedReason::from_u8(bytes[5])?;
+        (drop_id != 0).then_some(Self { drop_id, reason })
+    }
+}
+
 /// One MTU-safe chunk of [`EVENT_WEAPON_DROP_SYNC`] sent to late joiners or on bucket switch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WeaponDropSyncChunk {
@@ -654,5 +708,36 @@ mod tests {
         assert_eq!(rage9_model_key_u64("tempesta"), 0xC5DF_EB18_0225_A12A);
         assert_eq!(rage9_model_key_u64("coquette4"), 0x96F7_9E5E_3405_B7E9);
         assert_ne!(default_weapon_drop_prop_model(DEFAULT_PISTOL_ITEM), 0);
+    }
+
+    #[test]
+    fn pickup_denied_roundtrips_and_rejects_corrupt_payloads() {
+        for reason in [
+            WeaponPickupDeniedReason::NotSaved,
+            WeaponPickupDeniedReason::InVehicle,
+        ] {
+            let denied = WeaponPickupDenied { drop_id: 9, reason };
+            let wire = denied.encode();
+            assert_eq!(wire.len(), 6);
+            assert_eq!(WeaponPickupDenied::decode(&wire), Some(denied));
+        }
+        let wire = WeaponPickupDenied {
+            drop_id: 9,
+            reason: WeaponPickupDeniedReason::NotSaved,
+        }
+        .encode();
+        let mut bad_ver = wire.clone();
+        bad_ver[0] = 99;
+        assert_eq!(WeaponPickupDenied::decode(&bad_ver), None);
+        let mut bad_reason = wire.clone();
+        bad_reason[5] = 0;
+        assert_eq!(WeaponPickupDenied::decode(&bad_reason), None);
+        let mut zero_id = wire.clone();
+        zero_id[1..5].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(WeaponPickupDenied::decode(&zero_id), None);
+        assert_eq!(WeaponPickupDenied::decode(&wire[..5]), None);
+        let mut trailing = wire;
+        trailing.push(0);
+        assert_eq!(WeaponPickupDenied::decode(&trailing), None);
     }
 }

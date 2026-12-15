@@ -18,9 +18,10 @@ use americasm_proto::game_weapons::DEFAULT_PISTOL_ITEM;
 use americasm_proto::{
     BagTarget, BagValue, ClientEvent, ClientTransport, ConnectionStatus, EVENT_WEAPON_DROP_REMOVE,
     EVENT_WEAPON_DROP_REQUEST, EVENT_WEAPON_DROP_SPAWN, EVENT_WEAPON_DROP_SYNC,
-    EVENT_WEAPON_PICKUP_REQUEST, PlayerDied, PlayerId, PlayerIdentity, PlayerState, WeaponDrop,
-    WeaponDropRemove, WeaponDropRemoveReason, WeaponDropRequest, WeaponDropSyncChunk,
-    WeaponFireEvent, WeaponPickupRequest,
+    EVENT_WEAPON_PICKUP_DENIED, EVENT_WEAPON_PICKUP_REQUEST, PlayerDied, PlayerId, PlayerIdentity,
+    PlayerState, WeaponDrop, WeaponDropRemove, WeaponDropRemoveReason, WeaponDropRequest,
+    WeaponDropSyncChunk, WeaponFireEvent, WeaponPickupDenied, WeaponPickupDeniedReason,
+    WeaponPickupRequest, player_flags,
 };
 use americasm_server::{Server, ServerCommand, ServerConfig};
 
@@ -1347,6 +1348,18 @@ end, false)
     let _ = fs::remove_dir_all(&tmp);
 }
 
+fn extract_pickup_denied(events: &[ClientEvent]) -> Vec<WeaponPickupDenied> {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            ClientEvent::NetEvent { name, payload, .. } if name == EVENT_WEAPON_PICKUP_DENIED => {
+                WeaponPickupDenied::decode(payload)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn pistol_drop_request() -> WeaponDropRequest {
     WeaponDropRequest {
         weapon_hash: DEFAULT_PISTOL_ITEM,
@@ -1590,6 +1603,235 @@ fn t022_picking_a_dropped_gun_back_up_allows_dropping_it_again_at_once() {
         1,
         "a gun the server handed back can be dropped again"
     );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn t022_pickup_that_cannot_be_saved_keeps_the_gun_on_the_ground_and_tells_the_player() {
+    let tmp = unique_temp_dir("grant_fails");
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        resources_dir: tmp.join("resources"),
+        characters_path: Some(tmp.join("characters.json")),
+        economy_path: Some(tmp.join("economy.json")),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        disable_sp_economy: true,
+        builtin_character_creator: false,
+        ..ServerConfig::default()
+    })
+    .expect("bind");
+    let addr = server.local_addr();
+
+    let (mut alice, alice_id) = connect_client(&mut server, addr, "Alice");
+    let (mut bob, bob_id) = connect_client(&mut server, addr, "Bob");
+    grant_weapon(&mut server, alice_id, DEFAULT_PISTOL_ITEM);
+    place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], DEFAULT_PISTOL_ITEM);
+    place_player(&mut bob, bob_id, [11.0, 20.0, 5.0], 0);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(120),
+        None,
+    );
+    alice
+        .send_net_event(EVENT_WEAPON_DROP_REQUEST, &pistol_drop_request().encode())
+        .expect("send drop");
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(160),
+        None,
+    );
+    let spawns = extract_spawns(&evs[1]);
+    assert_eq!(spawns.len(), 1);
+    let drop_id = spawns[0].id;
+
+    // From here on the economy file cannot be written (a directory sits where the temporary
+    // file goes), so the server cannot save that Bob now owns the pistol.
+    let blocker = tmp.join("economy.json.tmp");
+    fs::create_dir_all(&blocker).expect("block economy saves");
+
+    bob.send_net_event(
+        EVENT_WEAPON_PICKUP_REQUEST,
+        &WeaponPickupRequest { drop_id }.encode(),
+    )
+    .expect("send pickup");
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(200),
+        None,
+    );
+    assert_eq!(
+        count_give_weapon(&evs[1], DEFAULT_PISTOL_ITEM),
+        0,
+        "no gun is handed over when it cannot be saved"
+    );
+    assert!(
+        extract_removes(&evs[0]).is_empty() && extract_removes(&evs[1]).is_empty(),
+        "the gun must stay on the ground for everyone"
+    );
+    assert_eq!(
+        extract_pickup_denied(&evs[1]),
+        vec![WeaponPickupDenied {
+            drop_id,
+            reason: WeaponPickupDeniedReason::NotSaved,
+        }],
+        "the player who pressed the key is told"
+    );
+    assert!(
+        extract_pickup_denied(&evs[0]).is_empty(),
+        "nobody else is told"
+    );
+
+    // A player joining now still gets the gun in the ground list.
+    let mut carol = ClientTransport::new();
+    carol.set_identity(PlayerIdentity::generate().expect("identity"));
+    carol
+        .connect(&addr.to_string(), "Carol", 0x1001)
+        .expect("connect");
+    let mut carol_events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut connected_at = None;
+    while Instant::now() < deadline {
+        server.step(Instant::now());
+        let _ = alice.poll();
+        let _ = bob.poll();
+        carol_events.extend(carol.poll().events);
+        if carol.status() == ConnectionStatus::Connected && connected_at.is_none() {
+            connected_at = Some(Instant::now());
+        }
+        if connected_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(200)) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        extract_sync_drops(&carol_events)
+            .iter()
+            .any(|d| d.id == drop_id),
+        "a late joiner still sees the gun on the ground"
+    );
+
+    // Saving works again: the next try takes the gun, once.
+    fs::remove_dir_all(&blocker).expect("unblock economy saves");
+    bob.send_net_event(
+        EVENT_WEAPON_PICKUP_REQUEST,
+        &WeaponPickupRequest { drop_id }.encode(),
+    )
+    .expect("send pickup again");
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(200),
+        None,
+    );
+    assert_eq!(count_give_weapon(&evs[1], DEFAULT_PISTOL_ITEM), 1);
+    let removes = extract_removes(&evs[0]);
+    assert_eq!(removes.len(), 1);
+    assert_eq!(removes[0].reason, WeaponDropRemoveReason::PickedUp);
+    assert_eq!(removes[0].picker_id, bob_id);
+    let saved = fs::read_to_string(tmp.join("economy.json")).expect("economy.json");
+    assert!(
+        saved.contains(&DEFAULT_PISTOL_ITEM.to_string()),
+        "the pistol is saved to its new owner: {saved}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn t022_pickup_is_refused_while_seated_in_a_vehicle() {
+    let tmp = unique_temp_dir("seated_pickup");
+    let mut server = economy_off_server(&tmp, false);
+    let addr = server.local_addr();
+
+    let (mut alice, alice_id) = connect_client(&mut server, addr, "Alice");
+    let (mut bob, bob_id) = connect_client(&mut server, addr, "Bob");
+    place_player(&mut alice, alice_id, [10.0, 20.0, 5.0], DEFAULT_PISTOL_ITEM);
+    place_player(&mut bob, bob_id, [11.0, 20.0, 5.0], 0);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(120),
+        None,
+    );
+    alice
+        .send_net_event(EVENT_WEAPON_DROP_REQUEST, &pistol_drop_request().encode())
+        .expect("send drop");
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(160),
+        None,
+    );
+    let spawns = extract_spawns(&evs[1]);
+    assert_eq!(spawns.len(), 1);
+    let drop_id = spawns[0].id;
+
+    // Bob sits in a car parked right next to the gun (1 m away, inside pickup range).
+    bob.send_local_state(&PlayerState {
+        player_id: bob_id,
+        pos: [11.0, 20.0, 5.0],
+        flags: player_flags::IN_VEHICLE,
+        ..PlayerState::default()
+    })
+    .expect("send seated state");
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(100),
+        None,
+    );
+    bob.send_net_event(
+        EVENT_WEAPON_PICKUP_REQUEST,
+        &WeaponPickupRequest { drop_id }.encode(),
+    )
+    .expect("send seated pickup");
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(200),
+        None,
+    );
+    assert_eq!(
+        count_give_weapon(&evs[1], DEFAULT_PISTOL_ITEM),
+        0,
+        "a seated player must not get the gun"
+    );
+    assert!(extract_removes(&evs[0]).is_empty() && extract_removes(&evs[1]).is_empty());
+    assert_eq!(
+        extract_pickup_denied(&evs[1]),
+        vec![WeaponPickupDenied {
+            drop_id,
+            reason: WeaponPickupDeniedReason::InVehicle,
+        }]
+    );
+
+    // Out of the car, same spot: the pickup goes through.
+    place_player(&mut bob, bob_id, [11.0, 20.0, 5.0], 0);
+    let _ = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(100),
+        None,
+    );
+    bob.send_net_event(
+        EVENT_WEAPON_PICKUP_REQUEST,
+        &WeaponPickupRequest { drop_id }.encode(),
+    )
+    .expect("send on-foot pickup");
+    let evs = step_and_drain(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(200),
+        None,
+    );
+    assert_eq!(count_give_weapon(&evs[1], DEFAULT_PISTOL_ITEM), 1);
+    assert_eq!(extract_removes(&evs[0]).len(), 1);
 
     let _ = fs::remove_dir_all(&tmp);
 }

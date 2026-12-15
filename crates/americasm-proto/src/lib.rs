@@ -124,11 +124,13 @@ pub use vehicle_ext::{
 pub use weapon_drops::{
     DEFAULT_WEAPON_DROP_EXPIRY_SECS, DEFAULT_WEAPON_DROP_PROP_MODEL_NAME,
     EVENT_WEAPON_DROP_REMOVE, EVENT_WEAPON_DROP_REQUEST, EVENT_WEAPON_DROP_SPAWN,
-    EVENT_WEAPON_DROP_SYNC, EVENT_WEAPON_PICKUP_REQUEST, MAX_WEAPON_DROP_AMMO,
+    EVENT_WEAPON_DROP_SYNC, EVENT_WEAPON_PICKUP_DENIED, EVENT_WEAPON_PICKUP_REQUEST,
+    MAX_WEAPON_DROP_AMMO,
     MAX_WEAPON_DROP_ATTACHMENTS, MAX_WEAPON_DROP_SYNC_CHUNK_BYTES, MIN_WEAPON_DROP_EXPIRY_SECS,
     WEAPON_DROP_TAG_DIST_M, WEAPON_DROP_WIRE_VERSION, WEAPON_PICKUP_RANGE_M, WeaponDrop,
     WeaponDropRemove, WeaponDropRemoveReason, WeaponDropRequest, WeaponDropSyncChunk,
-    WeaponPickupRequest, default_weapon_drop_prop_model, encode_weapon_drop_sync_chunks,
+    WeaponPickupDenied, WeaponPickupDeniedReason, WeaponPickupRequest,
+    default_weapon_drop_prop_model, encode_weapon_drop_sync_chunks,
     is_within_pickup_range, sanitize_attachments,
 };
 pub use net_timeline::{

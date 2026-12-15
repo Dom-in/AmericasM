@@ -77,8 +77,9 @@ use americasm_proto::{
 // Server-authoritative ground weapon drops & pickups (Sync #9).
 use americasm_proto::{
     EVENT_WEAPON_DROP_REMOVE, EVENT_WEAPON_DROP_REQUEST, EVENT_WEAPON_DROP_SPAWN,
-    EVENT_WEAPON_DROP_SYNC, EVENT_WEAPON_PICKUP_REQUEST, WeaponDropRemove, WeaponDropRemoveReason,
-    WeaponDropRequest, WeaponPickupRequest, encode_weapon_drop_sync_chunks,
+    EVENT_WEAPON_DROP_SYNC, EVENT_WEAPON_PICKUP_DENIED, EVENT_WEAPON_PICKUP_REQUEST,
+    WeaponDropRemove, WeaponDropRemoveReason, WeaponDropRequest, WeaponPickupDenied,
+    WeaponPickupDeniedReason, WeaponPickupRequest, encode_weapon_drop_sync_chunks,
 };
 use crate::weapon_drops::{
     PickupRejectReason, RecentWeaponDrop, WeaponDropStore, weapon_class_default_ammo,
@@ -6064,6 +6065,36 @@ impl Server {
         Some(drop.id)
     }
 
+    /// `true` when the player is in a vehicle, by the seat the server gave them or by their
+    /// own latest state.
+    fn player_is_seated(&self, player_id: PlayerId) -> bool {
+        self.entity_authority.player_seat(player_id).is_some()
+            || self.clients.get(&player_id).is_some_and(|c| {
+                c.has_state && (c.latest_state.flags & player_flags::IN_VEHICLE) != 0
+            })
+    }
+
+    /// Tells one player that their pickup was refused and the weapon is still on the ground.
+    fn send_weapon_pickup_denied(
+        &mut self,
+        picker_id: PlayerId,
+        drop_id: u32,
+        reason: WeaponPickupDeniedReason,
+        now: Instant,
+    ) {
+        let _ = self.queue_client_reliable(
+            picker_id,
+            ReliableLane::Events,
+            ReliableMsg::NetEvent {
+                sender_id: PlayerId::SERVER,
+                target: EventTarget::Player(picker_id),
+                name: EVENT_WEAPON_PICKUP_DENIED.to_owned(),
+                payload: WeaponPickupDenied { drop_id, reason }.encode(),
+            },
+            now,
+        );
+    }
+
     /// Strictly server-arbitrated pickup handler (`E` within 1.5 m).
     ///
     /// Simultaneous requests for the same `drop_id` execute sequentially on the server tick and
@@ -6101,6 +6132,18 @@ impl Server {
             Err(_) => return false,
         };
 
+        // Weapons are picked up on foot. A seated player is refused here as well as in the
+        // game, so a modified game cannot grab a weapon through the car door.
+        if self.player_is_seated(picker_id) {
+            self.send_weapon_pickup_denied(
+                picker_id,
+                candidate.id,
+                WeaponPickupDeniedReason::InVehicle,
+                now,
+            );
+            return false;
+        }
+
         if !self.resource_mgr.catalog().running().is_empty() {
             let hook_data = Self::build_weapon_drop_script_map(
                 Some(candidate.id),
@@ -6126,8 +6169,11 @@ impl Server {
             }
         }
 
-        // Re-check picker still connected & alive after script hook before atomic claim.
-        if self.lag_comp.is_dead(picker_id) || self.has_pending_respawn(picker_id) {
+        // Re-check picker still connected, alive and on foot after script hook before atomic claim.
+        if self.lag_comp.is_dead(picker_id)
+            || self.has_pending_respawn(picker_id)
+            || self.player_is_seated(picker_id)
+        {
             return false;
         }
         let Some(identity_id) = self
@@ -6137,17 +6183,48 @@ impl Server {
         else {
             return false;
         };
-
-        let Some(drop) = self.weapon_drops.commit_pickup(req.drop_id) else {
+        // The script hook may have removed the drop.
+        if self.weapon_drops.get(req.drop_id).is_none() {
             return false;
-        };
+        }
 
         // Only mutate persistent economy ownership when `disable_sp_economy` is ON; otherwise
         // simply deliver the weapon in-session without creating a permanent economy grant.
+        // The grant is saved before the drop leaves the ground: if it cannot be saved, the
+        // weapon stays where it is for the next try and the player is told.
+        let newly_granted = self.config.disable_sp_economy
+            && !self
+                .economy
+                .get(&identity_id)
+                .is_some_and(|account| account.weapons.contains(&candidate.weapon_hash));
         if self.config.disable_sp_economy {
-            let _ = self.set_equipment_grant(&identity_id, drop.weapon_hash, true);
+            if !self.set_equipment_grant(&identity_id, candidate.weapon_hash, true) {
+                tracing::warn!(
+                    %picker_id,
+                    drop_id = candidate.id,
+                    "weapon pickup refused: the grant could not be saved, drop kept on the ground"
+                );
+                self.send_weapon_pickup_denied(
+                    picker_id,
+                    candidate.id,
+                    WeaponPickupDeniedReason::NotSaved,
+                    now,
+                );
+                return false;
+            }
             self.sync_player_economy_bag(picker_id, &identity_id, now);
         }
+
+        let Some(drop) = self.weapon_drops.commit_pickup(req.drop_id) else {
+            // Cannot happen (the drop was there a moment ago and nothing ran in between), but
+            // a grant must never outlive a pickup that did not take the weapon off the ground.
+            if newly_granted {
+                let _ = self.set_equipment_grant(&identity_id, candidate.weapon_hash, false);
+                self.sync_player_economy_bag(picker_id, &identity_id, now);
+            }
+            return false;
+        };
+
         if let Some(picker) = self.clients.get_mut(&picker_id) {
             let item = americasm_proto::game_weapons::game_item_for(drop.weapon_hash);
             // The picker holds this weapon again: a later drop of it is a new drop.

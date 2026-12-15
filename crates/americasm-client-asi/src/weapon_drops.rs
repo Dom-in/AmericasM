@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use americasm_proto::game_weapons::{is_handheld_item, is_unarmed};
 use americasm_proto::{
     MAX_WEAPON_DROP_AMMO, NetEntityId, WEAPON_DROP_TAG_DIST_M, WEAPON_PICKUP_RANGE_M, WeaponDrop,
-    WeaponDropRemove, WeaponDropRequest, WeaponDropSyncChunk, WeaponPickupRequest,
-    sanitize_attachments,
+    WeaponDropRemove, WeaponDropRequest, WeaponDropSyncChunk, WeaponPickupDeniedReason,
+    WeaponPickupRequest, sanitize_attachments,
 };
 
 use crate::overlay_ui::WorldTextRender;
@@ -211,9 +211,16 @@ impl WeaponDropClientState {
     }
 
     /// Builds small 3D ground tags rendered above each active drop on the overlay.
+    ///
+    /// `can_pick_up` is `false` while the local player cannot take a weapon (seated in a
+    /// vehicle, dead or downed): the tags still name the weapons, without the `[E]` prompt.
     #[must_use]
-    pub fn to_world_texts(&self, local_pos: [f32; 3]) -> Vec<WorldTextRender> {
-        let nearest_id = self.nearest_in_pickup_range(local_pos).map(|d| d.id);
+    pub fn to_world_texts(&self, local_pos: [f32; 3], can_pick_up: bool) -> Vec<WorldTextRender> {
+        let nearest_id = if can_pick_up {
+            self.nearest_in_pickup_range(local_pos).map(|d| d.id)
+        } else {
+            None
+        };
         let mut out = Vec::with_capacity(self.drops.len());
         for entry in self.drops.values() {
             let drop = &entry.drop;
@@ -274,6 +281,16 @@ impl WeaponDropClientState {
     }
 }
 
+/// Short notice shown to the player when the server refuses a pickup and the weapon stays on
+/// the ground.
+#[must_use]
+pub const fn pickup_denied_notice(reason: WeaponPickupDeniedReason) -> &'static str {
+    match reason {
+        WeaponPickupDeniedReason::NotSaved => "Pickup failed. Try again.",
+        WeaponPickupDeniedReason::InVehicle => "Leave the vehicle to pick this up.",
+    }
+}
+
 /// Formats the small 3D ground tag shown above a dropped weapon.
 #[must_use]
 pub fn format_weapon_drop_tag(drop: &WeaponDrop, in_pickup_range: bool) -> String {
@@ -323,7 +340,7 @@ mod tests {
 
         let props = st.to_world_props(0);
         assert_eq!(props.len(), 2);
-        let texts = st.to_world_texts([10.5, 20.0, 5.0]);
+        let texts = st.to_world_texts([10.5, 20.0, 5.0], true);
         assert_eq!(texts.len(), 2);
         assert_eq!(texts[0].text, "[E] KALINGA .50 (36)");
         assert_eq!(texts[1].text, "KALINGA .50");
@@ -421,5 +438,38 @@ mod tests {
         }));
         assert!(st.cached_world_props(3).is_empty());
         assert_eq!(st.world_props_rebuilds(), 3);
+    }
+
+    #[test]
+    fn pickup_prompt_is_hidden_while_the_player_cannot_pick_up() {
+        let mut st = WeaponDropClientState::new();
+        st.apply_spawn(make_drop(1, [10.0, 20.0, 5.0], 36, 5_000), Instant::now());
+
+        // On foot next to the drop: the tag carries the pickup key.
+        let on_foot = st.to_world_texts([10.5, 20.0, 5.0], true);
+        assert_eq!(on_foot.len(), 1);
+        assert!(on_foot[0].text.starts_with("[E] "), "{}", on_foot[0].text);
+
+        // Seated in a car at the same spot: the weapon is still named, without the key.
+        let seated = st.to_world_texts([10.5, 20.0, 5.0], false);
+        assert_eq!(seated.len(), 1);
+        assert!(!seated[0].text.contains("[E]"), "{}", seated[0].text);
+        assert_eq!(seated[0].text, on_foot[0].text.trim_start_matches("[E] "));
+    }
+
+    #[test]
+    fn pickup_denied_notices_are_short_plain_sentences() {
+        for reason in [
+            WeaponPickupDeniedReason::NotSaved,
+            WeaponPickupDeniedReason::InVehicle,
+        ] {
+            let text = pickup_denied_notice(reason);
+            assert!(!text.is_empty() && text.len() <= 40, "{text}");
+            assert!(text.ends_with('.'));
+        }
+        assert_ne!(
+            pickup_denied_notice(WeaponPickupDeniedReason::NotSaved),
+            pickup_denied_notice(WeaponPickupDeniedReason::InVehicle)
+        );
     }
 }
