@@ -30,6 +30,7 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Parser)]
 #[command(
+    version,
     name = "americasm-server",
     about = "Dedicated headless N-player UDP multiplayer server for LARP"
 )]
@@ -47,6 +48,10 @@ struct Cli {
     /// Path to optional TOML (`server.toml`) or resource-based CFG (`server.cfg`) config file.
     #[arg(long, default_value = "server.toml")]
     config: PathBuf,
+
+    /// Validate the config file, print "config OK" and exit without starting the server.
+    #[arg(long)]
+    check_config: bool,
 
     /// UDP bind address (`ip:port`), overrides `server.toml`.
     #[arg(long)]
@@ -150,8 +155,16 @@ fn run_server() -> std::result::Result<(), String> {
         return supervisor::run(&cli.config).map_err(|e| format!("Supervisor error: {e}"));
     }
 
-    if cli.init {
-        return run_init_setup(&cli).map_err(|e| format!("Setup error: {e}"));
+    if cli.check_config {
+        if !cli.config.exists() {
+            return Err(format!("config file not found: {}", cli.config.display()));
+        }
+        ServerConfig::load_checked(&cli.config).map_err(|e| e.to_string())?;
+        println!("config OK");
+        return Ok(());
+    }
+
+    if cli.init {        return run_init_setup(&cli).map_err(|e| format!("Setup error: {e}"));
     }
 
     let mut is_cfg_file = false;

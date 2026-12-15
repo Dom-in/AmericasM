@@ -13,6 +13,8 @@ about ten minutes and shows how to write your first script on top of it.
    .\americasm-server.exe --config server.toml
    ```
 
+   To validate a config without starting the server: `.\americasm-server.exe --check-config --config server.toml` (prints `config OK`; non-zero exit on error).
+
 4. Wait for `[asx-core] schema ready` in the console. The tables are created on the first start; there
    is nothing to import.
 5. Join with the AmericasM launcher on `127.0.0.1:30210` (or your server's address).
