@@ -69,6 +69,7 @@ pub enum Id {
     InspectorDiscord,
     Back,
     CopyAddr,
+    CopyJoinLink,
     Join,
     PreDownload,
     Favorite,
