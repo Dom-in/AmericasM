@@ -579,18 +579,18 @@ fn observe_mode_logs_each_script_once() {
 }
 
 #[test]
-fn the_main_story_script_runs_unless_the_test_setting_turns_it_off() {
+fn the_main_story_script_runs_only_when_asked_for() {
     use americasm::boot_spawn::{
         MP_SCRIPT_ALLOWLIST, STORY_MAIN_SCRIPT, allow_extra_script, disallow_extra_script,
         is_allowlisted_script, story_main_script_on,
     };
-    assert!(story_main_script_on(""));
-    assert!(story_main_script_on("1"));
-    assert!(story_main_script_on("on"));
+    assert!(!story_main_script_on(""));
     assert!(!story_main_script_on("0"));
-    assert!(!story_main_script_on(" OFF "));
+    assert!(!story_main_script_on("off"));
+    assert!(story_main_script_on("1"));
+    assert!(story_main_script_on(" ON "));
 
-    // It is let through at start-up, not built in, so the test setting can keep it out.
+    // It is let through at start-up, not built in, so it stays out unless asked for.
     assert_eq!(STORY_MAIN_SCRIPT, 0x5b5e_effe);
     assert!(!MP_SCRIPT_ALLOWLIST.contains(&STORY_MAIN_SCRIPT));
     assert!(allow_extra_script(STORY_MAIN_SCRIPT));
