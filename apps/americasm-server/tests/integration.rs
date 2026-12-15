@@ -9133,3 +9133,85 @@ end)
         Some(BagValue::Int(-30))
     ));
 }
+
+/// A player whose old session is still on the server (the game was closed before it could say
+/// goodbye) rejoins with the same identity. The old session must be dropped, with
+/// `playerDropped`, before `playerConnecting` runs, or an account script refuses the rejoin.
+#[test]
+fn rejoin_with_same_identity_drops_the_old_session_before_player_connecting() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("am_rejoin_identity_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let res_dir = tmp_dir.join("resources");
+    let acct_dir = res_dir.join("acct_mod");
+    std::fs::create_dir_all(&acct_dir).unwrap();
+    std::fs::write(
+        acct_dir.join("resource.toml"),
+        "[resource]\nname = \"acct_mod\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server.lua\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        acct_dir.join("server.lua"),
+        r#"
+local online = 0
+AddEventHandler("playerConnecting", function(playerName, setKickReason, deferrals, ctaId)
+    if online > 0 then
+        deferrals.done("already connected")
+        return
+    end
+    online = online + 1
+end)
+AddEventHandler("playerDropped", function(reason)
+    online = online - 1
+end)
+"#,
+    )
+    .unwrap();
+    let mut cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        resources_dir: res_dir,
+        ensured_resources: vec!["acct_mod".to_owned()],
+        ..ServerConfig::default()
+    };
+    cfg.sanitize();
+    let mut server = Server::bind(cfg).unwrap();
+    let addr = server.local_addr().to_string();
+    let key = tmp_dir.join("player.key");
+
+    let mut first = ClientTransport::new();
+    first.load_or_create_identity(&key).unwrap();
+    first.connect(&addr, "Acct", 0x11).unwrap();
+    let mut logs = vec![Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut first],
+        &mut logs,
+        Duration::from_secs(2),
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+    ));
+    assert_eq!(server.client_count(), 1);
+
+    // The first game goes silent without a Disconnect; the player starts again and rejoins.
+    let mut second = ClientTransport::new();
+    second.load_or_create_identity(&key).unwrap();
+    second.connect(&addr, "Acct", 0x11).unwrap();
+    let mut logs2 = vec![Vec::new()];
+    assert!(
+        pump_until(
+            &mut server,
+            &mut [&mut second],
+            &mut logs2,
+            Duration::from_secs(3),
+            |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+        ),
+        "rejoin was refused: {:?}",
+        logs2[0]
+    );
+    assert_eq!(server.client_count(), 1, "the old session must be gone");
+
+    second.disconnect("done");
+    drop(first);
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
