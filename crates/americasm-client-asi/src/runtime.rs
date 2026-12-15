@@ -1436,6 +1436,109 @@ fn armed_fallback_timeout() -> Duration {
         })
 }
 
+/// The longest a join waits for a first start that is still building its graphics cache.
+/// Some AMD cards take about 3 hours (3.0 patch notes); past this the game counts as hung.
+const GRAPHICS_CACHE_BUILD_CAP: Duration = Duration::from_secs(8 * 60 * 60);
+
+/// Share of one core the game must use, over the last [`CPU_SAMPLE_WINDOW`], to count as busy.
+const BUSY_CPU_SHARE: f64 = 0.25;
+const CPU_SAMPLE_WINDOW: Duration = Duration::from_secs(30);
+
+/// The game has not started its scripts at all: the case where a first start is building its
+/// graphics cache. A broken tick hook (scripts run, no tick) or an unhooked title is not this.
+fn no_scripts_yet(
+    source: FirstTickSource,
+    since_scripts: Option<Duration>,
+    thread_hooked: bool,
+) -> bool {
+    since_scripts.is_none()
+        && match source {
+            FirstTickSource::AwaitingTitleAttach => true,
+            FirstTickSource::HookInstalled => thread_hooked,
+            FirstTickSource::HookFailed => false,
+        }
+}
+
+/// Past the 45 minute no-scripts limit, a game that is still working (building its graphics
+/// cache uses the CPU hard) keeps waiting instead of being disconnected: AMD players were
+/// dropped in the middle of a build that takes hours. A game that has gone quiet is hung and
+/// still gives up.
+fn hold_while_building(
+    outcome: FirstTickWaitOutcome,
+    still_building: bool,
+) -> FirstTickWaitOutcome {
+    match outcome {
+        FirstTickWaitOutcome::GiveUp(_) if still_building => FirstTickWaitOutcome::GameStillLoading,
+        other => other,
+    }
+}
+
+/// Whether this process used at least [`BUSY_CPU_SHARE`] of a core over the last completed
+/// [`CPU_SAMPLE_WINDOW`]. Counts as busy until the first window completes.
+fn game_cpu_busy() -> bool {
+    static SAMPLE: Mutex<Option<(Instant, Duration, bool)>> = Mutex::new(None);
+    let Some(cpu) = process_cpu_time() else {
+        return true;
+    };
+    let now = Instant::now();
+    let Ok(mut last) = SAMPLE.lock() else {
+        return true;
+    };
+    match *last {
+        Some((at, prev_cpu, busy)) => {
+            let wall = now.saturating_duration_since(at);
+            if wall < CPU_SAMPLE_WINDOW {
+                return busy;
+            }
+            let used = cpu.saturating_sub(prev_cpu).as_secs_f64();
+            let busy = used >= wall.as_secs_f64() * BUSY_CPU_SHARE;
+            *last = Some((now, cpu, busy));
+            busy
+        }
+        None => {
+            *last = Some((now, cpu, true));
+            true
+        }
+    }
+}
+
+/// Kernel plus user CPU time of this process so far.
+#[cfg(windows)]
+fn process_cpu_time() -> Option<Duration> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the pseudo handle is always valid and every out pointer is a live local.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    // FILETIME counts 100 ns units.
+    Some(Duration::from_nanos(
+        ticks(kernel)
+            .saturating_add(ticks(user))
+            .saturating_mul(100),
+    ))
+}
+
+#[cfg(not(windows))]
+fn process_cpu_time() -> Option<Duration> {
+    None
+}
+
 /// Classifies why no script tick has fired yet during join (Issue #39 / PR #45 + M3-39-01).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FirstTickSource {
@@ -6434,13 +6537,18 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             .attached_at
             .map(|att| att.max(connected_at).elapsed());
         let since_scripts = rt.scripts_seen_at.map(|t| t.elapsed());
-        match evaluate_first_tick_wait(
+        let thread_hooked = SCRIPT_THREAD_HOOKED.load(Ordering::Relaxed);
+        let outcome = evaluate_first_tick_wait(
             tick_source,
             since_connected,
             since_attached,
             since_scripts,
-            SCRIPT_THREAD_HOOKED.load(Ordering::Relaxed),
-        ) {
+            thread_hooked,
+        );
+        let still_building = no_scripts_yet(tick_source, since_scripts, thread_hooked)
+            && game_cpu_busy()
+            && since_connected < GRAPHICS_CACHE_BUILD_CAP;
+        match hold_while_building(outcome, still_building) {
             FirstTickWaitOutcome::KeepWaiting => {}
             FirstTickWaitOutcome::GameStillLoading => {
                 if !rt.waiting_for_scripts_logged {
@@ -12098,6 +12206,41 @@ mod tests {
         );
         assert!(server_owns_local_death(&bags, Some(pid)));
         assert!(env_death_release_timeout(true) > env_death_release_timeout(false));
+    }
+
+    #[test]
+    fn a_first_start_still_building_its_graphics_cache_is_not_dropped_at_45_minutes() {
+        let s = Duration::from_secs;
+        let late = evaluate_first_tick_wait(
+            FirstTickSource::AwaitingTitleAttach,
+            s(50 * 60),
+            None,
+            None,
+            false,
+        );
+        assert!(matches!(late, FirstTickWaitOutcome::GiveUp(_)));
+        assert_eq!(
+            hold_while_building(late, true),
+            FirstTickWaitOutcome::GameStillLoading
+        );
+        assert!(matches!(
+            hold_while_building(late, false),
+            FirstTickWaitOutcome::GiveUp(_)
+        ));
+        // Only "no scripts at all" counts as a graphics cache build.
+        assert!(no_scripts_yet(
+            FirstTickSource::AwaitingTitleAttach,
+            None,
+            false
+        ));
+        assert!(no_scripts_yet(FirstTickSource::HookInstalled, None, true));
+        assert!(!no_scripts_yet(FirstTickSource::HookInstalled, None, false));
+        assert!(!no_scripts_yet(
+            FirstTickSource::HookInstalled,
+            Some(s(1)),
+            true
+        ));
+        assert!(!no_scripts_yet(FirstTickSource::HookFailed, None, true));
     }
 
     #[test]
