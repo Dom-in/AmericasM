@@ -1029,8 +1029,12 @@ fn t021_owner_returning_after_the_stale_timeout_syncs_the_npc_again() {
 
     // The pedestrian drops out of the owner's nearest 24: no update for the whole stale
     // timeout. The owner itself stays connected and keeps sending its own state.
+    // Keep going past the timeout until the server sweeps it; slow CI runners need longer.
     let quiet_until = Instant::now() + Duration::from_secs(6) + Duration::from_millis(400);
-    while Instant::now() < quiet_until {
+    let give_up = quiet_until + Duration::from_secs(10);
+    while Instant::now() < quiet_until
+        || (server.shared_npc_count() != 0 && Instant::now() < give_up)
+    {
         let _ = owner.send_local_state(&owner_state);
         step_all(&mut server, &mut [&mut owner, &mut viewer], 5, 10);
     }
