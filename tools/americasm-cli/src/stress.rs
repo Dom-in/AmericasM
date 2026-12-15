@@ -162,7 +162,7 @@ impl SnapshotMotionTracker {
     /// so previously buffered ramp-up snapshots are not re-evaluated.
     pub fn reset_measurement(&mut self, current_pos: Option<[f32; 3]>) {
         self.last_pos = current_pos;
-        self.last_time_ms = None;
+        // The baseline keeps its time, so the first measured step gets its gap allowance.
         self.travel_dir = None;
         self.backward_accum_m = 0.0;
         self.samples_processed = 0;
@@ -1295,5 +1295,14 @@ mod tests {
         plain.push_position([0.0, 0.0, 0.0]);
         plain.push_position([6.0, 0.0, 0.0]);
         assert_eq!(plain.position_discontinuities, 1);
+        // Re-baselining for the measurement keeps the time of the kept position.
+        let mut t2 = SnapshotMotionTracker::new(
+            DEFAULT_SNAPBACK_THRESHOLD_M,
+            DEFAULT_DISCONTINUITY_THRESHOLD_M,
+        );
+        t2.push_position_at([0.0, 0.0, 0.0], Some(1_000));
+        t2.reset_measurement(Some([0.0, 0.0, 0.0]));
+        t2.push_position_at([6.0, 0.0, 0.0], Some(2_000));
+        assert_eq!(t2.position_discontinuities, 0);
     }
 }
