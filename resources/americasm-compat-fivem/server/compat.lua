@@ -439,11 +439,25 @@ function Compat.GetPlayerPedServer(src)
     return toPlayerId(src) or 0
 end
 
---- Entity coordinates as a vector3 (players: live position; spawned entities: spawn position).
+--- The server's live state of a car (`GetVehicleState`): its own cars and the ones players sit in.
+local function liveVehicle(nid)
+    if nid == nil or type(GetVehicleState) ~= "function" then
+        return nil
+    end
+    local st = GetVehicleState(nid)
+    return type(st) == "table" and st or nil
+end
+
+--- Entity coordinates as a vector3. Players and cars the server knows: where they are now;
+--- other spawned entities: where they were spawned.
 function Compat.GetEntityCoordsServer(entity)
     local nid = math.tointeger(tonumber(entity))
     local rec = nid and entities[nid]
     if rec then
+        local car = rec.kind == "vehicle" and liveVehicle(nid)
+        if car then
+            return Compat.vector3(car.x, car.y, car.z)
+        end
         return rec.coords
     end
     if nid and type(GetPlayerCoords) == "function" then
@@ -451,6 +465,10 @@ function Compat.GetEntityCoordsServer(entity)
         if x ~= nil then
             return Compat.vector3(x, y, z)
         end
+    end
+    local car = liveVehicle(nid)
+    if car then
+        return Compat.vector3(car.x, car.y, car.z)
     end
     return Compat.vector3(0.0, 0.0, 0.0)
 end
@@ -461,9 +479,14 @@ function Compat.GetEntityHeadingServer(entity)
     local rec = nid and entities[nid]
     local rad
     if rec then
-        rad = rec.heading
+        local car = rec.kind == "vehicle" and liveVehicle(nid)
+        rad = car and car.heading or rec.heading
     elseif nid and type(GetPlayerHeading) == "function" then
         rad = GetPlayerHeading(nid)
+    end
+    if rad == nil and rec == nil then
+        local car = liveVehicle(nid)
+        rad = car and car.heading
     end
     if type(rad) ~= "number" then
         return 0.0
@@ -805,6 +828,120 @@ function Compat.TriggerClientEventInternal(eventName, target, payload, _len)
     Compat.TriggerClientEvent(eventName, target, table.unpack(payload.args, 1, payload.args.n))
 end
 
+-- Entity lists, seats, health and rotation on the server.
+
+local function sortedIds(set)
+    local out = {}
+    for nid in pairs(set) do
+        out[#out + 1] = nid
+    end
+    table.sort(out)
+    return out
+end
+
+local function ownEntitiesOfKind(kind, into)
+    for nid, rec in pairs(entities) do
+        if rec.kind == kind then
+            into[nid] = true
+        end
+    end
+    return into
+end
+
+--- `GetAllVehicles()`: every car the server knows (its own and the ones players sit in) and the
+--- ones this resource spawned, as entities (= net IDs).
+function Compat.GetAllVehicles()
+    local set = {}
+    if type(GetKnownVehicles) == "function" then
+        for _, nid in ipairs(GetKnownVehicles()) do
+            local id = math.tointeger(nid)
+            if id then
+                set[id] = true
+            end
+        end
+    end
+    return sortedIds(ownEntitiesOfKind("vehicle", set))
+end
+
+--- `GetAllPeds()`: every player's ped (the player ID) and the peds this resource spawned.
+function Compat.GetAllPeds()
+    local set = {}
+    for _, pid in ipairs(Compat.GetPlayers()) do
+        set[pid] = true
+    end
+    return sortedIds(ownEntitiesOfKind("ped", set))
+end
+
+--- `GetAllObjects()`: the objects this resource spawned.
+function Compat.GetAllObjects()
+    return sortedIds(ownEntitiesOfKind("object", {}))
+end
+
+--- `GetVehiclePedIsIn(ped, lastVehicle)`: the car a player sits in, or 0. Only the current car is
+--- known, so `lastVehicle` gives the same answer.
+function Compat.GetVehiclePedIsInServer(ped, _lastVehicle)
+    local pid = toPlayerId(ped)
+    if pid == nil or type(GetPlayerVehicle) ~= "function" then
+        return 0
+    end
+    return math.tointeger(GetPlayerVehicle(pid)) or 0
+end
+
+--- `GetPedInVehicleSeat(vehicle, seat)`: the player in that seat, or 0. Seat -1 is the driver,
+--- 0 the front passenger (AmericasM counts from 0 for the driver).
+function Compat.GetPedInVehicleSeatServer(vehicle, seat)
+    local car = liveVehicle(math.tointeger(tonumber(vehicle)))
+    local index = math.tointeger(tonumber(seat))
+    if car == nil or index == nil or type(car.occupants) ~= "table" then
+        return 0
+    end
+    return math.tointeger(car.occupants[index + 1]) or 0
+end
+
+--- `IsPedAPlayer(ped)`: whether the ped is a connected player's.
+function Compat.IsPedAPlayer(ped)
+    local nid = math.tointeger(tonumber(ped))
+    return nid ~= nil and entities[nid] == nil and isOnlinePlayer(nid)
+end
+
+--- `GetEntityHealth(entity)` for players and the peds this resource spawned (0..200).
+function Compat.GetEntityHealthServer(entity)
+    local nid = math.tointeger(tonumber(entity))
+    local rec = nid and entities[nid]
+    local hp
+    if rec and rec.kind == "ped" and type(GetPedHealth) == "function" then
+        hp = GetPedHealth(nid)
+    elseif rec == nil and isOnlinePlayer(nid) and type(GetPlayerHealth) == "function" then
+        hp = GetPlayerHealth(nid)
+    end
+    return math.floor(tonumber(hp) or 0)
+end
+
+--- `SetEntityHealth(entity, health)` for players and the peds this resource spawned.
+function Compat.SetEntityHealthServer(entity, health)
+    local nid = math.tointeger(tonumber(entity))
+    local rec = nid and entities[nid]
+    local hp = tonumber(health)
+    if hp == nil then
+        return false
+    end
+    if rec and rec.kind == "ped" and type(SetPedHealth) == "function" then
+        return SetPedHealth(nid, hp)
+    elseif rec == nil and isOnlinePlayer(nid) and type(SetPlayerHealth) == "function" then
+        return SetPlayerHealth(nid, hp)
+    end
+    return Compat.Unsupported("SetEntityHealth", "only players and the peds this resource spawned")
+end
+
+--- `GetEntityRotation(entity)`: pitch and roll 0, yaw is the heading in -180..180 degrees.
+function Compat.GetEntityRotationServer(entity)
+    local yaw = Compat.GetEntityHeadingServer(entity)
+    if yaw > 180.0 then
+        yaw = yaw - 360.0
+    end
+    return Compat.vector3(0.0, 0.0, yaw)
+end
+
 -- Register non-destructive server global aliases for Compat.InstallGlobals()
 Compat._registerSideInstaller(function(installIfMissing)
     local added = {}
@@ -839,6 +976,16 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "NetworkGetEntityFromNetworkId", function(netId) return math.tointeger(tonumber(netId)) or 0 end },
         { "NetworkGetNetworkIdFromEntity", function(entity) return math.tointeger(tonumber(entity)) or 0 end },
         { "GetEntityRoutingBucket", Compat.GetEntityRoutingBucket },
+        { "GetAllVehicles", Compat.GetAllVehicles },
+        { "GetAllPeds", Compat.GetAllPeds },
+        { "GetAllObjects", Compat.GetAllObjects },
+        { "GetVehiclePedIsIn", Compat.GetVehiclePedIsInServer },
+        { "GetPedInVehicleSeat", Compat.GetPedInVehicleSeatServer },
+        { "IsPedAPlayer", Compat.IsPedAPlayer },
+        { "GetEntityHealth", Compat.GetEntityHealthServer },
+        { "SetEntityHealth", Compat.SetEntityHealthServer },
+        { "GetEntityRotation", Compat.GetEntityRotationServer },
+        { "EnsureEntityStateBag", function() end },
         { "ExecuteCommand", Compat.ExecuteCommand },
         { "GetPlayerPing", function() return 0 end },
         { "GetPlayerEndpoint", Compat.GetPlayerEndpoint },
