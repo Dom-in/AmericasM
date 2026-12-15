@@ -7024,12 +7024,14 @@ exports("probe", function()
     SetPedIntoVehicle(9, parked, 0)
     SmashVehicleWindow(parked, 2)
     SetGameplayCamRelativeHeading(30)
+    local camPitchDeg = GetGameplayCamRelativePitch()
     local burst = IsVehicleTyreBurst(GetVehiclePedIsIn(PlayerPedId(), false), 1, false)
     local strangerBurst = IsVehicleTyreBurst(999, 2, false)
     local nothing = AddExplosion(vector3(4.0, 5.0, 6.0), 2, 1, true, false, 0)
     local cam = GetGameplayCamCoord()
     return {
         windowSize = sw == aw and sh == ah and sw > 0,
+        camPitchDeg = camPitchDeg,
         found = found, groundZ = ground.z, normalZ = normal.z, w = w, h = h, burst = burst, strangerBurst = strangerBurst,
         nothingIsNil = nothing == nil, camZ = cam.z, camIsVector = type(cam) ~= "number",
         installed = Compat.NamedNativesInstalled,
@@ -7057,7 +7059,9 @@ end)
                     ];
                 }
                 GET_FORCED_WEATHER => res.outs = vec![[1920, 0], [1080, 0]],
-                GET_GAMEPLAY_CAM_RELATIVE_PITCH => res.ret[0] = u64::from((-5.0f32).to_bits()),
+                GET_GAMEPLAY_CAM_RELATIVE_PITCH => {
+                    res.ret[0] = u64::from((-5.0f32).to_radians().to_bits());
+                }
                 IS_VEHICLE_TYRE_BURST => res.ret[0] = 1,
                 GET_GAMEPLAY_CAM_COORD => {
                     res.ret[0] = u64::from(1.0f32.to_bits()) | (u64::from(2.0f32.to_bits()) << 32);
@@ -7177,6 +7181,8 @@ end)
     };
     assert!((heading - 30f32.to_radians()).abs() < 1e-5);
     assert!((pitch - (-5f32).to_radians()).abs() < 1e-5);
+    // The getters answer in degrees, as scripts expect.
+    assert!((float("camPitchDeg") + 5.0).abs() < 1e-3);
     // The local player's car number becomes the game's handle for it; a stranger's number is
     // passed as no entity.
     let tyre = args_of(IS_VEHICLE_TYRE_BURST);
@@ -7416,6 +7422,7 @@ exports("probe", function()
     local st = GetVehicleState(7)
     return {
         driving = IsPlayerInVehicle(3), walking = IsPlayerInVehicle(5),
+        drivingById = IsPlayerInVehicle("3"), carById = (GetPlayerVehicle("3")),
         car = car, seat = seat, walkerCar = walkerCar,
         driver = st and st.occupants[0], known = #GetKnownVehicles(),
     }
@@ -7447,6 +7454,9 @@ end)
     let get = |k: &str| m.get(k).cloned().unwrap_or(ScriptValue::Null);
     assert_eq!(get("driving"), ScriptValue::Bool(true));
     assert_eq!(get("walking"), ScriptValue::Bool(false));
+    // FiveM-style scripts pass the ids GetPlayers gives them, which are strings.
+    assert_eq!(get("drivingById"), ScriptValue::Bool(true));
+    assert_eq!(get("carById"), ScriptValue::Int(7));
     assert_eq!((get("car"), get("seat")), (ScriptValue::Int(7), ScriptValue::Int(0)));
     assert_eq!(get("walkerCar"), ScriptValue::Int(0));
     assert_eq!(get("driver"), ScriptValue::Int(3));

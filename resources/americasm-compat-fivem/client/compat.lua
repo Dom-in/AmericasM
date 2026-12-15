@@ -1656,13 +1656,35 @@ Compat._registerSideInstaller(function(installIfMissing)
     if type(InvokeNative) ~= "function" then
         return {}
     end
+    -- The game has no direct relative-camera setters: cut to the asked angle, keeping the other.
+    -- The game works in radians (the cut and both getters, checked in game); scripts use degrees.
+    local cut = Compat.MakeNamedNative(0x19A22EB794602C16, "0", "ff")
+    local camHeading = Compat.MakeNamedNative(0xFB7667553B540AC9, "f", "")
+    local camPitch = Compat.MakeNamedNative(0x57FC07D866552144, "f", "")
+    local function radians(deg)
+        return math.rad(tonumber(deg) or 0.0)
+    end
+    local camShims = {
+        SetGameplayCamRelativeHeading = function(heading)
+            cut(radians(heading), camPitch() or 0.0)
+        end,
+        SetGameplayCamRelativePitch = function(pitch, _scale)
+            cut(camHeading() or 0.0, radians(pitch))
+        end,
+        GetGameplayCamRelativeHeading = function()
+            return math.deg(camHeading() or 0.0)
+        end,
+        GetGameplayCamRelativePitch = function()
+            return math.deg(camPitch() or 0.0)
+        end,
+    }
     local count = 0
     local list = Compat._namedNatives or {}
     -- Each global is a small closure over its index; codes are parsed on first call.
     local specs = {}
     for i = 1, #list - 3, 4 do
         local name = list[i]
-        if _G[name] == nil then
+        if _G[name] == nil and camShims[name] == nil then
             local fn = function(...)
                 local spec = specs[i]
                 if spec == nil then
@@ -1677,24 +1699,10 @@ Compat._registerSideInstaller(function(installIfMissing)
             end
         end
     end
-    -- The game has no direct relative-camera setters: cut to the asked angle, keeping the other.
-    -- The cut takes radians (the game's own scripts pass pi, -pi/4, ...); scripts and the
-    -- relative-angle getters use degrees.
-    local cut = Compat.MakeNamedNative(0x19A22EB794602C16, "0", "ff")
-    local camHeading = Compat.MakeNamedNative(0xFB7667553B540AC9, "f", "")
-    local camPitch = Compat.MakeNamedNative(0x57FC07D866552144, "f", "")
-    local function cutDegrees(heading, pitch)
-        cut(math.rad(tonumber(heading) or 0.0), math.rad(tonumber(pitch) or 0.0))
-    end
-    if installIfMissing("SetGameplayCamRelativeHeading", function(heading)
-        cutDegrees(heading, camPitch())
-    end) then
-        count = count + 1
-    end
-    if installIfMissing("SetGameplayCamRelativePitch", function(pitch, _scale)
-        cutDegrees(camHeading(), pitch)
-    end) then
-        count = count + 1
+    for name, fn in pairs(camShims) do
+        if installIfMissing(name, fn) then
+            count = count + 1
+        end
     end
     Compat.NamedNativesInstalled = Compat.NamedNativesInstalled + count
     return {}
