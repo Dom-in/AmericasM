@@ -59,6 +59,12 @@
 //! different call the game's own scripts make to the natives in [`TRACED`] (more with
 //! `AMERICASM_SP_TRACE=<hash>,<hash>`), so the same presses can be compared with a game in which
 //! the modes work.
+//!
+//! The word `all` in `AMERICASM_SP_TRACE` also hooks every other native the game has, and logs
+//! each native a game script calls for the first time once the first
+//! `AMERICASM_SP_TRACE_QUIET` seconds (default 90) are over. Stand somewhere quiet for that
+//! long, then do the one thing to find out about (buying food, say): the lines after it are the
+//! calls that thing made and nothing before it did.
 
 use std::fmt;
 use std::sync::Mutex;
@@ -1299,7 +1305,17 @@ struct Traced {
     name: String,
     lead_entity: bool,
     lines: std::sync::atomic::AtomicU32,
+    /// Hooked by `all`: logged only the first time each script calls it, after the quiet time.
+    broad: bool,
 }
+
+/// Most lines the `all` trace writes.
+const BROAD_MAX_LINES: u64 = 8_000;
+static BROAD_LINES: AtomicU64 = AtomicU64::new(0);
+/// (native, script) pairs the `all` trace has seen.
+static BROAD_SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// When the `all` trace starts logging.
+static BROAD_LIVE_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 static TRACE_TABLE: std::sync::OnceLock<Vec<Traced>> = std::sync::OnceLock::new();
 /// Where trace lines go: the client log in multiplayer, the singleplayer file otherwise.
@@ -1386,6 +1402,10 @@ fn on_traced_native(regs: &mut americasm_hook::HookRegs, index: usize) {
     let Some(t) = TRACE_TABLE.get().and_then(|t| t.get(index)) else {
         return;
     };
+    if t.broad {
+        on_broad_native(regs, index, t);
+        return;
+    }
     let ctx = regs.rcx as usize;
     if !crate::discovery::is_readable_range(ctx, 0x18) {
         return;
@@ -1429,26 +1449,119 @@ fn on_traced_native(regs: &mut americasm_hook::HookRegs, index: usize) {
     ));
 }
 
+/// The argument count and up to [`TRACE_MAX_CELLS`] argument cells of a native call, from the
+/// call context in `rcx`. `None` when they cannot be read.
+fn call_cells(regs: &americasm_hook::HookRegs) -> Option<(usize, [u64; TRACE_MAX_CELLS])> {
+    let ctx = regs.rcx as usize;
+    if !crate::discovery::is_readable_range(ctx, 0x18) {
+        return None;
+    }
+    // SAFETY: 0x18 readable bytes checked above: the argument pointer and the two counts.
+    let (args, argc) = unsafe {
+        (
+            (ctx as *const usize).read_unaligned(),
+            ((ctx + 0x10) as *const u32).read_unaligned() as usize,
+        )
+    };
+    let n = argc.min(TRACE_MAX_CELLS);
+    let mut cells = [0u64; TRACE_MAX_CELLS];
+    if n > 0 {
+        if !crate::discovery::is_readable_range(args, n * 8) {
+            return None;
+        }
+        for (k, c) in cells.iter_mut().enumerate().take(n) {
+            // SAFETY: `n` cells readable, checked above.
+            *c = unsafe { ((args + k * 8) as *const u64).read_unaligned() };
+        }
+    }
+    Some((argc, cells))
+}
+
+/// A native hooked by `all`: logs the first call each script makes to it, once the quiet time
+/// is over. Calls in the quiet time are only remembered.
+fn on_broad_native(regs: &americasm_hook::HookRegs, index: usize, t: &Traced) {
+    let prog = CURRENT_PROG.with(std::cell::Cell::get);
+    let key = ((index as u64) << 32) | u64::from(prog);
+    {
+        let Ok(mut seen) = BROAD_SEEN.lock() else {
+            return;
+        };
+        if !seen.get_or_insert_with(Default::default).insert(key) {
+            return;
+        }
+    }
+    if BROAD_LIVE_AT.get().is_none_or(|at| Instant::now() < *at) {
+        return;
+    }
+    if BROAD_LINES.fetch_add(1, Ordering::Relaxed) >= BROAD_MAX_LINES {
+        return;
+    }
+    let Some((argc, cells)) = call_cells(regs) else {
+        return;
+    };
+    let n = argc.min(TRACE_MAX_CELLS);
+    let shown: Vec<String> = cells[..n].iter().map(|c| format!("{c:#x}")).collect();
+    trace_out(&format!(
+        "new {} by prog_hash=0x{prog:08x} argc={argc} cells=[{}]",
+        t.name,
+        shown.join(",")
+    ));
+}
+
+/// The quiet time of the `all` trace, from `AMERICASM_SP_TRACE_QUIET` (seconds, default 90).
+pub fn broad_quiet_secs(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(90)
+}
+
+/// Whether a trace request asks for every native (`all` among its comma separated parts).
+pub fn wants_all(extra: &str) -> bool {
+    extra
+        .split(',')
+        .any(|p| p.trim().eq_ignore_ascii_case("all"))
+}
+
 /// Hooks the entry of each native to trace: [`TRACED`] and the hashes in `extra`. Returns how
 /// many were hooked.
 ///
 /// # Safety
 /// The native index must be the running game's.
 unsafe fn install_traces(extra: &str) -> usize {
-    let list = trace_list(extra);
+    let mut list = trace_list(extra);
+    let named = list.len();
+    if wants_all(extra) {
+        for h in crate::native_invoker::indexed_native_hashes() {
+            if !list.iter().any(|(_, x, _)| *x == h) {
+                list.push((format!("{h:#018x}"), h, false));
+            }
+        }
+        let quiet = broad_quiet_secs(std::env::var("AMERICASM_SP_TRACE_QUIET").ok().as_deref());
+        let _ = BROAD_LIVE_AT.set(Instant::now() + std::time::Duration::from_secs(quiet));
+        trace_out(&format!(
+            "trace all: {} natives, logging starts in {quiet} s",
+            list.len() - named
+        ));
+    }
     let table = TRACE_TABLE.get_or_init(|| {
         list.iter()
-            .map(|(name, _, lead_entity)| Traced {
+            .enumerate()
+            .map(|(k, (name, _, lead_entity))| Traced {
                 name: name.clone(),
                 lead_entity: *lead_entity,
                 lines: std::sync::atomic::AtomicU32::new(0),
+                broad: k >= named,
             })
             .collect()
     });
     let mut hooked = 0;
+    let mut broad_failed = 0usize;
     for (index, (name, hash, _)) in list.iter().enumerate().take(table.len()) {
+        let broad = index >= named;
         let Some(handler) = crate::native_invoker::resolve_native_handler(*hash) else {
-            trace_out(&format!("trace {name}: native not found"));
+            if !broad {
+                trace_out(&format!("trace {name}: native not found"));
+            }
             continue;
         };
         // SAFETY: the handler is a function entry from the scan of the game's native stubs.
@@ -1465,8 +1578,12 @@ unsafe fn install_traces(extra: &str) -> usize {
                 // Kept for the whole session: never unhooked.
                 std::mem::forget(detour);
             }
+            Err(_) if broad => broad_failed += 1,
             Err(e) => trace_out(&format!("trace {name}: not hooked: {e}")),
         }
+    }
+    if broad_failed > 0 {
+        trace_out(&format!("trace all: {broad_failed} natives not hooked"));
     }
     hooked
 }
@@ -2193,6 +2310,19 @@ mod tests {
         );
         assert!(car.contains(&("lights".to_owned(), SET_VEHICLE_LIGHTS, true)));
         assert!(car.contains(&("control_pressed".to_owned(), 0x6A8D_A5B5_0C5D_E432, false)));
+    }
+
+    #[test]
+    fn all_asks_for_every_native_after_a_quiet_time() {
+        assert!(wants_all("all"));
+        assert!(wants_all(" car, ALL ,0x1234"));
+        assert!(!wants_all("car,0x1234"));
+        assert!(!wants_all("tall"));
+        // "all" is not a hash, so the named list stays as it was.
+        assert_eq!(trace_list("all").len(), trace_list("").len());
+        assert_eq!(broad_quiet_secs(None), 90);
+        assert_eq!(broad_quiet_secs(Some(" 30 ")), 30);
+        assert_eq!(broad_quiet_secs(Some("soon")), 90);
     }
 
     #[test]

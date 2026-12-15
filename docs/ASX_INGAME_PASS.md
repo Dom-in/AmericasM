@@ -158,6 +158,11 @@ These checks go into the release thread's next combined game run. They are cover
 **Jobs**
 19. Run `/trucking` and `/fares`. **PASS:** each stop needs the vehicle there, and the pay grows with distance. Run `/inspect`, `/repair` with a kit, and `/clean` on a car. **PASS:** each one changes the car.
 
+**Food and props (3.0.1)**
+20. Give A a burger and an old donut (`expires = 1`), then open the inventory. **PASS:** the burger shows "Keeps 3 h 59 min" and the donut shows "Gone off" with an amber name. Eating the burger takes one; using the donut throws it away with a message.
+21. Give A a Camping Chair, a Floor Lamp, a Tent and a Potted Plant and use each one. **PASS:** each prop stands about 1.2 m in front of A, the right way up, and B sees it in the same place. Note any item whose prop does not appear: its model name is wrong.
+22. B presses `G` next to A's chair, then A does. **PASS:** B gets "nothing of yours to pick up here"; A gets the chair back and the prop is gone for both. Restart the server with one prop down. **PASS:** it stands again.
+
 Waiting on engine natives (T-016, T-017, T-018, see ASX_STATUS.md): weapon ammo and wear per shot, shots-fired alerts, `/seat`, mechanic damage readings.
 
 ## Results so far

@@ -119,6 +119,8 @@ html, body {
 
 .cell.filled { cursor: grab; background: var(--surface-3); }
 .cell.filled:hover { border-color: var(--line-strong); }
+.cell.spoiled .glyph { opacity: 0.45; }
+.cell.spoiled .label { color: var(--amber); }
 .cell.selected { border-color: var(--brand); }
 .cell.target { border-color: var(--brand); background: var(--brand-soft); }
 .cell.pending { opacity: 0.45; }
