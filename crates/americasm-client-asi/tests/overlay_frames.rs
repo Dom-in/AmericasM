@@ -130,7 +130,11 @@ fn overlay_screens() {
         ui.set_loading_theme(Some(americasm::overlay_ui::LoadingScreenTheme {
             title: "Harbor City".into(),
             subtitle: "Community roleplay".into(),
-            rules: vec!["Respect other players.".into(), "Stay in character.".into()],
+            rules: vec![
+                "Respect other players.".into(),
+                "Don’t cheat, exploit bugs or use unauthorized automation of any kind.".into(),
+                "Stay in character.".into(),
+            ],
             tips: vec!["Press T to chat.".into()],
             accent_rgba: [149, 198, 240, 255],
             bg_rgba: [16, 20, 32, 255],

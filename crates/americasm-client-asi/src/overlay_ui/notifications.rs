@@ -627,6 +627,7 @@ impl StandaloneOverlayUi {
             // Wrap body lines into reusable scratch Vec so long messages never lose trailing words.
             wrap_text_into(
                 canvas,
+                OverlayFont::SegoeUi,
                 &entry.body,
                 body_max_w,
                 13,
@@ -1298,8 +1299,9 @@ fn draw_category_icon_badge(
     );
 }
 
-fn wrap_text_into(
+pub(super) fn wrap_text_into(
     canvas: &OverlayCanvas,
+    font: OverlayFont,
     text: &str,
     max_logical_w: i32,
     size: u16,
@@ -1323,7 +1325,7 @@ fn wrap_text_into(
             }
             let adv = get_or_rasterize_glyph(
                 cache.as_deref_mut(),
-                OverlayFont::SegoeUi,
+                font,
                 px,
                 weight,
                 ch,

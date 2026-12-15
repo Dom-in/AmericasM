@@ -6678,9 +6678,9 @@ impl StandaloneOverlayUi {
                 bar_y + 38,
                 (card_w - 48).max(0),
                 &shown,
-                OverlayFont::Consolas,
-                12,
-                400,
+                OverlayFont::Outfit,
+                13,
+                500,
                 col,
             );
         }
@@ -6754,6 +6754,11 @@ impl StandaloneOverlayUi {
                 700,
                 accent_col,
             );
+            // Each rule wraps onto as many 17 px rows as it needs; rules that no longer fit in
+            // the panel are left out whole rather than cut mid-line.
+            let mut row_y = steps_top_y + 22;
+            let panel_bottom = steps_top_y - 4 + rh - 6;
+            let mut rows = Vec::new();
             for (idx, rule) in theme.rules.iter().take(5).enumerate() {
                 let already_numbered =
                     rule.chars().next().is_some_and(|c| c.is_ascii_digit()) && rule.contains(". ");
@@ -6762,16 +6767,32 @@ impl StandaloneOverlayUi {
                 } else {
                     format!("{}. {rule}", idx + 1)
                 };
-                canvas.draw_text_clipped(
-                    rx + 10,
-                    steps_top_y + 22 + (idx as i32) * 20,
-                    (rw - 20).max(0),
-                    &line,
+                notifications::wrap_text_into(
+                    canvas,
                     OverlayFont::Outfit,
+                    &line,
+                    (rw - 24).max(1),
                     13,
                     400,
-                    COL_TEXT_PRIMARY,
+                    &mut rows,
                 );
+                if row_y + rows.len() as i32 * 17 > panel_bottom {
+                    break;
+                }
+                for range in &rows {
+                    canvas.draw_text_clipped(
+                        rx + 10,
+                        row_y,
+                        (rw - 20).max(0),
+                        line[range.clone()].trim_end(),
+                        OverlayFont::Outfit,
+                        13,
+                        400,
+                        COL_TEXT_PRIMARY,
+                    );
+                    row_y += 17;
+                }
+                row_y += 3;
             }
         }
 
