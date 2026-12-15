@@ -68,6 +68,10 @@ Siren sound, horn and indicators: no native for them is known in this game build
 
 16. A and B walk the same street, starting 200 m apart and closing in. Each parked car A sees, B sees too, in the same spot and model, and the other way round. Keep walking for a minute: no parked car shows on only one screen, and the client logs show `ambient_promote` and sometimes `ambient_unshared_removed`, with no frame rate drop.
 
+## In-game check for large script events
+
+17. With asx-core running, A opens a long bank history and a big inventory, buys a car and withdraws cash. Everything shows complete, A is not disconnected, and the server log has no `reliable queue overflow`, `dropped client script event` or `dropped script events` line.
+
 ## Beyond sync
 
 | # | Gap | Technique | Status |
