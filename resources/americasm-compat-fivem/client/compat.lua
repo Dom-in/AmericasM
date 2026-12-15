@@ -519,6 +519,11 @@ function Compat.GetEntityModel(entity)
     return st and (math.tointeger(st.model) or 0) or 0
 end
 
+--- True when two fuel percents differ by at least 0.5 (the report/apply threshold).
+function Compat.FuelShareDue(last, now)
+    return math.abs((tonumber(now) or 0.0) - (tonumber(last) or 0.0)) >= 0.5
+end
+
 --- `GetVehicleNumberPlateText(vehicle)`: the plate the server set in `veh:plate`, or "".
 function Compat.GetVehicleNumberPlateText(vehicle)
     local net = Compat.VehicleNetId(vehicle)
@@ -1809,8 +1814,60 @@ Compat._registerSideInstaller(function(installIfMissing)
         end
         return math.max(0.0, math.min(100.0, level / cap * 100.0))
     end
+    -- One shared tank per car: the level lives in the car's `veh:fuel` entity state bag (percent).
+    -- Scripts that set it, and the driver as the game burns fuel, write it; every client applies it.
+    local lastShared, pendingFuel = {}, {}
+    local function shareFuel(net, pct)
+        lastShared[net] = pct
+        if type(SetStateBag) == "function" then
+            SetStateBag("entity:" .. tostring(net), "veh:fuel", pct, true)
+        end
+    end
     camShims.SetVehicleFuelLevel = function(vehicle, level)
         setPetrol(vehicle, fraction(level))
+        local net = Compat.VehicleNetId(vehicle)
+        if net then
+            shareFuel(net, fraction(level) * 100.0)
+        end
+    end
+    local function applyFuel(net, pct)
+        local veh = Compat.NetToVeh(net)
+        if veh == 0 then
+            return false
+        end
+        if Compat.FuelShareDue(camShims.GetVehicleFuelLevel(veh), pct) then
+            setPetrol(veh, fraction(pct))
+        end
+        lastShared[net] = pct
+        return true
+    end
+    if type(AddStateBagChangeHandler) == "function" then
+        AddStateBagChangeHandler("veh:fuel", nil, function(bag, _key, val)
+            local net = math.tointeger(tonumber(tostring(bag):match("^entity:(%d+)$")))
+            if net and type(val) == "number" and not applyFuel(net, val) then
+                pendingFuel[net] = val -- the car is not on this client yet
+            end
+        end)
+    end
+    if type(Compat.CreateThread) == "function" and type(Compat.Wait) == "function" then
+        Compat.CreateThread(function()
+            while true do
+                Compat.Wait(1000)
+                for net, pct in pairs(pendingFuel) do
+                    if applyFuel(net, pct) then
+                        pendingFuel[net] = nil
+                    end
+                end
+                local veh = Compat.GetVehiclePedIsIn(Compat.PlayerPedId(), false)
+                local net = veh and veh ~= 0 and Compat.VehicleNetId(veh)
+                if net then
+                    local pct = camShims.GetVehicleFuelLevel(veh)
+                    if lastShared[net] == nil or Compat.FuelShareDue(lastShared[net], pct) then
+                        shareFuel(net, pct)
+                    end
+                end
+            end
+        end)
     end
     -- Keeps the tank from going below this percent: 100 is infinite fuel, 0 turns it off.
     camShims.SetVehicleMinFuelLevel = function(vehicle, level)
@@ -1855,6 +1912,7 @@ if type(exports) == "function" or type(exports) == "table" then
     exports("DrawMarker", Compat.DrawMarker)
     exports("DrawnMarkerCount", Compat.DrawnMarkerCount)
     exports("GetVehicleNumberPlateText", Compat.GetVehicleNumberPlateText)
+    exports("FuelShareDue", Compat.FuelShareDue)
     exports("FindOwnedWeapon", Compat.FindOwnedWeapon)
     exports("WeaponGroupArmedFlags", Compat.WeaponGroupArmedFlags)
     exports("MotionStep", Compat.MotionStep)
