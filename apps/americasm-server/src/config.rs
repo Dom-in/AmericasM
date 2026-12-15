@@ -3658,10 +3658,9 @@ impl ServerConfig {
                         cfg.asset_cdn_url = Some(valid);
                     }
                 }
+                // Kept even when invalid: startup reports it instead of falling back to SQLite.
                 "sv_database_url" if tokens.len() >= 2 && !tokens[1].is_empty() => {
-                    if StorageDsn::parse(&tokens[1]).is_ok() {
-                        cfg.database_url = Some(tokens[1].clone());
-                    }
+                    cfg.database_url = Some(tokens[1].clone());
                 }
                 "sv_masterlist" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     cfg.masterlist_url = Some(tokens[1].clone());
@@ -4482,6 +4481,15 @@ mod tests {
             vec!["1. Respect", "2. No RDM, VDM, or metagaming", "a, b"]
         );
         assert_eq!(parse_string_list("a, b"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn an_invalid_database_url_in_server_cfg_reaches_the_startup_check() {
+        let url = "postgress://user@localhost/city";
+        let mut cfg = ServerConfig::parse_cfg(&format!("sv_database_url \"{url}\"\n"));
+        assert_eq!(cfg.database_url.as_deref(), Some(url));
+        cfg.sanitize();
+        assert_eq!(cfg.database_url, None);
     }
 
     #[test]

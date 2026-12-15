@@ -229,6 +229,19 @@ In the built-in panel, open Dashboard and choose **Upload Resource Pack**. Selec
 
 ## 9. PostgreSQL
 
+### Choose the database
+
+| You want | Do this |
+|---|---|
+| SQLite (the default) | Nothing. The server keeps everything in the local file `americasm.db`. |
+| PostgreSQL | Set `database_url` in `server.toml`, `sv_database_url` in `server.cfg`, or the `AMERICASM_DATABASE_URL` environment variable to a `postgres://` address. |
+
+The server can't connect to a MySQL or MariaDB server. Resources written for MySQL still work: their
+queries run against the database above. The setting applies to the whole server, not to single
+resources, and is read at start.
+
+### Use PostgreSQL
+
 Set `database_url = "postgres://user:password@host:5432/database"` (or the
 `AMERICASM_DATABASE_URL` environment variable) to store core server data in PostgreSQL. This includes
 characters, economy accounts, bans, whitelist, saved world vehicles and props, and ACE rules.
