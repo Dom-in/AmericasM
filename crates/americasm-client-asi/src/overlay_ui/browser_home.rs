@@ -3,7 +3,7 @@
 
 use super::browser_shell::{
     draw_capacity_bar, draw_card_frame, draw_icon, draw_pill_badge, draw_ping_indicator,
-    draw_description_or_address, draw_text_box, draw_text_input_field, text_fits_box, wrapped_line_step,
+    draw_description_or_address, draw_text_box, draw_text_input_field, text_box_height, wrapped_line_step,
     NavIcon,
 };
 use super::hero_art::{HeroSurfaceKind, blit_cached_hero};
@@ -402,15 +402,17 @@ impl StandaloneOverlayUi {
 
             let mid_y = rect.y + 40;
             draw_server_monogram(canvas, x, mid_y, 42, &shown_name);
-            // A long name wraps onto two lines (then shrinks); the address and the player bar
-            // move down to make room. A name too long even for that gets the room down to
-            // the player line above the buttons.
-            let two_lines = 2 * wrapped_line_step(17);
-            let name_room = if text_fits_box(canvas, FONT, &shown_name, w - 54, two_lines, 17, 600) {
-                two_lines
-            } else {
-                (rect.y + rect.h - 52 - 8 - 32 - 18 - (mid_y + 1)).max(two_lines)
-            };
+            // A long name wraps onto two lines, shrinks to 12 px at most, then takes more
+            // lines; the address and the player bar move down to make room.
+            let name_room = text_box_height(
+                canvas,
+                FONT,
+                &shown_name,
+                w - 54,
+                2 * wrapped_line_step(17),
+                17,
+                600,
+            );
             let name_h = draw_text_box(
                 canvas,
                 x + 54,
@@ -429,7 +431,15 @@ impl StandaloneOverlayUi {
                 x + 54,
                 ep_y,
                 w - 54,
-                wrapped_line_step(12),
+                text_box_height(
+                    canvas,
+                    OverlayFont::Consolas,
+                    &shown_ep,
+                    w - 54,
+                    wrapped_line_step(12),
+                    12,
+                    400,
+                ),
                 &shown_ep,
                 OverlayFont::Consolas,
                 12,
@@ -624,7 +634,7 @@ impl StandaloneOverlayUi {
                 x + 52,
                 hy,
                 w - 52,
-                2 * wrapped_line_step(16),
+                text_box_height(canvas, FONT, &shown_name, w - 52, 2 * wrapped_line_step(16), 16, 600),
                 &shown_name,
                 FONT,
                 16,
@@ -942,7 +952,15 @@ impl StandaloneOverlayUi {
         let btn_h = if tight { 32 } else { 36 };
         let btn_y = rect.y + rect.h - btn_h - 12;
         // A long name wraps onto two lines (then shrinks), as far as the player line allows.
-        let name_room = (btn_y - 30 - header_y - 8).min(2 * wrapped_line_step(name_px));
+        let name_room = text_box_height(
+            canvas,
+            FONT,
+            &shown_name,
+            w - mono_sz - 12,
+            2 * wrapped_line_step(name_px),
+            name_px,
+            600,
+        );
         let name_h = draw_text_box(
             canvas,
             x + mono_sz + 12,

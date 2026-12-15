@@ -372,8 +372,34 @@ fn wrap_words(
     lines
 }
 
-/// Smallest font size text is shrunk to before it overflows its box.
-const MIN_TEXT_PX: u16 = 8;
+/// Smallest font size text is shrunk to: below this it gets hard to read at 720p, so boxes
+/// grow instead. Text that starts smaller than this is never shrunk.
+pub(super) const MIN_TEXT_PX: u16 = 12;
+
+/// The size `px_size` text may shrink to.
+fn min_text_px(px_size: u16) -> u16 {
+    px_size.min(MIN_TEXT_PX)
+}
+
+/// Height of the box `text` needs at `max_w`: `pref_h` when it fits there (shrinking no lower
+/// than 12 px), otherwise as many 12 px lines as it takes. Callers grow their row or card by
+/// the difference instead of letting text get smaller or cut.
+pub(super) fn text_box_height(
+    canvas: &OverlayCanvas,
+    font: OverlayFont,
+    text: &str,
+    max_w: i32,
+    pref_h: i32,
+    px_size: u16,
+    weight: u16,
+) -> i32 {
+    if text_fits_box(canvas, font, text, max_w, pref_h, px_size, weight) {
+        return pref_h;
+    }
+    let px = min_text_px(px_size);
+    (wrap_words(canvas, font, text, max_w, px, weight).len() as i32 * wrapped_line_step(px))
+        .max(pref_h)
+}
 
 /// Line height for wrapped text at `px`.
 pub(super) fn wrapped_line_step(px: u16) -> i32 {
@@ -382,8 +408,8 @@ pub(super) fn wrapped_line_step(px: u16) -> i32 {
 
 /// Draws `text` word-wrapped inside a `max_w` x `max_h` box and returns the height used.
 /// It keeps `px_size` while the lines fit in the box; otherwise it is drawn smaller, so more
-/// lines fit in the same height, down to 8 px. Nothing is ever shortened or cut: text too long
-/// even at 8 px runs below the box.
+/// lines fit in the same height, down to 12 px. Nothing is ever shortened or cut: text too
+/// long even at 12 px runs below the box (size the box with [`text_box_height`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_text_box(
     canvas: &mut OverlayCanvas,
@@ -400,14 +426,15 @@ pub(super) fn draw_text_box(
     if max_w <= 0 || text.trim().is_empty() {
         return 0;
     }
-    let mut px = px_size.max(MIN_TEXT_PX);
+    let floor = min_text_px(px_size);
+    let mut px = px_size;
     let lines = loop {
         let rows = (max_h / wrapped_line_step(px)).max(1) as usize;
         let lines = wrap_words(canvas, font, text, max_w, px, weight);
         if lines.len() <= rows {
             break lines;
         }
-        if px <= MIN_TEXT_PX {
+        if px <= floor {
             #[cfg(test)]
             note_text_cut(text);
             break lines;
@@ -432,7 +459,7 @@ pub(super) fn text_fits_box(
     px_size: u16,
     weight: u16,
 ) -> bool {
-    text_fits_box_from(canvas, font, text, max_w, max_h, px_size, MIN_TEXT_PX, weight)
+    text_fits_box_from(canvas, font, text, max_w, max_h, px_size, min_text_px(px_size), weight)
 }
 
 /// Like [`text_fits_box`], shrinking no further than `min_px`.
@@ -447,14 +474,14 @@ fn text_fits_box_from(
     min_px: u16,
     weight: u16,
 ) -> bool {
-    (min_px.max(MIN_TEXT_PX)..=px_size.max(MIN_TEXT_PX)).rev().any(|px| {
+    (min_px.min(px_size)..=px_size).rev().any(|px| {
         let rows = (max_h / wrapped_line_step(px)).max(1) as usize;
         wrap_words(canvas, font, text, max_w, px, weight).len() <= rows
     })
 }
 
 /// Draws a server's description in a `max_w` x `max_h` slot under its name, whole and at no
-/// less than 10 px. A description too long for the slot is left for the server drawer (which
+/// its normal 12 px. A description too long for the slot is left for the server drawer (which
 /// shows all of it) and the slot shows the server's address instead, so nothing is cut or
 /// shortened. Returns the height used.
 #[allow(clippy::too_many_arguments)]
@@ -470,11 +497,12 @@ pub(super) fn draw_description_or_address(
 ) -> i32 {
     let max_h = max_h.max(wrapped_line_step(12));
     if let Some(desc) = description.map(str::trim).filter(|d| !d.is_empty())
-        && text_fits_box_from(canvas, FONT, desc, max_w, max_h, 12, 10, 400)
+        && text_fits_box_from(canvas, FONT, desc, max_w, max_h, 12, 12, 400)
     {
         return draw_text_box(canvas, x, y, max_w, max_h, desc, FONT, 12, 400, color);
     }
-    draw_text_box(canvas, x, y, max_w, wrapped_line_step(12), address, FONT, 12, 400, color)
+    let address_h = text_box_height(canvas, FONT, address, max_w, wrapped_line_step(12), 12, 400);
+    draw_text_box(canvas, x, y, max_w, address_h, address, FONT, 12, 400, color)
 }
 
 /// Word-wraps `text` into the height of `max_lines` lines at `px_size` (see [`draw_text_box`]).
@@ -1353,14 +1381,32 @@ impl StandaloneOverlayUi {
             );
         } else {
             let (_, name_th) = OverlayCanvas::measure_text("Ag", FONT, 15, 600);
+            // A row whose name needs more lines than fit at 12 px grows taller instead.
+            let table_bottom = cy + table_h - 4;
+            let mut next_ry = cy + hdr_h + 4;
             for (slot, srv) in visible
                 .iter()
                 .enumerate()
                 .skip(self.scroll_offset)
                 .take(max_rows)
             {
-                let ry = cy + hdr_h + 4 + ((slot - self.scroll_offset) as i32) * row_h;
-                let row_r = HitRect::new(base_x + 6, ry, table_w - 12, row_h - 4);
+                let ry = next_ry;
+                let wide_w = col_players_x - (base_x + 6 + 62) - 12;
+                let name_need = text_box_height(
+                    canvas,
+                    FONT,
+                    &self.display_server_name(&srv.name, &srv.endpoint),
+                    wide_w,
+                    row_h - 12,
+                    15,
+                    600,
+                );
+                let this_h = row_h.max(name_need + 12);
+                if slot > self.scroll_offset && ry + this_h - 4 > table_bottom {
+                    break;
+                }
+                next_ry += this_h;
+                let row_r = HitRect::new(base_x + 6, ry, table_w - 12, this_h - 4);
                 let is_sel = self.selected_row == Some(slot);
                 let hov = self.hover_mix(HitAction::SelectServerRow(slot));
                 let base_bg = if is_sel {
@@ -1666,16 +1712,19 @@ impl StandaloneOverlayUi {
 
         let mut dy = rect.y + banner_h + 30;
         // The drawer is where a long server name is shown whole: it wraps onto a second line.
-        let name_h = draw_wrapped_lines(
+        let name_room =
+            text_box_height(canvas, FONT, &shown_name, inner_w, 2 * wrapped_line_step(20), 20, 700);
+        let name_h = draw_text_box(
             canvas,
             rect.x + pad,
             dy,
             inner_w,
+            name_room,
             &shown_name,
+            FONT,
             20,
             700,
             COL_TEXT_CRISP,
-            2,
         );
         dy += name_h.max(26) + 1;
         let ep_h = draw_text_box(
@@ -2074,12 +2123,13 @@ impl StandaloneOverlayUi {
         };
         // A long server name wraps onto a second line and the card grows by that line.
         let title_w = iw - 190;
-        let title_rows = if wrap_words(canvas, FONT, &preview_title, title_w, 18, 600).len() > 1 {
-            2
+        let one_line = wrapped_line_step(18);
+        let title_room = if wrap_words(canvas, FONT, &preview_title, title_w, 18, 600).len() > 1 {
+            text_box_height(canvas, FONT, &preview_title, title_w, 2 * one_line, 18, 600)
         } else {
-            1
+            one_line
         };
-        let title_extra = (title_rows - 1) * wrapped_line_step(18);
+        let title_extra = title_room - one_line;
         let preview_h = 114 + title_extra;
         let preview_r = HitRect::new(cx, cy, col_w, preview_h);
         canvas.round_rect(
@@ -2108,7 +2158,7 @@ impl StandaloneOverlayUi {
             ix,
             cy + 40,
             title_w,
-            title_rows * wrapped_line_step(18),
+            title_room,
             &preview_title,
             FONT,
             18,
@@ -2168,11 +2218,25 @@ impl StandaloneOverlayUi {
         // 3. Recent Connections Card (sized cleanly to content; zero giant empty tail).
         let recents = self.browser_store.recent_history(6);
         let row_h = 56;
+        // A recent server whose name needs more than one line at 12 px gets a taller row.
+        let recent_name_w = iw + 12 - 230;
+        let recent_heights: Vec<i32> = recents
+            .iter()
+            .map(|saved| {
+                let label = if saved.name.trim().is_empty() {
+                    saved.endpoint.as_str()
+                } else {
+                    saved.name.as_str()
+                };
+                let shown = self.display_server_name(label, &saved.endpoint);
+                row_h.max(text_box_height(canvas, FONT, &shown, recent_name_w, row_h - 12, 14, 600) + 12)
+            })
+            .collect();
         let rem_h = (y0 + area_h - cy - 28).max(132);
         let content_h = if recents.is_empty() {
             106
         } else {
-            52 + (recents.len() as i32) * row_h + 10
+            52 + recent_heights.iter().sum::<i32>() + 10
         };
         let rec_h = content_h.min(rem_h);
         let rec_r = HitRect::new(cx, cy, col_w, rec_h);
@@ -2197,10 +2261,15 @@ impl StandaloneOverlayUi {
                 COL_TEXT_MUTED,
             );
         } else {
-            let max_rows = ((rec_h - 52) / row_h).max(1) as usize;
-            for (i, saved) in recents.iter().take(max_rows).enumerate() {
-                let ry = cy + 44 + i as i32 * row_h;
-                let rr = HitRect::new(ix - 6, ry, iw + 12, row_h - 6);
+            let mut next_ry = cy + 44;
+            for (i, saved) in recents.iter().enumerate() {
+                let this_h = recent_heights[i];
+                let ry = next_ry;
+                if i > 0 && ry + this_h - 6 > cy + rec_h - 8 {
+                    break;
+                }
+                next_ry += this_h;
+                let rr = HitRect::new(ix - 6, ry, iw + 12, this_h - 6);
                 let action = HitAction::SelectRecentConnect(i);
                 let hov = self.hover_mix(action);
                 canvas.round_rect(
@@ -2435,11 +2504,24 @@ impl StandaloneOverlayUi {
         let card_name = self
             .display_server_name(&card.server_name, &card.endpoint)
             .into_owned();
-        let name_rows = wrap_words(canvas, FONT, &card_name, cw - 48, 16, 600)
-            .len()
-            .clamp(1, 2) as i32;
-        let name_extra = (name_rows - 1) * wrapped_line_step(16);
-        let ch = if is_key_mismatch { 250 } else { 226 } + name_extra;
+        let one_line = wrapped_line_step(16);
+        let name_room = if wrap_words(canvas, FONT, &card_name, cw - 48, 16, 600).len() > 1 {
+            text_box_height(canvas, FONT, &card_name, cw - 48, 2 * one_line, 16, 600)
+        } else {
+            one_line
+        };
+        let name_extra = name_room - one_line;
+        // A long reason gets more lines (at 12 px or more) and the dialog grows with it.
+        let reason_text = if is_key_mismatch {
+            "This server's Ed25519 security key changed since your last visit. Click Trust New Key if the server was cleanly reinstalled.".to_owned()
+        } else {
+            self.display_redacted_text(&card.reason).into_owned()
+        };
+        let reason_px = if is_key_mismatch { 13 } else { 14 };
+        let reason_pref = 3 * wrapped_line_step(reason_px);
+        let reason_room =
+            text_box_height(canvas, FONT, &reason_text, cw - 48, reason_pref, reason_px, 400);
+        let ch = if is_key_mismatch { 250 } else { 226 } + name_extra + reason_room - reason_pref;
         let cx = (w - cw) / 2;
         let cy = (h - ch) / 2;
         let accent = if is_key_mismatch {
@@ -2493,39 +2575,25 @@ impl StandaloneOverlayUi {
             cx + 24,
             cy + 74,
             cw - 48,
-            name_rows * wrapped_line_step(16),
+            name_room,
             &card_name,
             FONT,
             16,
             600,
             COL_LOGO_SILVER,
         );
-        if is_key_mismatch {
-            draw_wrapped_lines(
-                canvas,
-                cx + 24,
-                cy + 104 + name_extra,
-                cw - 48,
-                "This server's Ed25519 security key changed since your last visit. Click Trust New Key if the server was cleanly reinstalled.",
-                13,
-                400,
-                COL_TEXT_SECONDARY,
-                3,
-            );
-        } else {
-            let card_reason = self.display_redacted_text(&card.reason);
-            draw_wrapped_lines(
-                canvas,
-                cx + 24,
-                cy + 104 + name_extra,
-                cw - 48,
-                &card_reason,
-                14,
-                400,
-                COL_TEXT_SECONDARY,
-                3,
-            );
-        }
+        draw_text_box(
+            canvas,
+            cx + 24,
+            cy + 104 + name_extra,
+            cw - 48,
+            reason_room,
+            &reason_text,
+            FONT,
+            reason_px,
+            400,
+            COL_TEXT_SECONDARY,
+        );
 
         // Replace hit_rects so modal captures all clicks cleanly until dismissed.
         self.hit_rects.clear();
@@ -2657,11 +2725,19 @@ impl StandaloneOverlayUi {
         let display_title = self
             .display_server_name(raw_title, &self.loading_endpoint)
             .into_owned();
-        let title_rows = wrap_words(canvas, FONT, &display_title, left_w, 28, 700).len().clamp(1, 2);
-        let sub_rows = active_theme
+        let title_line = wrapped_line_step(28);
+        let title_room = if wrap_words(canvas, FONT, &display_title, left_w, 28, 700).len() > 1 {
+            text_box_height(canvas, FONT, &display_title, left_w, 2 * title_line, 28, 700)
+        } else {
+            title_line
+        };
+        let sub_line = wrapped_line_step(14);
+        let sub_room = active_theme
             .filter(|t| !t.subtitle.is_empty())
-            .map_or(1, |t| wrap_words(canvas, FONT, &t.subtitle, left_w, 14, 400).len().clamp(1, 2));
-        let grow = (title_rows as i32 - 1) * 34 + (sub_rows as i32 - 1) * 20;
+            .map_or(sub_line, |t| {
+                text_box_height(canvas, FONT, &t.subtitle, left_w, 2 * sub_line, 14, 400)
+            });
+        let grow = (title_room - title_line) + (sub_room - sub_line).max(0);
         let fail_room = if failing { 40 } else { 0 };
         // The right column needs room for every rule at 12 px, the tip and the links.
         let right_need = if split_two_col {
@@ -2725,16 +2801,17 @@ impl StandaloneOverlayUi {
         ly += 18;
 
         // A long server title or subtitle wraps onto a second line instead of being cut.
-        let title_h = draw_wrapped_lines(
+        let title_h = draw_text_box(
             canvas,
             left_x,
             ly,
             left_w,
+            title_room,
             &display_title,
+            FONT,
             28,
             700,
             COL_TEXT_CRISP,
-            2,
         );
         ly += title_h.max(34) + 1;
 
@@ -2742,16 +2819,17 @@ impl StandaloneOverlayUi {
             .filter(|t| !t.subtitle.is_empty())
             .map(|t| t.subtitle.as_str())
         {
-            let sub_h = draw_wrapped_lines(
+            let sub_h = draw_text_box(
                 canvas,
                 left_x,
                 ly,
                 left_w,
+                sub_room,
                 sub,
+                FONT,
                 14,
                 400,
                 COL_TEXT_SECONDARY,
-                2,
             );
             ly += sub_h.max(20) + 6;
         } else {

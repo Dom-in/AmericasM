@@ -453,8 +453,8 @@ fn long_text_servers() -> Vec<ServerListing> {
 }
 
 /// Renders every startup screen with long text at common resolutions, writes PNGs to
-/// `OVERLAY_SHOTS` (or a temp folder) and fails on any label that is still cut, or that would
-/// need a "...", after wrapping and shrinking. Text measurement depends on the fonts of the
+/// `OVERLAY_SHOTS` (or a temp folder) and fails on any label that is still cut, would need a
+/// "...", or is shrunk below 12 px (below its own size for smaller labels). Text measurement depends on the fonts of the
 /// machine running it, so run it on Windows for final numbers.
 #[test]
 #[ignore = "writes PNG screenshots at six resolutions; run with --ignored"]

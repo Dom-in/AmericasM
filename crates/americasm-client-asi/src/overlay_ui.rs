@@ -2567,6 +2567,13 @@ impl OverlayCanvas {
         #[cfg(test)]
         if Self::measure_text(text, font, fit, weight).0 > avail {
             note_text_cut(text);
+        } else if (cfg!(windows) || (self.dpi_scale - 1.0).abs() < 0.001)
+            && f32::from(fit) / self.dpi_scale + 0.5 < f32::from(px_size.min(12))
+        {
+            // Shrunk below 12 px (or below its own size, for smaller labels); half a pixel is
+            // allowed for rounding the scaled size on 1440p and 4K. Off Windows the stand-in
+            // font's glyphs don't scale evenly above 1080p, so only 1080p and below count there.
+            note_text_cut(&format!("shrunk below 12 px: {text}"));
         }
         phys_y += i32::from(phys_px - fit) / 2;
         phys_px = fit;
