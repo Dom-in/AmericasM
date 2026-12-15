@@ -513,6 +513,14 @@ fn hold_parked_pose(live_pos: [f32; 3], st: &VehicleState, local_player: Option<
         && dist_sq_3d(live_pos, st.pos) <= 10.0 * 10.0
 }
 
+/// The applied flags a street car is tracked with when it becomes a server car. The game may
+/// have locked it (a parked car you would break into), and flags are only written when they
+/// change: starting with the lock bit the other way round makes the first pass write the
+/// server's lock state, so the car opens unless a script locked it (#139).
+pub const fn bound_car_first_flags(server_flags: u16) -> u16 {
+    (server_flags & vehicle_flags::LOCKED) ^ vehicle_flags::LOCKED
+}
+
 /// Whether a local street car stood still since the last sweep (`prev` = its spot then).
 pub fn ambient_car_stood_still(prev: Option<[f32; 3]>, pos: [f32; 3]) -> bool {
     prev.is_some_and(|p| dist_sq_3d(p, pos) <= PROMOTE_STILL_M * PROMOTE_STILL_M)
@@ -9147,7 +9155,7 @@ impl StandaloneWorldSync {
                 last_pos: st.pos,
                 last_rot_quat: quat_normalize(st.rot_quat),
                 interp,
-                last_flags: 0,
+                last_flags: bound_car_first_flags(st.flags),
                 steer_seen: false,
                 inputs: crate::vehicle_inputs::RemoteInputs::default(),
                 last_plate: String::new(),
@@ -14494,23 +14502,42 @@ unsafe fn engine_apply_vehicle_visuals(
                 };
             }
         }
-        if (flags_diff & vehicle_flags::LOCKED) != 0
-            && let Some(rva) = cv.veh_set_door_locked
-        {
-            type SetLockFn = unsafe extern "C" fn(*mut u8, u8);
-            let f: SetLockFn = unsafe { std::mem::transmute(base + rva) };
-            unsafe {
-                f(
-                    rv.veh_ptr as *mut u8,
-                    u8::from((eff_flags & vehicle_flags::LOCKED) != 0),
-                );
+        let mut lock_pending = false;
+        if (flags_diff & vehicle_flags::LOCKED) != 0 {
+            let locked = (eff_flags & vehicle_flags::LOCKED) != 0;
+            if let Some(rva) = cv.veh_set_door_locked {
+                type SetLockFn = unsafe extern "C" fn(*mut u8, u8);
+                let f: SetLockFn = unsafe { std::mem::transmute(base + rva) };
+                unsafe { f(rv.veh_ptr as *mut u8, u8::from(locked)) };
+            } else {
+                // No signature for the direct call on this build: the native locks and unlocks
+                // the doors. A car with no script handle yet is retried on the next tick.
+                let applied = unsafe { entity_ptr_to_native_guid(base, cv, rv.veh_ptr) }
+                    .and_then(|veh_guid| {
+                        let mut args =
+                            crate::native_hashes::args_set_vehicle_doors_locked(veh_guid, locked);
+                        // SAFETY: live tracked car on the main script thread.
+                        unsafe {
+                            crate::native_invoker::invoke_sync_optional(
+                                crate::native_hashes::SET_VEHICLE_DOORS_LOCKED,
+                                &mut args,
+                            )
+                        }
+                    })
+                    .is_some();
+                lock_pending = !applied;
             }
         }
-        rv.last_flags = if lights_pending {
+        let mut applied_flags = if lights_pending {
             (eff_flags & !lights_mask) | (rv.last_flags & lights_mask)
         } else {
             eff_flags
         };
+        if lock_pending {
+            applied_flags =
+                (applied_flags & !vehicle_flags::LOCKED) | (rv.last_flags & vehicle_flags::LOCKED);
+        }
+        rv.last_flags = applied_flags;
     }
 
     // 2. Front-wheel angle, written on every frame so it follows the driver's wheels.
@@ -21073,6 +21100,19 @@ mod layout_tests {
         let echo = vehicle_flags::ENGINE_ON | vehicle_flags::LOCKED;
         assert_eq!(keep_own_light_flags(echo, own), echo | own);
         assert_eq!(keep_own_light_flags(echo | own, 0), echo);
+    }
+
+    #[test]
+    fn a_bound_street_car_gets_the_servers_lock_written_once() {
+        let lights = vehicle_flags::HEADLIGHTS;
+        // Unlocked on the server: the first pass sees a lock change and writes "unlocked".
+        let first = bound_car_first_flags(lights);
+        assert_ne!(first ^ lights, 0);
+        assert_eq!((first ^ lights) & vehicle_flags::LOCKED, vehicle_flags::LOCKED);
+        // Locked on the server: the first pass writes "locked".
+        let locked = lights | vehicle_flags::LOCKED;
+        let first = bound_car_first_flags(locked);
+        assert_eq!((first ^ locked) & vehicle_flags::LOCKED, vehicle_flags::LOCKED);
     }
 
     #[test]
