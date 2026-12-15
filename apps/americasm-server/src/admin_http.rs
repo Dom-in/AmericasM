@@ -921,7 +921,16 @@ impl AdminHttpServer {
             if !done && ready {
                 let ip = self.pending[idx].ip;
                 let early = self.pending[idx].early_error_status;
-                let allowed = self.allow_ip(ip, now);
+                let limit_ip = {
+                    let buf = &self.pending[idx].req_buf;
+                    let hdr_end = buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .unwrap_or(buf.len());
+                    std::str::from_utf8(&buf[..hdr_end])
+                        .map_or(ip, |headers| self.limiter_source(ip, headers))
+                };
+                let allowed = self.allow_ip(limit_ip, now);
                 let resp = if !allowed {
                     build_json_response(429, r#"{"error":"rate limit exceeded"}"#)
                 } else if let Some((status, err_json)) = early {
@@ -990,6 +999,7 @@ impl AdminHttpServer {
             return Err((400, r#"{"error":"invalid UTF-8 headers"}"#));
         };
         let headers = headers.to_owned();
+        let limit_ip = self.limiter_source(ip, &headers);
         let mut first = headers.lines().next().unwrap_or("").split_whitespace();
         let method = first.next().unwrap_or("");
         let path = first.next().unwrap_or("").split('?').next().unwrap_or("");
@@ -1025,13 +1035,13 @@ impl AdminHttpServer {
         }
         if is_ext_json {
             if !is_player_signed_whitelist_route(method, path) {
-                if self.is_auth_locked_out(ip, now) {
+                if self.is_auth_locked_out(limit_ip, now) {
                     return Err((429, r#"{"error":"auth throttled"}"#));
                 }
                 let token = extract_bearer_token(&headers).unwrap_or("");
                 if !verify_token_hash_ct(&self.token_hash, token) {
                     if !token.is_empty() {
-                        let _ = self.record_auth_failure(ip, now);
+                        let _ = self.record_auth_failure(limit_ip, now);
                     }
                     return Err((401, r#"{"error":"unauthorized"}"#));
                 }
@@ -1047,12 +1057,12 @@ impl AdminHttpServer {
                 .reserve(total.saturating_sub(conn.req_buf.len()));
             return Ok(());
         }
-        if self.is_auth_locked_out(ip, now) {
+        if self.is_auth_locked_out(limit_ip, now) {
             return Err((429, r#"{"error":"auth throttled"}"#));
         }
         let token = extract_bearer_token(&headers).unwrap_or("");
         if !verify_token_hash_ct(&self.token_hash, token) {
-            let _ = self.record_auth_failure(ip, now);
+            let _ = self.record_auth_failure(limit_ip, now);
             return Err((401, r#"{"error":"unauthorized"}"#));
         }
         if content_length > MAX_UPLOAD_BYTES {
@@ -1114,6 +1124,26 @@ impl AdminHttpServer {
             tracked.throttled_at = Some(now);
         }
         ok
+    }
+
+    /// The address rate limits and the wrong-token lockout count against. Behind a reverse
+    /// proxy listed in `AMERICASM_ADMIN_TRUSTED_PROXIES` every visitor shares the proxy's
+    /// address, so one stranger sending wrong tokens would lock the real admin out. For those
+    /// peers the last `X-Forwarded-For` entry (the one the proxy itself appended) is used.
+    fn limiter_source(&self, peer: IpAddr, headers: &str) -> IpAddr {
+        if !self.trusted_proxies.contains(&peer) {
+            return peer;
+        }
+        headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("x-forwarded-for"))
+            .last()
+            .and_then(|(_, v)| v.rsplit(',').next())
+            .and_then(|last| last.trim().parse::<IpAddr>().ok())
+            .map(crate::bans::canonicalize_ip)
+            .unwrap_or(peer)
     }
 
     fn is_auth_locked_out(&mut self, ip: IpAddr, now: Instant) -> bool {
@@ -1293,7 +1323,8 @@ impl AdminHttpServer {
         }
 
         // Per-IP brute-force lockout checked BEFORE accepting any Bearer token.
-        if self.is_auth_locked_out(ip, now) {
+        let limit_ip = self.limiter_source(ip, header_str);
+        if self.is_auth_locked_out(limit_ip, now) {
             return build_json_response(429, r#"{"error":"auth throttled"}"#);
         }
 
@@ -1304,7 +1335,7 @@ impl AdminHttpServer {
             // any web page the admin opens can send those to 127.0.0.1 (no-cors fetch, CORS
             // preflight), and counting them let a page lock the admin out of their own panel.
             if !provided_token.is_empty() {
-                let _ = self.record_auth_failure(ip, now);
+                let _ = self.record_auth_failure(limit_ip, now);
             }
             return build_json_response(401, r#"{"error":"unauthorized"}"#);
         }
@@ -5922,7 +5953,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       div.textContent = f.rel + "  (" + Math.max(1, Math.round(f.size / 1024)) + " KiB)";
       box.appendChild(div);
     }
-    el("sc-confirm-title").textContent = "Install from github.com/" + scPlan.repo + " (" + scPlan.branch + "): " + files.length + " files, " + Math.max(1, Math.round(bytes / 1024)) + " KiB." + (skipped ? " Left out " + skipped + (skipped === 1 ? " program or shell file." : " program or shell files.") : "");
+    el("sc-confirm-title").textContent = "Install from github.com/" + scPlan.repo + " (" + scPlan.branch + " at " + scPlan.sha.slice(0, 7) + "): " + files.length + " files, " + Math.max(1, Math.round(bytes / 1024)) + " KiB." + (skipped ? " Left out " + skipped + (skipped === 1 ? " program or shell file." : " program or shell files.") : "");
     el("sc-install").disabled = !files.length || bytes > 63 * 1024 * 1024 || files.length > 4096;
   }
   async function scPrepare(s, btn) {
@@ -5930,9 +5961,15 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     btn.disabled = true;
     setMsg(msg, "Reading github.com/" + s.repo + "...", "");
     try {
+      if (!/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(s.repo) || s.repo.indexOf("..") >= 0) { throw new Error("That isn't a GitHub repository name."); }
       const info = await gh("/repos/" + s.repo);
       const branch = info.default_branch || "main";
-      const tree = await gh("/repos/" + s.repo + "/git/trees/" + encodeURIComponent(branch) + "?recursive=1");
+      // Pin one commit: the files shown for review are exactly the files that get downloaded,
+      // even if the repository changes in between.
+      const head = await gh("/repos/" + s.repo + "/commits/" + encodeURIComponent(branch));
+      const sha = String(head.sha || "");
+      if (!/^[0-9a-f]{40}$/.test(sha)) { throw new Error("GitHub didn't name a commit for " + branch + "."); }
+      const tree = await gh("/repos/" + s.repo + "/git/trees/" + sha + "?recursive=1");
       const roots = [];
       for (const t of tree.tree || []) {
         const base = t.path.split("/").pop();
@@ -5943,7 +5980,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       }
       if (!roots.length) { throw new Error("That repository has no resource.toml or fxmanifest.lua, so it isn't a resource."); }
       roots.sort(function (a, b) { return a.length - b.length || a.localeCompare(b); });
-      scPlan = { repo: s.repo, branch: branch, tree: tree.tree || [], files: [] };
+      scPlan = { repo: s.repo, branch: branch, sha: sha, tree: tree.tree || [], files: [] };
       const sel = el("sc-root");
       sel.textContent = "";
       for (const r of roots) {
@@ -5975,7 +6012,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       let done = 0;
       for (const f of scPlan.files) {
         setMsg(msg, "Downloading " + (++done) + " of " + scPlan.files.length + "...", "");
-        const url = "https://raw.githubusercontent.com/" + scPlan.repo + "/" + encodeURIComponent(scPlan.branch) + "/" + f.path.split("/").map(encodeURIComponent).join("/");
+        const url = "https://raw.githubusercontent.com/" + scPlan.repo + "/" + scPlan.sha + "/" + f.path.split("/").map(encodeURIComponent).join("/");
         const res = await fetch(url, { cache: "no-store" });
         if (!res.ok) { throw new Error(f.rel + ": HTTP " + res.status); }
         entries.push({ rel: f.rel, blob: await res.blob() });
@@ -6368,6 +6405,44 @@ mod tests {
         let _ = s.read_to_string(&mut out);
         assert!(out.starts_with("HTTP/1.1 200 OK"), "got: {out}");
         assert!(out.contains(r#"{"ok":true}"#), "got: {out}");
+    }
+
+    #[test]
+    fn wrong_tokens_through_a_trusted_proxy_lock_out_only_their_own_client() {
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut srv = AdminHttpServer::bind("127.0.0.1:0", "proxy-lock-token")
+            .unwrap()
+            .with_trusted_proxies([proxy]);
+        let addr = srv.local_addr();
+        let t0 = Instant::now();
+        let call = |srv: &mut AdminHttpServer, peer: IpAddr, xff: &str, tok: &str| -> u16 {
+            let mut handler =
+                |_req: AdminApiRequest| -> (u16, String) { (200, r#"{"ok":true}"#.to_owned()) };
+            let req = format!(
+                "GET /v1/status HTTP/1.1\r\nHost: {addr}\r\n{xff}Authorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
+            );
+            let resp = srv.process_request(req.as_bytes(), peer, t0, false, false, &mut handler);
+            String::from_utf8_lossy(&resp)
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0)
+        };
+        // A stranger behind the proxy burns the five attempts. A forged first entry is ignored:
+        // only the entry the proxy appended (the last one) counts.
+        let forged = "X-Forwarded-For: 198.51.100.9, 203.0.113.7\r\n";
+        for _ in 0..5 {
+            assert_eq!(call(&mut srv, proxy, forged, "wrong"), 401);
+        }
+        let stranger = "X-Forwarded-For: 203.0.113.7\r\n";
+        assert_eq!(call(&mut srv, proxy, stranger, "proxy-lock-token"), 429);
+        // The admin, from another address through the same proxy, is not locked out.
+        let admin = "X-Forwarded-For: 198.51.100.9\r\n";
+        assert_eq!(call(&mut srv, proxy, admin, "proxy-lock-token"), 200);
+        // A peer that is not a trusted proxy cannot pick its own limiter key.
+        let direct: IpAddr = "192.0.2.50".parse().unwrap();
+        let spoof = "GET / HTTP/1.1\r\nX-Forwarded-For: 203.0.113.7";
+        assert_eq!(srv.limiter_source(direct, spoof), direct);
     }
 
     #[test]
