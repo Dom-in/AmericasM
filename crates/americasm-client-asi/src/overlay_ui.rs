@@ -105,6 +105,10 @@ pub const COL_STATUS_ONLINE: [u8; 4] = [0x38, 0xB2, 0x61, 0xFF];
 pub const COL_HEALTH_MID: [u8; 4] = [0xE0, 0xA3, 0x26, 0xFF];
 pub const COL_STATUS_WARN: [u8; 4] = [0xE0, 0xA3, 0x26, 0xFF];
 pub const COL_DANGER: [u8; 4] = [0xD9, 0x44, 0x44, 0xFF];
+/// Platform badge gold (chip fill, badged names and nametag border).
+pub const COL_BADGE_GOLD: [u8; 4] = [0xE8, 0xB9, 0x3A, 0xFF];
+/// Text on the gold badge chip.
+pub const COL_BADGE_INK: [u8; 4] = [0x1B, 0x22, 0x2C, 0xFF];
 /// Maximum distance in meters at which overhead player nametags are rendered.
 pub const NAMETAG_MAX_DIST: f32 = 25.0;
 pub const COL_TEXT_PRIMARY: [u8; 4] = [0xF0, 0xF4, 0xF8, 0xFF];
@@ -1184,6 +1188,45 @@ pub struct NametagRender {
     pub world_pos: [f32; 3],
     pub downed: bool,
     pub speaking: bool,
+    /// Platform badge, set only after this client checked the player's signed proof itself.
+    pub badge: Option<americasm_proto::badge::BadgeKind>,
+}
+
+/// A chat line from a verified badge holder: the first `name_len` bytes are their name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChatBadge {
+    pub name_len: usize,
+    pub kind: americasm_proto::badge::BadgeKind,
+}
+
+/// Draws the small gold badge chip with its top-left at (`x`, `y`); returns its width.
+pub(crate) fn draw_badge_chip(
+    canvas: &mut OverlayCanvas,
+    x: i32,
+    y: i32,
+    h: i32,
+    kind: americasm_proto::badge::BadgeKind,
+    opacity: f32,
+) -> i32 {
+    let (tw, th) = canvas.text_size(kind.label(), OverlayFont::SegoeUi, 10, 700);
+    let w = tw + 10;
+    canvas.fill_rect(x, y, w, h, apply_hud_opacity(COL_BADGE_GOLD, opacity));
+    canvas.draw_text_clipped(
+        x + 5,
+        y + (h - th) / 2,
+        tw + 2,
+        kind.label(),
+        OverlayFont::SegoeUi,
+        10,
+        700,
+        apply_hud_opacity(COL_BADGE_INK, opacity),
+    );
+    w
+}
+
+/// Width [`draw_badge_chip`] will use.
+pub(crate) fn badge_chip_width(canvas: &OverlayCanvas, kind: americasm_proto::badge::BadgeKind) -> i32 {
+    canvas.text_size(kind.label(), OverlayFont::SegoeUi, 10, 700).0 + 10
 }
 
 /// Fallback 2D compass/radar blip entry used only if native minimap blip AOBs are absent.
@@ -1245,6 +1288,8 @@ pub struct InWorldHudSnapshot {
     /// Optional reserve rounds remaining outside the active clip (`HUD-AMMO-01`).
     pub held_weapon_reserve: Option<i32>,
     pub peers: Vec<(u16, String)>,
+    /// Verified platform badges by player id (the local player included).
+    pub peer_badges: Vec<(u16, americasm_proto::badge::BadgeKind)>,
     pub camera: Option<CameraProjectionSnapshot>,
     pub world_markers: Vec<WorldMarkerRender>,
     pub world_texts: Vec<WorldTextRender>,
@@ -3023,6 +3068,8 @@ pub struct StandaloneOverlayUi {
     pub chat_input: String,
     pub chat_select_all: bool,
     pub chat_history: Vec<String>,
+    /// Per `chat_history` line: the verified sender badge, if any.
+    chat_badges: Vec<Option<ChatBadge>>,
     chat_layout: chat::ChatLayout,
     pub console_open: bool,
     pub console_input: String,
@@ -3147,6 +3194,7 @@ impl StandaloneOverlayUi {
             chat_input: String::new(),
             chat_select_all: false,
             chat_history: Vec::new(),
+            chat_badges: Vec::new(),
             chat_layout: chat::ChatLayout::default(),
             console_open: false,
             console_input: String::new(),
@@ -4019,6 +4067,7 @@ impl StandaloneOverlayUi {
     /// and the chat, scoreboard and Creator panels.
     pub fn clear_session_panels(&mut self) {
         self.chat_history.clear();
+        self.chat_badges.clear();
         self.chat_layout = chat::ChatLayout::default();
         self.chat_select_all = false;
         self.toasts.clear();
@@ -4037,16 +4086,27 @@ impl StandaloneOverlayUi {
     }
 
     pub fn push_chat_line(&mut self, line: impl Into<String>) {
+        self.push_chat_line_with_badge(line, None);
+    }
+
+    /// Adds a chat line; `badge` tints the sender name of a verified badge holder.
+    pub fn push_chat_line_with_badge(&mut self, line: impl Into<String>, badge: Option<ChatBadge>) {
         let text = line.into();
         if text.is_empty() {
             return;
         }
+        // Lines pushed straight into the history (tests) have no badge entry yet.
+        self.chat_badges.resize(self.chat_history.len(), None);
         if self.chat_history.len() >= MAX_CHAT_HISTORY {
             self.chat_history.remove(0);
+            self.chat_badges.remove(0);
         }
+        let badge = badge.filter(|b| b.name_len <= text.len() && text.is_char_boundary(b.name_len));
         self.chat_history.push(text);
+        self.chat_badges.push(badge);
         self.chat_layout.invalidate();
     }
+
 
     pub fn visible_servers(&self) -> Vec<ServerListing> {
         if self.tab == BrowserTab::Recent {
@@ -5989,6 +6049,10 @@ impl StandaloneOverlayUi {
                         h.u16(*pid);
                         h.str(name);
                     }
+                    for (pid, kind) in &hud.peer_badges {
+                        h.u16(*pid);
+                        h.str(kind.label());
+                    }
                 }
                 if self.resmon_hud_open {
                     h.str(self.resmon_state.sort.label());
@@ -7261,16 +7325,28 @@ impl StandaloneOverlayUi {
                     apply_hud_opacity(COL_BORDER, sb_opacity),
                 );
                 let local_label = self.display_local_name(&hud.local_nickname);
+                let local_badge = hud
+                    .peer_badges
+                    .iter()
+                    .find(|(pid, _)| *pid == hud.local_player_id)
+                    .map(|(_, kind)| *kind);
+                let local_text = format!("Local: {local_label}");
                 canvas.draw_text_clipped(
                     sx + 16,
                     sy + 52,
                     (sw - 32).max(16),
-                    &format!("Local: {local_label}"),
+                    &local_text,
                     OverlayFont::SegoeUi,
                     15,
                     600,
                     apply_hud_opacity(COL_ACCENT_BLUE, sb_opacity),
                 );
+                if let Some(kind) = local_badge {
+                    let tw = canvas.text_size(&local_text, OverlayFont::SegoeUi, 15, 600).0;
+                    if sx + 16 + tw + 8 + badge_chip_width(canvas, kind) <= sx + sw - 16 {
+                        draw_badge_chip(canvas, sx + 16 + tw + 8, sy + 54, 16, kind, sb_opacity);
+                    }
+                }
                 let max_visible_rows = ((sh - 80).max(0) / 26) as usize;
                 for (i, (pid, nick)) in hud.peers.iter().take(16.min(max_visible_rows)).enumerate() {
                     let ry = sy + 80 + (i as i32) * 26;
@@ -7284,15 +7360,49 @@ impl StandaloneOverlayUi {
                         );
                     }
                     let shown_nick = self.display_player_name(nick);
+                    let badge = hud
+                        .peer_badges
+                        .iter()
+                        .find(|(id, _)| id == pid)
+                        .map(|(_, kind)| *kind);
+                    let Some(kind) = badge else {
+                        canvas.draw_text_clipped(
+                            sx + 16,
+                            ry + 2,
+                            (sw - 32).max(16),
+                            &format!("#{pid}  {shown_nick}"),
+                            OverlayFont::SegoeUi,
+                            15,
+                            400,
+                            apply_hud_opacity(COL_TEXT_PRIMARY, sb_opacity),
+                        );
+                        continue;
+                    };
+                    // Badge holder: `#id  [CHIP] Name` with the name in gold.
+                    let id_text = format!("#{pid}  ");
+                    let id_w = canvas.text_size(&id_text, OverlayFont::SegoeUi, 15, 400).0;
                     canvas.draw_text_clipped(
                         sx + 16,
                         ry + 2,
                         (sw - 32).max(16),
-                        &format!("#{pid}  {shown_nick}"),
+                        &id_text,
                         OverlayFont::SegoeUi,
                         15,
                         400,
                         apply_hud_opacity(COL_TEXT_PRIMARY, sb_opacity),
+                    );
+                    let chip_x = sx + 16 + id_w;
+                    let chip_w = draw_badge_chip(canvas, chip_x, ry + 2, 18, kind, sb_opacity);
+                    let name_x = chip_x + chip_w + 8;
+                    canvas.draw_text_clipped(
+                        name_x,
+                        ry + 2,
+                        (sx + sw - 16 - name_x).max(16),
+                        &shown_nick,
+                        OverlayFont::SegoeUi,
+                        15,
+                        600,
+                        apply_hud_opacity(COL_BADGE_GOLD, sb_opacity),
                     );
                 }
             }
@@ -9305,6 +9415,7 @@ fn hash_visible_world_3d(
             h.str(&tag.name);
             h.bool(tag.downed);
             h.bool(tag.speaking);
+            h.bool(tag.badge.is_some());
         }
     }
 }
@@ -10163,17 +10274,22 @@ pub fn render_world_3d_overlay_with_privacy(
             let (tw, th) = OverlayCanvas::measure_text(&label, OverlayFont::SegoeUi, 14, 600);
             let voice_extra = if tag.speaking { 18 } else { 0 };
             let downed_extra = if tag.downed { 64 } else { 0 };
+            let badge_extra = tag.badge.map_or(0, |kind| badge_chip_width(canvas, kind) + 6);
             let pad_x = 8;
-            let bw = (tw + pad_x * 2 + voice_extra + downed_extra).clamp(96, 300);
+            let bw = (tw + pad_x * 2 + voice_extra + downed_extra + badge_extra).clamp(96, 340);
             let bh = th + 12;
             let bx = sx - bw / 2;
             let by = sy - bh;
 
-            // Flat Industrial #171A21 badge + 1px #2E3A4B border.
+            // Flat Industrial #171A21 badge + 1px #2E3A4B border (gold for a badge holder).
             canvas.fill_rect(bx, by, bw, bh, COL_BG_APP);
-            canvas.stroke_rect(bx, by, bw, bh, 1, COL_CONSOLE_BORDER);
+            let border = if tag.badge.is_some() { COL_BADGE_GOLD } else { COL_CONSOLE_BORDER };
+            canvas.stroke_rect(bx, by, bw, bh, 1, border);
 
             let mut text_x = bx + pad_x;
+            if let Some(kind) = tag.badge {
+                text_x += draw_badge_chip(canvas, text_x, by + 5, bh - 10, kind, 1.0) + 6;
+            }
             if tag.speaking {
                 // Crisp 3-bar flat speaker activity icon (#38B261).
                 let iy = by + 6;
@@ -10191,7 +10307,7 @@ pub fn render_world_3d_overlay_with_privacy(
                 OverlayFont::SegoeUi,
                 14,
                 600,
-                COL_TEXT_PRIMARY,
+                if tag.badge.is_some() { COL_BADGE_GOLD } else { COL_TEXT_PRIMARY },
             );
 
             if tag.downed {
@@ -10984,6 +11100,7 @@ mod browser_perf_tests {
                 world_pos: [0.1, 0.0, 0.5],
                 downed: false,
                 speaking: false,
+                badge: None,
             }],
             ..InWorldHudSnapshot::default()
         };
@@ -11869,6 +11986,7 @@ mod u08_overlay_invalidation_tests {
                 world_pos: [0.0, 40.0, 1.0], // > NAMETAG_MAX_DIST (25m)
                 downed: false,
                 speaking: false,
+                badge: None,
             }],
             ..InWorldHudSnapshot::default()
         };
@@ -11942,6 +12060,7 @@ mod u08_overlay_invalidation_tests {
                 world_pos: [0.0, 0.0, 0.5],
                 downed: false,
                 speaking: false,
+                badge: None,
             }],
             world_texts: vec![WorldTextRender {
                 handle: 4,

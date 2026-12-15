@@ -462,7 +462,7 @@ enum PendingUiBridgeCmd {
 // Producers never wait for the renderer. Only the consumer locks both
 // mutexes, always taking the overlay first. Keep the same bounds as the HUD.
 struct PendingMessages {
-    chat: std::collections::VecDeque<String>,
+    chat: std::collections::VecDeque<(String, Option<crate::overlay_ui::ChatBadge>)>,
     toasts: std::collections::VecDeque<americasm_scripting::HudNotice>,
     inbox_notices: std::collections::VecDeque<americasm_scripting::HudNotice>,
     notification_commands:
@@ -494,8 +494,8 @@ impl SharedOverlayState {
         let mut pending = pending_messages();
         // Both platforms already draw these in the native HUD. Feeding them
         // into the Proton command list too would render another copy.
-        for line in pending.chat.drain(..) {
-            self.ui.push_chat_line(line);
+        for (line, badge) in pending.chat.drain(..) {
+            self.ui.push_chat_line_with_badge(line, badge);
         }
         for notice in pending.toasts.drain(..) {
             if self.proton_bridge.is_proton_dx12_fallback() {
@@ -986,12 +986,18 @@ pub fn push_console_log(line: String) {
 
 /// Appends a chat line received from the server into the standalone overlay chat box.
 pub fn push_incoming_chat(line: String) {
+    push_incoming_chat_with_badge(line, None);
+}
+
+/// Queues a chat line whose sender carries a verified platform badge on its first
+/// `badge.name_len` bytes (the sender name).
+pub fn push_incoming_chat_with_badge(line: String, badge: Option<crate::overlay_ui::ChatBadge>) {
     if !line.is_empty() {
         let mut queue = pending_messages();
         if queue.chat.len() >= crate::overlay_ui::MAX_CHAT_HISTORY {
             queue.chat.pop_front();
         }
-        queue.chat.push_back(line);
+        queue.chat.push_back((line, badge));
     }
 }
 

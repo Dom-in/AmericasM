@@ -65,6 +65,7 @@ fn scene() -> InWorldHudSnapshot {
             ],
             downed: id == 3,
             speaking: id % 4 == 0,
+            badge: None,
         })
         .collect();
     InWorldHudSnapshot {
@@ -268,4 +269,52 @@ fn narrow_character_list_has_no_partial_hud_behind_it() {
     hud.voice_enabled = false;
     ui.render(&mut canvas, &hud);
     assert_eq!(with_status, blake3::hash(&canvas.pixels));
+}
+
+/// A verified badge holder's nametag, scoreboard row and chat name are drawn in gold.
+#[test]
+fn badge_holder_is_marked_in_gold() {
+    use americasm::overlay_ui::{COL_BADGE_GOLD, ChatBadge};
+    use americasm_proto::badge::BadgeKind;
+
+    let gold = |c: &OverlayCanvas| {
+        c.pixels
+            .chunks_exact(4)
+            .filter(|p| p[..3] == COL_BADGE_GOLD[..3])
+            .count()
+    };
+    let mut canvas = OverlayCanvas::new(1920, 1080);
+    let mut ui = city();
+    ui.screen = OverlayScreen::InWorld;
+    let mut hud = scene();
+    hud.nametags.truncate(3);
+    hud.nametags[1].badge = Some(BadgeKind::Owner);
+    hud.peer_badges = vec![(2, BadgeKind::Owner)];
+    ui.push_chat_line("Kai: Meet at the airport?");
+    ui.push_chat_line_with_badge(
+        "Riverside 1: Welcome to 3.0",
+        Some(ChatBadge {
+            name_len: "Riverside 1".len(),
+            kind: BadgeKind::Owner,
+        }),
+    );
+    ui.chat_open = true;
+    capture("badge-hud", &mut ui, &mut canvas, &hud);
+    let with_badge = gold(&canvas);
+    ui.chat_open = false;
+    ui.scoreboard_open = true;
+    capture("badge-score", &mut ui, &mut canvas, &hud);
+    let score_gold = gold(&canvas);
+
+    let mut plain = OverlayCanvas::new(1920, 1080);
+    let mut ui = city();
+    ui.screen = OverlayScreen::InWorld;
+    let mut hud = scene();
+    hud.nametags.truncate(3);
+    ui.push_chat_line("Riverside 1: Welcome to 3.0");
+    ui.chat_open = true;
+    capture("plain-hud", &mut ui, &mut plain, &hud);
+    assert!(with_badge > 200, "badge must paint gold ({with_badge} px)");
+    assert!(score_gold > 100, "scoreboard badge must paint gold ({score_gold} px)");
+    assert_eq!(gold(&plain), 0, "no badge, no gold");
 }

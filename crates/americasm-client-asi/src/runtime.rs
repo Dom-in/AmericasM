@@ -6299,7 +6299,16 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                     None,
                 );
                 if !rt.player_blocks.should_block_text(origin) {
-                    crate::overlay_d3d12::push_incoming_chat(format!("{sender_name}: {message}"));
+                    let badge = rt.transport.player_badge(sender_id).map(|kind| {
+                        crate::overlay_ui::ChatBadge {
+                            name_len: sender_name.len(),
+                            kind,
+                        }
+                    });
+                    crate::overlay_d3d12::push_incoming_chat_with_badge(
+                        format!("{sender_name}: {message}"),
+                        badge,
+                    );
                 }
             }
             ClientEvent::NetEvent {
@@ -7008,6 +7017,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 voice_enabled: rt.enable_voice,
                 voice_ptt: rt.voice_ptt,
                 voice_range: rt.voice_range,
+                peer_badges: hud_peer_badges(&rt.transport),
                 peers,
                 ..InWorldHudSnapshot::default()
             });
@@ -10309,6 +10319,7 @@ fn run_script_tick_inner(paused: bool) {
                         Some(BagValue::Bool(true))
                     ) || (st.flags & player_flags::DEAD) != 0;
                     let speaking = rt_ref.active_speakers.contains_key(&pid);
+                    let badge = rt_ref.transport.player_badge(pid);
                     nametags.push(NametagRender {
                         player_id: pid.raw(),
                         name,
@@ -10316,6 +10327,7 @@ fn run_script_tick_inner(paused: bool) {
                         world_pos: st.pos,
                         downed,
                         speaking,
+                        badge,
                     });
                 }
                 let camera = crate::overlay_d3d12::read_live_camera_snapshot(
@@ -10414,6 +10426,7 @@ fn run_script_tick_inner(paused: bool) {
                     held_weapon_name,
                     held_weapon_clip,
                     held_weapon_reserve,
+                    peer_badges: hud_peer_badges(&rt_ref.transport),
                     peers,
                     camera,
                     world_markers,
@@ -16062,4 +16075,17 @@ mod f06_production_wiring_tests {
             );
         }
     }
+}
+
+/// Verified platform badges for the HUD: remote players and this player.
+fn hud_peer_badges(
+    transport: &ClientTransport,
+) -> Vec<(u16, americasm_proto::badge::BadgeKind)> {
+    transport
+        .remote_players()
+        .keys()
+        .copied()
+        .chain(transport.local_player_id())
+        .filter_map(|pid| transport.player_badge(pid).map(|kind| (pid.raw(), kind)))
+        .collect()
 }
