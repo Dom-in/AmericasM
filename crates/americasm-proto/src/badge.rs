@@ -71,7 +71,7 @@ impl BadgeKind {
         }
     }
 
-    /// Short upper-case label drawn in the badge chip.
+    /// Short upper-case name of the badge (logs and tools; never drawn).
     pub fn label(self) -> &'static str {
         match self {
             Self::Owner => "OWNER",
