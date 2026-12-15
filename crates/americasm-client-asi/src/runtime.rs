@@ -6764,6 +6764,44 @@ fn sync_and_tick_restart_hold_with(
 /// Polls `rt.transport` and processes connection/chat/world events. Safe to invoke from either
 /// the main script tick hook OR the 50 Hz fallback background transport poll thread (zero host engine
 /// entity mutations occur here).
+/// Attaches the live WebView2 NUI compositor to the captured game HWND with the isolated
+/// `<data-mp>\nui-cache\` profile (automatic HeadlessFallback if the runtime is absent).
+fn attach_nui(rt: &mut AsiRuntime) {
+    let captured_hwnd = crate::overlay_d3d12::captured_game_hwnd();
+    if captured_hwnd != 0
+        && let Some(nui_cache_dir) = rt.nui_cache_dir.clone()
+    {
+        let _ = rt.resources.attach_nui_profile(
+            captured_hwnd,
+            &nui_cache_dir,
+            rt.dll_dir.as_deref(),
+        );
+        let webview2_ok = matches!(
+            rt.resources.nui().backend_mode(),
+            NuiBackendMode::WebView2DirectComposition
+        );
+        crate::overlay_d3d12::sync_proton_fallback_webview2(webview2_ok);
+    }
+}
+
+/// `WM_APP_ATTACH_NUI` on the game window's thread: attaches the NUI browser while the world
+/// loads, so a server loading page shows before the script tick starts. Skipped while another
+/// thread holds the runtime; the next request tries again.
+pub(crate) fn attach_nui_on_ui_thread() {
+    if let Ok(mut rt) = runtime_lock().try_lock()
+        && rt.enabled
+    {
+        attach_nui(&mut rt);
+        // No `WM_SIZE` may have reached the browser yet: size it to the window now.
+        if let Some((width, height)) =
+            crate::overlay_input::client_size(crate::overlay_d3d12::captured_game_hwnd())
+        {
+            rt.resources.resize_nui(width, height);
+            crate::diag_log::log("nui_ui_thread_attach", &format!("size={width}x{height}"));
+        }
+    }
+}
+
 pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
     crate::boot_guard::apply_deferred_marks();
     let (poll_out, life_events) = rt.transport.poll_with_life_events();
@@ -6890,6 +6928,9 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         // Downloads end long before the game's script thread starts: take the batch now so a
         // server loading page covers the world and the spawn.
         rt.resources.receive_sync_batch();
+        if rt.resources.loading_screen_waits_for_nui() {
+            crate::overlay_input::request_nui_attach_on_ui_thread();
+        }
         let stage = loading_screen_stage(rt);
         rt.resources
             .tick_loading_screen(stage, rt.entered_world_notified, Instant::now());
@@ -10490,23 +10531,7 @@ fn run_script_tick_inner(paused: bool) {
             rt_ref.resources.feed_control_frame(&control_frame);
             run_script_key_mappings(rt_ref, input_suppressed, force_release_holds);
 
-            // Attach live WebView2 NUI compositor to the captured game HWND with isolated
-            // `<data-mp>\nui-cache\` profile (automatic HeadlessFallback if runtime is absent).
-            let captured_hwnd = crate::overlay_d3d12::captured_game_hwnd();
-            if captured_hwnd != 0
-                && let Some(nui_cache_dir) = rt_ref.nui_cache_dir.as_deref()
-            {
-                let _ = rt_ref.resources.attach_nui_profile(
-                    captured_hwnd,
-                    nui_cache_dir,
-                    rt_ref.dll_dir.as_deref(),
-                );
-                let webview2_ok = matches!(
-                    rt_ref.resources.nui().backend_mode(),
-                    NuiBackendMode::WebView2DirectComposition
-                );
-                crate::overlay_d3d12::sync_proton_fallback_webview2(webview2_ok);
-            }
+            attach_nui(rt_ref);
 
             // Tick sandboxed client Lua 5.4 resources at 20 Hz (`< 480 us` watchdog).
             let mut lua_players = BTreeMap::new();

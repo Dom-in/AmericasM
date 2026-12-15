@@ -1345,6 +1345,11 @@ impl ClientResourceManager {
         self.open_loading_screen_early();
     }
 
+    /// A loading page is up but the NUI browser is not attached yet to show it.
+    pub(crate) fn loading_screen_waits_for_nui(&self) -> bool {
+        self.loadscreen.is_some() && self.nui_attached_hwnd == 0
+    }
+
     /// Mounts the loading page of the first resource in the received batch that has one,
     /// before its scripts can run. [`Self::load_verified_bundle`] takes the page over.
     fn open_loading_screen_early(&mut self) {
