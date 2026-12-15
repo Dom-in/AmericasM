@@ -232,7 +232,8 @@ In the built-in panel, open Dashboard and choose **Upload Resource Pack**. Selec
 Set `database_url = "postgres://user:password@host:5432/database"` (or the
 `AMERICASM_DATABASE_URL` environment variable) to store core server data in PostgreSQL. This includes
 characters, economy accounts, bans, whitelist, saved world vehicles and props, and ACE rules.
-Resource data (KVP and the MySQL compatibility tables) stays in the local SQLite file.
+Script data is stored there too: the tables resources create (including the MySQL compatibility
+tables) and their key-value storage (KVP). Scripts need no changes.
 
 - At start the server creates its tables (`americasm_*`) if needed. If the database is new, the
   server's existing local data is uploaded once, so switching an existing server keeps everything.
@@ -246,6 +247,14 @@ Resource data (KVP and the MySQL compatibility tables) stays in the local SQLite
   must be %-encoded (`@` is `%40`).
 - The built-in client rejects `sslmode=require` because it has no TLS support. Run PostgreSQL on the same machine
   or a private network, or reach it through an SSH tunnel.
+- Script data is sent at most every 5 seconds, and again when the server stops. Resources choose
+  their own columns, so their rows are kept as JSON in `americasm_script_rows`
+  (`americasm_script_tables` holds the table definitions). To read a table:
+  `SELECT data->>'identifier', data->>'money' FROM americasm_script_rows WHERE table_name = 'res_mysql__users';`
+  Make changes through the server: edits made in PostgreSQL while it runs can be overwritten.
+- Give each server its own PostgreSQL database. One server owns the script data in a database. A
+  server that already has script data of its own keeps it local instead of replacing it, and logs a
+  warning.
 
 ## 10. Backup and restore
 

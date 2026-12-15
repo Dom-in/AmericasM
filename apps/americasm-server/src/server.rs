@@ -3452,8 +3452,8 @@ impl Server {
                 Ok(Some(dsn @ crate::storage_pg::StorageDsn::Postgres { .. })) => {
                     tracing::info!(
                         url = %dsn.redacted_url(),
-                        "using PostgreSQL for characters, economy, bans, whitelist, world \
-                         and ACE data (local SQLite keeps a working copy)"
+                        "using PostgreSQL for characters, economy, bans, whitelist, world, \
+                         ACE and script data (local SQLite keeps a working copy)"
                     );
                     Some(crate::pg_wire::PgConfig::from_dsn(&dsn).map_err(io::Error::other)?)
                 }

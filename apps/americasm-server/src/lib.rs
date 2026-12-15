@@ -22,6 +22,7 @@ pub mod interest;
 pub mod lag_comp;
 pub mod log_buffer;
 pub mod pg_mirror;
+pub mod pg_script_mirror;
 pub mod pg_wire;
 pub mod player_blocks;
 pub mod presentation_events;

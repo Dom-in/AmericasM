@@ -3,7 +3,7 @@
 //! When `database_url` is a `postgres://` URL, PostgreSQL is the store of record for the core
 //! server data: characters, economy accounts, bans, whitelist, persisted world vehicles and
 //! props, and ACE principals/rules. The local SQLite file stays as the server's fast working
-//! copy (and keeps resource KVP / MySQL-shim data, which is per server):
+//! copy. Script data has its own mirror ([`crate::pg_script_mirror`]). For the core tables:
 //!
 //! - **Startup**: the PostgreSQL tables are created if missing (`americasm_<table>`, columns
 //!   mirrored from the SQLite schema, new columns added automatically). If the database was
@@ -49,7 +49,7 @@ pub const MIRRORED_TABLES: &[&str] = &[
 /// Prefix of the PostgreSQL table names.
 pub const PG_TABLE_PREFIX: &str = "americasm_";
 
-const META_TABLE: &str = "americasm_meta";
+pub(crate) const META_TABLE: &str = "americasm_meta";
 
 /// `server_meta` key: this local database's identity, recorded in PostgreSQL with each push.
 const INSTANCE_KEY: &str = "pg_instance_id";
@@ -115,7 +115,7 @@ impl TableInfo {
 }
 
 /// Quotes an identifier (names come from the fixed table list and SQLite's own schema).
-fn qi(name: &str) -> String {
+pub(crate) fn qi(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -441,7 +441,7 @@ pub(crate) fn local_instance_id(conn: &Connection) -> Result<String, String> {
     read_meta(conn, INSTANCE_KEY).ok_or_else(|| "local database identity is missing".to_owned())
 }
 
-fn pg_meta(pg: &mut PgConn, key: &str) -> Result<Option<String>, PgError> {
+pub(crate) fn pg_meta(pg: &mut PgConn, key: &str) -> Result<Option<String>, PgError> {
     Ok(pg
         .query(
             &format!("SELECT value FROM {META_TABLE} WHERE key = $1"),
