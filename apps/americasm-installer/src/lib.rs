@@ -90,9 +90,13 @@ pub use updater::{
     MAX_GITHUB_RELEASE_JSON_BYTES, MAX_SIG_FILE_BYTES, MAX_SIGNATURES_TOML_BYTES,
     RELEASE_FLOOR_FILENAME, RELEASE_LINE, RELEASE_LINE_FILENAME, RecoveryOutcome,
     SETUP_EXE_FILENAME, SETUP_EXE_SIG_FILENAME, SIGNATURES_TOML_FILENAME,
-    SIGNATURES_TOML_SIG_FILENAME, StagedUpdatePayload, UPDATE_JOURNAL_FILENAME,
-    UPDATE_LOCK_FILENAME, UpdateApplyReport, UpdatePlanAction, UpdateRecovery, VERSION_FILENAME,
-    apply_verified_staged_update, check_github_latest_release, cleanup_stale_old_files,
+    SIGNATURES_TOML_SIG_FILENAME, STABLE_FLOOR_FILENAME, StagedUpdatePayload,
+    UPDATE_CHANNEL_ENV, UPDATE_CHANNEL_FILENAME, UPDATE_JOURNAL_FILENAME, UPDATE_LOCK_FILENAME,
+    UpdateApplyReport, UpdateChannel, UpdatePlanAction, UpdateRecovery, VERSION_FILENAME,
+    apply_verified_staged_update, channel_wants_release, check_github_latest_release,
+    check_github_release_for_channel, is_experimental_version, read_update_channel,
+    release_replaces_running_setup_on, resolve_experimental_release_check, save_update_channel,
+    cleanup_stale_old_files,
     cleanup_stale_old_files_with, delta_patch_asset_name, ensure_update_recovered_for,
     fetch_verified_asi_for_release, install_is_old_line, is_installer_backup,
     newest_complete_release, parse_github_release_json, parse_github_release_list_json,
@@ -817,6 +821,7 @@ pub fn uninstall(
     let data_mp_dir = target_dir.join(DATA_MP_SUBDIR);
     let receipt_path = data_mp_dir.join(INSTALL_RECEIPT_FILENAME);
     let floor_path = data_mp_dir.join(updater::RELEASE_FLOOR_FILENAME);
+    let stable_floor_path = data_mp_dir.join(updater::STABLE_FLOOR_FILENAME);
     let toml_sig_path = target_dir.join(SIGNATURES_TOML_SIG_FILENAME);
     let proxy_sig_path = mods_dir.join(PROXY_RELEASE_SIG_FILENAME);
 
@@ -827,6 +832,7 @@ pub fn uninstall(
         &data_mp_dir,
         &receipt_path,
         &floor_path,
+        &stable_floor_path,
         &toml_sig_path,
         &proxy_sig_path,
     ] {
@@ -902,6 +908,7 @@ pub fn uninstall(
         !t.is_empty() && t.len() <= 8 && t.bytes().all(|c| c.is_ascii_digit())
     });
     tally.remove_if(&floor_path, |b| is_sidecar_for(b, ASI_FILENAME));
+    tally.remove_if(&stable_floor_path, |b| is_sidecar_for(b, ASI_FILENAME));
     tally.remove_if(&proxy_sig_path, |b| {
         is_sidecar_for(b, PROXY_RELEASE_FILENAME)
     });

@@ -3859,12 +3859,14 @@ fn direct(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
 }
 
 fn toggle(st: &mut State, g: &mut Gfx, r: R) {
-    let id = Id::SeriesToggle;
+    let on = st.series_s;
+    toggle_for(st, g, r, Id::SeriesToggle, on);
+}
+
+fn toggle_for(st: &mut State, g: &mut Gfx, r: R, id: Id, value: bool) {
     hit(st, id.clone(), r);
     let hv = hover(st, &id);
-    let on = st
-        .anim
-        .to(&id, 2, if st.series_s { 1.0 } else { 0.0 }, 14.0);
+    let on = st.anim.to(&id, 2, if value { 1.0 } else { 0.0 }, 14.0);
     ui::paint_toggle(g, r, on, hv, focused(st, &id));
 }
 
@@ -4068,6 +4070,18 @@ fn settings(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         row_text(g, rr, title, &detail, vw + 60.0);
         y += rr.h + 10.0;
     }
+    let rr = R::new(x, y, w, 84.0);
+    row_card(g, rr);
+    row_text(
+        g,
+        rr,
+        "Experimental builds",
+        "Get new fixes and features before the next release. They may be less stable.",
+        100.0,
+    );
+    let on = st.experimental;
+    toggle_for(st, g, R::new(rr.right() - 66.0, rr.y, 44.0, rr.h), Id::ExperimentalToggle, on);
+    y += rr.h + 10.0;
     y += 20.0;
 
     // Player.

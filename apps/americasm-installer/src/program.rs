@@ -144,6 +144,12 @@ pub fn ensure_program_exe_from(
         let installed_newer = !crate::install_is_old_line(target_dir)
             && AsiReleaseSignature::load_json(&sidecar).is_ok_and(|sig| {
                 compare_semver(&sig.version, source_version) == std::cmp::Ordering::Greater
+                    // Back on the stable channel, a full release replaces an experimental build.
+                    && !crate::updater::channel_wants_release(
+                        crate::updater::read_update_channel(),
+                        source_version,
+                        &sig.version,
+                    )
             });
         if installed_newer {
             return Ok(ProgramExe {

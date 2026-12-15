@@ -365,3 +365,19 @@ secret `AMERICASM_RELEASE_SIGNING_KEY_B64` (base64 of the key file) is set, and 
 `.sig.json` sidecars. Without the secret the step is skipped and signing stays offline, as it
 was. Putting the release key in a repository secret is a decision for the release owner: it
 trades an offline key for automatic signing.
+
+### Experimental builds
+
+`experimental.yml` builds every push to the development branch, signs it with the same key
+(the secret `AMERICASM_RELEASE_SIGNING_KEY_B64`, set on the `experimental` environment, which can
+be limited to that branch) and publishes it as a GitHub pre-release tagged `vX.Y.Z-exp.N`, where
+X.Y.Z is the version in `Cargo.toml` with the patch number raised by one. Pre-releases are never
+marked Latest, so the stable update check, the download link and delta patches ignore them. The
+newest 10 are kept.
+
+Players opt in with *Experimental builds* under Settings > Install & updates in the launcher
+(stored in `%LOCALAPPDATA%\AmericasM\AmericasM.app\update-channel.txt`; the environment variable
+`AMERICASM_UPDATE_CHANNEL=experimental|stable` overrides it). On that channel the updater installs
+the newest complete build of either kind. Turning it off goes back to the stable release on the
+next update: the only signed downgrade the updater makes by itself, and never below the last
+stable release installed there (`data-mp\americasm-stable-floor.sig.json`).

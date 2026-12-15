@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+      # Experimental builds (vX.Y.Z-exp.N) are published by experimental.yml.
+      - "!v*-exp.*"
   workflow_dispatch:
 
 permissions:
