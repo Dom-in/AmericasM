@@ -163,7 +163,11 @@ local function processQueue(availableSlots)
     end
 
     local now = os.time()
-    pruneExpiredGrace(now)
+    -- Expired grace marks are pruned by the 2 s queue thread every 30 s (and ignored when read).
+    -- Pruning here walked every recent leaver on each connect: over 2 ms on a busy full server.
+    if now - lastGracePruneAt >= 30 then
+        pruneExpiredGrace(now)
+    end
     -- Evict timed-out deferrals first.
     local i = 1
     while i <= #queueEntries do
