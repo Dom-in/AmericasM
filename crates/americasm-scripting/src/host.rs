@@ -136,6 +136,19 @@ pub struct NuiOutboundMessage {
     pub payload_json: String,
 }
 
+/// A client script's request for the server's loading screen page (a resource's
+/// `[nui].loadscreen`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LoadingScreenOp {
+    /// `SendLoadingScreenMessage(json)`: a JSON object or array for the page.
+    Message(String),
+    /// `ShutdownLoadingScreenNui()`: a page with `loadscreen_manual_shutdown` may close.
+    Shutdown,
+}
+
+/// Most loading screen requests kept between two client ticks.
+pub const MAX_LOADING_SCREEN_OPS: usize = 64;
+
 /// Focus/cursor mutation queued by client Lua `SetNuiFocus(hasFocus, hasCursor)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NuiFocusUpdate {
@@ -972,6 +985,7 @@ struct HostState {
     server_callbacks: BTreeMap<String, String>,
     nui_callbacks: BTreeMap<String, String>,
     nui_messages: Vec<NuiOutboundMessage>,
+    loading_screen_ops: Vec<(String, LoadingScreenOp)>,
     nui_focus_updates: Vec<NuiFocusUpdate>,
     nui_keep_input_updates: Vec<NuiFocusKeepInputUpdate>,
     state_bag_watchers: BTreeMap<u64, String>,
@@ -1081,6 +1095,7 @@ impl InMemoryHostApi {
                 server_callbacks: BTreeMap::new(),
                 nui_callbacks: BTreeMap::new(),
                 nui_messages: Vec::new(),
+                loading_screen_ops: Vec::new(),
                 nui_focus_updates: Vec::new(),
                 nui_keep_input_updates: Vec::new(),
                 state_bag_watchers: BTreeMap::new(),
@@ -1197,6 +1212,11 @@ impl InMemoryHostApi {
     }
 
     /// Drains queued outbound `SendNUIMessage` payloads emitted by client Lua scripts.
+    /// Loading screen requests from client scripts, oldest first: `(resource, op)`.
+    pub fn drain_loading_screen_ops(&self) -> Vec<(String, LoadingScreenOp)> {
+        std::mem::take(&mut self.inner.lock().expect("host lock").loading_screen_ops)
+    }
+
     pub fn drain_nui_messages(&self) -> Vec<NuiOutboundMessage> {
         std::mem::take(&mut self.inner.lock().expect("host lock").nui_messages)
     }
@@ -3509,6 +3529,24 @@ impl ScriptHostApi for InMemoryHostApi {
             .ownership
             .register(resource, OwnedKind::NuiCallback(trimmed.to_owned()));
         Ok(handle)
+    }
+
+    fn loading_screen_op(&self, resource: &str, op: LoadingScreenOp) -> Result<(), ScriptError> {
+        if let LoadingScreenOp::Message(json) = &op {
+            let t = json.trim();
+            let shaped = (t.starts_with('{') && t.ends_with('}'))
+                || (t.starts_with('[') && t.ends_with(']'));
+            if !shaped || json.len() > MAX_NUI_JSON_BYTES || json.contains('\0') {
+                return Err(ScriptError::InvalidPayload(
+                    "SendLoadingScreenMessage takes a JSON object or array".to_owned(),
+                ));
+            }
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.loading_screen_ops.len() < MAX_LOADING_SCREEN_OPS {
+            st.loading_screen_ops.push((resource.to_owned(), op));
+        }
+        Ok(())
     }
 
     fn send_nui_message(&self, resource: &str, payload_json: &str) -> Result<(), ScriptError> {

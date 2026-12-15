@@ -69,6 +69,49 @@ Send callbacks with `parent.postMessage({ callback, reqId, payload }, "https://a
 
 WebView2 renders on a separate DirectComposition surface. Under Proton or Wine, the client can draw some interface elements itself if WebView2 is unavailable. Test custom menus on the platform you plan to use.
 
+### Loading screen
+
+The client's own loading screen covers resolving the address, connecting, signing in and downloading the server's resources. After that, while the world loads and the player spawns, a server can show its own page. Name it `loadscreen` in `[nui]` and list it in `files`:
+
+```toml
+[capabilities]
+nui = true
+
+[nui]
+loadscreen = "ui/loading.html"
+loadscreen_manual_shutdown = true   # optional: stay up until a client script says so
+files = ["ui/loading.html", "ui/loading.css", "ui/loading.js"]
+```
+
+Without a server page, the client's plain loading screen stays until the player is in the world. One resource's page shows per server: the first running resource that declares one. `americasm-cli conflicts` reports two.
+
+The page closes about a second after the player is in the world. With `loadscreen_manual_shutdown = true` it stays until a client script calls `ShutdownLoadingScreenNui()`, at most two more minutes, so a spawn or character screen can finish first. If the resource also has a `page`, that page replaces the loading page when it closes.
+
+The page gets the join's progress as `message` events, when it changes and once a second:
+
+```js
+window.addEventListener("message", (e) => {
+  const d = e.data;
+  if (d.type === "americasm:loading") {
+    // d.stage: "resources" | "world" | "spawn" | "done"; d.text; d.fraction (0..1);
+    // d.elapsed (seconds); d.done
+  }
+  if (d.eventName === "loadProgress") {
+    // d.loadFraction (0..1), the shape many existing loading screens already read
+  }
+});
+```
+
+Client scripts can send the page anything with `SendLoadingScreenMessage(table)` (or a JSON string). It arrives as a `message` event too:
+
+```lua
+SendLoadingScreenMessage({ tip = "Press F8 for the console." })
+-- americasm-spawnmanager sends this once it has placed the player.
+AddEventHandler("cta:client:onPlayerSpawned", function()
+    ShutdownLoadingScreenNui()
+end)
+```
+
 ---
 
 ## 4. Stream custom content
