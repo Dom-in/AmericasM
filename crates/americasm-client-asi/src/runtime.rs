@@ -7086,6 +7086,11 @@ fn run_script_tick_inner(paused: bool) {
     if rt.world_ready && in_play {
         // SAFETY: main thread, inside the script tick; off unless AMERICASM_HUD_SCRIPT is set.
         unsafe { crate::hud_script_probe::tick(title.base, &title.combat_veh_sync, now) };
+        let switches = rt.config.switches;
+        // SAFETY: main thread, inside the script tick.
+        unsafe {
+            crate::story_abilities::tick(title.base, &title.combat_veh_sync, &switches, now)
+        };
     }
 
     // Custom content: mount each resource's stream folder and register its files with the
@@ -7121,6 +7126,7 @@ fn run_script_tick_inner(paused: bool) {
         rt.config.switches = switches;
         crate::diag_log::log("story_switches", story_bits.as_deref().unwrap_or("local"));
         rt.story_bits_applied = story_bits;
+        crate::story_abilities::sync(&switches);
         if rt.world_ready {
             BLOCK_STORY_SCRIPTS.store(switches.disable_story_missions, Ordering::Relaxed);
             crate::pause_ui::sync_switches(true, &switches);

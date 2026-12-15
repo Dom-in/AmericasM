@@ -577,3 +577,76 @@ fn observe_mode_logs_each_script_once() {
     assert!(note_script_seen(0x5EE0_0002));
     assert!(!note_script_seen(0));
 }
+
+#[test]
+fn ability_switches_pick_the_scripts_to_run() {
+    use americasm::story_abilities::{parse_ability_scripts, plan, wanted_scripts};
+    use americasm_proto::SpDisableSwitches;
+
+    let table = parse_ability_scripts(
+        "disable_highlight_mode=0x10,0x20; disable_alarm_highlight=30 ;disable_focus_mode=0x40;\
+         disable_wanted=0x99;junk",
+    );
+    assert_eq!(table.len(), 3, "only the three ability switches are read");
+
+    // Defaults keep every mode off.
+    let mut sw = SpDisableSwitches::default();
+    assert!(wanted_scripts(&sw, &table).is_empty());
+
+    // Alarm tint alone does nothing while highlight mode is off.
+    sw.disable_alarm_highlight = false;
+    assert!(wanted_scripts(&sw, &table).is_empty());
+
+    sw.disable_highlight_mode = false;
+    assert_eq!(wanted_scripts(&sw, &table), vec![0x10, 0x20, 0x30]);
+    sw.disable_alarm_highlight = true;
+    assert_eq!(wanted_scripts(&sw, &table), vec![0x10, 0x20]);
+
+    sw.disable_focus_mode = false;
+    let on = wanted_scripts(&sw, &table);
+    assert_eq!(on, vec![0x10, 0x20, 0x40]);
+
+    // Turning highlight back off stops only its scripts.
+    sw.disable_highlight_mode = true;
+    let after = wanted_scripts(&sw, &table);
+    assert_eq!(after, vec![0x40]);
+    assert_eq!(plan(&on, &after), (vec![], vec![0x10, 0x20]));
+    assert_eq!(plan(&after, &on), (vec![0x10, 0x20], vec![]));
+}
+
+#[test]
+fn a_script_shared_by_a_shown_and_a_hidden_mode_keeps_running() {
+    use americasm::story_abilities::{parse_ability_scripts, wanted_scripts};
+    use americasm_proto::SpDisableSwitches;
+    let table = parse_ability_scripts("disable_highlight_mode=0x10;disable_focus_mode=0x10");
+    let sw = SpDisableSwitches {
+        disable_highlight_mode: true,
+        disable_focus_mode: false,
+        ..SpDisableSwitches::default()
+    };
+    assert_eq!(wanted_scripts(&sw, &table), vec![0x10]);
+}
+
+#[test]
+fn ability_switches_follow_the_server_bag() {
+    use americasm::boot_spawn::is_allowlisted_script;
+    use americasm::story_abilities::{ABILITY_SCRIPTS, sync};
+    use americasm_proto::SpDisableSwitches;
+    // Every ability switch has an entry, and every entry names a real switch.
+    for (name, _) in ABILITY_SCRIPTS {
+        assert!(SpDisableSwitches::default().get(name).is_some(), "{name}");
+    }
+    let mut sw = SpDisableSwitches::default();
+    let bits_off = sw.to_bits();
+    sw.disable_highlight_mode = false;
+    sw.disable_focus_mode = false;
+    let mut client = SpDisableSwitches::default();
+    client.apply_bits(&sw.to_bits());
+    assert!(!client.disable_highlight_mode && !client.disable_focus_mode);
+    // The built-in table follows the switches into the allow list, and back out.
+    let on = sync(&client);
+    assert!(on.iter().all(|h| is_allowlisted_script(*h)));
+    client.apply_bits(&bits_off);
+    assert!(sync(&client).is_empty());
+    assert!(on.iter().all(|h| !is_allowlisted_script(*h)));
+}

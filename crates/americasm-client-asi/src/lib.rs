@@ -80,6 +80,7 @@ pub mod splitscreen_pads;
 pub mod sprint_assist;
 pub mod stability_hooks;
 pub mod stall_watch;
+pub mod story_abilities;
 pub mod story_purge;
 pub mod streamer_mode;
 pub mod ui_panels;

@@ -550,3 +550,147 @@ mod wheel_tests {
         );
     }
 }
+
+/// Thread state the kill path writes; a thread in it is gone.
+const THREAD_STATE_KILLED: u8 = 5;
+/// Give up on a script after this many starts that did not stay running.
+const MAX_STARTS: u8 = 3;
+/// How often a running script is checked.
+const KEEP_EVERY: Duration = Duration::from_secs(1);
+
+/// Where one kept-running script stands.
+#[derive(Clone, Copy, Debug)]
+enum Keep {
+    Idle { starts: u8, last: Option<Instant> },
+    Loading { starts: u8, since: Instant },
+    Running { starts: u8, last: Instant },
+    Failed,
+}
+
+static KEEP: Mutex<Vec<(u32, Keep)>> = Mutex::new(Vec::new());
+
+/// The live thread running `hash`, if any.
+fn live_thread(a: &ScriptAddrs, hash: u32) -> Option<u32> {
+    let arr = read_u64(a.threads)? as usize;
+    let n = read_u32(a.threads + 8)? & 0xFFFF;
+    for k in 0..n as usize {
+        let t = read_u64(arr + k * 8)? as usize;
+        if t != 0
+            && read_u32(t + THREAD_HASH_OFF) == Some(hash)
+            && read_u8(t + THREAD_STATE_OFF).is_some_and(|s| s != THREAD_STATE_KILLED)
+        {
+            return read_u32(t + THREAD_ID_OFF);
+        }
+    }
+    None
+}
+
+/// Stops keeping `hash` running, so a later [`keep_running`] starts it fresh.
+pub fn forget(hash: u32) {
+    if let Ok(mut keep) = KEEP.lock() {
+        keep.retain(|(h, _)| *h != hash);
+    }
+}
+
+/// Keeps one of the game's own scripts running in multiplayer: lets it past `JustNoScript`, and
+/// loads and starts it when no thread runs it. Gives up after [`MAX_STARTS`] starts that died.
+///
+/// # Safety
+/// Main thread only, inside the script tick.
+pub unsafe fn keep_running(base: usize, cv: &ResolvedCombatVehicleSync, hash: u32, now: Instant) {
+    crate::boot_spawn::allow_extra_script(hash);
+    let Some(a) = ScriptAddrs::resolve(base, cv) else {
+        return;
+    };
+    let Ok(mut keep) = KEEP.try_lock() else {
+        return;
+    };
+    let slot = match keep.iter().position(|(h, _)| *h == hash) {
+        Some(i) => &mut keep[i].1,
+        None => {
+            keep.push((
+                hash,
+                Keep::Idle {
+                    starts: 0,
+                    last: None,
+                },
+            ));
+            &mut keep.last_mut().expect("just pushed").1
+        }
+    };
+    let a = &a;
+    match *slot {
+        Keep::Failed => {}
+        Keep::Running { starts, last } => {
+            if now.saturating_duration_since(last) < KEEP_EVERY {
+                return;
+            }
+            *slot = if live_thread(a, hash).is_some() {
+                Keep::Running { starts, last: now }
+            } else {
+                log(&format!("keep hash=0x{hash:08x} stopped"));
+                Keep::Idle {
+                    starts,
+                    last: Some(now),
+                }
+            };
+        }
+        Keep::Idle { starts, last } => {
+            if last.is_some_and(|l| now.saturating_duration_since(l) < KEEP_EVERY) {
+                return;
+            }
+            if live_thread(a, hash).is_some() {
+                log(&format!("keep hash=0x{hash:08x} already_running"));
+                *slot = Keep::Running { starts, last: now };
+                return;
+            }
+            if starts >= MAX_STARTS {
+                log(&format!("keep hash=0x{hash:08x} gave_up starts={starts}"));
+                *slot = Keep::Failed;
+                return;
+            }
+            let Some(idx) = program_index(a, hash) else {
+                log(&format!("keep hash=0x{hash:08x} not_registered"));
+                *slot = Keep::Failed;
+                return;
+            };
+            match loaded_program(a, idx) {
+                Some(p) if p != 0 => *slot = keep_start(a, hash, starts, now),
+                // SAFETY: main thread, script tick.
+                Some(_) if unsafe { request_program(a, idx) } => {
+                    *slot = Keep::Loading { starts, since: now };
+                }
+                _ => {
+                    log(&format!("keep hash=0x{hash:08x} request_failed"));
+                    *slot = Keep::Failed;
+                }
+            }
+        }
+        Keep::Loading { starts, since } => {
+            let idx = program_index(a, hash).unwrap_or(0);
+            if loaded_program(a, idx).is_some_and(|p| p != 0) {
+                *slot = keep_start(a, hash, starts, now);
+            } else if now.saturating_duration_since(since) >= LOAD_TIMEOUT {
+                log(&format!("keep hash=0x{hash:08x} load_timeout"));
+                *slot = Keep::Failed;
+            }
+        }
+    }
+}
+
+fn keep_start(a: &ScriptAddrs, hash: u32, starts: u8, now: Instant) -> Keep {
+    log(&format!("keep hash=0x{hash:08x} starting"));
+    // SAFETY: only reached from `keep_running`, on the main thread inside the script tick.
+    let tid = unsafe { start(a, hash) };
+    log(&format!("keep hash=0x{hash:08x} tid={tid}"));
+    if tid == 0 {
+        return Keep::Idle {
+            starts: starts + 1,
+            last: Some(now),
+        };
+    }
+    Keep::Running {
+        starts: starts + 1,
+        last: now,
+    }
+}
