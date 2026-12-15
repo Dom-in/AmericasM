@@ -37,6 +37,8 @@ pub const MAX_VEHICLES_PER_SNAPSHOT_PACKET: usize = 9;
 
 /// Bitflags for [`VehicleState::flags`].
 pub mod vehicle_flags {
+    /// The driver's horn sounds. Bits 7 and 8 are kept for the turn indicators.
+    pub const HORN: u16 = 1 << 9;
     pub const HEADLIGHTS: u16 = 1 << 0;
     pub const HIGHBEAMS: u16 = 1 << 1;
     pub const SIREN_LIGHTS: u16 = 1 << 2;

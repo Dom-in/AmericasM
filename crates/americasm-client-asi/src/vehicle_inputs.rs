@@ -44,6 +44,8 @@ pub struct RemoteInputs {
     /// Last inputs, the server tick that carried them and when it was first seen.
     last: Option<(VehicleInputs, Option<u32>, Instant)>,
     logged: bool,
+    /// The driver's horn, which comes with the vehicle flags.
+    pub horn: crate::vehicle_horn::RemoteHorn,
 }
 
 impl RemoteInputs {

@@ -100,6 +100,7 @@ pub mod vehicle_look;
 pub mod voice_listen;
 pub mod ui_theme;
 pub mod vehicle_inputs;
+pub mod vehicle_horn;
 pub mod wardrobe_full;
 pub mod model_sweep;
 pub mod wardrobe_sweep;
