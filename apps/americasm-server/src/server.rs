@@ -14226,13 +14226,14 @@ impl Server {
                 self.sync_voice_radio_freq(target);
             }
         } else {
+            let max_value_bytes = client_bag_value_limit(&delta.key);
             match self.state_bags.apply_client_write_with_quota(
                 sender_id,
                 delta.target,
                 delta.key,
                 delta.value,
                 MAX_CLIENT_KEYS_PER_PLAYER,
-                MAX_CLIENT_BAG_VALUE_BYTES,
+                max_value_bytes,
             ) {
                 Ok(Some(canonical)) => {
                     if canonical.replicated {
@@ -18956,6 +18957,17 @@ pub fn is_client_writable_entity_bag_key(key: &str) -> bool {
         || key
             .strip_prefix("entity:custom:")
             .is_some_and(|s| !s.is_empty())
+}
+
+/// Most bytes a client may write into one State Bag value under `key`. A car's look (variant
+/// preset plus up to 64 fitted parts, 261 bytes) gets the wire's full byte-value size; every
+/// other key keeps [`MAX_CLIENT_BAG_VALUE_BYTES`].
+pub fn client_bag_value_limit(key: &str) -> usize {
+    if key == "entity:look" {
+        americasm_proto::MAX_BAG_BYTES_LEN
+    } else {
+        MAX_CLIENT_BAG_VALUE_BYTES
+    }
 }
 
 /// Checks whether a client-relayed `NetEvent` name matches the server's explicit allowlist.
@@ -24922,6 +24934,16 @@ mod tests {
             .unwrap();
         server.flush_script_outputs(Instant::now());
         assert_eq!(server.voice_router.radio_freq(bob), 0);
+    }
+
+    #[test]
+    fn a_full_car_look_fits_a_client_bag_write_and_other_keys_keep_the_small_cap() {
+        // Variant preset plus 64 fitted parts, as the client encodes it.
+        let look_len = 1 + 4 + 64 * 4;
+        assert!(client_bag_value_limit("entity:look") >= look_len);
+        assert!(client_bag_value_limit("entity:look") <= americasm_proto::MAX_BAG_BYTES_LEN);
+        assert_eq!(client_bag_value_limit("entity:anim"), MAX_CLIENT_BAG_VALUE_BYTES);
+        assert_eq!(client_bag_value_limit("player:anim"), MAX_CLIENT_BAG_VALUE_BYTES);
     }
 
     #[test]
