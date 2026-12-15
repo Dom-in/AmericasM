@@ -172,6 +172,75 @@ impl MoveKeeper {
     }
 }
 
+/// A seat lost this soon after the story script tried to place the player is given back.
+pub const SEAT_BACK_FOR_MS: u64 = 1_000;
+/// Time between two tries to put the player back in the seat.
+pub const SEAT_BACK_RETRY: Duration = Duration::from_millis(250);
+
+/// A seat in a vehicle, with what it takes to tell later that the vehicle is still the same one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seat {
+    pub veh: usize,
+    pub handle: u32,
+    pub vtable: usize,
+    pub seat: i8,
+}
+
+/// Remembers the seat the player sits in, tick by tick, and says when to put the player back in
+/// it: the story script's timed start takes a seated player out of the car on its way to
+/// placing them, by a call the guard may not know by name.
+#[derive(Debug, Default)]
+pub struct SeatKeeper {
+    last: Option<Seat>,
+    tried_at: Option<Instant>,
+    given_back: u32,
+}
+
+impl SeatKeeper {
+    /// How many times the player was put back in a seat.
+    pub fn given_back(&self) -> u32 {
+        self.given_back
+    }
+
+    /// Forgets the seat (new session, respawn).
+    pub fn reset(&mut self) {
+        self.last = None;
+        self.tried_at = None;
+    }
+
+    /// One tick. `seated` is the seat the player is in now; `since_act_ms` how long ago the
+    /// story script last tried to place the player inside the engine. Returns the seat to put
+    /// the player back in: they sat in it at the last tick, are out of it now, and the story
+    /// script acted within [`SEAT_BACK_FOR_MS`]. A seat left at any other time is the player's
+    /// own doing and is forgotten.
+    pub fn step(
+        &mut self,
+        seated: Option<Seat>,
+        since_act_ms: Option<u64>,
+        now: Instant,
+    ) -> Option<Seat> {
+        if let Some(seat) = seated {
+            self.last = Some(seat);
+            self.tried_at = None;
+            return None;
+        }
+        if !since_act_ms.is_some_and(|ms| ms < SEAT_BACK_FOR_MS) {
+            self.reset();
+            return None;
+        }
+        let seat = self.last?;
+        if self
+            .tried_at
+            .is_some_and(|t| now.saturating_duration_since(t) < SEAT_BACK_RETRY)
+        {
+            return None;
+        }
+        self.tried_at = Some(now);
+        self.given_back += 1;
+        Some(seat)
+    }
+}
+
 /// Test setting `AMERICASM_STORY_MOVES`: `log` only logs a foreign move, anything else (and
 /// unset) undoes it.
 pub fn undo_on(env: Option<&str>) -> bool {
@@ -267,6 +336,38 @@ mod tests {
         // A reset forgets the spot: the first tick of a new session is never a jump.
         k.reset();
         assert_eq!(k.step(SPOT, false, false, ms(t0, 500)), Step::Fine);
+    }
+
+    #[test]
+    fn a_seat_the_story_start_takes_is_given_back_and_one_the_player_leaves_is_not() {
+        let t0 = Instant::now();
+        let car = Seat {
+            veh: 0x1000,
+            handle: 0x0044_0056,
+            vtable: 0x2000,
+            seat: 0,
+        };
+        let mut k = SeatKeeper::default();
+        // Seated, and the story script has never acted: nothing to do.
+        assert_eq!(k.step(Some(car), None, t0), None);
+        // The player gets out on their own.
+        assert_eq!(k.step(None, None, ms(t0, 50)), None);
+        // The story script acts a moment later: the seat was already forgotten.
+        assert_eq!(k.step(None, Some(10), ms(t0, 100)), None);
+        // Seated again; the story start takes the seat in the same tick it acts.
+        assert_eq!(k.step(Some(car), Some(60), ms(t0, 150)), None);
+        assert_eq!(k.step(None, Some(5), ms(t0, 200)), Some(car));
+        // Not back yet: not tried again at once, then once more.
+        assert_eq!(k.step(None, Some(55), ms(t0, 250)), None);
+        assert_eq!(k.step(None, Some(305), ms(t0, 500)), Some(car));
+        assert_eq!(k.given_back(), 2);
+        // Back in the seat. Long after, the player leaves: theirs to leave.
+        assert_eq!(k.step(Some(car), Some(400), ms(t0, 600)), None);
+        assert_eq!(k.step(None, Some(5_000), ms(t0, 5_200)), None);
+        assert_eq!(k.step(None, Some(5_050), ms(t0, 5_250)), None);
+        // Seated while the story acts and never taken out: nothing is done.
+        assert_eq!(k.step(Some(car), Some(0), ms(t0, 6_000)), None);
+        assert_eq!(k.given_back(), 2);
     }
 
     #[test]

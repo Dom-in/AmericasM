@@ -12,7 +12,7 @@
 //! each kind are logged as `story_guard`, so a game run shows what the script tried.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::boot_spawn::STORY_MAIN_SCRIPT;
 
@@ -457,10 +457,13 @@ fn on_guarded_native(regs: &mut americasm_hook::HookRegs, index: usize) {
     );
 }
 
-/// The local player's character, for [`on_engine_move`]. Set by the client's tick.
-static LOCAL_PED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The local player's character, for the engine hooks. Set by the client's tick.
+static LOCAL_PED: AtomicUsize = AtomicUsize::new(0);
 static ENGINE_MOVES_SKIPPED: AtomicU64 = AtomicU64::new(0);
-static ENGINE_LINES: AtomicU32 = AtomicU32::new(0);
+static ENGINE_LINES: [AtomicU32; ENGINE_HOOKS.len()] =
+    [const { AtomicU32::new(0) }; ENGINE_HOOKS.len()];
+/// Engine hooks named in `AMERICASM_STORY_GUARD_ALLOW`: logged, never skipped. One bit each.
+static ENGINE_LET_THROUGH: AtomicU32 = AtomicU32::new(0);
 
 /// Tells the guard which character is the local player's (0: none).
 pub fn set_local_ped(ped: usize) {
@@ -472,96 +475,260 @@ pub fn engine_moves_skipped() -> u64 {
     ENGINE_MOVES_SKIPPED.load(Ordering::Relaxed)
 }
 
-/// The two engine functions a move of a character ends in, whichever native asked for it.
-const ENGINE_MOVES: [&str; 2] = ["engine_teleport", "engine_set_position"];
+/// How long ago the story script last tried, inside the engine, to move the player's character
+/// or take it out of its vehicle; `None`: never. The client's tick puts a player back in the
+/// seat when the seat is lost right after.
+pub fn ms_since_place_act() -> Option<u64> {
+    match LAST_PLACE_ACT_MS.load(Ordering::Relaxed) {
+        0 => None,
+        last => Some(guard_ms().saturating_sub(last)),
+    }
+}
 
-/// True when the engine is about to move `ped` for the story script: the character is the local
-/// player's, and the story script is the one calling.
+/// The engine functions [`install_engine`] hooks, in the order of its `targets`: the two a move
+/// of a character ends in, the one that takes a character out of a vehicle, and the one that
+/// deletes a vehicle, whichever native asked for it.
+pub const ENGINE_HOOKS: [&str; 4] = [
+    "engine_teleport",
+    "engine_set_position",
+    "engine_out_of_vehicle",
+    "engine_veh_destroy",
+];
+const ENGINE_OUT_OF_VEHICLE: usize = 2;
+const ENGINE_VEH_DESTROY: usize = 3;
+
+/// The vehicles this client keeps for the session (the ones it shares with the server and the
+/// one the player sits in): the story script may not delete them. Set by the client's tick.
+static KEPT_VEHICLES: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+static KEPT_VEHICLES_N: AtomicUsize = AtomicUsize::new(0);
+
+/// Replaces the list of vehicles the story script may not delete.
+pub fn set_kept_vehicles(vehicles: impl Iterator<Item = usize>) {
+    let mut n = 0;
+    for veh in vehicles.filter(|v| *v != 0).take(KEPT_VEHICLES.len()) {
+        KEPT_VEHICLES[n].store(veh, Ordering::Relaxed);
+        n += 1;
+    }
+    KEPT_VEHICLES_N.store(n, Ordering::Relaxed);
+}
+
+fn is_kept_vehicle(veh: usize) -> bool {
+    let n = KEPT_VEHICLES_N
+        .load(Ordering::Relaxed)
+        .min(KEPT_VEHICLES.len());
+    veh != 0
+        && KEPT_VEHICLES[..n]
+            .iter()
+            .any(|k| k.load(Ordering::Relaxed) == veh)
+}
+
+/// True when the engine is about to move `ped`, or take it out of its vehicle, for the story
+/// script: the character is the local player's, and the story script is the one calling.
 fn drops_engine_move(ped: usize, local_ped: usize, story_calling: bool) -> bool {
     local_ped != 0 && ped == local_ped && story_calling
 }
 
-/// Entry of one of [`ENGINE_MOVES`]: `rcx` is the character, `rdx` points at the place.
-fn on_engine_move(regs: &mut americasm_hook::HookRegs, which: usize) {
+/// True when the engine is about to delete a vehicle for the story script that is not the
+/// script's to delete.
+fn drops_veh_destroy(kept: bool, story_calling: bool) -> bool {
+    kept && story_calling
+}
+
+/// The character a vehicle-seat part (`rcx` of the take-out function) belongs to: the function
+/// itself starts by reading it from `+8` and masking the low four bits off.
+fn seat_part_owner(part: usize) -> usize {
+    if !crate::discovery::is_readable_range(part + 8, 8) {
+        return 0;
+    }
+    // SAFETY: 8 readable bytes checked above.
+    unsafe { ((part + 8) as *const usize).read_unaligned() & !0xF }
+}
+
+/// Milliseconds since the guard was first asked (never 0), for [`LAST_PLACE_ACT_MS`].
+fn guard_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1
+}
+
+/// When the story script last tried to place the player ([`guard_ms`]; 0: never).
+static LAST_PLACE_ACT_MS: AtomicU64 = AtomicU64::new(0);
+/// A kept vehicle deleted by someone else this soon after is logged with its callers.
+const DESTROY_WATCH_MS: u64 = 3_000;
+
+fn note_place_act() {
+    LAST_PLACE_ACT_MS.store(guard_ms(), Ordering::Relaxed);
+}
+
+/// Entry of one of [`ENGINE_HOOKS`]. Moves: `rcx` is the character, `rdx` points at the place.
+/// Take-out: `rcx` is the character's seat part, `rdx` the flags. Delete: `rcx` is the vehicle.
+fn on_engine_call(regs: &mut americasm_hook::HookRegs, which: usize) {
     let local = LOCAL_PED.load(Ordering::Relaxed);
-    // Almost every call is for some other entity: one compare and out.
-    if local == 0 || regs.rcx as usize != local {
+    let subject = regs.rcx as usize;
+    let mut skip = match which {
+        ENGINE_VEH_DESTROY => {
+            if crate::native_invoker::in_own_call() || !is_kept_vehicle(subject) {
+                return;
+            }
+            if !drops_veh_destroy(true, story_is_calling()) {
+                // Not the story script's call: only worth a line right after it placed the
+                // player, when the cars around the player have been seen to go.
+                let last = LAST_PLACE_ACT_MS.load(Ordering::Relaxed);
+                if last != 0 && guard_ms().saturating_sub(last) < DESTROY_WATCH_MS {
+                    log_engine_call(regs, which, false, format!("veh={subject:#x} late=1"));
+                }
+                return;
+            }
+            true
+        }
+        ENGINE_OUT_OF_VEHICLE => {
+            // Rare, and almost never the story script's: checked first, it costs one compare.
+            if local == 0 || !story_is_calling() {
+                return;
+            }
+            drops_engine_move(seat_part_owner(subject), local, true)
+        }
+        _ => {
+            // Almost every call is for some other entity: one compare and out.
+            if local == 0 || subject != local {
+                return;
+            }
+            drops_engine_move(subject, local, story_is_calling())
+        }
+    };
+    if !skip {
         return;
     }
-    if !drops_engine_move(regs.rcx as usize, local, story_is_calling()) {
-        return;
+    if ENGINE_LET_THROUGH.load(Ordering::Relaxed) & (1 << which) != 0 {
+        skip = false;
     }
-    regs.skip_call = 1;
-    ENGINE_MOVES_SKIPPED.fetch_add(1, Ordering::Relaxed);
-    if ENGINE_LINES.fetch_add(1, Ordering::Relaxed) >= MAX_LINES {
+    let what = match which {
+        ENGINE_VEH_DESTROY => format!("veh={subject:#x}"),
+        ENGINE_OUT_OF_VEHICLE => format!("flags={:#x}", regs.rdx),
+        _ => {
+            let at = regs.rdx as usize;
+            if crate::discovery::is_readable_range(at, 12) {
+                // SAFETY: 12 readable bytes checked above: three floats.
+                let v = unsafe { (at as *const [f32; 3]).read_unaligned() };
+                format!("to=[{:.1},{:.1},{:.1}]", v[0], v[1], v[2])
+            } else {
+                "to=?".to_owned()
+            }
+        }
+    };
+    if skip {
+        regs.skip_call = 1;
+        if which != ENGINE_VEH_DESTROY {
+            if which != ENGINE_OUT_OF_VEHICLE {
+                ENGINE_MOVES_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            note_place_act();
+        }
+    }
+    log_engine_call(regs, which, skip, what);
+}
+
+/// One line for an engine call the guard dropped or saw, with who called: not many per hook.
+fn log_engine_call(regs: &mut americasm_hook::HookRegs, which: usize, skip: bool, what: String) {
+    let Some(lines) = ENGINE_LINES.get(which) else {
+        return;
+    };
+    if lines.fetch_add(1, Ordering::Relaxed) >= MAX_LINES {
         return;
     }
     // The stub's frame: the function's return address sits this far above the registers.
-    let via = natives_on_stack((regs as *mut americasm_hook::HookRegs as usize) + 0xA8);
-    let at = regs.rdx as usize;
-    let to = if crate::discovery::is_readable_range(at, 12) {
-        // SAFETY: 12 readable bytes checked above: three floats.
-        let v = unsafe { (at as *const [f32; 3]).read_unaligned() };
-        format!("[{:.1},{:.1},{:.1}]", v[0], v[1], v[2])
-    } else {
-        "?".to_owned()
-    };
+    let callers = callers_on_stack((regs as *mut americasm_hook::HookRegs as usize) + 0xA8);
     crate::diag_log::log(
         "story_guard",
         &format!(
-            "skip {} to={to} via=[{}]",
-            ENGINE_MOVES.get(which).copied().unwrap_or("engine_move"),
-            via.join(",")
+            "{} {} {what} {callers}",
+            if skip { "skip" } else { "seen" },
+            ENGINE_HOOKS.get(which).copied().unwrap_or("engine_call"),
         ),
     );
 }
 
-/// How far up the stack [`natives_on_stack`] looks, in 8-byte cells.
-const STACK_CELLS: usize = 192;
+/// How far up the stack [`callers_on_stack`] looks, in 8-byte cells.
+const STACK_CELLS: usize = 1024;
 /// A return address this close above a native handler's entry is taken to be inside it.
 const HANDLER_SPAN: usize = 0x300;
+/// A return address this close above a native's command function is taken to be inside it.
+const COMMAND_SPAN: usize = 0x1000;
+/// How many names or addresses of each kind one line carries.
+const CALLERS_SHOWN: usize = 6;
 
-/// The natives whose handlers the return addresses above `rsp` lie in, nearest first, as
-/// `hash+offset`: which native the story script called to get here. For the log only.
-fn natives_on_stack(rsp: usize) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for k in 0..STACK_CELLS {
-        let at = rsp + k * 8;
-        if !crate::discovery::is_readable_range(at, 8) {
+/// Who called, from the code addresses on the stack above `rsp`, nearest first, as
+/// `via=[..] cmd=[..] ret=[..]`: natives whose handler an address lies in (or equals: the
+/// script engine keeps the handler in a register that callees save), natives whose command
+/// function an address lies in, and the first addresses themselves as offsets in the game's
+/// image. For the log only: which native the story script called to get here.
+fn callers_on_stack(rsp: usize) -> String {
+    let (mut via, mut cmd, mut ret): (Vec<String>, Vec<String>, Vec<String>) = Default::default();
+    let push = |list: &mut Vec<String>, hash: u64, off: usize| {
+        let name = format!("{hash:#018x}+{off:#x}");
+        if list.len() < CALLERS_SHOWN && !list.iter().any(|o| o.starts_with(&name[..18])) {
+            list.push(name);
+        }
+    };
+    'scan: for chunk in 0..STACK_CELLS / 64 {
+        let from = rsp + chunk * 64 * 8;
+        if !crate::discovery::is_readable_range(from, 64 * 8) {
             break;
         }
-        // SAFETY: 8 readable bytes checked above.
-        let addr = unsafe { (at as *const usize).read_unaligned() };
-        if let Some((hash, off)) = crate::native_invoker::native_below(addr)
-            && off < HANDLER_SPAN
-        {
-            let name = format!("{hash:#018x}+{off:#x}");
-            if !out.iter().any(|o| o.starts_with(&name[..18])) {
-                out.push(name);
+        for k in 0..64 {
+            // SAFETY: the whole 64-cell chunk is readable, checked above.
+            let addr = unsafe { ((from + k * 8) as *const usize).read_unaligned() };
+            let Some(rva) = crate::native_invoker::in_title_image(addr) else {
+                continue;
+            };
+            if ret.len() < CALLERS_SHOWN + 4 {
+                ret.push(format!("{rva:#x}"));
             }
-            if out.len() >= 6 {
-                break;
+            if let Some((hash, off)) = crate::native_invoker::native_below(addr)
+                && off < HANDLER_SPAN
+            {
+                push(&mut via, hash, off);
+            }
+            if let Some((hash, off)) = crate::native_invoker::command_below(addr)
+                && off < COMMAND_SPAN
+            {
+                push(&mut cmd, hash, off);
+            }
+            if via.len() >= CALLERS_SHOWN && cmd.len() >= CALLERS_SHOWN {
+                break 'scan;
             }
         }
     }
-    out
+    format!(
+        "via=[{}] cmd=[{}] ret=[{}]",
+        via.join(","),
+        cmd.join(","),
+        ret.join(",")
+    )
 }
 
 static INSTALL_ENGINE: std::sync::Once = std::sync::Once::new();
 
-/// Hooks the engine's own teleport and set-position functions (once), so that a move of the
-/// player's character the story script asks for by a native the table does not know is dropped
-/// too. `targets` are the functions' addresses, in the order of [`ENGINE_MOVES`]; 0: not found.
+/// Hooks the engine's own functions in [`ENGINE_HOOKS`] (once), so that what the story script
+/// asks for by a native the table does not know is dropped too: a move of the player's
+/// character, taking it out of its vehicle, and deleting a vehicle the client keeps. `targets`
+/// are the functions' addresses, in the order of [`ENGINE_HOOKS`]; 0: not found. A hook named
+/// in `AMERICASM_STORY_GUARD_ALLOW` only logs.
 ///
 /// # Safety
-/// Each non-zero address is the entry of that engine function in the running game, and both
-/// return nothing their callers read.
-pub unsafe fn install_engine(targets: [usize; 2]) {
+/// Each non-zero address is the entry of that engine function in the running game, and none
+/// returns anything its callers read.
+pub unsafe fn install_engine(targets: [usize; ENGINE_HOOKS.len()]) {
     INSTALL_ENGINE.call_once(|| {
+        let allow = std::env::var("AMERICASM_STORY_GUARD_ALLOW").unwrap_or_default();
+        ENGINE_LET_THROUGH.store(engine_let_through_bits(&allow), Ordering::Relaxed);
         let mut done = Vec::new();
         for (which, target) in targets.into_iter().enumerate() {
             if target == 0 {
-                done.push(format!("{}=missing", ENGINE_MOVES[which]));
+                done.push(format!("{}=missing", ENGINE_HOOKS[which]));
                 continue;
             }
             // SAFETY: the caller's contract: a function entry, and nothing read from its return.
@@ -569,7 +736,7 @@ pub unsafe fn install_engine(targets: [usize; 2]) {
                 americasm_hook::EntryDetour::install_skippable_safe(
                     target,
                     "asi::story_guard_engine",
-                    on_engine_move,
+                    on_engine_call,
                     which,
                 )
             };
@@ -577,13 +744,22 @@ pub unsafe fn install_engine(targets: [usize; 2]) {
                 Ok(detour) => {
                     // Kept for the whole session: never unhooked.
                     std::mem::forget(detour);
-                    done.push(format!("{}=hooked", ENGINE_MOVES[which]));
+                    done.push(format!("{}=hooked", ENGINE_HOOKS[which]));
                 }
-                Err(e) => done.push(format!("{}=failed({e:?})", ENGINE_MOVES[which])),
+                Err(e) => done.push(format!("{}=failed({e:?})", ENGINE_HOOKS[which])),
             }
         }
         crate::diag_log::log("story_guard", &format!("engine {}", done.join(" ")));
     });
+}
+
+/// One bit per engine hook named in the comma-separated `allow` list.
+fn engine_let_through_bits(allow: &str) -> u32 {
+    allow
+        .split(',')
+        .map(str::trim)
+        .filter_map(|name| ENGINE_HOOKS.iter().position(|h| *h == name))
+        .fold(0, |bits, which| bits | (1 << which))
 }
 
 /// What [`install`] found: natives hooked, natives the game does not have, and the names of
@@ -838,6 +1014,43 @@ mod tests {
         assert!(!drops_engine_move(other, player, true));
         // No player in the world yet.
         assert!(!drops_engine_move(0, 0, true));
+    }
+
+    #[test]
+    fn only_the_vehicles_the_client_keeps_are_kept_from_the_story_script() {
+        // Not the script's to delete: a kept vehicle, and the story script calling.
+        assert!(drops_veh_destroy(true, true));
+        // The script's own vehicle, or a delete by the game or the client.
+        assert!(!drops_veh_destroy(false, true));
+        assert!(!drops_veh_destroy(true, false));
+
+        set_kept_vehicles([0x1_4000_3000usize, 0, 0x1_4000_4000].into_iter());
+        assert!(is_kept_vehicle(0x1_4000_3000));
+        assert!(is_kept_vehicle(0x1_4000_4000));
+        assert!(!is_kept_vehicle(0x1_4000_5000));
+        assert!(!is_kept_vehicle(0));
+        // The next tick's list replaces this one.
+        set_kept_vehicles([0x1_4000_5000usize].into_iter());
+        assert!(is_kept_vehicle(0x1_4000_5000));
+        assert!(!is_kept_vehicle(0x1_4000_3000));
+        set_kept_vehicles(std::iter::empty());
+        assert!(!is_kept_vehicle(0x1_4000_5000));
+    }
+
+    #[test]
+    fn an_engine_hook_named_in_the_test_setting_only_logs() {
+        assert_eq!(engine_let_through_bits(""), 0);
+        assert_eq!(engine_let_through_bits("set_player_model"), 0);
+        assert_eq!(
+            engine_let_through_bits("set_clock_time, engine_veh_destroy"),
+            1 << ENGINE_VEH_DESTROY
+        );
+        assert_eq!(
+            engine_let_through_bits("engine_out_of_vehicle,engine_teleport"),
+            (1 << ENGINE_OUT_OF_VEHICLE) | 1
+        );
+        assert_eq!(ENGINE_HOOKS[ENGINE_OUT_OF_VEHICLE], "engine_out_of_vehicle");
+        assert_eq!(ENGINE_HOOKS[ENGINE_VEH_DESTROY], "engine_veh_destroy");
     }
 
     #[test]

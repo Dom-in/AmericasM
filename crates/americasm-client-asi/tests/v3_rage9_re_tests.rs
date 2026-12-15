@@ -629,6 +629,43 @@ fn a_code_address_is_named_by_the_native_handler_below_it() {
     assert_eq!(index.handler_below(0x0001_42ff_ffff), None);
 }
 
+/// A return address in the function a native's handler hands over to is named by that native;
+/// a helper two natives share names neither.
+#[test]
+fn a_code_address_is_named_by_the_native_whose_command_it_lies_in() {
+    use americasm::native_invoker::{HANDLER_SCAN, NativeIndex, call_targets};
+
+    const BASE: usize = 0x0001_4000_0000;
+    let image = BASE..BASE + 0x1000_0000;
+    // `call +0x100`, then bytes that look like a call out of the image, then `jmp -0x40`.
+    let mut code = vec![0x48, 0x89, 0xCB, 0xE8, 0x00, 0x01, 0x00, 0x00];
+    code.extend([0xE8, 0xFF, 0xFF, 0xFF, 0x7F]);
+    code.extend([0xE9, 0xC0, 0xFF, 0xFF, 0xFF]);
+    let at = BASE + 0x30_0000;
+    assert_eq!(
+        call_targets(at, &code, &image),
+        vec![at + 8 + 0x100, at + 18 - 0x40]
+    );
+
+    let (a, b) = (BASE + 0x30_0000, BASE + 0x30_1000);
+    let (shared, cmd_a, cmd_b) = (BASE + 0x50_0000, BASE + 0x60_0000, BASE + 0x60_4000);
+    let index = NativeIndex::from_map(BASE, HashMap::from([(0xAAAA, a), (0xBBBB, b)]));
+    let call = |from: usize, to: usize| {
+        let mut c = vec![0xE8];
+        c.extend(((to as i64 - (from as i64 + 5)) as i32).to_le_bytes());
+        c
+    };
+    let entries = index.command_entries(|handler| {
+        let own = if handler == a { cmd_a } else { cmd_b };
+        let mut bytes = call(handler, shared);
+        bytes.extend(call(handler + 5, own));
+        let mut code = [0x90u8; HANDLER_SCAN];
+        code[..bytes.len()].copy_from_slice(&bytes);
+        Some(code)
+    });
+    assert_eq!(entries, vec![(cmd_a, 0xAAAA), (cmd_b, 0xBBBB)]);
+}
+
 #[test]
 fn the_main_story_script_runs_behind_its_guard_unless_the_test_setting_turns_it_off() {
     use americasm::boot_spawn::{

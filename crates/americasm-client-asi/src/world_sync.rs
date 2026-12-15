@@ -3604,6 +3604,11 @@ impl StandaloneWorldSync {
         self.replicated_props.len()
     }
 
+    /// The vehicles this client tracks for the server, as engine pointers.
+    pub fn tracked_vehicle_ptrs(&self) -> impl Iterator<Item = usize> + '_ {
+        self.vehicles.values().map(|rv| rv.veh_ptr)
+    }
+
     /// Returns the server `NetEntityId` if `veh_ptr` is a tracked server-synced vehicle (allowing
     /// the local player to enter and drive any synced parked car seamlessly under its canonical ID).
     pub fn net_id_for_veh_ptr(&self, veh_ptr: usize) -> Option<NetEntityId> {
@@ -10498,6 +10503,11 @@ fn prune_spawn_cooldowns(
     cooldowns.retain(|vid, until| live.contains(vid) && now < *until);
 }
 
+/// The vtable pointer of a live entity, for [`is_valid_vehicle_entity`] later.
+pub fn read_entity_vtable(entity: usize) -> Option<usize> {
+    read_usize_safe(entity).filter(|&v| v >= MIN_USER_ADDR)
+}
+
 /// Validates that `veh_ptr` still points to the exact live `CVehicle` entity (`type == 3`,
 /// matching `handle` and `vtable`) before any write or `DestroyVehicle` call.
 pub fn is_valid_vehicle_entity(
@@ -11516,6 +11526,8 @@ unsafe fn engine_destroy_vehicle(
     // Drop `veh` from RAGE9's pending-vehicle creation table before destroying so early-aborted
     // or newly spawned vehicles never leave dangling handles in `NEW_VEH_TABLE_OFF`.
     let _ = unsafe { engine_veh_pending_drop(base, cv, veh) };
+    // The client's own delete: the story guard's hook on this function lets it through.
+    let _own = crate::native_invoker::OwnCall::enter();
     type DestroyFn = unsafe extern "C" fn(*mut u8, u8);
     let f: DestroyFn = unsafe { std::mem::transmute(base + ws.veh_destroy) };
     unsafe { f(veh as *mut u8, 0) };

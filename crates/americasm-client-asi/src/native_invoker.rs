@@ -449,6 +449,35 @@ impl NativeIndex {
             .map(|(hash, h)| (*hash, addr - *h))
     }
 
+    /// The functions the native handlers call or jump to, sorted by address, each with the one
+    /// native that reaches it: the command behind a native, for naming a return address that
+    /// lies in the command and not in the handler. `read` gives the first bytes of a handler.
+    /// A function more than one handler reaches is a shared helper and is left out.
+    pub fn command_entries(
+        &self,
+        read: impl Fn(usize) -> Option<[u8; HANDLER_SCAN]>,
+    ) -> Vec<(usize, u64)> {
+        let image = self.image_base..self.image_base.saturating_add(IMAGE_SPAN);
+        // Target -> the native that reaches it, and whether a second native does too.
+        let mut seen: HashMap<usize, (u64, bool)> = HashMap::new();
+        for (&hash, &handler) in &self.handlers {
+            let Some(code) = read(handler) else {
+                continue;
+            };
+            for target in call_targets(handler, &code, &image) {
+                let e = seen.entry(target).or_insert((hash, false));
+                e.1 |= e.0 != hash;
+            }
+        }
+        let mut out: Vec<(usize, u64)> = seen
+            .into_iter()
+            .filter(|(_, (_, shared))| !shared)
+            .map(|(target, (hash, _))| (target, hash))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
     /// Number of indexed RAGE9 native handlers.
     #[inline]
     pub fn len(&self) -> usize {
@@ -1105,6 +1134,68 @@ pub fn native_index_len() -> usize {
         .ok()
         .and_then(|g| g.as_ref().map(|idx| idx.len()))
         .unwrap_or(0)
+}
+
+/// How many bytes of a native handler [`NativeIndex::command_entries`] reads.
+pub const HANDLER_SCAN: usize = 0x60;
+/// The title image is taken to end within this many bytes of its base.
+const IMAGE_SPAN: usize = 0x2000_0000;
+
+/// Where the `call rel32` and `jmp rel32` instructions in `code` (which starts at `at`) lead,
+/// kept when inside `image`. Bytes are not decoded as instructions, so a stray match is
+/// possible; a target outside the image is never kept.
+pub fn call_targets(at: usize, code: &[u8], image: &std::ops::Range<usize>) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 5 <= code.len() {
+        if code[i] == 0xE8 || code[i] == 0xE9 {
+            let rel = i32::from_le_bytes([code[i + 1], code[i + 2], code[i + 3], code[i + 4]]);
+            let target = (at + i + 5).wrapping_add_signed(rel as isize);
+            if image.contains(&target) && target != at {
+                out.push(target);
+                i += 5;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// How far `addr` lies into the title image the global index was built from; `None` when it is
+/// outside it.
+pub fn in_title_image(addr: usize) -> Option<usize> {
+    let base = global_index_cell()
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|idx| idx.image_base()))?;
+    (addr >= base && addr - base < IMAGE_SPAN).then(|| addr - base)
+}
+
+static COMMAND_ENTRIES: std::sync::OnceLock<Vec<(usize, u64)>> = std::sync::OnceLock::new();
+
+/// The native whose command function (see [`NativeIndex::command_entries`]) starts closest at
+/// or below `addr`, and how far below. The table is read from the game's code on first use.
+pub fn command_below(addr: usize) -> Option<(u64, usize)> {
+    let entries = COMMAND_ENTRIES.get_or_init(|| {
+        global_index_cell()
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|idx| {
+                    idx.command_entries(|handler| {
+                        crate::discovery::is_readable_range(handler, HANDLER_SCAN).then(|| {
+                            // SAFETY: `HANDLER_SCAN` readable bytes checked just above.
+                            unsafe { (handler as *const [u8; HANDLER_SCAN]).read_unaligned() }
+                        })
+                    })
+                })
+            })
+            .unwrap_or_default()
+    });
+    let at = entries.partition_point(|(entry, _)| *entry <= addr);
+    let (entry, hash) = *entries.get(at.checked_sub(1)?)?;
+    Some((hash, addr - entry))
 }
 
 /// The native whose handler starts closest at or below `addr` in the global index, and how far

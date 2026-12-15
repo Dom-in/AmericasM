@@ -2267,6 +2267,8 @@ pub struct AsiRuntime {
     session_placement: Option<crate::session_switch::SessionPlacement>,
     /// Undoes a move of the player that the game's story script made (see `story_moves`).
     move_keeper: crate::story_moves::MoveKeeper,
+    /// The seat the player sits in, given back when the story script's start takes it.
+    seat_keeper: crate::story_moves::SeatKeeper,
     creator_ped_yaw: f32,
     creator_face_zoom: bool,
     /// QA wardrobe sweep in the Creator (only with `AMERICASM_QA_CAPTURE_DIR`).
@@ -3163,6 +3165,7 @@ impl AsiRuntime {
         // The next script tick runs a fresh reset and placement.
         self.session_placement = None;
         self.move_keeper.reset();
+        self.seat_keeper.reset();
         self.boot_protagonist_reswap_done = false;
         self.world_env_at = None;
         self.local_health = 100.0;
@@ -3308,6 +3311,7 @@ impl AsiRuntime {
             server_join_spawn: None,
             session_placement: None,
             move_keeper: crate::story_moves::MoveKeeper::default(),
+            seat_keeper: crate::story_moves::SeatKeeper::default(),
             creator_ped_yaw: 0.0,
             creator_face_zoom: false,
             wardrobe_sweep: None,
@@ -4030,12 +4034,17 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             let set_position = title
                 .world_sync
                 .map_or(0, |ws| title.base + ws.entity_set_position);
-            // SAFETY: both come from this game's verified signatures, and neither function
+            // SAFETY: all come from this game's verified signatures, and none of the functions
             // returns anything.
             unsafe {
                 crate::story_guard::install_engine([
                     title.base + title.resolved.ped_teleport,
                     set_position,
+                    title
+                        .combat_veh_sync
+                        .ped_set_out_of_vehicle
+                        .map_or(0, |rva| title.base + rva),
+                    title.world_sync.map_or(0, |ws| title.base + ws.veh_destroy),
                 ])
             };
         }
@@ -5058,6 +5067,7 @@ pub fn detach() {
         rt.creator_return = None;
         rt.session_placement = None;
         rt.move_keeper.reset();
+        rt.seat_keeper.reset();
         rt.clear_session_intents();
         rt.creator_frozen_ped = 0;
         rt.creator_preview_appearance = None;
@@ -7277,6 +7287,7 @@ fn run_script_tick_inner(paused: bool) {
             // from the server's spawn and at times under the ground. The player arrives on the
             // spawn all the same.
             rt.move_keeper.reset();
+            rt.seat_keeper.reset();
             if savefree_ready
                 && crate::boot_spawn::story_script_wanted()
                 && let Some(spawn) = rt.boot_machine.as_ref().map(SaveFreeBootMachine::spawn_pos)
@@ -7730,6 +7741,12 @@ fn run_script_tick_inner(paused: bool) {
     // Which seat the game puts us in, and what the car's seat list holds (the other players
     // see the seat we send).
     let seat_key = local_veh_ptr.zip(local_state.as_ref().map(|s| s.seat_idx));
+    if crate::boot_spawn::story_script_wanted() {
+        // The cars the story script may not delete: the shared ones and the player's own.
+        crate::story_guard::set_kept_vehicles(
+            rt.world_sync.tracked_vehicle_ptrs().chain(local_veh_ptr),
+        );
+    }
     if seat_key != rt.last_seat_log {
         rt.last_seat_log = seat_key;
         if let Some((veh, seat)) = seat_key {
@@ -8778,6 +8795,67 @@ fn run_script_tick_inner(paused: bool) {
                 capture_ms,
             );
             synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
+        }
+
+        // The story script's timed start takes a seated player out of the car on its way to
+        // placing them. The guard drops that inside the engine; should the seat be lost all the
+        // same, the player is put back in it here, before the server hears of it.
+        if rt.world_ready && crate::boot_spawn::story_script_wanted() {
+            let seated = local_veh_ptr
+                .zip(local_state.as_ref().map(|s| s.seat_idx))
+                .filter(|&(_, seat)| seat >= 0)
+                .and_then(|(veh, seat)| {
+                    Some(crate::story_moves::Seat {
+                        veh,
+                        handle: read_u32_safe(veh + crate::world_sync::ENTITY_HANDLE_OFF)?,
+                        vtable: crate::world_sync::read_entity_vtable(veh)?,
+                        seat,
+                    })
+                });
+            let since = crate::story_guard::ms_since_place_act();
+            if let Some(back) = rt.seat_keeper.step(seated, since, now) {
+                let alive =
+                    crate::world_sync::is_valid_vehicle_entity(back.veh, back.handle, back.vtable);
+                // SAFETY: main script tick thread, the live local ped, and a vehicle just
+                // checked to be the one the player sat in.
+                let ok = alive
+                    && unsafe {
+                        crate::world_sync::engine_warp_ped_into_vehicle_seat(
+                            title.base,
+                            &title.combat_veh_sync,
+                            local_ped,
+                            back.veh,
+                            back.seat,
+                        )
+                    };
+                if ok {
+                    rt.world_sync.note_local_seat_warp(local_ped, back.veh, now);
+                    let capture_ms = rt.transport.local_tick_ms();
+                    (local_state, local_veh_ptr) = read_local_player_state_with_vehicle(
+                        title.base,
+                        &title.extended_sync,
+                        &title.combat_veh_sync,
+                        local_ped,
+                        rt.local_downed,
+                        &rt.world_sync,
+                        capture_ms,
+                    );
+                    synced_ptr_nid =
+                        local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
+                }
+                crate::diag_log::log(
+                    "story_seat_given_back",
+                    &format!(
+                        "n={} ok={ok} alive={alive} seat={} veh_h=0x{:08x} seated_now={} \
+                         since_ms={}",
+                        rt.seat_keeper.given_back(),
+                        back.seat,
+                        back.handle,
+                        local_veh_ptr.is_some(),
+                        since.unwrap_or(0)
+                    ),
+                );
+            }
         }
 
         // The story script can still place its character (a scene's marks, a respawn of its
