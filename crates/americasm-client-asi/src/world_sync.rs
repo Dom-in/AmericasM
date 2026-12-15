@@ -14257,6 +14257,11 @@ unsafe fn engine_apply_vehicle_visuals(
                 let f: SetLightsFn = unsafe { std::mem::transmute(base + rva) };
                 unsafe { f(rv.veh_ptr as *mut u8, eff_flags & lights_mask) };
             } else {
+                // The natives are what visibly turns a car's lights on; the component bits keep
+                // the car's own state in step with what the driver's game reads.
+                let _ = unsafe {
+                    apply_vehicle_lights_native(base, cv, rv.veh_ptr, eff_flags & lights_mask)
+                };
                 let _ = unsafe {
                     apply_vehicle_lights_comp(base, cv, rv.veh_ptr, eff_flags & lights_mask)
                 };
@@ -16476,8 +16481,8 @@ const VEH_ECS_ENTITY_ID_OFF: usize = 0x9c;
 const VEH_LIGHTS_FLAGS_OFF: usize = 0x10;
 
 /// Applies replicated vehicle headlights/highbeams/brake lights directly to RAGE9's
-/// `CVehicleLightsComponent` (`veh_comp_lights_get` -> atomic bitflags `0x100`/`0x800`/`0x1000`
-/// at `[comp + 0x10]`), with full pointer/readable/writable safety guards and graceful fallback.
+/// `CVehicleLightsComponent` (`veh_comp_lights_get` -> atomic bitflags `0x8` headlights,
+/// `0x800` high beams, `0x1000` brake lights at `[comp + 0x10]`), with full pointer/readable/writable safety guards and graceful fallback.
 ///
 /// # Safety
 /// Must run on the main script tick thread with a valid live `veh_ptr`.
@@ -16512,14 +16517,14 @@ pub unsafe fn apply_vehicle_lights_comp(
     let flags_ptr = (comp_ptr + VEH_LIGHTS_FLAGS_OFF) as *const std::sync::atomic::AtomicU32;
     let flags = unsafe { &*flags_ptr };
     if (light_flags & vehicle_flags::HEADLIGHTS) != 0 {
-        flags.fetch_or(0x100, std::sync::atomic::Ordering::AcqRel);
+        flags.fetch_or(VEH_LIGHT_BIT_HEADLIGHTS, std::sync::atomic::Ordering::AcqRel);
     } else {
-        flags.fetch_and(!0x100, std::sync::atomic::Ordering::AcqRel);
+        flags.fetch_and(!VEH_LIGHT_BIT_HEADLIGHTS, std::sync::atomic::Ordering::AcqRel);
     }
     if (light_flags & vehicle_flags::HIGHBEAMS) != 0 {
-        flags.fetch_or(0x800, std::sync::atomic::Ordering::AcqRel);
+        flags.fetch_or(VEH_LIGHT_BIT_HIGHBEAMS, std::sync::atomic::Ordering::AcqRel);
     } else {
-        flags.fetch_and(!0x800, std::sync::atomic::Ordering::AcqRel);
+        flags.fetch_and(!VEH_LIGHT_BIT_HIGHBEAMS, std::sync::atomic::Ordering::AcqRel);
     }
     if (light_flags & vehicle_flags::BRAKE_LIGHTS) != 0 {
         flags.fetch_or(0x1000, std::sync::atomic::Ordering::AcqRel);
@@ -16531,8 +16536,60 @@ pub unsafe fn apply_vehicle_lights_comp(
 
 /// Headlight and high-beam bits in the light-state bitmask of `CVehicleLightsComponent`, the
 /// same bits [`apply_vehicle_lights_comp`] writes on other players' cars.
-const VEH_LIGHT_BIT_HEADLIGHTS: u32 = 0x100;
+///
+/// Headlights are 0x8: a driver's H press turns the word from 0x0 to 0x8 on this build (Vonsek's
+/// test and the user's own drive), while SET_VEHICLE_LIGHTS leaves the word alone (it keeps its
+/// override in another component). 0x100, which an older build used, never showed.
+/// The high-beam bit is not confirmed on this build: no run has shown it set yet.
+const VEH_LIGHT_BIT_HEADLIGHTS: u32 = 0x8;
 const VEH_LIGHT_BIT_HIGHBEAMS: u32 = 0x800;
+
+/// Turns a car's headlights and high beams on or off with SET_VEHICLE_LIGHTS (2 always on, 1
+/// always off) and SET_VEHICLE_FULLBEAM, which visibly light the car on this build. `false` when
+/// the car has no script handle or a native is not there.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn apply_vehicle_lights_native(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    light_flags: u16,
+) -> bool {
+    let Some(guid) = (unsafe { entity_ptr_to_native_guid(base, cv, veh_ptr) }) else {
+        return false;
+    };
+    let (mode, full) = vehicle_light_natives_for(light_flags);
+    let mut lights = crate::native_invoker::NativeCallArgs::with_returns(0);
+    lights.push_guid(guid).push_i32(mode);
+    let mut beam = crate::native_invoker::NativeCallArgs::with_returns(0);
+    beam.push_guid(guid).push_bool(full);
+    // SAFETY: main script thread, with the script handle of a live vehicle.
+    let lit = unsafe {
+        crate::native_invoker::invoke_sync_optional(
+            crate::native_hashes::SET_VEHICLE_LIGHTS,
+            &mut lights,
+        )
+    }
+    .is_some();
+    // SAFETY: as above.
+    let beamed = unsafe {
+        crate::native_invoker::invoke_sync_optional(
+            crate::native_hashes::SET_VEHICLE_FULLBEAM,
+            &mut beam,
+        )
+    }
+    .is_some();
+    lit && beamed
+}
+
+/// SET_VEHICLE_LIGHTS mode and SET_VEHICLE_FULLBEAM value for a car's `vehicle_flags`. High
+/// beams without headlights still turn the headlights on, as a driver's high beams do.
+fn vehicle_light_natives_for(light_flags: u16) -> (i32, bool) {
+    let full = light_flags & vehicle_flags::HIGHBEAMS != 0;
+    let on = full || light_flags & vehicle_flags::HEADLIGHTS != 0;
+    (if on { 2 } else { 1 }, full)
+}
 
 /// `vehicle_flags::HEADLIGHTS` / `HIGHBEAMS` for the raw light bits of a car's lights component.
 pub fn vehicle_light_flags_from_bits(bits: u32) -> u16 {
@@ -20535,16 +20592,23 @@ mod layout_tests {
     #[test]
     fn local_car_light_bits_become_headlight_and_high_beam_flags() {
         assert_eq!(vehicle_light_flags_from_bits(0), 0);
+        // H on this build: 0x0 -> 0x8.
+        assert_eq!(vehicle_light_flags_from_bits(0x8), vehicle_flags::HEADLIGHTS);
         assert_eq!(
-            vehicle_light_flags_from_bits(0x100),
-            vehicle_flags::HEADLIGHTS
-        );
-        assert_eq!(
-            vehicle_light_flags_from_bits(0x100 | 0x800),
+            vehicle_light_flags_from_bits(0x8 | 0x800),
             vehicle_flags::HEADLIGHTS | vehicle_flags::HIGHBEAMS
         );
-        // Brake lights and unknown bits are not sent as headlights.
-        assert_eq!(vehicle_light_flags_from_bits(0x1000 | 0x7), 0);
+        // The old 0x100 bit, brake lights and the other low bits are not headlights.
+        assert_eq!(vehicle_light_flags_from_bits(0x100), 0);
+        assert_eq!(vehicle_light_flags_from_bits(0x1000 | 0x7 | 0x200), 0);
+        // Natives for the receiving side.
+        assert_eq!(vehicle_light_natives_for(0), (1, false));
+        assert_eq!(vehicle_light_natives_for(vehicle_flags::HEADLIGHTS), (2, false));
+        assert_eq!(vehicle_light_natives_for(vehicle_flags::HIGHBEAMS), (2, true));
+        assert_eq!(
+            vehicle_light_natives_for(vehicle_flags::HEADLIGHTS | vehicle_flags::BRAKE_LIGHTS),
+            (2, false)
+        );
         // Round trip with the bits `apply_vehicle_lights_comp` writes on remote cars.
         for flags in [
             0,
@@ -20554,7 +20618,7 @@ mod layout_tests {
         ] {
             let mut bits = 0u32;
             if flags & vehicle_flags::HEADLIGHTS != 0 {
-                bits |= 0x100;
+                bits |= 0x8;
             }
             if flags & vehicle_flags::HIGHBEAMS != 0 {
                 bits |= 0x800;
