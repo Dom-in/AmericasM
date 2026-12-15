@@ -175,7 +175,7 @@ A typo or a value other than `true` or `false` stops the server at start with th
 
 Scripts read any switch with `GetStorySwitch("name")`, which returns `true`, `false`, or `nil` for a name that isn't a switch. A replacement weapon wheel, for example, shows itself when `GetStorySwitch("disable_native_weapon_wheel")` is `true`. Hiding a game system keeps its key free for scripts: they still see the key press, the game doesn't.
 
-The game's own weapon wheel and phone are on in multiplayer unless a switch hides them. Highlight mode, focus mode and the radio wheel in a car are driven by the game's main story script, which is off in multiplayer for now: on its own it slows the game's clock and moves the player. Their switches take effect once it runs again; the story itself (intro, missions, cutscenes, phone calls) stays off either way.
+The game's own systems are on in multiplayer unless a switch hides them: highlight and focus mode, the weapon wheel, the phone, and in a car the radio wheel with its vehicle entries. The game's main story script runs to drive them, while the story itself (intro, missions, cutscenes, phone calls) stays off: the client drops that script's own changes to the player's character and position and to the game's clock, speed and weather. Time always runs at normal speed, also while an ability is in use.
 
 ---
 

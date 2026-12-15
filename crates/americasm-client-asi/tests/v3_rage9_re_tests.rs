@@ -579,18 +579,24 @@ fn observe_mode_logs_each_script_once() {
 }
 
 #[test]
-fn the_main_story_script_runs_only_when_asked_for() {
+fn the_main_story_script_runs_behind_its_guard_unless_the_test_setting_turns_it_off() {
     use americasm::boot_spawn::{
         MP_SCRIPT_ALLOWLIST, STORY_MAIN_SCRIPT, allow_extra_script, disallow_extra_script,
-        is_allowlisted_script, story_main_script_on,
+        is_allowlisted_script, story_main_script_on, story_script_may_run,
     };
-    assert!(!story_main_script_on(""));
-    assert!(!story_main_script_on("0"));
-    assert!(!story_main_script_on("off"));
+    assert!(story_main_script_on(""));
     assert!(story_main_script_on("1"));
-    assert!(story_main_script_on(" ON "));
+    assert!(story_main_script_on("on"));
+    assert!(!story_main_script_on("0"));
+    assert!(!story_main_script_on(" OFF "));
 
-    // It is let through at start-up, not built in, so it stays out unless asked for.
+    // Never unguarded: until its guard is in place it may not run. Other scripts are not
+    // this rule's business.
+    assert!(!story_script_may_run(STORY_MAIN_SCRIPT, false));
+    assert!(story_script_may_run(STORY_MAIN_SCRIPT, true));
+    assert!(story_script_may_run(0xb407_af85, false));
+
+    // It is let through at start-up, not built in, so the test setting can keep it out.
     assert_eq!(STORY_MAIN_SCRIPT, 0x5b5e_effe);
     assert!(!MP_SCRIPT_ALLOWLIST.contains(&STORY_MAIN_SCRIPT));
     assert!(allow_extra_script(STORY_MAIN_SCRIPT));
@@ -692,72 +698,79 @@ fn ability_switches_pick_the_slots_to_turn_off() {
 }
 
 #[test]
-fn an_ability_is_told_once_when_on_and_again_and_again_when_off() {
-    use americasm::story_abilities::plan;
+fn a_shown_ability_is_handed_out_and_a_hidden_one_never_is() {
+    use americasm::story_abilities::{Call, KINDS, SLOTS, plan};
 
-    // Nothing hidden, nothing told: no call at all, refresh or not.
-    assert_eq!(plan([false, false], [false, false], false), [None, None]);
-    assert_eq!(plan([false, false], [false, false], true), [None, None]);
+    // Shown and missing: handed out. Shown and there: left alone.
+    assert_eq!(plan(false, false, false), Some(Call::Give));
+    assert_eq!(plan(false, true, false), None);
+    // Hidden and missing: nothing, so a press of both sticks finds no ability to start.
+    assert_eq!(plan(true, false, false), None);
+    assert_eq!(plan(true, false, true), None);
+    // Hidden but there (handed out before the switch changed): told off, again and again.
+    assert_eq!(plan(true, true, false), Some(Call::Off));
+    assert_eq!(plan(true, true, true), Some(Call::Off));
+    // Shown again after being held off: turned back on once.
+    assert_eq!(plan(false, true, true), Some(Call::On));
 
-    // A switch flips: only its slot is told.
-    assert_eq!(
-        plan([false, false], [false, true], false),
-        [None, Some(true)]
-    );
-    assert_eq!(
-        plan([false, true], [false, false], false),
-        [None, Some(false)]
-    );
-
-    // Nothing changed: quiet until a refresh, which repeats only the slots that are off.
-    assert_eq!(plan([true, false], [true, false], false), [None, None]);
-    assert_eq!(plan([true, false], [true, false], true), [Some(true), None]);
-    assert_eq!(
-        plan([true, true], [false, true], true),
-        [Some(false), Some(true)]
-    );
+    // The two kinds the game's story script hands out, one per slot.
+    assert_eq!(KINDS.len(), SLOTS);
+    assert_eq!(KINDS, [2, 9]);
 }
 
 #[test]
-fn ability_switches_follow_the_character_and_the_clock() {
-    use americasm::native_invoker::NativeGuid;
-    use americasm::story_abilities::{REFRESH_EVERY, Told};
+fn abilities_follow_the_switches_the_character_and_the_clock() {
+    use americasm::story_abilities::{CHECK_EVERY, Call, Keeper};
     use std::time::{Duration, Instant};
 
     let t0 = Instant::now();
-    let ped = NativeGuid([1, 2]);
-    let other = NativeGuid([3, 4]);
-    let mut told = Told::default();
+    let shown = [false, false];
+    let mut k = Keeper::new();
 
-    // Everything shown: never anything to do, for any character.
-    assert!(told.idle([false, false], t0));
-    assert_eq!(told.due(ped, [false, false], t0), [None, None]);
+    // A new character has no abilities: asked at once, then both are handed out.
+    assert!(k.busy(shown, t0));
+    assert!(k.check_due(t0));
+    k.checked([false, false], t0);
+    assert_eq!(k.due(shown, true), [Some(Call::Give), Some(Call::Give)]);
+    assert!(k.made(0, Call::Give), "the first hand-out is logged");
+    assert!(k.made(1, Call::Give));
 
-    // The server hides highlight mode: told at once.
-    let want = [false, true];
-    assert!(!told.idle(want, t0));
-    assert_eq!(told.due(ped, want, t0), [None, Some(true)]);
-    told.done(ped, want, t0);
+    // Then nothing until the next check, which finds them in place.
+    let soon = t0 + CHECK_EVERY / 2;
+    assert!(!k.busy(shown, soon));
+    let later = t0 + CHECK_EVERY + Duration::from_millis(1);
+    assert!(k.busy(shown, later));
+    k.checked([true, true], later);
+    assert_eq!(k.due(shown, true), [None, None]);
 
-    // Then quiet until the refresh time, when it is told again.
-    let soon = t0 + REFRESH_EVERY / 2;
-    assert!(told.idle(want, soon));
-    let later = t0 + REFRESH_EVERY + Duration::from_millis(1);
-    assert!(!told.idle(want, later));
-    assert_eq!(told.due(ped, want, later), [None, Some(true)]);
-    told.done(ped, want, later);
+    // The server hides highlight mode: told off on every tick, check or not.
+    let hide = [false, true];
+    let tick = later + Duration::from_millis(50);
+    assert!(k.busy(hide, tick));
+    assert_eq!(k.due(hide, false), [None, Some(Call::Off)]);
+    assert!(!k.made(1, Call::Off));
+    assert_eq!(k.due(hide, false), [None, Some(Call::Off)]);
 
-    // A new character starts with every ability on, so it is told what is off.
-    let respawn = later + REFRESH_EVERY + Duration::from_millis(1);
-    assert_eq!(told.due(other, want, respawn), [None, Some(true)]);
-    told.done(other, want, respawn);
+    // A respawn brings a character without abilities: only the shown one is handed out, and
+    // only on a tick that just checked, so a character that cannot take one is not asked
+    // every tick.
+    let respawn = tick + CHECK_EVERY + Duration::from_millis(1);
+    k.checked([false, false], respawn);
+    assert_eq!(k.due(hide, false), [None, None]);
+    assert_eq!(k.due(hide, true), [Some(Call::Give), None]);
+    assert!(!k.made(0, Call::Give), "a repeat hand-out is not logged each time");
+    assert!(!k.busy(hide, respawn + Duration::from_millis(50)));
 
-    // The server shows it again: told at once, without waiting for the refresh.
-    let shown = respawn + Duration::from_millis(10);
-    assert!(!told.idle([false, false], shown));
-    assert_eq!(told.due(other, [false, false], shown), [None, Some(false)]);
-    told.done(other, [false, false], shown);
-    assert!(told.idle([false, false], shown + REFRESH_EVERY * 10));
+    // The server shows highlight mode again: handed out at the next check, and since it was
+    // held off before, turned on again once.
+    let again = respawn + CHECK_EVERY + Duration::from_millis(1);
+    k.checked([true, false], again);
+    assert_eq!(k.due(shown, true), [None, Some(Call::Give)]);
+    k.made(1, Call::Give);
+    assert_eq!(k.due(shown, false), [None, Some(Call::On)]);
+    k.made(1, Call::On);
+    assert_eq!(k.due(shown, false), [None, None]);
+    assert!(!k.busy(shown, again + Duration::from_millis(50)));
 }
 
 #[test]

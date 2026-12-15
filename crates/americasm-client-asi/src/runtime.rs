@@ -4019,6 +4019,11 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
                 rt.enabled,
             )
         };
+        // The story script only runs behind its guard, which needs the native index above.
+        if rt.enabled && crate::boot_spawn::story_script_wanted() {
+            // SAFETY: the index was just built from this game's image.
+            unsafe { crate::story_guard::install() };
+        }
         append_diag_log(
             &diag_log,
             "native_index",
@@ -7242,8 +7247,10 @@ fn run_script_tick_inner(paused: bool) {
             crate::diag_log::log(
                 "world_ready",
                 &format!(
-                    "local_ped_active=true occupied_peds={occ} savefree_ready={savefree_ready} ui_flags={}",
-                    title.extended_sync.ui_frontend_active.is_some()
+                    "local_ped_active=true occupied_peds={occ} savefree_ready={savefree_ready} ui_flags={} pos={:?} spawn={:?}",
+                    title.extended_sync.ui_frontend_active.is_some(),
+                    crate::world_sync::read_entity_pos(local_ped),
+                    rt.boot_machine.as_ref().map(SaveFreeBootMachine::spawn_pos)
                 ),
             );
             // The boot gives up waiting for collision after a few seconds; watch the spawn spot

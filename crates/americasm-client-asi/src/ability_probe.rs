@@ -1498,6 +1498,7 @@ unsafe fn call_direct(hash: u64, args: &mut NativeCallArgs) -> Option<[u64; 3]> 
     type Handler = unsafe extern "C" fn(*mut NativeCallContext);
     // SAFETY: the handler came from the scan of the game's own native stubs.
     let f: Handler = unsafe { std::mem::transmute(handler) };
+    let _own = crate::native_invoker::OwnCall::enter();
     unsafe { f(&raw mut ctx) };
     Some([ret.0[0], ret.0[1], ret.0[2]])
 }

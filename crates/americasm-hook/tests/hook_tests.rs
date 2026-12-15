@@ -844,3 +844,55 @@ fn live_skippable_safe_and_before_after_guarded_circuit_break_cleanly() {
         assert_eq!(aslot.hits(), 3);
     }
 }
+
+#[test]
+fn live_skippable_entry_detour_skips_the_function_or_lets_it_run() {
+    use std::sync::atomic::AtomicBool;
+
+    // The same target as the plain entry detour test: returns rcx + rdx + r8 + r9.
+    let fn_code: [u8; 21] = [
+        0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+        0x48, 0x89, 0xC8, // mov rax, rcx
+        0x48, 0x01, 0xD0, // add rax, rdx
+        0x4C, 0x01, 0xC0, // add rax, r8
+        0x4C, 0x01, 0xC8, // add rax, r9
+        0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
+        0xC3, // ret
+    ];
+    let fn_mem =
+        TrampolineMem::allocate_and_seal(real_target_mixed as *const () as usize, &fn_code)
+            .unwrap();
+    let target_fn: extern "C" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(fn_mem.addr()) };
+    assert_eq!(target_fn(1, 2, 3, 4), 10);
+
+    static SKIP: AtomicBool = AtomicBool::new(false);
+    static HITS: AtomicUsize = AtomicUsize::new(0);
+    fn cb(regs: &mut HookRegs, _user: usize) {
+        HITS.fetch_add(1, Ordering::SeqCst);
+        if SKIP.load(Ordering::SeqCst) {
+            regs.rax = 777;
+            regs.skip_call = 1;
+        }
+    }
+
+    {
+        let _detour = unsafe {
+            EntryDetour::install_skippable_safe(fn_mem.addr(), "test_skippable_entry", cb, 0)
+                .expect("install_skippable_safe")
+        };
+        // Not skipped: the function runs with its arguments intact.
+        assert_eq!(target_fn(1, 2, 3, 4), 10);
+        // Skipped: it returns at once with the callback's rax, and the caller's stack is whole
+        // (the next call still works).
+        SKIP.store(true, Ordering::SeqCst);
+        assert_eq!(target_fn(1, 2, 3, 4), 777);
+        assert_eq!(target_fn(5, 6, 7, 8), 777);
+        SKIP.store(false, Ordering::SeqCst);
+        assert_eq!(target_fn(5, 6, 7, 8), 26);
+        assert_eq!(HITS.load(Ordering::SeqCst), 4);
+    }
+    // Unhooked on drop.
+    assert_eq!(target_fn(1, 2, 3, 4), 10);
+    assert_eq!(HITS.load(Ordering::SeqCst), 4);
+}

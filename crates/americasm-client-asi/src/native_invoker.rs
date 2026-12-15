@@ -1134,6 +1134,7 @@ pub unsafe fn invoke_sync(
             // SAFETY: `handler_addr` came from our `.pdata` native stub scan and caller guarantees
             // we are executing synchronously on the live RAGE9 main script thread.
             let handler: NativeHandlerFn = unsafe { std::mem::transmute(handler_addr) };
+            let _own = OwnCall::enter();
             unsafe { handler(ctx as *mut NativeCallContext) };
         },
     );
@@ -1155,6 +1156,34 @@ pub unsafe fn invoke_sync_optional(
     args: &mut NativeCallArgs,
 ) -> Option<NativeReturnValue> {
     unsafe { invoke_sync(hash, args) }.ok()
+}
+
+thread_local! {
+    /// How many of the client's own native calls are running on this thread right now.
+    static OWN_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks a native call the client makes itself, for as long as the value lives. A hook on a
+/// native's entry tells the client's calls from a game script's with [`in_own_call`].
+pub struct OwnCall(());
+
+impl OwnCall {
+    /// Starts a call of the client's own on this thread.
+    pub fn enter() -> Self {
+        OWN_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+        Self(())
+    }
+}
+
+impl Drop for OwnCall {
+    fn drop(&mut self) {
+        OWN_CALLS.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+/// True while this thread is inside a native call the client made itself.
+pub fn in_own_call() -> bool {
+    OWN_CALLS.with(|c| c.get() > 0)
 }
 
 /// Returns `true` when the MP script-thread native invoker is actively armed.
@@ -1239,6 +1268,7 @@ pub unsafe fn drain_on_script_thread() -> usize {
         // SAFETY: caller guarantees `handler_addr` is a verified RAGE9 native handler entry point
         // and we are executing on the live RAGE9 script thread.
         let handler: NativeHandlerFn = unsafe { std::mem::transmute(handler_addr) };
+        let _own = OwnCall::enter();
         unsafe { handler(ctx as *mut NativeCallContext) };
     });
     NATIVE_QUEUE_PENDING.store(q.len(), Ordering::Release);

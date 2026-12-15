@@ -119,22 +119,37 @@ pub const MP_SCRIPT_ALLOWLIST: &[u32] = &[0xb407_af85];
 
 /// The game's main story script (`Story000`).
 ///
-/// The game's own controls hang off it: it gives the player's character the highlight and focus
-/// abilities and reads their buttons, along with the radio wheel of the car the player drives.
-/// The scripts it starts (intro, credits, missions and the rest of the story) are not on the
-/// list, so they stay suppressed.
+/// It runs in multiplayer because the game's own controls hang off it: it gives the player's
+/// character the highlight and focus abilities and reads their buttons, and it draws the radio
+/// wheel of the car the player drives. The scripts it starts (intro, credits, missions and the
+/// rest of the story) are not on the list, so they stay suppressed.
 ///
-/// It is off unless asked for. Running on its own in multiplayer it also sets the game's time
-/// scale, starts an ability the server has hidden, and moves the player's character far enough
-/// for the server's movement check to pull the player back. It goes back on by default once
-/// those three are stopped.
+/// Left alone it also swaps the player's character, moves the player and sets the game's clock
+/// and speed, which broke sessions in game runs. `story_guard` drops those calls, and the
+/// script only runs once that guard is in place (see [`story_script_may_run`]).
 pub const STORY_MAIN_SCRIPT: u32 = 0x5b5e_effe;
 
-/// Whether [`STORY_MAIN_SCRIPT`] runs, from the value of `AMERICASM_STORY_SCRIPT`: only when it
-/// is `1` or `on`.
+/// Whether [`STORY_MAIN_SCRIPT`] runs, from the value of `AMERICASM_STORY_SCRIPT`: on unless it
+/// is `0` or `off` (a test setting, to compare against a game without the script).
 pub fn story_main_script_on(env_value: &str) -> bool {
     let v = env_value.trim();
-    v == "1" || v.eq_ignore_ascii_case("on")
+    !(v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// Set when the story script was let in at start-up.
+static STORY_SCRIPT_WANTED: AtomicBool = AtomicBool::new(false);
+/// Set once the story script was turned away for good because its guard was not in place.
+static STORY_SCRIPT_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// True when the story script was let in at start-up, so its guard has to be installed.
+pub fn story_script_wanted() -> bool {
+    STORY_SCRIPT_WANTED.load(Ordering::Relaxed)
+}
+
+/// Whether the story script may run now: only with its guard in place. `guard_ready` false
+/// means the script is about to run unguarded, and it is stopped for the session instead.
+pub fn story_script_may_run(prog_hash: u32, guard_ready: bool) -> bool {
+    prog_hash != STORY_MAIN_SCRIPT || guard_ready
 }
 
 /// 16-byte aligned `Vec4` required by RAGE9 `vmovaps` calls (`SetPosAndVel`, `RequestCollisionAtCoord`,
@@ -509,6 +524,7 @@ impl JustNoScriptHooks {
         if story_on {
             allow_extra_script(STORY_MAIN_SCRIPT);
         }
+        STORY_SCRIPT_WANTED.store(story_on, Ordering::Relaxed);
         crate::diag_log::log(
             "just_no_script",
             if story_on {
@@ -672,11 +688,26 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
         }
         // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame; `rcx = scrVMContext*`.
         let r = unsafe { &mut *regs };
-        // Test only: the probe's trace names the script each traced call comes from.
-        if crate::ability_probe::mp_trace_on()
+        // The story script's guard needs to know which script each native call comes from, and
+        // so does the probe's trace (test only).
+        let story = STORY_SCRIPT_WANTED.load(Ordering::Relaxed);
+        if (story || crate::ability_probe::mp_trace_on())
             && let Some(prog_hash) = running_prog_hash(r.rcx as usize)
         {
             crate::ability_probe::note_running_script(prog_hash);
+            if story {
+                crate::story_guard::note_running_script(prog_hash);
+                // Never unguarded: without its guard the script is stopped like any other.
+                if !story_script_may_run(prog_hash, crate::story_guard::ready()) {
+                    disallow_extra_script(STORY_MAIN_SCRIPT);
+                    if !STORY_SCRIPT_REFUSED.swap(true, Ordering::Relaxed) {
+                        crate::diag_log::log(
+                            "just_no_script",
+                            "story_main_script stopped: its guard is not in place",
+                        );
+                    }
+                }
+            }
         }
         if JUST_NO_SCRIPT_OBSERVE_ONLY.load(Ordering::Relaxed) {
             let vm_ctx = r.rcx as usize;

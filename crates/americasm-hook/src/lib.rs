@@ -663,11 +663,59 @@ impl EntryDetour {
         unsafe { Self::install_inner(target_fn, safe_callback_trampoline, ctx_ptr, Some(boxed)) }
     }
 
+    /// Like [`Self::install_safe`], but the callback may set `regs.skip_call = 1` to make the
+    /// hooked function return to its caller at once, without running. `rax` is then whatever
+    /// the callback left in it. A callback that panics never skips.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::install`]. Skipping is only sound for a function whose
+    /// caller needs nothing from it: no return value it reads, no state it expects changed.
+    pub unsafe fn install_skippable_safe(
+        target_fn: usize,
+        name: &'static str,
+        callback: SafeHookCallback,
+        user_data: usize,
+    ) -> Result<Self, HookError> {
+        let boxed = Box::new(SafeCallbackBox {
+            slot: register_hook(name, HookCriticality::Critical),
+            cb: callback,
+            user_data,
+        });
+        let ctx_ptr = (&*boxed as *const SafeCallbackBox) as usize;
+        unsafe {
+            Self::install_with(
+                target_fn,
+                safe_callback_trampoline,
+                ctx_ptr,
+                Some(boxed),
+                asm::build_skippable_detour_stub,
+            )
+        }
+    }
+
     unsafe fn install_inner(
         target_fn: usize,
         callback: HookCallback,
         user_data: usize,
         safe_box: Option<Box<SafeCallbackBox>>,
+    ) -> Result<Self, HookError> {
+        unsafe {
+            Self::install_with(
+                target_fn,
+                callback,
+                user_data,
+                safe_box,
+                asm::build_detour_stub,
+            )
+        }
+    }
+
+    unsafe fn install_with(
+        target_fn: usize,
+        callback: HookCallback,
+        user_data: usize,
+        safe_box: Option<Box<SafeCallbackBox>>,
+        build_stub: fn(&[u8], usize, HookCallback, usize) -> Vec<u8>,
     ) -> Result<Self, HookError> {
         if !is_code_readable(target_fn, 32) {
             return Err(HookError::UnreadableCode {
@@ -681,7 +729,7 @@ impl EntryDetour {
         let prologue_bytes = &entry_slice[..prologue_len];
         let resume_addr = target_fn + prologue_len;
 
-        let stub = asm::build_detour_stub(prologue_bytes, resume_addr, callback, user_data);
+        let stub = build_stub(prologue_bytes, resume_addr, callback, user_data);
         let trampoline = TrampolineMem::allocate_and_seal(target_fn, &stub)?;
         let disp = rel32(target_fn + 5, trampoline.addr())?;
 
