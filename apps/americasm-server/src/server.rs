@@ -1659,42 +1659,56 @@ impl CompactActorBuffers {
         let nf_end = self.near_first.len() as u32;
 
         let nss_start = self.near_steady_slim.len() as u32;
-        if append_compact_player_state_wire_v3(state, true, false, true, &mut self.near_steady_slim)
+        let fss_start = self.far_steady_slim.len() as u32;
+        let nfs_start = self.near_first_slim.len() as u32;
+        if state.veh_net_id.is_valid() {
+            // Slim seated records drop the vehicle transform, so they need their own encode.
+            if append_compact_player_state_wire_v3(
+                state,
+                true,
+                false,
+                true,
+                &mut self.near_steady_slim,
+            )
+            .and_then(|()| {
+                append_compact_player_state_wire_v3(
+                    state,
+                    false,
+                    false,
+                    true,
+                    &mut self.far_steady_slim,
+                )
+            })
+            .and_then(|()| {
+                append_compact_player_state_wire_v3(
+                    state,
+                    true,
+                    true,
+                    true,
+                    &mut self.near_first_slim,
+                )
+            })
             .is_err()
-        {
-            self.near_steady.truncate(ns_start as usize);
-            self.far_steady.truncate(fs_start as usize);
-            self.near_first.truncate(nf_start as usize);
-            self.near_steady_slim.truncate(nss_start as usize);
-            return;
+            {
+                self.near_steady.truncate(ns_start as usize);
+                self.far_steady.truncate(fs_start as usize);
+                self.near_first.truncate(nf_start as usize);
+                self.near_steady_slim.truncate(nss_start as usize);
+                self.far_steady_slim.truncate(fss_start as usize);
+                self.near_first_slim.truncate(nfs_start as usize);
+                return;
+            }
+        } else {
+            // Not seated: the slim record is byte-identical to the full one, so copy it.
+            self.near_steady_slim
+                .extend_from_slice(&self.near_steady[ns_start as usize..ns_end as usize]);
+            self.far_steady_slim
+                .extend_from_slice(&self.far_steady[fs_start as usize..fs_end as usize]);
+            self.near_first_slim
+                .extend_from_slice(&self.near_first[nf_start as usize..nf_end as usize]);
         }
         let nss_end = self.near_steady_slim.len() as u32;
-
-        let fss_start = self.far_steady_slim.len() as u32;
-        if append_compact_player_state_wire_v3(state, false, false, true, &mut self.far_steady_slim)
-            .is_err()
-        {
-            self.near_steady.truncate(ns_start as usize);
-            self.far_steady.truncate(fs_start as usize);
-            self.near_first.truncate(nf_start as usize);
-            self.near_steady_slim.truncate(nss_start as usize);
-            self.far_steady_slim.truncate(fss_start as usize);
-            return;
-        }
         let fss_end = self.far_steady_slim.len() as u32;
-
-        let nfs_start = self.near_first_slim.len() as u32;
-        if append_compact_player_state_wire_v3(state, true, true, true, &mut self.near_first_slim)
-            .is_err()
-        {
-            self.near_steady.truncate(ns_start as usize);
-            self.far_steady.truncate(fs_start as usize);
-            self.near_first.truncate(nf_start as usize);
-            self.near_steady_slim.truncate(nss_start as usize);
-            self.far_steady_slim.truncate(fss_start as usize);
-            self.near_first_slim.truncate(nfs_start as usize);
-            return;
-        }
         let nfs_end = self.near_first_slim.len() as u32;
 
         self.meta.push((
@@ -21253,6 +21267,40 @@ mod tests {
             None
         );
         assert_eq!(stamp_from_motion(10, [0.0; 3], [-1.0, 0.0, 0.0], vel), None);
+    }
+
+    fn bench_state(seated: bool) -> PlayerState {
+        let mut s = PlayerState::default();
+        s.player_id = PlayerId(7);
+        s.pos = [123.456, -78.9, 12.5];
+        s.vel = [3.0, 1.0, 0.0];
+        s.heading = 1.2;
+        s.ped_model = 0xABCD;
+        s.weapon_hash = 5;
+        if seated {
+            s.veh_net_id = NetEntityId(9);
+            s.veh_model = 77;
+            s.veh_pos = [1.0, 2.0, 3.0];
+            s.seat_idx = 0;
+        }
+        s
+    }
+
+    #[test]
+    fn push_actor_slim_records_match_direct_encoding() {
+        for seated in [false, true] {
+            let st = bench_state(seated);
+            let mut b = CompactActorBuffers::default();
+            b.clear();
+            b.push_actor(&st, true, 0, 1);
+            let (mut e1, mut e2, mut e3) = (Vec::new(), Vec::new(), Vec::new());
+            append_compact_player_state_wire_v3(&st, true, false, true, &mut e1).unwrap();
+            append_compact_player_state_wire_v3(&st, false, false, true, &mut e2).unwrap();
+            append_compact_player_state_wire_v3(&st, true, true, true, &mut e3).unwrap();
+            assert_eq!(b.near_steady_slim, e1);
+            assert_eq!(b.far_steady_slim, e2);
+            assert_eq!(b.near_first_slim, e3);
+        }
     }
 
     #[test]
