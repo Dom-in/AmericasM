@@ -2739,7 +2739,10 @@ impl AsiRuntime {
         if self.local_downed && self.downed_anchor.is_some() {
             self.downed_anchor = Some((pos, heading));
         }
-        self.landing_guard = Some(crate::world_sync::LandingGuard::new(pos, heading, now));
+        self.landing_guard = Some(match &self.landing_guard {
+            Some(guard) => guard.relanded(pos, heading, now),
+            None => crate::world_sync::LandingGuard::new(pos, heading, now),
+        });
     }
 
     fn downed_drift_correction(&self, pos: [f32; 3]) -> Option<([f32; 3], f32)> {
@@ -9030,6 +9033,21 @@ fn run_script_tick_inner(paused: bool) {
             let ours = crate::story_moves::own_move_to(pos, now);
             match rt.move_keeper.step(pos, local_veh_ptr.is_some(), ours, now) {
                 crate::story_moves::Step::Fine | crate::story_moves::Step::Ours { .. } => {}
+                crate::story_moves::Step::Foreign { back_to, .. }
+                    if crate::story_moves::is_rescue(back_to, pos, unsafe {
+                        // SAFETY: main script tick thread with a valid `title`.
+                        StandaloneWorldSync::engine_ground_z(title, back_to[0], back_to[1])
+                    }) =>
+                {
+                    rt.move_keeper.accept(pos, local_veh_ptr.is_some(), now);
+                    crate::diag_log::log(
+                        "story_move_rescue",
+                        &format!(
+                            "kept=[{:.1},{:.1},{:.1}] from=[{:.1},{:.1},{:.1}]",
+                            pos[0], pos[1], pos[2], back_to[0], back_to[1], back_to[2]
+                        ),
+                    );
+                }
                 crate::story_moves::Step::Foreign {
                     back_to,
                     dist,

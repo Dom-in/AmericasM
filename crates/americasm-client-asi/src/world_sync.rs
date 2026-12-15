@@ -9446,6 +9446,31 @@ impl LandingGuard {
         }
     }
 
+    /// The guard for a new landing at `pos`. A landing on the spot a hold still watches keeps
+    /// the hold and the spot's height: the player can already have sunk below it. A story
+    /// move undone onto the sunken position put a 3 s guard in place of the boot spawn's hold,
+    /// and the player fell through the hill seconds after it ended (2026-12-15).
+    pub fn relanded(&self, pos: [f32; 3], heading: f32, now: Instant) -> Self {
+        let held_left = self.hold_for.and_then(|hold| {
+            hold.checked_sub(now.saturating_duration_since(self.started))
+                .filter(|left| !left.is_zero())
+        });
+        let on_spot = dist_sq_2d(self.target, pos)
+            <= americasm_proto::BOOT_SPAWN_RADIUS_M * americasm_proto::BOOT_SPAWN_RADIUS_M;
+        match held_left {
+            Some(left) if on_spot && pos.iter().all(|v| v.is_finite()) => Self {
+                put_backs: self.put_backs,
+                ..Self::holding(
+                    [pos[0], pos[1], pos[2].max(self.target[2])],
+                    heading,
+                    now,
+                    left,
+                )
+            },
+            _ => Self::new(pos, heading, now),
+        }
+    }
+
     /// Evaluate a landing from the live player position.
     pub fn step_at(&mut self, pos: [f32; 3], ground_z: Option<f32>, now: Instant) -> LandingAction {
         if self.hold_for.is_some() && !americasm_proto::near_boot_spawn(pos) {
@@ -9480,7 +9505,15 @@ impl LandingGuard {
             return LandingAction::GiveUp;
         }
         // Ground above the spot is a roof or a floor over it: the spot itself is the floor.
-        let floor = ground_z.map_or(self.target[2], |g| g.min(self.target[2]));
+        // A held spot is the spawn's known ground, so it is the floor even when the engine
+        // finds ground far below it: that is the terrain under collision that has not streamed
+        // in yet (2026-12-15: ground found at z ~20 under the motel's 66.8, and the player
+        // stood inside the hill until it gave way).
+        let floor = if self.hold_for.is_some() {
+            self.target[2]
+        } else {
+            ground_z.map_or(self.target[2], |g| g.min(self.target[2]))
+        };
         // Allow small changes in standing height and suspension. A put-back
         // starts a fresh observation, even if the next floor is lower still.
         if ped_z >= floor - 0.1 || self.stable_since.is_none() {
@@ -17853,6 +17886,44 @@ mod layout_tests {
         // Without a fallback, standing higher is left alone (a server spot on a slope).
         let mut plain = LandingGuard::new([0.0, 0.0, 30.0], 0.0, t0);
         assert_eq!(plain.step(36.0, Some(35.0), at(100)), LandingAction::Wait);
+    }
+
+    #[test]
+    fn a_landing_on_the_held_spawn_keeps_the_hold_and_its_height() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let spot = [-5352.7, 3491.5, 66.8];
+        let hold = LandingGuard::holding(spot, 0.0, t0, SPAWN_LANDING_HOLD);
+        // The engine finds ground far under the spot (collision not in yet): still a fall.
+        let mut held = hold;
+        assert_eq!(held.step(21.0, Some(20.0), at(100)), LandingAction::PutBack);
+        // A story move undone onto the sunken spot keeps the hold, at the spot's height.
+        let mut again = hold.relanded([-5352.7, 3491.5, 20.4], 0.0, at(500));
+        assert_eq!(again.target, spot);
+        assert_eq!(
+            again.hold_for,
+            Some(SPAWN_LANDING_HOLD - Duration::from_millis(500))
+        );
+        assert_eq!(
+            again.step(20.4, Some(20.0), at(600)),
+            LandingAction::PutBack
+        );
+        // Standing on the spot is not "landed" before the hold ends.
+        assert_eq!(again.step(66.8, Some(20.0), at(4_000)), LandingAction::Wait);
+        assert_eq!(
+            again.step(66.8, Some(65.7), at(30_000)),
+            LandingAction::Done
+        );
+        // Somewhere else, or after the hold: a plain guard, as before.
+        let away = hold.relanded([0.0, 0.0, 30.0], 0.0, at(500));
+        assert_eq!(away.hold_for, None);
+        assert_eq!(away.target, [0.0, 0.0, 30.0]);
+        let late = hold.relanded([-5352.7, 3491.5, 20.4], 0.0, at(31_000));
+        assert_eq!(late.hold_for, None);
+        // A plain guard is replaced as before, wherever the new landing is.
+        let plain =
+            LandingGuard::new(spot, 0.0, t0).relanded([-5352.7, 3491.5, 20.4], 0.0, at(500));
+        assert_eq!(plain.target, [-5352.7, 3491.5, 20.4]);
     }
 
     #[test]
