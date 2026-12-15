@@ -309,6 +309,9 @@ pub struct ClientGuard {
     snap_noncompliant: bool,
     /// Snap-back windows in a row that ended with the client still reporting elsewhere.
     snaps_ignored: u32,
+    /// How long the packet being judged may have waited unread on the server (see
+    /// [`ClientGuard::set_receive_lag`]).
+    receive_lag: Duration,
 }
 
 /// Window over which rate-limit drops are counted for [`FLOOD_KICK_DROPS`].
@@ -354,6 +357,7 @@ impl ClientGuard {
             flood_window_start: now,
             snap_noncompliant: false,
             snaps_ignored: 0,
+            receive_lag: Duration::ZERO,
         }
     }
 
@@ -478,6 +482,14 @@ impl ClientGuard {
     }
 
     /// Resets the anticheat anchor to an authoritative server-assigned position (e.g. `Tp`/`Respawn`).
+    /// Sets how long the next packets may have waited in the socket before the server read
+    /// them. A late server reads a burst of states that left the client seconds apart; judged
+    /// at the read time they look like teleports. Each accepted state is stamped at the earliest
+    /// time it can have arrived instead, and snap-back windows are judged at that time too.
+    pub fn set_receive_lag(&mut self, lag: Duration) {
+        self.receive_lag = lag;
+    }
+
     pub fn reset_accepted_pos(&mut self, pos: [f32; 3], now: Instant) {
         self.last_pos = Some(pos);
         self.last_state_at = Some(now);
@@ -555,6 +567,12 @@ impl ClientGuard {
     ) -> Result<(), AnticheatViolation> {
         const PASSENGER_VEHICLE_ATTACH_RADIUS_M: f32 = 25.0;
         const SNAP_BACK_ACCEPT_RADIUS_M: f32 = 12.0;
+        // Earliest time this packet can have arrived (see `set_receive_lag`), never before the
+        // state accepted ahead of it.
+        let mut sample_at = now.checked_sub(self.receive_lag).unwrap_or(now);
+        if let Some(prev_at) = self.last_state_at {
+            sample_at = sample_at.max(prev_at.min(now));
+        }
 
         // 1. Finite float sanity check.
         let floats = [
@@ -619,7 +637,7 @@ impl ClientGuard {
         let in_admin_grace = self.teleport_grace_until.is_some_and(|u| now <= u);
         if in_admin_grace || near_tracked_vehicle {
             self.last_pos = Some(state.pos);
-            self.last_state_at = Some(now);
+            self.last_state_at = Some(sample_at);
             return Ok(());
         }
 
@@ -635,11 +653,11 @@ impl ClientGuard {
                 self.snap_noncompliant = false;
                 self.snaps_ignored = 0;
                 self.last_pos = Some(state.pos);
-                self.last_state_at = Some(now);
+                self.last_state_at = Some(sample_at);
                 self.sustained_speed_strikes = 0;
                 return Ok(());
             }
-            if now <= until {
+            if sample_at <= until {
                 // Still inside the window: packets sent before the client saw the snap-back
                 // (lag, resends, a hitch flushing queued states) are dropped, never counted.
                 self.snap_noncompliant = true;
@@ -661,13 +679,13 @@ impl ClientGuard {
             !in_veh && state.veh_model == 0,
             now,
         ) {
-            self.reset_accepted_pos(state.pos, now);
+            self.reset_accepted_pos(state.pos, sample_at);
             return Ok(());
         }
 
         let Some((prev_pos, prev_at)) = self.last_pos.zip(self.last_state_at) else {
             self.last_pos = Some(state.pos);
-            self.last_state_at = Some(now);
+            self.last_state_at = Some(sample_at);
             return Ok(());
         };
 
@@ -705,7 +723,7 @@ impl ClientGuard {
         if dist_sq <= safe_dist * safe_dist {
             self.sustained_speed_strikes = self.sustained_speed_strikes.saturating_sub(1);
             self.last_pos = Some(state.pos);
-            self.last_state_at = Some(now);
+            self.last_state_at = Some(sample_at);
             return Ok(());
         }
 
@@ -972,6 +990,39 @@ mod tests {
                 )
                 .is_ok()
         );
+    }
+
+    /// After a server stall two states that left the client 1.45 s apart are read 1 ms apart.
+    /// Without the receive lag the second one reads as a blink; with it the walk is honest.
+    #[test]
+    fn states_read_in_one_late_burst_are_judged_by_arrival_time() {
+        let run = |lag: Duration| {
+            let policy = RateLimitPolicy::default();
+            let t0 = Instant::now();
+            let mut guard = ClientGuard::new(&policy, t0);
+            let at = |x: f32| PlayerState {
+                player_id: PlayerId(1),
+                pos: [x, 20.0, 5.0],
+                ..PlayerState::default()
+            };
+            guard
+                .validate_state_authoritative(PlayerId(1), &at(10.0), false, None, t0)
+                .expect("first state");
+            guard.set_receive_lag(lag);
+            let read = t0 + Duration::from_millis(1_600);
+            guard
+                .validate_state_authoritative(PlayerId(1), &at(10.4), false, None, read)
+                .expect("state sent 50 ms after the first");
+            guard.validate_state_authoritative(
+                PlayerId(1),
+                &at(10.4 + 1.45 * (MAX_FOOT_SPEED_MPS - 1.0)),
+                false,
+                None,
+                read + Duration::from_millis(1),
+            )
+        };
+        assert!(run(Duration::ZERO).is_err(), "without the lag the burst reads as a blink");
+        run(Duration::from_millis(1_500)).expect("judged by arrival time the walk is honest");
     }
 
     #[test]

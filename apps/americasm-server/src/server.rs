@@ -126,6 +126,10 @@ enum SlotClaim {
     RestartPriority,
 }
 
+/// Longest unread wait credited to movement checks after a server stall. Past this the server
+/// is so far behind that players are being dropped anyway.
+const MAX_RECEIVE_LAG: Duration = Duration::from_secs(5);
+
 /// Maximum incoming UDP datagrams processed per `step()` call.
 const MAX_RECV_PER_STEP: usize = 4096;
 
@@ -3212,6 +3216,12 @@ pub struct Server {
     /// Last time a UDP receive error was logged, and how many were suppressed since (rate limit).
     udp_recv_err_logged_at: Option<Instant>,
     udp_recv_err_suppressed: u64,
+    /// Step clock of the last drain that found the socket empty. Anything read later arrived
+    /// after it, which bounds how long a packet sat unread while the server was behind.
+    recv_empty_at: Option<Instant>,
+    /// How long the packets read in this step may have waited unread beyond a normal tick
+    /// (zero while the server keeps up). Movement checks judge them at their earliest arrival.
+    receive_lag: Duration,
     tx_buf: Vec<u8>,
     wire_tx_buf: Vec<u8>,
     plain_rx_buf: Vec<u8>,
@@ -4169,6 +4179,8 @@ impl Server {
             consumed_reconnect_nonces: HashMap::new(),
             udp_recv_err_logged_at: None,
             udp_recv_err_suppressed: 0,
+            recv_empty_at: None,
+            receive_lag: Duration::ZERO,
             tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             wire_tx_buf: Vec::with_capacity(MAX_WIRE_PACKET_SIZE),
             plain_rx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
@@ -8793,6 +8805,17 @@ impl Server {
         let mut ran_tick = false;
         let mut phases = [0u64; STEP_PHASES.len()];
         let mut lap = step_started;
+        // A packet read now arrived after the last drain that emptied the socket. Past one tick
+        // of that gap the server is behind, and states that left a client seconds apart can be
+        // read together. Movement checks get the gap so they judge time, not read order.
+        self.receive_lag = self
+            .recv_empty_at
+            .map_or(Duration::ZERO, |empty_at| {
+                now.saturating_duration_since(empty_at)
+                    .saturating_sub(self.tick_interval)
+            })
+            .min(MAX_RECEIVE_LAG);
+        self.anticheat_v2.set_receive_lag(self.receive_lag);
         // 1. Drain incoming UDP packets directly via stack buffer (0 heap allocations per datagram).
         let mut rx_buf = [0u8; MAX_WIRE_PACKET_SIZE + 64];
         let mut received = 0usize;
@@ -8807,6 +8830,9 @@ impl Server {
                     if e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::Interrupted =>
                 {
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        self.recv_empty_at = Some(now);
+                    }
                     break;
                 }
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
@@ -11018,10 +11044,12 @@ impl Server {
             });
 
         // Single lookup for anticheat validation + locked character model check (0 String clones on happy path!).
+        let receive_lag = self.receive_lag;
         let locked_model_or_err = {
             let Some(client) = self.clients.get_mut(&client_id) else {
                 return;
             };
+            client.guard.set_receive_lag(receive_lag);
             if enable_anticheat
                 && let Err(violation) = client.guard.validate_state_authoritative(
                     client_id,
@@ -11983,6 +12011,7 @@ impl Server {
                 self.world_vehicles_dirty = true;
                 {
                     let authority = &self.entity_authority;
+                    let earliest_arrival = now.checked_sub(self.receive_lag).unwrap_or(now);
                     if let Some(c) = self.clients.get_mut(&client_id) {
                         if created && !req_net_id.is_valid() && pkt_seq != 0 {
                             c.anonymous_registration = Some(AnonymousRegistration {
@@ -12070,7 +12099,11 @@ impl Server {
                                 }
                             }
                         }
-                        c.last_vehicle_update_at.insert(net_id, now);
+                        let stamp = c
+                            .last_vehicle_update_at
+                            .get(&net_id)
+                            .map_or(earliest_arrival, |&prev| earliest_arrival.max(prev.min(now)));
+                        c.last_vehicle_update_at.insert(net_id, stamp);
                         if c.last_vehicle_update_at.len() > 16 {
                             c.last_vehicle_update_at
                                 .retain(|id, _| authority.owner_of(*id) == Some(client_id));
@@ -13817,8 +13850,13 @@ impl Server {
                     self.provisional_unverified_vehicles.remove(&net_id);
                     let server_ms =
                         now.saturating_duration_since(self.started_at).as_millis() as u64;
+                    let earliest_arrival = now.checked_sub(self.receive_lag).unwrap_or(now);
                     if let Some(c) = self.clients.get_mut(&sender_id) {
-                        c.last_vehicle_update_at.insert(net_id, now);
+                        let stamp = c
+                            .last_vehicle_update_at
+                            .get(&net_id)
+                            .map_or(earliest_arrival, |&prev| earliest_arrival.max(prev.min(now)));
+                        c.last_vehicle_update_at.insert(net_id, stamp);
                         if let Some(client_ms) = c
                             .send_timeline
                             .receiver_to_sender_ms(server_ms)
