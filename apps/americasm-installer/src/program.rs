@@ -854,6 +854,18 @@ fn same_folder_text(text: &str, dir: &Path) -> bool {
     !a.is_empty() && a.eq_ignore_ascii_case(b)
 }
 
+/// Whether `target_dir` is the install the player chose (the saved install folder), so it may
+/// own the `americasm://` links. An update of another AmericasM folder must not take them
+/// over. With no saved folder, or one that no longer holds AmericasM, any install may.
+fn is_chosen_install(target_dir: &Path, chosen: Option<&Path>) -> bool {
+    match chosen {
+        Some(dir) if dir.join(PROGRAM_EXE_FILENAME).is_file() => {
+            same_folder_text(&dir.to_string_lossy(), target_dir)
+        }
+        _ => true,
+    }
+}
+
 /// The program a protocol command line starts: the text between its first pair of quotes.
 fn command_program(command: &str) -> Option<&str> {
     let rest = command.trim_start().strip_prefix('"')?;
@@ -982,7 +994,9 @@ pub fn remove_registry_entries(_target_dir: &Path) -> (bool, bool) {
 /// Registers what Windows shows for the program in `target_dir`: the `americasm://` protocol
 /// and the Installed apps entry. Each is skipped per [`SKIP_REGISTRY_ENV`]. Best effort.
 pub fn register_program(target_dir: &Path, program_exe: &Path) {
-    if !protocol_skipped() {
+    let chosen = crate::default_saved_path_file()
+        .and_then(|f| crate::load_saved_install_path(&f));
+    if !protocol_skipped() && is_chosen_install(target_dir, chosen.as_deref()) {
         let _ = crate::register_americasm_url_protocol_hkcu(program_exe);
     }
     let _ = register_apps_entry(target_dir, &crate::read_installed_version(target_dir));
@@ -1044,6 +1058,23 @@ pub fn remove_after_exit(paths: &[PathBuf]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_chosen_install_takes_the_join_links() {
+        let root = std::env::temp_dir().join(format!("am-chosen-{}", std::process::id()));
+        let chosen = root.join("Vodka");
+        let other = root.join("Larp Game");
+        fs::create_dir_all(&chosen).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(chosen.join(PROGRAM_EXE_FILENAME), b"x").unwrap();
+        assert!(is_chosen_install(&chosen, Some(&chosen)));
+        assert!(!is_chosen_install(&other, Some(&chosen)));
+        assert!(is_chosen_install(&other, None));
+        // A saved folder that no longer holds AmericasM does not block another install.
+        fs::remove_file(chosen.join(PROGRAM_EXE_FILENAME)).unwrap();
+        assert!(is_chosen_install(&other, Some(&chosen)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     use super::*;
 
     #[test]

@@ -1860,15 +1860,9 @@ impl WizardWindowState {
                         known_desktop_dir().as_deref(),
                         programs.as_deref(),
                     );
-                    if action == WizardAction::Install {
-                        // The player ticked these: replace a shortcut only if it is this
-                        // folder's own or nothing is there yet.
-                        specs.retain(|s| {
-                            s.link_path.starts_with(&target_dir)
-                                || !s.link_path.exists()
-                                || shortcut_belongs_to(&s.link_path, &target_dir)
-                        });
-                    } else {
+                    // Install: the player picked this folder and ticked these shortcuts, so
+                    // they start this install even if they started another AmericasM folder.
+                    if action != WizardAction::Install {
                         // Update and Repair refresh the shortcuts this folder already has and
                         // bring back a missing Start menu entry (Windows Search needs it). They
                         // don't bring back a deleted Desktop shortcut or take over another
