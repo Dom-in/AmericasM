@@ -3259,8 +3259,6 @@ pub struct Server {
     vehicle_extended: HashMap<NetEntityId, VehicleExtendedState>,
     /// Checks explosion reports before they are passed on (`explosion_sync`).
     explosion_guard: americasm_proto::explosion_sync::RelayGuard,
-    /// Latest verified platform badge proof per player, replayed to players who join later.
-    player_badges: HashMap<PlayerId, (Vec<u8>, Instant)>,
     /// Optional server allowlist of validated livery archetype hashes (`V3_VEHICLE_EXTENDED`).
     /// When empty, any non-zero client livery hash from an authorized owner/driver is accepted.
     allowed_livery_hashes: BTreeSet<u64>,
@@ -4254,7 +4252,6 @@ impl Server {
             pending_vehicle_removals: Vec::new(),
             vehicle_extended: HashMap::new(),
             explosion_guard: Default::default(),
-            player_badges: HashMap::new(),
             allowed_livery_hashes: BTreeSet::new(),
             rx_packets: 0,
             tx_packets: 0,
@@ -11428,25 +11425,6 @@ impl Server {
                 );
             }
         }
-        // Badges of players already here (each client checks every proof itself).
-        let badge_proofs: Vec<Vec<u8>> = self
-            .player_badges
-            .values()
-            .map(|(proof, _)| proof.clone())
-            .collect();
-        for proof in badge_proofs {
-            let _ = self.queue_client_reliable(
-                player_id,
-                ReliableLane::Events,
-                ReliableMsg::NetEvent {
-                    sender_id: PlayerId::SERVER,
-                    target: EventTarget::Player(player_id),
-                    name: americasm_proto::badge::EVENT_PLAYER_BADGE.to_owned(),
-                    payload: proof,
-                },
-                now,
-            );
-        }
         // F09/F10: register initial bucket incarnation (F11 late-join waits for EVENT_LMP3_HELLO!).
         let _ = self.instance_env.sync_player_join(player_id, initial_bucket);
         let _ = self.instance_state.on_player_join(
@@ -14888,44 +14866,6 @@ impl Server {
                 _ => return,
             };
             self.voice_router.set_voice_targets(sender_id, &ids);
-            return;
-        }
-
-        // Platform badge proof: engine only, never shown to scripts. Every client checks the
-        // proof itself; the server only drops junk and keeps the latest copy for late joiners.
-        if name == americasm_proto::badge::EVENT_PLAYER_BADGE {
-            if target != EventTarget::Server || !self.clients.contains_key(&sender_id) {
-                return;
-            }
-            // At most one proof a minute per player (the client refreshes every five).
-            if self
-                .player_badges
-                .get(&sender_id)
-                .is_some_and(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(60))
-            {
-                return;
-            }
-            let server_pub = self.server_identity.verifying_key_bytes();
-            let verified =
-                americasm_proto::badge::verify_badge_proof(&payload, &server_pub, BanList::now_unix_secs());
-            if !verified.is_some_and(|b| b.player_id == sender_id) {
-                return;
-            }
-            self.player_badges.insert(sender_id, (payload.clone(), now));
-            let recipients: Vec<PlayerId> = self.clients.keys().collect();
-            for peer_id in recipients {
-                let _ = self.queue_client_reliable(
-                    peer_id,
-                    ReliableLane::Events,
-                    ReliableMsg::NetEvent {
-                        sender_id: PlayerId::SERVER,
-                        target: EventTarget::Player(peer_id),
-                        name: americasm_proto::badge::EVENT_PLAYER_BADGE.to_owned(),
-                        payload: payload.clone(),
-                    },
-                    now,
-                );
-            }
             return;
         }
 
@@ -18511,7 +18451,6 @@ impl Server {
 
     fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
         self.explosion_guard.forget_player(client_id.raw());
-        self.player_badges.remove(&client_id);
         self.server_ped_damage.forget(client_id);
         self.script_sound_windows.remove(&client_id);
         self.end_client_session(client_id, reason, now, false);

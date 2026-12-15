@@ -278,12 +278,6 @@ pub fn dead_reckoned_ms(render_ms: u64, newest_ms: u64, newest_vel: [f32; 3]) ->
 }
 
 #[inline]
-fn unix_now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 fn push_bounded_vec<T>(buf: &mut Vec<T>, item: T, limit: usize) {
     if buf.len() >= limit {
         let drop_n = (buf.len() - limit) + 1;
@@ -594,12 +588,6 @@ pub struct ClientTransport {
     connect_started: Instant,
     last_heard: Instant,
     last_ping_sent: Instant,
-    /// Authority-signed badge for this player's identity, if `badge.cert` holds a valid one.
-    badge_cert: Option<crate::badge::BadgeCert>,
-    /// Unix time the current server last got this player's badge proof.
-    badge_sent_unix: Option<u64>,
-    /// Verified badges of other players on this server.
-    remote_badges: std::collections::HashMap<PlayerId, crate::badge::BadgeKind>,
     next_ping_nonce: u32,
     local_state_seq: u32,
     last_rx_snapshot_tick: u32,
@@ -729,9 +717,6 @@ impl ClientTransport {
             connect_started: now,
             last_heard: now,
             last_ping_sent: now,
-            badge_cert: None,
-            badge_sent_unix: None,
-            remote_badges: std::collections::HashMap::new(),
             next_ping_nonce: 1,
             local_state_seq: 1,
             last_rx_snapshot_tick: 0,
@@ -782,55 +767,7 @@ impl ClientTransport {
         let id = PlayerIdentity::load_or_generate(path)?;
         let cta_id = id.id().clone();
         self.identity = Some(id);
-        if let Some(dir) = path.parent() {
-            self.load_badge_cert(&dir.join(crate::badge::BADGE_CERT_FILE));
-        }
         Ok(cta_id)
-    }
-
-    /// Loads a platform badge certificate. It is kept only when it was issued to the
-    /// loaded identity and has not expired; anything else is ignored.
-    pub fn load_badge_cert(&mut self, path: &Path) {
-        self.badge_cert = None;
-        let (Some(identity), Ok(text)) = (&self.identity, std::fs::read_to_string(path)) else {
-            return;
-        };
-        self.badge_cert = crate::badge::BadgeCert::from_hex(&text)
-            .filter(|cert| cert.is_valid_for(&identity.verifying_key_bytes(), unix_now_secs()));
-    }
-
-    /// The verified badge of `player_id` on the current server (this player's own included).
-    pub fn player_badge(&self, player_id: PlayerId) -> Option<crate::badge::BadgeKind> {
-        if Some(player_id) == self.local_player_id {
-            return self.badge_cert.as_ref().map(|c| c.kind);
-        }
-        self.remote_badges.get(&player_id).copied()
-    }
-
-    /// Sends (and every few minutes refreshes) this player's badge proof to the server.
-    fn maybe_send_badge_proof(&mut self) {
-        let (Some(cert), Some(identity), Some(server_pub), Some(player_id)) = (
-            &self.badge_cert,
-            &self.identity,
-            self.authenticated_server_ed_pub,
-            self.local_player_id,
-        ) else {
-            return;
-        };
-        let now_unix = unix_now_secs();
-        if self.badge_sent_unix.is_some_and(|t| {
-            now_unix.saturating_sub(t) < crate::badge::BADGE_PROOF_REFRESH_SECS && t <= now_unix
-        }) {
-            return;
-        }
-        let payload =
-            crate::badge::encode_badge_proof(identity, cert, &server_pub, player_id, now_unix);
-        if self
-            .send_net_event(crate::badge::EVENT_PLAYER_BADGE, &payload)
-            .is_ok()
-        {
-            self.badge_sent_unix = Some(now_unix);
-        }
     }
 
     /// Returns the active Ed25519 `cta:...` identity ID, if an identity has been loaded/generated.
@@ -1072,8 +1009,6 @@ impl ClientTransport {
         self.last_error = None;
         self.reliable.reset();
         self.remote_players.clear();
-        self.remote_badges.clear();
-        self.badge_sent_unix = None;
         self.recently_left.clear();
         self.retired_pose_ticks.clear();
         self.peer_visibility_gen.clear();
@@ -2309,10 +2244,6 @@ impl ClientTransport {
             };
         }
 
-        if self.status == ConnectionStatus::Connected {
-            self.maybe_send_badge_proof();
-        }
-
         // 6. Periodic unblocked keepalive & RTT probe while connected (piggybacks ACKs
         //    and cannot be head-of-line blocked by large reliable join/leave bursts).
         if self.status == ConnectionStatus::Connected
@@ -3073,8 +3004,6 @@ impl ClientTransport {
                 self.last_ping_sent = now;
                 self.recently_left.clear();
                 self.retired_pose_ticks.clear();
-                self.remote_badges.clear();
-                self.badge_sent_unix = None;
                 // Tell the server which build this is. Servers that predate the event ignore it.
                 let build = self.reliable.queue_reliable(
                     ReliableMsg::NetEvent {
@@ -3130,7 +3059,6 @@ impl ClientTransport {
             }
             ReliableMsg::PlayerLeave { player_id, reason } => {
                 self.bump_peer_visibility_gen(player_id);
-                self.remote_badges.remove(&player_id);
                 let seen_tick = self
                     .remote_players
                     .remove(&player_id)
@@ -3249,22 +3177,6 @@ impl ClientTransport {
                                 tracing::debug!(%err, "ignoring malformed server build descriptor");
                             }
                         }
-                    }
-                    return;
-                }
-                if name == crate::badge::EVENT_PLAYER_BADGE {
-                    // Engine-internal and never shown to scripts. The proof is checked here
-                    // against this server's key, so the server can only drop a badge.
-                    if sender_id == PlayerId::SERVER
-                        && let Some(server_pub) = self.authenticated_server_ed_pub
-                        && let Some(badge) = crate::badge::verify_badge_proof(
-                            &payload,
-                            &server_pub,
-                            unix_now_secs(),
-                        )
-                        && Some(badge.player_id) != self.local_player_id
-                    {
-                        self.remote_badges.insert(badge.player_id, badge.kind);
                     }
                     return;
                 }
@@ -3973,8 +3885,6 @@ impl ClientTransport {
         self.handshake = HandshakeState::Idle;
         self.reliable.reset();
         self.remote_players.clear();
-        self.remote_badges.clear();
-        self.badge_sent_unix = None;
         self.recently_left.clear();
         self.retired_pose_ticks.clear();
         self.peer_visibility_gen.clear();

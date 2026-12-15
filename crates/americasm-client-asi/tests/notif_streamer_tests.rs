@@ -1051,7 +1051,6 @@ fn f07_tests_every_core_screen_launcher_and_proton_fallback_renderer_with_instan
             name: "AliceSecret".to_owned(),
             world_pos: [0.0, 0.0, 0.0],
             speaking: false,
-            badge: None,
             downed: false,
         }],
         proton_fallback_commands: vec![

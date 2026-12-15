@@ -11,7 +11,6 @@ pub mod asi_sign;
 pub mod browser;
 pub mod client;
 pub mod codec;
-pub mod badge;
 pub mod combat_sync;
 pub mod compat;
 pub mod config;

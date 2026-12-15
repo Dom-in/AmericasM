@@ -3299,7 +3299,6 @@ fn v2_3_world_to_screen_projection_clip_ndc_and_overlay_render() {
                 world_pos: [2.0, 1.0, -10.0],
                 downed: false,
                 speaking: true,
-                badge: None,
             },
             NametagRender {
                 player_id: 9,
@@ -3307,7 +3306,6 @@ fn v2_3_world_to_screen_projection_clip_ndc_and_overlay_render() {
                 world_pos: [0.0, 0.0, -40.0],
                 downed: true,
                 speaking: false,
-                badge: None,
             },
         ],
         ..InWorldHudSnapshot::default()

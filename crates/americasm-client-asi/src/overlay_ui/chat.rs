@@ -208,44 +208,9 @@ impl StandaloneOverlayUi {
             } else {
                 self.chat_history[*index][range.clone()].trim_end()
             };
-            let ty = y + 6 + row as i32 * 20;
-            // A verified badge holder's name (the start of their line) is drawn in gold.
-            let gold_len = match self.chat_badges.get(*index).copied().flatten() {
-                Some(badge) if range.start == 0 && !(show_gap && row == 1) => {
-                    badge.name_len.min(text.len())
-                }
-                _ => 0,
-            };
-            if gold_len > 0 && text.is_char_boundary(gold_len) {
-                let name = &text[..gold_len];
-                canvas.draw_text_clipped(
-                    x + 10,
-                    ty,
-                    width - 20,
-                    name,
-                    OverlayFont::SegoeUi,
-                    15,
-                    400,
-                    apply_hud_opacity(COL_BADGE_GOLD, opacity),
-                );
-                let name_w = canvas.text_size(name, OverlayFont::SegoeUi, 15, 400).0;
-                if name_w < width - 20 {
-                    canvas.draw_text_clipped(
-                        x + 10 + name_w,
-                        ty,
-                        width - 20 - name_w,
-                        &text[gold_len..],
-                        OverlayFont::SegoeUi,
-                        15,
-                        400,
-                        text_col,
-                    );
-                }
-                continue;
-            }
             canvas.draw_text_clipped(
                 x + 10,
-                ty,
+                y + 6 + row as i32 * 20,
                 width - 20,
                 text,
                 OverlayFont::SegoeUi,
