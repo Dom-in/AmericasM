@@ -4,8 +4,8 @@ use std::fs;
 use std::path::Path;
 
 use americasm_resources::{
-    MAX_FXMANIFEST_BYTES, MAX_RESOURCE_TOML_BYTES, ResourceCatalog, parse_fxmanifest,
-    validate_resource_name,
+    MAX_FXMANIFEST_BYTES, MAX_RESOURCE_TOML_BYTES, ResourceCatalog, convert_fxmanifest_dir,
+    parse_fxmanifest, validate_resource_name,
 };
 
 const MAX_GLOB_DOUBLE_STARS: usize = 4;
@@ -166,6 +166,11 @@ pub fn run_doctor(server_dir: &Path) -> Vec<Finding> {
             }
             if let Err(e) = parse_fxmanifest(&text) {
                 add(Severity::Error, &fx, format!("fxmanifest parse error: {e}"));
+            } else if let Ok(conv) = convert_fxmanifest_dir(path, name) {
+                // Per-file data_file results (entries parsed, applied or not and why).
+                for note in conv.notes.iter().filter(|n| n.contains("data_file")) {
+                    add(Severity::Warn, &fx, note.clone());
+                }
             }
         }
     }

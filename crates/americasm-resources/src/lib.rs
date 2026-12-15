@@ -32,8 +32,8 @@ pub use conflict_detector::{
 };
 
 pub use fxmanifest::{
-    FxConversion, FxManifest, convert_fxmanifest_dir, has_fxmanifest, import_fxmanifest_dir,
-    parse_fxmanifest, render_resource_toml,
+    DataFileSummary, FxConversion, FxManifest, convert_fxmanifest_dir, has_fxmanifest, import_fxmanifest_dir,
+    parse_data_file_summary, parse_fxmanifest, render_resource_toml,
 };
 pub use fxmanifest::MAX_MANIFEST_BYTES as MAX_FXMANIFEST_BYTES;
 pub use graph::resolve_start_order;

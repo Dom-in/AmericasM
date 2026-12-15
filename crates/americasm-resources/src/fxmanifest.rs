@@ -621,6 +621,55 @@ pub fn parse_vehicles_meta(text: &str) -> Vec<MetaVehicle> {
     out
 }
 
+/// Entries read from a handling, carcols, carvariations or weapons `data_file`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DataFileSummary {
+    /// What one entry is called in diagnostics (`handling`, `kit`, `variation`, `weapon`).
+    pub entry_kind: &'static str,
+    /// Entry names in file order, without duplicates.
+    pub names: Vec<String>,
+}
+
+/// Text of every `<tag>...</tag>` in `text` that holds no nested tag (trimmed, at most 64 bytes).
+fn tag_values(text: &str, tag: &str) -> Vec<String> {
+    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(a) = rest.find(&open) {
+        let from = a + open.len();
+        let Some(len) = rest[from..].find(&close) else {
+            break;
+        };
+        let v = rest[from..from + len].trim();
+        if !v.is_empty() && !v.contains('<') && v.len() <= 64 {
+            out.push(v.to_owned());
+        }
+        rest = &rest[from + len + close.len()..];
+    }
+    out
+}
+
+/// Parses the entry names of a `HANDLING_FILE` (`handlingName`), `CARCOLS_FILE` (`kitName`),
+/// `VEHICLE_VARIATION_FILE` (`modelName`) or `WEAPONINFO_FILE` (`<Name>WEAPON_*`). `None` for
+/// other types. No engine path applies any of them yet, so this is only for validation.
+pub fn parse_data_file_summary(kind: &str, text: &str) -> Option<DataFileSummary> {
+    let (entry_kind, tag) = match kind {
+        "HANDLING_FILE" => ("handling", "handlingName"),
+        "CARCOLS_FILE" => ("kit", "kitName"),
+        "VEHICLE_VARIATION_FILE" => ("variation", "modelName"),
+        "WEAPONINFO_FILE" => ("weapon", "Name"),
+        _ => return None,
+    };
+    let mut names: Vec<String> = Vec::new();
+    for v in tag_values(text, tag) {
+        let wanted = kind != "WEAPONINFO_FILE" || v.starts_with("WEAPON_");
+        if wanted && !names.contains(&v) {
+            names.push(v);
+        }
+    }
+    Some(DataFileSummary { entry_kind, names })
+}
+
 /// What the server log says about a `data_file` type other than vehicle metadata.
 fn data_file_hint(kind: &str) -> &'static str {
     match kind {
@@ -1313,10 +1362,30 @@ pub fn convert_fxmanifest(
                     if names.is_empty() { "none found".to_owned() } else { names.join(", ") }
                 ));
             } else {
-                notes.push(format!(
-                    "data_file {kind} {path}: {} is not loaded yet (this RAGE9 build has no loader for it)",
+                let full = root_dir.join(&path);
+                let readable = fs::symlink_metadata(&full)
+                    .is_ok_and(|m| m.is_file() && m.len() <= MAX_META_FILE_BYTES);
+                let text = readable
+                    .then(|| fs::read_to_string(&full).ok())
+                    .flatten()
+                    .unwrap_or_default();
+                let reason = format!(
+                    "{} is not loaded yet (this RAGE9 build has no loader or native for it)",
                     data_file_hint(&kind)
-                ));
+                );
+                match parse_data_file_summary(&kind, &text) {
+                    Some(sum) if sum.names.is_empty() => notes.push(format!(
+                        "data_file {kind} {path}: 0 {} entries parsed (file missing, over {MAX_META_FILE_BYTES} bytes or not the expected XML); applied: no, {reason}",
+                        sum.entry_kind
+                    )),
+                    Some(sum) => notes.push(format!(
+                        "data_file {kind} {path}: {} {} entries parsed ({}); applied: no, {reason}",
+                        sum.names.len(),
+                        sum.entry_kind,
+                        sum.names.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+                    )),
+                    None => notes.push(format!("data_file {kind} {path}: {reason}")),
+                }
             }
             data_entries.push((kind.clone(), path, vehicles));
         }
