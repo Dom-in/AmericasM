@@ -1067,90 +1067,6 @@ local function clockPart(index, fallback)
     return math.tointeger(parts[index]) or fallback
 end
 
---- `TriggerLatentEvent(name, bytesPerSecond, ...)`: a local event, triggered at once.
-function Compat.TriggerLatentEvent(eventName, _bytesPerSecond, ...)
-    if type(TriggerEvent) ~= "function" then
-        return false
-    end
-    TriggerEvent(eventName, ...)
-    return true
-end
-
---- `SendNuiMessage(jsonString)`: the string form of `SendNUIMessage`.
-function Compat.SendNuiMessage(message)
-    if type(SendNUIMessage) ~= "function" or type(message) ~= "string" then
-        return false
-    end
-    return SendNUIMessage(message)
-end
-
--- Screen fades: a black box drawn over the whole screen, every frame while it shows.
-local fade = { alpha = 0.0, from = 0.0, to = 0.0, start = 0, ms = 0, drawing = false }
-
-local function fadeNow()
-    return tonumber(Compat.GetGameTimer()) or 0
-end
-
---- Fade alpha (0 clear .. 1 black) at time `now`.
-function Compat.FadeAlphaAt(now)
-    if fade.ms <= 0 then
-        return fade.to
-    end
-    local t = math.min(math.max((now - fade.start) / fade.ms, 0.0), 1.0)
-    return fade.from + (fade.to - fade.from) * t
-end
-
-local function startFade(target, duration)
-    local now = fadeNow()
-    fade.from = Compat.FadeAlphaAt(now)
-    fade.to = target
-    fade.start = now
-    fade.ms = math.max(math.tointeger(tonumber(duration) or 0) or 0, 0)
-    fade.alpha = fade.from
-    if fade.drawing or type(DrawRect) ~= "function" then
-        return
-    end
-    fade.drawing = true
-    Compat.CreateThread(function()
-        while true do
-            fade.alpha = Compat.FadeAlphaAt(fadeNow())
-            if fade.alpha <= 0.0 and fade.to <= 0.0 then
-                break
-            end
-            DrawRect(0.5, 0.5, 1.0, 1.0, 0, 0, 0, math.floor(fade.alpha * 255 + 0.5))
-            Compat.Wait(0)
-        end
-        fade.drawing = false
-    end)
-end
-
---- `DoScreenFadeOut(ms)` / `DoScreenFadeIn(ms)`.
-function Compat.DoScreenFadeOut(duration)
-    startFade(1.0, duration)
-end
-
-function Compat.DoScreenFadeIn(duration)
-    startFade(0.0, duration)
-end
-
-function Compat.IsScreenFadedOut()
-    return Compat.FadeAlphaAt(fadeNow()) >= 1.0
-end
-
-function Compat.IsScreenFadedIn()
-    return Compat.FadeAlphaAt(fadeNow()) <= 0.0
-end
-
-function Compat.IsScreenFadingOut()
-    local a = Compat.FadeAlphaAt(fadeNow())
-    return fade.to >= 1.0 and a < 1.0
-end
-
-function Compat.IsScreenFadingIn()
-    local a = Compat.FadeAlphaAt(fadeNow())
-    return fade.to <= 0.0 and a > 0.0
-end
-
 -- Register non-destructive client global aliases for Compat.InstallGlobals()
 Compat._registerSideInstaller(function(installIfMissing)
     local added = {}
@@ -1196,16 +1112,6 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "NetworkGetPlayerIndexFromPed", function(ped) return math.tointeger(tonumber(ped)) or -1 end },
         { "ExecuteCommand", Compat.ExecuteCommandClient },
         { "TriggerLatentServerEvent", Compat.TriggerLatentServerEvent },
-        { "TriggerLatentEvent", Compat.TriggerLatentEvent },
-        { "SendNuiMessage", Compat.SendNuiMessage },
-        -- Client scripts only run once the player is in the session.
-        { "NetworkIsSessionStarted", function() return true end },
-        { "DoScreenFadeOut", Compat.DoScreenFadeOut },
-        { "DoScreenFadeIn", Compat.DoScreenFadeIn },
-        { "IsScreenFadedOut", Compat.IsScreenFadedOut },
-        { "IsScreenFadedIn", Compat.IsScreenFadedIn },
-        { "IsScreenFadingOut", Compat.IsScreenFadingOut },
-        { "IsScreenFadingIn", Compat.IsScreenFadingIn },
         { "TaskPlayAnim", Compat.TaskPlayAnim },
         { "SetPlayerModel", Compat.SetPlayerModelClient },
         { "SetPedComponentVariation", Compat.SetPedComponentVariationClient },

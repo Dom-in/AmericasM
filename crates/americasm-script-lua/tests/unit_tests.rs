@@ -7999,3 +7999,70 @@ GlobalState.ws_off = (id == nil and string.find(err, "disabled") ~= nil)
     assert_eq!(host.get_state_bag(BagTarget::Global, "ws_off"), Some(BagValue::Bool(true)));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn client_scripts_fade_the_screen_to_black_and_back() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_client_fade_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"client-fade\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+RegisterNetEvent("fade:out", function()
+    GlobalState.in_before = IsScreenFadedIn()
+    DoScreenFadeOut(0)
+    GlobalState.out_now = IsScreenFadedOut()
+    GlobalState.fading = IsScreenFadingOut() or IsScreenFadingIn()
+end)
+RegisterNetEvent("fade:slow_in", function()
+    DoScreenFadeIn(60000)
+    GlobalState.fading_in = IsScreenFadingIn()
+end)
+"#,
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    let fire = |rt: &mut LuaScriptRuntime, name: &str| {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: name.to_owned(),
+                source: Some(PlayerId::SERVER),
+                args: vec![],
+            },
+            &host,
+        )
+        .unwrap();
+    };
+    assert!(rt.take_draw_frame().items.is_empty(), "a clear screen draws nothing");
+    fire(&mut rt, "fade:out");
+    let bag = |key: &str| host.get_state_bag(BagTarget::Global, key);
+    assert_eq!(bag("in_before"), Some(BagValue::Bool(true)));
+    assert_eq!(bag("out_now"), Some(BagValue::Bool(true)));
+    assert_eq!(bag("fading"), Some(BagValue::Bool(false)));
+    // The black box is drawn every frame, with no script drawing it.
+    for _ in 0..2 {
+        let frame = rt.take_draw_frame();
+        assert!(matches!(
+            frame.items.as_slice(),
+            [americasm_scripting::draw::DrawItem::Rect { colour: [0, 0, 0, 255], w, h, .. }]
+                if *w == 1.0 && *h == 1.0
+        ));
+    }
+    fire(&mut rt, "fade:slow_in");
+    assert_eq!(bag("fading_in"), Some(BagValue::Bool(true)));
+    let _ = fs::remove_dir_all(dir);
+}

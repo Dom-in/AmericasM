@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use americasm_scripting::draw::{
     DEFAULT_SCREEN, DrawAnchor, DrawCollector, DrawFrame, DrawHost, DrawItem, ProjectionMemo,
@@ -30,6 +31,61 @@ pub(crate) struct DrawShared {
     collector: DrawCollector,
     host: Option<Arc<dyn DrawHost>>,
     resources: HashMap<Arc<str>, ResDraw>,
+    fade: ScreenFade,
+}
+
+/// Longest screen fade, in milliseconds.
+const MAX_FADE_MS: f64 = 60_000.0;
+
+/// The whole-screen fade of `DoScreenFadeOut` and `DoScreenFadeIn`: a black box over the whole
+/// screen, drawn after every script item of the frame. There is one screen, so every client
+/// resource shares it, as the game's own fade is shared.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ScreenFade {
+    /// Alpha (0 clear .. 1 black) when the current fade started.
+    from: f32,
+    /// Alpha the current fade ends at.
+    to: f32,
+    start: Option<Instant>,
+    ms: f32,
+    /// The resource that started the fade; its restart clears the fade.
+    owner: Option<Arc<str>>,
+}
+
+impl ScreenFade {
+    /// Alpha (0 clear .. 1 black) at `now`.
+    pub(crate) fn alpha_at(&self, now: Instant) -> f32 {
+        match self.start {
+            Some(start) if self.ms > 0.0 => {
+                let t = (now.saturating_duration_since(start).as_secs_f32() * 1000.0 / self.ms)
+                    .clamp(0.0, 1.0);
+                self.from + (self.to - self.from) * t
+            }
+            _ => self.to,
+        }
+    }
+
+    /// Starts fading from the current alpha to `to` over `ms` milliseconds.
+    pub(crate) fn begin(&mut self, res: &Arc<str>, to: f32, ms: f64, now: Instant) {
+        self.from = self.alpha_at(now);
+        self.to = to;
+        self.start = Some(now);
+        self.ms = if ms.is_finite() { ms.clamp(0.0, MAX_FADE_MS) as f32 } else { 0.0 };
+        self.owner = Some(Arc::clone(res));
+    }
+
+    /// The black box to draw at `now`, if the screen is not clear.
+    pub(crate) fn rect(&self, now: Instant) -> Option<DrawItem> {
+        let alpha = (self.alpha_at(now) * 255.0).round().clamp(0.0, 255.0) as u8;
+        (alpha > 0).then_some(DrawItem::Rect {
+            x: 0.5,
+            y: 0.5,
+            w: 1.0,
+            h: 1.0,
+            colour: [0, 0, 0, alpha],
+            anchor: None,
+        })
+    }
 }
 
 impl DrawShared {
@@ -82,6 +138,10 @@ impl LuaScriptRuntime {
         for r in d.resources.values_mut() {
             r.origin = None;
             r.memo.clear();
+        }
+        if let Some(rect) = d.fade.rect(Instant::now()) {
+            let owner = d.fade.owner.clone().unwrap_or_else(|| Arc::from("screen-fade"));
+            d.collector.push(&owner, rect);
         }
         d.collector.take_frame()
     }
@@ -236,8 +296,14 @@ pub(crate) fn install(
     res: &Arc<str>,
     draw: &Shared,
 ) -> mlua::Result<()> {
-    // A reloaded resource starts with fresh text state.
-    draw.lock_recover().resources.remove(res);
+    // A reloaded resource starts with fresh text state, and drops a fade it left behind.
+    {
+        let mut d = draw.lock_recover();
+        d.resources.remove(res);
+        if d.fade.owner.as_ref() == Some(res) {
+            d.fade = ScreenFade::default();
+        }
+    }
 
     // ---- Text state (applies to the next drawn text) ----
     set_fn(globals, lua, &["SetTextFont"], res, draw, |_, res, d, a| {
@@ -591,12 +657,72 @@ pub(crate) fn install(
             Ok(f64::from(w) / f64::from(h))
         },
     )?;
+
+    // ---- Screen fades ----
+    for (name, to) in [("DoScreenFadeOut", 1.0), ("DoScreenFadeIn", 0.0)] {
+        set_fn(globals, lua, &[name], res, draw, move |_, res, d, a| {
+            let ms = arg(&a, 0).unwrap_or(0.0);
+            d.lock_recover().fade.begin(res, to, ms, Instant::now());
+            Ok(())
+        })?;
+    }
+    type FadeQuery = fn(&ScreenFade, f32) -> bool;
+    let queries: [(&str, FadeQuery); 4] = [
+        ("IsScreenFadedOut", |_, a| a >= 1.0),
+        ("IsScreenFadedIn", |_, a| a <= 0.0),
+        ("IsScreenFadingOut", |f, a| f.to >= 1.0 && a < 1.0),
+        ("IsScreenFadingIn", |f, a| f.to <= 0.0 && a > 0.0),
+    ];
+    for (name, query) in queries {
+        set_fn(globals, lua, &[name], res, draw, move |_, _, d, _| {
+            let d = d.lock_recover();
+            Ok(query(&d.fade, d.fade.alpha_at(Instant::now())))
+        })?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screen_fade_moves_its_alpha_over_the_duration_and_draws_a_black_box() {
+        let res: Arc<str> = Arc::from("fader");
+        let t0 = Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut fade = ScreenFade::default();
+        assert_eq!(fade.alpha_at(t0), 0.0);
+        assert!(fade.rect(t0).is_none());
+
+        fade.begin(&res, 1.0, 1000.0, t0);
+        assert_eq!(fade.alpha_at(t0), 0.0);
+        assert!((fade.alpha_at(t0 + ms(500)) - 0.5).abs() < 1e-6);
+        assert_eq!(fade.alpha_at(t0 + ms(2000)), 1.0);
+        assert_eq!(
+            fade.rect(t0 + ms(2000)),
+            Some(DrawItem::Rect {
+                x: 0.5,
+                y: 0.5,
+                w: 1.0,
+                h: 1.0,
+                colour: [0, 0, 0, 255],
+                anchor: None,
+            })
+        );
+
+        // Fading back in halfway through starts from the alpha reached so far.
+        fade.begin(&res, 0.0, 1000.0, t0 + ms(500));
+        assert!((fade.alpha_at(t0 + ms(500)) - 0.5).abs() < 1e-6);
+        assert!((fade.alpha_at(t0 + ms(1000)) - 0.25).abs() < 1e-6);
+        assert_eq!(fade.alpha_at(t0 + ms(1500)), 0.0);
+
+        // No duration, or a bad one, jumps straight to the end.
+        fade.begin(&res, 1.0, f64::NAN, t0);
+        assert_eq!(fade.alpha_at(t0), 1.0);
+        fade.begin(&res, 0.0, -50.0, t0);
+        assert_eq!(fade.alpha_at(t0), 0.0);
+    }
     use americasm_scripting::draw::{Justify, MAX_DRAW_ITEMS_PER_RESOURCE, TextSpan, TextStyle};
 
     struct FakeScreen;

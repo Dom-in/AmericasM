@@ -2296,6 +2296,38 @@ declare function ClearDrawOrigin(): void;
 declare function GetActiveScreenResolution(): [number, number];
 
 /**
+ * [client] Fades the whole screen to black over this many milliseconds (0 is at once, at most 60000). The black box is drawn over every script drawing each frame until DoScreenFadeIn; one fade is shared by every client resource.
+ * @param duration Fade time in milliseconds.
+ */
+declare function DoScreenFadeOut(duration: number): void;
+
+/**
+ * [client] Fades the screen back in from black over this many milliseconds (0 is at once, at most 60000).
+ * @param duration Fade time in milliseconds.
+ */
+declare function DoScreenFadeIn(duration: number): void;
+
+/**
+ * [client] Whether the screen is fully black.
+ */
+declare function IsScreenFadedOut(): boolean;
+
+/**
+ * [client] Whether the screen is fully clear.
+ */
+declare function IsScreenFadedIn(): boolean;
+
+/**
+ * [client] Whether a fade to black is under way.
+ */
+declare function IsScreenFadingOut(): boolean;
+
+/**
+ * [client] Whether a fade back in is under way.
+ */
+declare function IsScreenFadingIn(): boolean;
+
+/**
  * [client] The screen's width divided by its height.
  * @param physical Ignored.
  */

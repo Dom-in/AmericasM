@@ -1267,6 +1267,62 @@ The game's screen size in pixels (1920 x 1080 until the overlay has drawn a fram
 local w, h = GetActiveScreenResolution()
 ```
 
+### `DoScreenFadeOut(duration: integer) -> nil` (`client`)
+
+Fades the whole screen to black over this many milliseconds (0 is at once, at most 60000). The black box is drawn over every script drawing each frame until DoScreenFadeIn; one fade is shared by every client resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `duration` | `integer` | Fade time in milliseconds. |
+
+```lua
+DoScreenFadeOut(500)
+```
+
+### `DoScreenFadeIn(duration: integer) -> nil` (`client`)
+
+Fades the screen back in from black over this many milliseconds (0 is at once, at most 60000).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `duration` | `integer` | Fade time in milliseconds. |
+
+```lua
+DoScreenFadeIn(500)
+```
+
+### `IsScreenFadedOut() -> boolean` (`client`)
+
+Whether the screen is fully black.
+
+```lua
+while not IsScreenFadedOut() do Wait(0) end
+```
+
+### `IsScreenFadedIn() -> boolean` (`client`)
+
+Whether the screen is fully clear.
+
+```lua
+if IsScreenFadedIn() then DoScreenFadeOut(500) end
+```
+
+### `IsScreenFadingOut() -> boolean` (`client`)
+
+Whether a fade to black is under way.
+
+```lua
+print(IsScreenFadingOut())
+```
+
+### `IsScreenFadingIn() -> boolean` (`client`)
+
+Whether a fade back in is under way.
+
+```lua
+print(IsScreenFadingIn())
+```
+
 ### `GetAspectRatio(physical: boolean) -> number` (`client`)
 
 The screen's width divided by its height.
