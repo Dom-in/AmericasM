@@ -117,6 +117,16 @@ impl MoveKeeper {
         self.last = None;
     }
 
+    /// Takes `pos` as where the player stands now, after a move that is let through.
+    pub fn accept(&mut self, pos: [f32; 3], in_vehicle: bool, now: Instant) {
+        self.undone = self.undone.saturating_sub(1);
+        self.last = Some(Last {
+            pos,
+            at: now,
+            in_vehicle,
+        });
+    }
+
     /// One tick: the player's position, whether they sit in a vehicle, and whether a jump to
     /// that position is the client's own doing ([`own_move_to`]).
     pub fn step(&mut self, pos: [f32; 3], in_vehicle: bool, ours: bool, now: Instant) -> Step {
@@ -170,6 +180,19 @@ impl MoveKeeper {
             speed,
         }
     }
+}
+
+/// Deeper than this the player is under the world, wherever the ground is.
+pub const UNDER_WORLD_Z: f32 = -150.0;
+
+/// Whether a foreign move from `back_to` up to `to` lifts a player who fell through the world
+/// (the game putting them back on the ground). Undoing it put the player back under the map
+/// 800 times in 3 minutes, until the game hit an assert (2026-12-15). `ground_z` is the ground
+/// the engine finds under `back_to`, if any.
+pub fn is_rescue(back_to: [f32; 3], to: [f32; 3], ground_z: Option<f32>) -> bool {
+    let sunken = back_to[2] < UNDER_WORLD_Z
+        || ground_z.is_some_and(|g| back_to[2] < g - crate::world_sync::LANDING_FALL_M);
+    sunken && to[2] > back_to[2]
 }
 
 /// A seat lost this soon after the story script tried to place the player is given back.
@@ -302,6 +325,39 @@ mod tests {
             k.step(far, false, false, ms(t0, 700)),
             Step::Foreign { back_to, .. } if back_to == SPOT
         ));
+    }
+
+    #[test]
+    fn a_lift_out_from_under_the_world_is_a_rescue() {
+        let ground = [-5300.9, 3521.7, 65.6];
+        // Far under the map: a rescue, even with no ground found.
+        assert!(is_rescue([-5352.8, 3493.6, -380.0], ground, None));
+        // Below the ground under it: a rescue.
+        assert!(is_rescue([-5352.8, 3493.6, 20.0], ground, Some(65.7)));
+        // On the ground, or a move down: undone as before.
+        assert!(!is_rescue([-5352.8, 3493.6, 66.0], ground, Some(65.7)));
+        assert!(!is_rescue([-5352.8, 3493.6, 66.0], ground, None));
+        assert!(!is_rescue(
+            [-5352.8, 3493.6, -380.0],
+            [0.0, 0.0, -400.0],
+            None
+        ));
+        // Accepting takes the new spot as the one to go back to.
+        let t0 = Instant::now();
+        let mut keeper = MoveKeeper::default();
+        keeper.step([-5352.8, 3493.6, -380.0], false, false, t0);
+        let t1 = t0 + Duration::from_millis(30);
+        assert!(matches!(
+            keeper.step(ground, false, false, t1),
+            Step::Foreign { .. }
+        ));
+        keeper.accept(ground, false, t1);
+        assert_eq!(keeper.undone(), 0);
+        let near = [ground[0] + 0.1, ground[1], ground[2]];
+        assert_eq!(
+            keeper.step(near, false, false, t1 + Duration::from_millis(30)),
+            Step::Fine
+        );
     }
 
     #[test]
