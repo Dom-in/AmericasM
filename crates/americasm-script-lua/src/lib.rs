@@ -1048,6 +1048,9 @@ impl BridgeState {
                 ServerWorldOp::DeleteServerVehicle { net_id } => {
                     let _ = host.delete_server_vehicle(&res, net_id)?;
                 }
+                ServerWorldOp::SetVehicleDirt { net_id, level } => {
+                    let _ = host.set_vehicle_dirt(&res, net_id, level)?;
+                }
                 ServerWorldOp::SetDoorState {
                     door_hash,
                     locked,
@@ -6414,6 +6417,37 @@ impl LuaScriptRuntime {
                             Arc::clone(&res),
                             ServerWorldOp::DeleteServerVehicle {
                                 net_id: NetEntityId(id_u32),
+                            },
+                        ));
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetVehicleDirt",
+                    lua.create_function(move |_, (raw_net_id, level): (Value, f64)| {
+                        let Ok(id_u32) = parse_lua_non_neg_int(raw_net_id)
+                            .map_err(|_| ())
+                            .and_then(|v| u32::try_from(v).map_err(|_| ()))
+                        else {
+                            return Ok(false);
+                        };
+                        if id_u32 == 0 || !level.is_finite() {
+                            return Ok(false);
+                        }
+                        let mut br = bridge.lock_recover();
+                        br.check_capability(&res, ResourceCapability::EntitySpawn)?;
+                        if br.world_ops.len() >= MAX_PENDING_OPS {
+                            return Ok(false);
+                        }
+                        br.world_ops.push((
+                            Arc::clone(&res),
+                            ServerWorldOp::SetVehicleDirt {
+                                net_id: NetEntityId(id_u32),
+                                level: (level as f32).clamp(0.0, 15.0),
                             },
                         ));
                         Ok(true)

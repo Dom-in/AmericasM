@@ -2579,6 +2579,19 @@ Deletes a server-authoritative vehicle by NetEntityId and clears its entity stat
 DeleteServerVehicle(netId)
 ```
 
+### `SetVehicleDirt(netId: integer, level: number) -> boolean` (`server`)
+
+Sets a server vehicle's dirt level (0 clean to 15 filthy, clamped) and syncs it to every client, including late joiners.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `netId` | `integer` | Authoritative vehicle NetEntityId (> 0). |
+| `level` | `number` | Dirt level, clamped to [0.0, 15.0]. |
+
+```lua
+SetVehicleDirt(netId, 0.0)
+```
+
 ## Webhooks
 
 ### `PerformHttpRequest(url: string, callbackOrMethod?: any, methodOrBody?: string, bodyOrHeaders?: any, headers?: table<string, string>) -> any, string?` (`server`)
@@ -3071,6 +3084,7 @@ Opt-in clean-room FiveM-style compatibility layer: json, vector3, promise, Citiz
 | `exports["americasm-compat-fivem"].SelfTest` | `()` | `table` | Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }. |
 | `exports["americasm-compat-fivem"].GetVehicleNumberPlateText` | `(netId: integer)` | `string` | Plate text in the vehicle's veh:plate state bag, or an empty string. |
 | `exports["americasm-compat-fivem"].SetVehicleNumberPlateText` | `(netId: integer, text: string)` | `boolean` | Stores a cleaned plate (8 of A-Z, 0-9, space, '-') in the vehicle's replicated veh:plate state bag. |
+| `exports["americasm-compat-fivem"].SetVehicleDirtLevel` | `(netId: integer, level: number)` | `boolean` | Sets a server vehicle's dirt (0.0-15.0, clamped) and syncs it to all clients, including late joiners. |
 
 #### Client Exports
 
