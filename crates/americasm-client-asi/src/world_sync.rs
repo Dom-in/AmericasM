@@ -16529,6 +16529,59 @@ pub unsafe fn apply_vehicle_lights_comp(
     true
 }
 
+/// Headlight and high-beam bits in the light-state bitmask of `CVehicleLightsComponent`, the
+/// same bits [`apply_vehicle_lights_comp`] writes on other players' cars.
+const VEH_LIGHT_BIT_HEADLIGHTS: u32 = 0x100;
+const VEH_LIGHT_BIT_HIGHBEAMS: u32 = 0x800;
+
+/// `vehicle_flags::HEADLIGHTS` / `HIGHBEAMS` for the raw light bits of a car's lights component.
+pub fn vehicle_light_flags_from_bits(bits: u32) -> u16 {
+    let mut flags = 0;
+    if bits & VEH_LIGHT_BIT_HEADLIGHTS != 0 {
+        flags |= vehicle_flags::HEADLIGHTS;
+    }
+    if bits & VEH_LIGHT_BIT_HIGHBEAMS != 0 {
+        flags |= vehicle_flags::HIGHBEAMS;
+    }
+    flags
+}
+
+/// Raw light-state bits of a car's `CVehicleLightsComponent` (`veh_comp_lights_get`, bitmask at
+/// `[comp + 0x10]`), so the driver can send their headlights and high beams. `None` when the
+/// component function is not resolved or any pointer fails the same checks as
+/// [`apply_vehicle_lights_comp`].
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn read_vehicle_lights_comp(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+) -> Option<u32> {
+    let rva = cv.veh_comp_lights_get?;
+    if !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || (veh_ptr & 0x07) != 0
+        || !crate::discovery::is_readable_range(veh_ptr + VEH_ECS_ENTITY_ID_OFF, 4)
+    {
+        return None;
+    }
+    let entity_id = unsafe { ((veh_ptr + VEH_ECS_ENTITY_ID_OFF) as *const u32).read_unaligned() };
+    if entity_id == 0 {
+        return None;
+    }
+    type GetLightsCompFn = unsafe extern "C" fn(u32) -> *mut u8;
+    let get_comp: GetLightsCompFn = unsafe { std::mem::transmute(base + rva) };
+    let comp_ptr = untag_ptr(unsafe { get_comp(entity_id) } as u64);
+    if !is_plausible_user_ptr(comp_ptr)
+        || !crate::discovery::is_readable_range(comp_ptr + VEH_LIGHTS_FLAGS_OFF, 4)
+    {
+        return None;
+    }
+    let flags_ptr = (comp_ptr + VEH_LIGHTS_FLAGS_OFF) as *const std::sync::atomic::AtomicU32;
+    Some(unsafe { &*flags_ptr }.load(std::sync::atomic::Ordering::Acquire))
+}
+
 /// Front-wheel angle (radians, positive turns left) in the vehicle component that the signatures
 /// file resolves as `veh_comp_siren_get` (component slot `0x0C`, `0x160` bytes). On moving
 /// traffic it follows `3.0 m x` path curvature, the wheelbase (read-only fit over ~700 samples
@@ -20477,6 +20530,56 @@ mod layout_tests {
             PedSeatState::InVehicle { veh, comp: 0x1000 },
             veh
         ));
+    }
+
+    #[test]
+    fn local_car_light_bits_become_headlight_and_high_beam_flags() {
+        assert_eq!(vehicle_light_flags_from_bits(0), 0);
+        assert_eq!(
+            vehicle_light_flags_from_bits(0x100),
+            vehicle_flags::HEADLIGHTS
+        );
+        assert_eq!(
+            vehicle_light_flags_from_bits(0x100 | 0x800),
+            vehicle_flags::HEADLIGHTS | vehicle_flags::HIGHBEAMS
+        );
+        // Brake lights and unknown bits are not sent as headlights.
+        assert_eq!(vehicle_light_flags_from_bits(0x1000 | 0x7), 0);
+        // Round trip with the bits `apply_vehicle_lights_comp` writes on remote cars.
+        for flags in [
+            0,
+            vehicle_flags::HEADLIGHTS,
+            vehicle_flags::HIGHBEAMS,
+            vehicle_flags::HEADLIGHTS | vehicle_flags::HIGHBEAMS,
+        ] {
+            let mut bits = 0u32;
+            if flags & vehicle_flags::HEADLIGHTS != 0 {
+                bits |= 0x100;
+            }
+            if flags & vehicle_flags::HIGHBEAMS != 0 {
+                bits |= 0x800;
+            }
+            assert_eq!(vehicle_light_flags_from_bits(bits), flags);
+        }
+        // Unresolved function or bad pointers read nothing instead of faulting.
+        let empty = ResolvedCombatVehicleSync::default();
+        unsafe {
+            assert_eq!(
+                read_vehicle_lights_comp(0x1000_0000, &empty, 0x2000_0000),
+                None
+            );
+        }
+        let mut map = HashMap::new();
+        map.insert("veh_comp_lights_get".to_owned(), 0x04da_0df0);
+        let cv = ResolvedCombatVehicleSync::from_symbol_map(&map);
+        unsafe {
+            assert_eq!(read_vehicle_lights_comp(0, &cv, 0x2000_0000), None);
+            assert_eq!(read_vehicle_lights_comp(0x1000_0000, &cv, 0), None);
+            assert_eq!(
+                read_vehicle_lights_comp(0x1000_0000, &cv, 0x2000_0003),
+                None
+            );
+        }
     }
 
     #[test]
