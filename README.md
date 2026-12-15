@@ -78,11 +78,12 @@ The screenshot is the standalone staff panel, [`americasm-webpanel`](apps/americ
 
 | Area | How it works |
 | --- | --- |
-| **Sync** | Car damage (doors, tyres, windows, body, engine), repairs, dirt and wrecks show for everyone, late joiners included. Parked cars are shared and keep the same paint, body and parts on every screen. Seats, shots and explosions are synced. |
+| **Sync** | Car damage (doors, tyres, windows, body, engine), repairs, dirt and wrecks show for everyone, late joiners included. Parked cars are shared and keep the same paint, body and parts on every screen. Seats, shots and explosions are synced, and nearby pedestrians are shared. |
+| **Voice** | Built-in proximity voice with whisper, normal and shout, radio (`/radio`), phone calls (`/call`) and a Voice tab in Settings for devices, push-to-talk and volumes. |
 | **Joining** | Missing server files download in parallel (about 4x faster in tests), stalled downloads no longer fail the join, and the first start says when the game is building its graphics cache. |
-| **Players & HUD** | Bigger Character Creator in its own private world, customizable UI with a new dark look from 1080p to 4K and ultrawide, emote wheel (`F7`, `/e`), photo mode (`F6`), respawn countdown and camera fixes. |
+| **Players & HUD** | Bigger Character Creator in its own private world, customizable UI with a new dark look from 1080p to 4K and ultrawide, emote wheel (`F7`, `/e`), photo mode (`F6`), the radio wheel, highlight and focus mode in multiplayer, respawn countdown and camera fixes. Server scripts can no longer touch your game memory. |
 | **Hosts** | The ASX roleplay framework (characters, inventory, jobs, bank, shops, cars, apartments, deliveries) via `americasm-cli init --template roleplay`, 24 story switches in `[story]` or the admin panel, and 46 bundled resources. 3.0 servers accept 2.0.x and 1.1.x clients ([CROSSPLAY.md](docs/CROSSPLAY.md)). |
-| **Scripting** | About 2,100 named game natives for client scripts, `explosionEvent` and `weaponDamageEvent`, and pma-voice support. Full notes: [PATCH_NOTES_3.0.0.md](docs/PATCH_NOTES_3.0.0.md). |
+| **Scripting** | About 2,100 named game natives for client scripts, `explosionEvent` and `weaponDamageEvent`, pma-voice support, `PerformHttpRequest` callbacks with status, body and headers, opt-in `private_backend_hosts`, a WebSocket client, and working script sounds. Share scripts on the [Scripts page](https://americasm.tech/scripts.html). Full notes: [PATCH_NOTES_3.0.0.md](docs/PATCH_NOTES_3.0.0.md). |
 
 <details>
 <summary>Can I bring over a FiveM server?</summary>
