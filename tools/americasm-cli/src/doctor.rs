@@ -234,6 +234,35 @@ pub fn checks_have_failures(checks: &[DoctorCheck]) -> bool {
     checks.iter().any(|c| c.status == CheckStatus::Fail)
 }
 
+/// Machine-readable check list for CI (`doctor --json`).
+pub fn checks_to_json(checks: &[DoctorCheck]) -> String {
+    use crate::stress::json_escape as esc;
+    let items: Vec<String> = checks
+        .iter()
+        .map(|c| {
+            let status = match c.status {
+                CheckStatus::Ok => "ok",
+                CheckStatus::Warn => "warn",
+                CheckStatus::Fail => "fail",
+            };
+            let fix = c
+                .fix
+                .as_ref()
+                .map_or("null".to_owned(), |f| format!("\"{}\"", esc(f)));
+            format!(
+                "{{\"status\":\"{status}\",\"name\":\"{}\",\"detail\":\"{}\",\"fix\":{fix}}}",
+                esc(&c.name),
+                esc(&c.detail)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"ok\":{},\"checks\":[{}]}}",
+        !checks_have_failures(checks),
+        items.join(",")
+    )
+}
+
 #[derive(Default)]
 struct ParsedServerConfig {
     bind: Option<String>,

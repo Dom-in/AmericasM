@@ -90,6 +90,9 @@ enum Commands {
         /// Server directory (defaults to current directory).
         #[arg(default_value = ".")]
         server_dir: PathBuf,
+        /// Print a machine-readable JSON report on stdout (exit code unchanged).
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Convert FiveM-style fxmanifest.lua / __resource.lua resources into resource.toml.
     ImportFivem {
@@ -422,10 +425,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Commands::Doctor { server_dir } => {
+        Commands::Doctor { server_dir, json } => {
             let checks = americasm_cli::doctor::run_server_doctor(&server_dir);
-            for c in &checks {
-                println!("{c}");
+            if json {
+                println!("{}", americasm_cli::doctor::checks_to_json(&checks));
+            } else {
+                for c in &checks {
+                    println!("{c}");
+                }
             }
             if americasm_cli::doctor::checks_have_failures(&checks) {
                 ExitCode::FAILURE
