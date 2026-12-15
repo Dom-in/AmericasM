@@ -519,6 +519,12 @@ function Compat.GetEntityModel(entity)
     return st and (math.tointeger(st.model) or 0) or 0
 end
 
+--- `GetVehicleNumberPlateText(vehicle)`: the plate the server set in `veh:plate`, or "".
+function Compat.GetVehicleNumberPlateText(vehicle)
+    local net = Compat.VehicleNetId(vehicle)
+    return net and Compat.PlateForNetId(net) or ""
+end
+
 function Compat.IsEntityAVehicle(entity)
     return Compat.VehicleState(entity) ~= nil
 end
@@ -1183,6 +1189,8 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "GetEntitySpeed", Compat.GetEntitySpeed },
         { "GetEntityModel", Compat.GetEntityModel },
         { "IsEntityAVehicle", Compat.IsEntityAVehicle },
+        { "GetVehicleNumberPlateText", Compat.GetVehicleNumberPlateText },
+        { "SetVehicleNumberPlateText", Compat.UnsupportedStub("SetVehicleNumberPlateText", nil, "set plates from a server script (SetVehicleNumberPlateText there, or SpawnServerVehicle's plate option)") },
         { "IsEntityAPed", Compat.IsEntityAPed },
         { "NetworkGetNetworkIdFromEntity", Compat.NetworkGetNetworkIdFromEntity },
         { "NetworkGetEntityFromNetworkId", Compat.NetworkGetEntityFromNetworkId },
@@ -1846,6 +1854,7 @@ if type(exports) == "function" or type(exports) == "table" then
     exports("IsPlayerDead", Compat.IsPlayerDead)
     exports("DrawMarker", Compat.DrawMarker)
     exports("DrawnMarkerCount", Compat.DrawnMarkerCount)
+    exports("GetVehicleNumberPlateText", Compat.GetVehicleNumberPlateText)
     exports("FindOwnedWeapon", Compat.FindOwnedWeapon)
     exports("WeaponGroupArmedFlags", Compat.WeaponGroupArmedFlags)
     exports("MotionStep", Compat.MotionStep)
