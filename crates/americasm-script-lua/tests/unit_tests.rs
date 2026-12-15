@@ -6994,6 +6994,9 @@ fn compat_fivem_named_natives_call_the_game_with_fivem_style_arguments() {
     const IS_VEHICLE_TYRE_BURST: u64 = 0x0522_993D_5719_2214;
     const ADD_EXPLOSION: u64 = 0x6256_DACF_8290_A709;
     const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
+    const GET_PETROL_CAPACITY_AND_LEVEL: u64 = 0x9D38_25FF_88C2_ACF0;
+    const SET_PETROL_LEVEL_FRACTION: u64 = 0x27AF_2B2C_B362_AC7B;
+    const SET_MIN_PETROL_LEVEL_FRACTION: u64 = 0x6B5A_E56C_DDA2_D72A;
 
     let compat_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../resources/americasm-compat-fivem");
@@ -7037,7 +7040,13 @@ exports("probe", function()
     local strangerBurst = IsVehicleTyreBurst(999, 2, false)
     local nothing = AddExplosion(vector3(4.0, 5.0, 6.0), 2, 1, true, false, 0)
     local cam = GetGameplayCamCoord()
+    local fuel = GetVehicleFuelLevel(parked)
+    SetVehicleFuelLevel(parked, 40)
+    SetVehicleFuelLevel(parked, 250)
+    SetVehicleMinFuelLevel(parked, 100)
+    local cap, level = GetVehiclePetrolCapacityAndLevel(parked)
     return {
+        fuel = fuel, cap = cap, level = level,
         windowSize = sw == aw and sh == ah and sw > 0,
         camPitchDeg = camPitchDeg,
         found = found, groundZ = ground.z, normalZ = normal.z, w = w, h = h, burst = burst, strangerBurst = strangerBurst,
@@ -7074,6 +7083,13 @@ end)
                 GET_GAMEPLAY_CAM_COORD => {
                     res.ret[0] = u64::from(1.0f32.to_bits()) | (u64::from(2.0f32.to_bits()) << 32);
                     res.ret[1] = u64::from(9.5f32.to_bits());
+                }
+                // A 50 litre tank holding 12.5.
+                GET_PETROL_CAPACITY_AND_LEVEL => {
+                    res.outs = vec![
+                        [u64::from(50.0f32.to_bits()), 0],
+                        [u64::from(12.5f32.to_bits()), 0],
+                    ];
                 }
                 _ => {}
             }
@@ -7140,6 +7156,9 @@ end)
         "most named natives are installed"
     );
     assert!(flag("shimKept"), "hand-written shims keep their names");
+    // Fuel is a percent of the whole tank for scripts; the raw native keeps the game's units.
+    assert_eq!(float("fuel"), 25.0);
+    assert_eq!((float("cap"), float("level")), (50.0, 12.5));
 
     let calls = calls.lock().unwrap();
     let args_of = |hash: u64| -> Vec<Vec<NativeArg>> {
@@ -7181,6 +7200,23 @@ end)
     assert_eq!(
         args_of(SMASH_VEHICLE_WINDOW),
         vec![vec![NativeArg::Handle([0x55, 0x66]), NativeArg::Int(2)]]
+    );
+    let parked = NativeArg::Handle([0x55, 0x66]);
+    assert_eq!(
+        args_of(GET_PETROL_CAPACITY_AND_LEVEL)[0],
+        vec![parked.clone(), NativeArg::OutFloat, NativeArg::OutFloat]
+    );
+    // The game rejects fractions above 1, so a percent over 100 fills the tank.
+    assert_eq!(
+        args_of(SET_PETROL_LEVEL_FRACTION),
+        vec![
+            vec![parked.clone(), NativeArg::Float(0.4)],
+            vec![parked.clone(), NativeArg::Float(1.0)]
+        ]
+    );
+    assert_eq!(
+        args_of(SET_MIN_PETROL_LEVEL_FRACTION),
+        vec![vec![parked, NativeArg::Float(1.0)]]
     );
     // The relative heading setter keeps the current pitch; the game takes radians.
     let cut = args_of(CUT_GAMEPLAY_CAM_TO_RELATIVE);
