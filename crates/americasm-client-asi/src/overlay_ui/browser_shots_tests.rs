@@ -271,6 +271,9 @@ fn loading_progress_tick_uploads_only_changed_region_at_4k() {
 #[test]
 fn server_inspector_drawer_sort_and_tag_filters_work_cleanly() {
     let mut ui = populated_showcase_ui();
+    // No slide-in: the Join button must be where it was when the drawer opened the first time,
+    // however long the renders below take.
+    ui.accessibility.reduced_motion = true;
     ui.browser_view = BrowserView::ServerList;
     let mut canvas = OverlayCanvas::new(1920, 1080);
     let hud = InWorldHudSnapshot::default();
@@ -420,5 +423,157 @@ fn render_browser_shots() {
     eprintln!(
         "OVERLAY_SHOTS rendered to {} (home_cold={home_cold_ms:.2}ms home_warm={home_ms:.2}ms servers={srv_ms:.2}ms direct={dc_ms:.2}ms load_cold={load_cold_ms:.2}ms load_warm={load_ms:.2}ms)",
         out_dir.display()
+    );
+}
+
+/// Servers with the longest names, descriptions, tags and addresses a listing realistically
+/// carries, for the cut-off checks below.
+fn long_text_servers() -> Vec<ServerListing> {
+    let mut servers = sample_showcase_servers();
+    servers[0].name = "Harbor City Roleplay | Serious RP | Custom Economy | Voice".to_owned();
+    servers[0].endpoint = "play.harbor-city-roleplay-community.example:30120".to_owned();
+    servers[0].description = Some(
+        "Grounded serious roleplay across the whole bay with player-run businesses, active police, fire and EMS departments, custom housing, a full economy, 3D proximity voice and weekly community events run by a friendly staff team."
+            .to_owned(),
+    );
+    servers[0].tags = vec![
+        "roleplay".to_owned(),
+        "whitelisted-application".to_owned(),
+        "proximity-voice".to_owned(),
+        "custom-economy".to_owned(),
+        "serious-roleplay".to_owned(),
+    ];
+    servers[1].name = "Coastline Drift, Freeroam & Nightly Beachfront Car Meets EU".to_owned();
+    servers[2].name = "Bayview Metropolitan Roleplay Community (Whitelisted)".to_owned();
+    servers
+}
+
+/// Renders every startup screen with long text at common resolutions, writes PNGs to
+/// `OVERLAY_SHOTS` (or a temp folder) and fails on any label that is still cut or shortened
+/// after shrinking. Text measurement depends on the fonts of the machine running it, so run it
+/// on Windows for final numbers.
+#[test]
+#[ignore = "writes PNG screenshots at six resolutions; run with --ignored"]
+fn long_text_is_never_cut_on_startup_screens() {
+    let out_dir = std::env::var("OVERLAY_SHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("americasm-overlay-longtext"));
+    std::fs::create_dir_all(&out_dir).expect("create OVERLAY_SHOTS directory");
+    let hud = InWorldHudSnapshot::default();
+    let long_theme = LoadingScreenTheme {
+        enabled: true,
+        title: "Harbor City Roleplay | Serious RP | Custom Economy".to_owned(),
+        subtitle: "200-Slot Serious Roleplay · 3D Proximity Voice · Custom Economy · Weekly Events"
+            .to_owned(),
+        accent_rgba: COL_ACCENT_BRAND,
+        bg_rgba: COL_BG_APP,
+        discord_url: "discord.gg/harbor-city-roleplay-community".to_owned(),
+        website_url: "https://www.harbor-city-roleplay-community.example".to_owned(),
+        tips: vec![
+            "Press N to speak on 3D proximity voice, hold Z to see the live player list, and press T to open chat and slash commands at any time."
+                .to_owned(),
+        ],
+        rules: vec![
+            "Stay in character at all times and value your character's life in every situation, including chases and shootouts.".to_owned(),
+            "No random hostility: start meaningful roleplay with other players before any conflict happens.".to_owned(),
+            "Respect fellow players and staff decisions in the world, in voice chat and on the Discord server.".to_owned(),
+            "Use the F8 console or /report for technical issues, bug reports or questions about these rules.".to_owned(),
+            "No exploiting, modding, cheating or abusing game bugs; report them to staff instead.".to_owned(),
+        ],
+    };
+    let resolutions = [
+        (1280, 720),
+        (1366, 768),
+        (1600, 900),
+        (1920, 1080),
+        (2560, 1440),
+        (3840, 2160),
+    ];
+    let mut report = Vec::new();
+    for (pw, ph) in resolutions {
+        let mut canvas = OverlayCanvas::new(pw, ph);
+        canvas.resize_physical(pw, ph);
+        let mut shoot = |ui: &mut StandaloneOverlayUi, name: &str| {
+            let _ = take_text_cuts();
+            ui.render(&mut canvas, &hud);
+            let mut cuts = take_text_cuts();
+            cuts.sort();
+            cuts.dedup();
+            let file = format!("{name}_{pw}x{ph}.png");
+            write_rgba_png(&out_dir.join(&file), pw, ph, &canvas.pixels).expect("write png");
+            for cut in cuts {
+                report.push(format!("{file}: {cut}"));
+            }
+        };
+
+        let mut ui = populated_showcase_ui();
+        ui.servers = long_text_servers();
+        ui.server_pings
+            .insert("play.harbor-city-roleplay-community.example:30120".to_owned(), 24);
+        ui.accessibility.reduced_motion = true;
+        ui.record_recent_server(
+            "play.harbor-city-roleplay-community.example:30120",
+            "Harbor City Roleplay | Serious RP | Custom Economy | Voice",
+            ServerProfile::High,
+        );
+        shoot(&mut ui, "home");
+
+        ui.browser_view = BrowserView::ServerList;
+        ui.selected_row = Some(0);
+        ui.server_drawer_open = false;
+        shoot(&mut ui, "servers");
+        ui.server_drawer_open = true;
+        shoot(&mut ui, "servers_drawer");
+
+        ui.browser_view = BrowserView::DirectConnect;
+        ui.server_drawer_open = false;
+        ui.direct_connect = "play.harbor-city-roleplay-community.example:30120".to_owned();
+        ui.direct_ping_ms = Some(24);
+        ui.direct_ping_status = Some("24 ms · Server reachable".to_owned());
+        shoot(&mut ui, "direct");
+
+        ui.browser_view = BrowserView::Settings;
+        shoot(&mut ui, "settings");
+
+        ui.begin_loading(
+            "play.harbor-city-roleplay-community.example:30120",
+            "Harbor City Roleplay | Serious RP | Custom Economy | Voice",
+        );
+        ui.set_loading_resource_progress(13, 18);
+        ui.set_loading_theme(Some(long_theme.clone()));
+        shoot(&mut ui, "loading");
+
+        ui.set_loading_failures(vec![
+            (
+                "harbor-vehicle-dealership-and-garages".to_owned(),
+                "script error in client/main.lua line 412: attempt to index a nil value".to_owned(),
+            ),
+            (
+                "harbor-housing".to_owned(),
+                "download timed out after 30 seconds".to_owned(),
+            ),
+        ]);
+        shoot(&mut ui, "loading_failed");
+
+        let mut ui = populated_showcase_ui();
+        ui.disconnect_card = Some(DisconnectCard {
+            endpoint: "play.harbor-city-roleplay-community.example:30120".to_owned(),
+            server_name: "Harbor City Roleplay | Serious RP | Custom Economy | Voice".to_owned(),
+            reason: "You were kicked by an admin: please read the server rules on our Discord before joining again. Repeated breaks of rule 2 lead to a ban. Appeal at harbor-city-roleplay-community.example/appeals."
+                .to_owned(),
+        });
+        shoot(&mut ui, "disconnect");
+    }
+    let (shortened, cut): (Vec<_>, Vec<_>) =
+        report.into_iter().partition(|line| line.contains("[shortened]"));
+    for line in &shortened {
+        eprintln!("{line}");
+    }
+    let report = cut;
+    assert!(
+        report.is_empty(),
+        "text cut off ({} labels):\n{}",
+        report.len(),
+        report.join("\n")
     );
 }

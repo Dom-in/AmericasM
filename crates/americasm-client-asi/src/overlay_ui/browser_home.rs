@@ -401,7 +401,8 @@ impl StandaloneOverlayUi {
 
             let mid_y = rect.y + 40;
             draw_server_monogram(canvas, x, mid_y, 42, &shown_name);
-            canvas.draw_text_clipped(
+            draw_text_ellipsis(
+                canvas,
                 x + 54,
                 mid_y + 1,
                 w - 54,
@@ -411,7 +412,8 @@ impl StandaloneOverlayUi {
                 600,
                 COL_TEXT_CRISP,
             );
-            canvas.draw_text_clipped(
+            draw_text_ellipsis(
+                canvas,
                 x + 54,
                 mid_y + 24,
                 w - 54,
@@ -925,7 +927,8 @@ impl StandaloneOverlayUi {
         let header_y = y + if tight { 20 } else { 26 };
         let mono_sz = if tight { 36 } else { 44 };
         draw_server_monogram(canvas, x, header_y, mono_sz, &shown_name);
-        canvas.draw_text_clipped(
+        draw_text_ellipsis(
+            canvas,
             x + mono_sz + 12,
             header_y,
             w - mono_sz - 12,

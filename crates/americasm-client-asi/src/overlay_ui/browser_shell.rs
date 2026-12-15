@@ -276,13 +276,20 @@ pub(super) fn draw_text_ellipsis(
     if text.is_empty() || max_w <= 0 {
         return;
     }
-    let (tw, _) = OverlayCanvas::measure_text(text, font, px_size, weight);
-    if tw <= max_w {
+    // Measure at the size the canvas really draws (scaled on 1440p and 4K).
+    let avail = canvas.to_phys(max_w);
+    let phys_px = canvas.physical_font_size(px_size);
+    // Like every overlay label, text first shrinks (down to 65%) to fit; only text still too
+    // wide at that size is shortened with an ellipsis.
+    let fit = OverlayCanvas::fitted_font_px(text, font, phys_px, weight, avail);
+    if OverlayCanvas::measure_text(text, font, fit, weight).0 <= avail {
         canvas.draw_text_clipped(x, y, max_w, text, font, px_size, weight, color);
         return;
     }
-    let (ell_w, _) = OverlayCanvas::measure_text("...", font, px_size, weight);
-    let budget = (max_w - ell_w).max(0);
+    #[cfg(test)]
+    note_text_shortened(text);
+    let (ell_w, _) = OverlayCanvas::measure_text("...", font, fit, weight);
+    let budget = (avail - ell_w).max(0);
     if budget <= 0 {
         canvas.draw_text_clipped(x, y, max_w, "...", font, px_size, weight, color);
         return;
@@ -291,7 +298,7 @@ pub(super) fn draw_text_ellipsis(
     let mut best_word_byte = 0usize;
     for (idx, ch) in text.char_indices() {
         let next = idx + ch.len_utf8();
-        let (w, _) = OverlayCanvas::measure_text(&text[..next], font, px_size, weight);
+        let (w, _) = OverlayCanvas::measure_text(&text[..next], font, fit, weight);
         if w > budget {
             break;
         }
@@ -372,24 +379,20 @@ pub(super) fn draw_text_input_field(
     }
 }
 
-/// Word-wraps `text` into up to `max_lines` lines at `px_size` and draws them cleanly.
-#[allow(clippy::too_many_arguments)]
-fn draw_wrapped_lines(
-    canvas: &mut OverlayCanvas,
-    x: i32,
-    y: i32,
-    max_w: i32,
+/// Word-wraps `text` into lines no wider than `max_w` at `px_size` (a word longer than a line
+/// gets a line of its own).
+fn wrap_words(
+    canvas: &OverlayCanvas,
     text: &str,
+    max_w: i32,
     px_size: u16,
     weight: u16,
-    color: [u8; 4],
-    max_lines: usize,
-) -> i32 {
-    if max_w < 30 || text.is_empty() || max_lines == 0 {
-        return 0;
-    }
-    let line_step = i32::from(px_size) + 6;
-    let mut lines: Vec<String> = Vec::with_capacity(max_lines);
+) -> Vec<String> {
+    // Measure at the size the canvas really draws (scaled on 1440p and 4K), so a line that
+    // "fits" here is never clipped by rounding when it is drawn.
+    let max_w = canvas.to_phys(max_w);
+    let px_size = canvas.physical_font_size(px_size);
+    let mut lines = Vec::new();
     let mut current = String::new();
     for word in text.split_whitespace() {
         let candidate = if current.is_empty() {
@@ -402,26 +405,57 @@ fn draw_wrapped_lines(
             current = candidate;
         } else {
             lines.push(std::mem::take(&mut current));
-            if lines.len() >= max_lines {
-                break;
-            }
             current = word.to_owned();
         }
     }
-    if !current.is_empty() && lines.len() < max_lines {
+    if !current.is_empty() {
         lines.push(current);
     }
+    lines
+}
+
+/// Word-wraps `text` into the height of `max_lines` lines at `px_size` and draws it. Text that
+/// needs more lines is drawn smaller (down to 65%) so more lines fit in the same height; only
+/// text still too long at that size ends with an ellipsis. Returns the height used.
+#[allow(clippy::too_many_arguments)]
+fn draw_wrapped_lines(
+    canvas: &mut OverlayCanvas,
+    x: i32,
+    y: i32,
+    max_w: i32,
+    text: &str,
+    px_size: u16,
+    weight: u16,
+    color: [u8; 4],
+    max_lines: usize,
+) -> i32 {
+    if max_w < 30 || text.trim().is_empty() || max_lines == 0 {
+        return 0;
+    }
+    let budget_h = max_lines as i32 * (i32::from(px_size) + 6);
+    let floor = ((f32::from(px_size) * 0.65).round() as u16).max(8).min(px_size);
+    let mut px = px_size;
+    let (lines, line_step, fits) = loop {
+        let step = i32::from(px) + 6;
+        let rows = (budget_h / step).max(1) as usize;
+        let lines = wrap_words(canvas, text, max_w, px, weight);
+        if lines.len() <= rows || px <= floor {
+            let fits = lines.len() <= rows;
+            break (lines.into_iter().take(rows).collect::<Vec<_>>(), step, fits);
+        }
+        px -= 1;
+    };
+    let last = lines.len().saturating_sub(1);
     for (i, line) in lines.iter().enumerate() {
-        canvas.draw_text_clipped(
-            x,
-            y + i as i32 * line_step,
-            max_w,
-            line,
-            FONT,
-            px_size,
-            weight,
-            color,
-        );
+        let ly = y + i as i32 * line_step;
+        if i == last && !fits {
+            #[cfg(test)]
+            note_text_cut(text);
+            let more = format!("{line} ...");
+            draw_text_ellipsis(canvas, x, ly, max_w, &more, FONT, px, weight, color);
+        } else {
+            canvas.draw_text_clipped(x, ly, max_w, line, FONT, px, weight, color);
+        }
     }
     lines.len() as i32 * line_step
 }
@@ -1572,18 +1606,21 @@ impl StandaloneOverlayUi {
         );
 
         let mut dy = rect.y + banner_h + 30;
-        canvas.draw_text_clipped(
+        // The drawer is where a long server name is shown whole: it wraps onto a second line.
+        let name_h = draw_wrapped_lines(
+            canvas,
             rect.x + pad,
             dy,
             inner_w,
             &shown_name,
-            FONT,
             20,
             700,
             COL_TEXT_CRISP,
+            2,
         );
-        dy += 27;
-        canvas.draw_text_clipped(
+        dy += name_h.max(26) + 1;
+        draw_text_ellipsis(
+            canvas,
             rect.x + pad,
             dy,
             inner_w,
@@ -1907,15 +1944,16 @@ impl StandaloneOverlayUi {
             700,
             COL_TEXT_CRISP,
         );
-        canvas.draw_text_clipped(
+        draw_wrapped_lines(
+            canvas,
             ix,
             cy + 72,
             iw,
             "Enter any hostname or IPv4:port. Sessions negotiate LMP3 ChaCha20-Poly1305 encryption automatically.",
-            FONT,
             14,
             400,
             COL_TEXT_SECONDARY,
+            2,
         );
 
         let input_y = cy + 112;
@@ -1994,7 +2032,8 @@ impl StandaloneOverlayUi {
         } else {
             "Waiting for server address...".to_owned()
         };
-        canvas.draw_text_clipped(
+        draw_text_ellipsis(
+            canvas,
             ix,
             cy + 40,
             iw - 190,
@@ -2109,7 +2148,8 @@ impl StandaloneOverlayUi {
                 let shown_n = self.display_server_name(label_name, &saved.endpoint);
                 let shown_e = self.display_server_endpoint(&saved.endpoint);
                 draw_server_monogram(canvas, rr.x + 10, rr.y + 8, 34, &shown_n);
-                canvas.draw_text_clipped(
+                draw_text_ellipsis(
+                    canvas,
                     rr.x + 54,
                     rr.y + 7,
                     rr.w - 230,
@@ -2360,7 +2400,8 @@ impl StandaloneOverlayUi {
         );
 
         let card_name = self.display_server_name(&card.server_name, &card.endpoint);
-        canvas.draw_text_clipped(
+        draw_text_ellipsis(
+            canvas,
             cx + 24,
             cy + 74,
             cw - 48,
@@ -2512,7 +2553,28 @@ impl StandaloneOverlayUi {
 
         // ---- Bottom Cinematic 2-Column Panel ----
         let failing = !self.loading_failures.is_empty();
-        let panel_h = if failing { 326 } else { 310 }.min((h - 110).max(256));
+        let split_two_col = panel_w >= 840;
+        let col_gap = 24;
+        let left_w = if split_two_col {
+            (panel_w - 56 - col_gap) * 58 / 100
+        } else {
+            panel_w - 56
+        };
+        // The panel grows by a row when the server title or subtitle wraps, and gives failed
+        // resources room to wrap above the Retry buttons.
+        let raw_title = active_theme
+            .filter(|t| !t.title.is_empty())
+            .map_or(self.loading_server_name.as_str(), |t| t.title.as_str());
+        let display_title = self
+            .display_server_name(raw_title, &self.loading_endpoint)
+            .into_owned();
+        let title_rows = wrap_words(canvas, &display_title, left_w, 28, 700).len().clamp(1, 2);
+        let sub_rows = active_theme
+            .filter(|t| !t.subtitle.is_empty())
+            .map_or(1, |t| wrap_words(canvas, &t.subtitle, left_w, 14, 400).len().clamp(1, 2));
+        let grow = (title_rows as i32 - 1) * 34 + (sub_rows as i32 - 1) * 20;
+        let fail_room = if failing { 40 } else { 0 };
+        let panel_h = (310 + fail_room + grow).min((h - 110).max(256));
         let py = h - panel_h - if h >= 820 { 38 } else { 22 };
 
         canvas.round_rect_sheen(
@@ -2535,13 +2597,6 @@ impl StandaloneOverlayUi {
             if failing { COL_DANGER } else { accent_col },
         );
 
-        let split_two_col = panel_w >= 840;
-        let col_gap = 24;
-        let left_w = if split_two_col {
-            (panel_w - 56 - col_gap) * 58 / 100
-        } else {
-            panel_w - 56
-        };
         let left_x = px + 28;
         let mut ly = py + 22;
 
@@ -2565,39 +2620,36 @@ impl StandaloneOverlayUi {
         );
         ly += 18;
 
-        let raw_title = active_theme
-            .filter(|t| !t.title.is_empty())
-            .map_or(self.loading_server_name.as_str(), |t| t.title.as_str());
-        let display_title = self
-            .display_server_name(raw_title, &self.loading_endpoint)
-            .into_owned();
-        canvas.draw_text_clipped(
+        // A long server title or subtitle wraps onto a second line instead of being cut.
+        let title_h = draw_wrapped_lines(
+            canvas,
             left_x,
             ly,
             left_w,
             &display_title,
-            FONT,
             28,
             700,
             COL_TEXT_CRISP,
+            2,
         );
-        ly += 35;
+        ly += title_h.max(34) + 1;
 
         if let Some(sub) = active_theme
             .filter(|t| !t.subtitle.is_empty())
             .map(|t| t.subtitle.as_str())
         {
-            canvas.draw_text_clipped(
+            let sub_h = draw_wrapped_lines(
+                canvas,
                 left_x,
                 ly,
                 left_w,
                 sub,
-                FONT,
                 14,
                 400,
                 COL_TEXT_SECONDARY,
+                2,
             );
-            ly += 26;
+            ly += sub_h.max(20) + 6;
         } else {
             ly += 8;
         }
@@ -2667,21 +2719,12 @@ impl StandaloneOverlayUi {
         }
         if let Some((text, col)) = line2 {
             let shown = self.display_redacted_text(&text);
-            canvas.draw_text_clipped(
-                left_x,
-                ly,
-                left_w,
-                &shown,
-                OverlayFont::Consolas,
-                12,
-                400,
-                col,
-            );
+            canvas.draw_text_clipped(left_x, ly, left_w, &shown, FONT, 13, 500, col);
             ly += 19;
         }
 
         // Failure panel OR Horizontal 6-Step Milestone Bar.
-        let steps_y = (py + panel_h - if failing { 126 } else { 78 }).max(ly + 8);
+        let steps_y = (py + panel_h - if failing { 166 } else { 78 }).max(ly + 8);
         if failing {
             let fh = (py + panel_h - steps_y - 18).max(90);
             canvas.round_rect(
@@ -2709,16 +2752,21 @@ impl StandaloneOverlayUi {
                 700,
                 COL_ERROR_TEXT,
             );
-            for (i, (name, why)) in self.loading_failures.iter().take(2).enumerate() {
-                canvas.draw_text_clipped(
+            // Each failure wraps into its share of the space above the buttons.
+            let shown = self.loading_failures.len().min(2);
+            let rows_each = (((fh - 78) / 17).max(1) as usize / shown.max(1)).max(1);
+            let mut fy = steps_y + 32;
+            for (name, why) in self.loading_failures.iter().take(2) {
+                fy += draw_wrapped_lines(
+                    canvas,
                     left_x + 14,
-                    steps_y + 32 + i as i32 * 17,
+                    fy,
                     left_w - 28,
                     &format!("{name}: {why}"),
-                    OverlayFont::Consolas,
                     11,
                     400,
                     COL_TEXT_PRIMARY,
+                    rows_each,
                 );
             }
             let act_y = steps_y + fh - 40;
@@ -2821,10 +2869,43 @@ impl StandaloneOverlayUi {
             let inner_y = py + 22;
             let inner_h = panel_h - 44;
 
-            let tip_h = 48;
-            let links_h = active_theme
-                .filter(|t| !t.discord_url.is_empty() || !t.website_url.is_empty())
-                .map_or(0, |_| 28);
+            // The tip wraps onto up to three lines; the box grows to hold them.
+            let tip_text = active_theme
+                .and_then(|t| t.active_tip(elapsed_secs))
+                .unwrap_or("Your session uses Ed25519 identity verification and LMP3 AEAD encryption.");
+            let tip_rows = wrap_words(canvas, tip_text, rw - 26, 12, 500).len().clamp(1, 3) as i32;
+            let tip_h = 30 + tip_rows * 18;
+            // Discord and website links share one line when they fit, else one line each.
+            let link_texts: Vec<(String, [u8; 4])> = active_theme
+                .map(|t| {
+                    [
+                        (!t.discord_url.is_empty())
+                            .then(|| (format!("Discord: {}", t.discord_url), COL_ACCENT_BLUE)),
+                        (!t.website_url.is_empty())
+                            .then(|| (format!("Web: {}", t.website_url), COL_LOGO_SILVER)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+                })
+                .unwrap_or_default();
+            let link_w = |s: &str| {
+                OverlayCanvas::measure_text(
+                    s,
+                    OverlayFont::Consolas,
+                    canvas.physical_font_size(11),
+                    600,
+                )
+                .0
+            };
+            let links_one_line = canvas.to_phys(rw)
+                >= link_texts.iter().map(|(s, _)| link_w(s)).sum::<i32>()
+                    + canvas.to_phys(20) * (link_texts.len() as i32 - 1).max(0);
+            let links_h = match (link_texts.len(), links_one_line) {
+                (0, _) => 0,
+                (1, _) | (_, true) => 28,
+                _ => 46,
+            };
             let box_h = (inner_h - tip_h - links_h - 14).max(110);
 
             canvas.round_rect(
@@ -2847,8 +2928,11 @@ impl StandaloneOverlayUi {
                     700,
                     mix_rgba(accent_col, COL_TEXT_CRISP, 0.25),
                 );
-                let max_rules = ((box_h - 42) / 24).clamp(1, 5) as usize;
-                for (i, rule) in theme.rules.iter().take(max_rules).enumerate() {
+                // Each rule wraps onto as many 18 px rows as it needs; rules that no longer fit
+                // in the box are left out whole rather than cut mid-line.
+                let box_bottom = inner_y + box_h - 10;
+                let mut row_y = inner_y + 38;
+                for (i, rule) in theme.rules.iter().take(5).enumerate() {
                     let already_numbered = rule.chars().next().is_some_and(|c| c.is_ascii_digit())
                         && rule.contains(". ");
                     let line = if already_numbered {
@@ -2856,16 +2940,24 @@ impl StandaloneOverlayUi {
                     } else {
                         format!("{}. {rule}", i + 1)
                     };
-                    canvas.draw_text_clipped(
-                        rx + 16,
-                        inner_y + 38 + i as i32 * 24,
-                        rw - 32,
-                        &line,
-                        FONT,
-                        13,
-                        400,
-                        COL_TEXT_PRIMARY,
-                    );
+                    let rows = wrap_words(canvas, &line, rw - 32, 13, 400);
+                    if row_y + rows.len() as i32 * 18 > box_bottom {
+                        break;
+                    }
+                    for row in &rows {
+                        canvas.draw_text_clipped(
+                            rx + 16,
+                            row_y,
+                            rw - 32,
+                            row,
+                            FONT,
+                            13,
+                            400,
+                            COL_TEXT_PRIMARY,
+                        );
+                        row_y += 18;
+                    }
+                    row_y += 6;
                 }
             } else {
                 canvas.draw_text_styled(
@@ -2922,9 +3014,6 @@ impl StandaloneOverlayUi {
 
             // Rotating Tip Bar (or clean default connection tip).
             let tip_y = inner_y + box_h + 10;
-            let tip_text = active_theme
-                .and_then(|t| t.active_tip(elapsed_secs))
-                .unwrap_or("Your session uses Ed25519 identity verification and LMP3 AEAD encryption.");
             canvas.round_rect(
                 rx,
                 tip_y,
@@ -2944,51 +3033,38 @@ impl StandaloneOverlayUi {
                 700,
                 mix_rgba(accent_col, COL_TEXT_CRISP, 0.25),
             );
-            draw_text_ellipsis(
+            draw_wrapped_lines(
                 canvas,
                 rx + 14,
                 tip_y + 23,
                 rw - 26,
                 tip_text,
-                FONT,
                 12,
                 500,
                 COL_TEXT_PRIMARY,
+                3,
             );
 
             // Optional Discord / Website footer links.
-            if links_h > 0
-                && let Some(theme) = active_theme
-            {
-                let ly_foot = tip_y + tip_h + 8;
-                let mut lx_foot = rx;
-                if !theme.discord_url.is_empty() {
-                    let s = format!("Discord: {}", theme.discord_url);
-                    let (sw, _) = OverlayCanvas::measure_text(&s, OverlayFont::Consolas, 11, 600);
-                    canvas.draw_text_clipped(
-                        lx_foot,
-                        ly_foot,
-                        rw / 2,
-                        &s,
-                        OverlayFont::Consolas,
-                        11,
-                        600,
-                        COL_ACCENT_BLUE,
-                    );
-                    lx_foot += (sw + 20).min(rw / 2 + 12);
-                }
-                if !theme.website_url.is_empty() && lx_foot < rx + rw - 60 {
-                    let s = format!("Web: {}", theme.website_url);
-                    canvas.draw_text_clipped(
-                        lx_foot,
-                        ly_foot,
-                        (rx + rw - lx_foot).max(40),
-                        &s,
-                        OverlayFont::Consolas,
-                        11,
-                        600,
-                        COL_LOGO_SILVER,
-                    );
+            let ly_foot = tip_y + tip_h + 8;
+            let mut lx_foot = rx;
+            let mut row_y = ly_foot;
+            for (s, col) in &link_texts {
+                let max_w = (rx + rw - lx_foot).max(40);
+                canvas.draw_text_clipped(
+                    lx_foot,
+                    row_y,
+                    max_w,
+                    s,
+                    OverlayFont::Consolas,
+                    11,
+                    600,
+                    *col,
+                );
+                if links_one_line {
+                    lx_foot += OverlayCanvas::measure_text(s, OverlayFont::Consolas, 11, 600).0 + 20;
+                } else {
+                    row_y += 18;
                 }
             }
         }

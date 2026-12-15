@@ -2563,8 +2563,11 @@ impl OverlayCanvas {
         // Text that doesn't fit is drawn smaller (down to 65%, at least 8 px) instead of being cut;
         // only text still too wide at that size is clipped.
         let avail = phys_clip_right.saturating_sub(phys_x);
-        let full_w = Self::measure_text(text, font, phys_px, weight).0;
-        let fit = fit_font_px(phys_px, full_w, avail);
+        let fit = Self::fitted_font_px(text, font, phys_px, weight, avail);
+        #[cfg(test)]
+        if Self::measure_text(text, font, fit, weight).0 > avail {
+            note_text_cut(text);
+        }
         phys_y += i32::from(phys_px - fit) / 2;
         phys_px = fit;
         let mut cache = glyph_cache_for_run();
@@ -2580,6 +2583,22 @@ impl OverlayCanvas {
             }
             cx = cx.saturating_add(glyph.advance.max(1));
         }
+    }
+
+    /// Physical font size at which `text` fits in `avail` physical pixels, shrinking from
+    /// `phys_px` down to 65% at most; text too wide even then gets the smallest size.
+    fn fitted_font_px(text: &str, font: OverlayFont, phys_px: u16, weight: u16, avail: i32) -> u16 {
+        let full_w = Self::measure_text(text, font, phys_px, weight).0;
+        let mut fit = fit_font_px(phys_px, full_w, avail);
+        // Glyph widths don't scale exactly with the size (hinting, rounding), so step down
+        // further while the text still doesn't fit, to the same 65% floor.
+        if fit < phys_px {
+            let floor = fit_font_px(phys_px, i32::MAX, 1);
+            while fit > floor && Self::measure_text(text, font, fit, weight).0 > avail {
+                fit -= 1;
+            }
+        }
+        fit
     }
 
     fn physical_font_size(&self, px_size: u16) -> u16 {
@@ -12140,6 +12159,29 @@ mod u20_accessibility_tests {
 pub(crate) fn apply_hud_opacity(mut col: [u8; 4], opacity: f32) -> [u8; 4] {
     col[3] = ((f32::from(col[3]) * opacity.clamp(0.0, 1.0)).round() as i32).clamp(0, 255) as u8;
     col
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEXT_CUTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test builds record every label that is still cut or shortened after shrinking, so the
+/// screenshot tests can fail on cut-off text instead of relying on someone spotting it.
+#[cfg(test)]
+pub(crate) fn note_text_cut(text: &str) {
+    TEXT_CUTS.with(|c| c.borrow_mut().push(text.to_owned()));
+}
+
+/// Like [`note_text_cut`], for a one-line preview shortened with an ellipsis on purpose.
+#[cfg(test)]
+pub(crate) fn note_text_shortened(text: &str) {
+    TEXT_CUTS.with(|c| c.borrow_mut().push(format!("[shortened] {text}")));
+}
+
+#[cfg(test)]
+pub(crate) fn take_text_cuts() -> Vec<String> {
+    TEXT_CUTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
 }
 
 /// Font size that makes text `full_w` wide at `px` fit in `avail`, never below 65% of `px`
