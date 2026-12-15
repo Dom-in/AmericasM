@@ -1648,6 +1648,30 @@ function ClearDrawOrigin() end
 ---@return integer, integer
 function GetActiveScreenResolution() end
 
+--- [client] Fades the whole screen to black over this many milliseconds (0 is at once, at most 60000). The black box is drawn over every script drawing each frame until DoScreenFadeIn; one fade is shared by every client resource.
+---@param duration integer Fade time in milliseconds.
+function DoScreenFadeOut(duration) end
+
+--- [client] Fades the screen back in from black over this many milliseconds (0 is at once, at most 60000).
+---@param duration integer Fade time in milliseconds.
+function DoScreenFadeIn(duration) end
+
+--- [client] Whether the screen is fully black.
+---@return boolean
+function IsScreenFadedOut() end
+
+--- [client] Whether the screen is fully clear.
+---@return boolean
+function IsScreenFadedIn() end
+
+--- [client] Whether a fade to black is under way.
+---@return boolean
+function IsScreenFadingOut() end
+
+--- [client] Whether a fade back in is under way.
+---@return boolean
+function IsScreenFadingIn() end
+
 --- [client] The screen's width divided by its height.
 ---@param physical boolean Ignored.
 ---@return number
