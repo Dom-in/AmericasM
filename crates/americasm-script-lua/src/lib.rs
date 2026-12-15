@@ -453,6 +453,7 @@ struct BridgeState {
     server_callback_regs: Vec<(Arc<str>, String)>,
     nui_callback_regs: Vec<(Arc<str>, String)>,
     nui_messages: Vec<(Arc<str>, String)>,
+    loading_screen_ops: Vec<(Arc<str>, americasm_scripting::LoadingScreenOp)>,
     nui_focus_ops: Vec<(Arc<str>, bool, bool)>,
     nui_keep_input_ops: Vec<(Arc<str>, bool)>,
     bag_watcher_ops: Vec<BagWatcherOp>,
@@ -543,6 +544,7 @@ impl Default for BridgeState {
             server_callback_regs: Vec::new(),
             nui_callback_regs: Vec::new(),
             nui_messages: Vec::new(),
+            loading_screen_ops: Vec::new(),
             nui_focus_ops: Vec::new(),
             nui_keep_input_ops: Vec::new(),
             bag_watcher_ops: Vec::new(),
@@ -848,6 +850,7 @@ impl BridgeState {
             && self.server_callback_regs.is_empty()
             && self.nui_callback_regs.is_empty()
             && self.nui_messages.is_empty()
+            && self.loading_screen_ops.is_empty()
             && self.nui_focus_ops.is_empty()
             && self.nui_keep_input_ops.is_empty()
             && self.bag_watcher_ops.is_empty()
@@ -1166,6 +1169,9 @@ impl BridgeState {
         for (res, payload_json) in self.nui_messages.drain(..) {
             host.send_nui_message(&res, &payload_json)?;
         }
+        for (res, op) in self.loading_screen_ops.drain(..) {
+            host.loading_screen_op(&res, op)?;
+        }
         for (res, has_focus, has_cursor) in self.nui_focus_ops.drain(..) {
             host.set_nui_focus(&res, has_focus, has_cursor)?;
         }
@@ -1256,6 +1262,8 @@ impl BridgeState {
         self.nui_callback_regs
             .retain(|(res, _)| res.as_ref() != name);
         self.nui_messages.retain(|(res, _)| res.as_ref() != name);
+        self.loading_screen_ops
+            .retain(|(res, _)| res.as_ref() != name);
         self.nui_focus_ops
             .retain(|(res, _, _)| res.as_ref() != name);
         self.nui_keep_input_ops
@@ -7043,6 +7051,53 @@ impl LuaScriptRuntime {
                         Ok(true)
                     })?,
                 )?;
+            }
+            // The server's loading screen page (a resource's `[nui].loadscreen`): any client
+            // script may message it or let a manual-shutdown page close, as it may not own it.
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SendLoadingScreenMessage",
+                    lua.create_function(move |_, payload: Value| {
+                        let json = match payload {
+                            Value::String(s) => s.to_str()?.trim().to_owned(),
+                            other => lua_to_script_value(other, 0)?
+                                .to_json()
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?,
+                        };
+                        let shaped = (json.starts_with('{') && json.ends_with('}'))
+                            || (json.starts_with('[') && json.ends_with(']'));
+                        if !shaped || json.len() > americasm_scripting::MAX_NUI_JSON_BYTES {
+                            return Err(mlua::Error::RuntimeError(
+                                "SendLoadingScreenMessage takes a table or a JSON object/array string"
+                                    .to_owned(),
+                            ));
+                        }
+                        let mut br = bridge.lock_recover();
+                        if br.loading_screen_ops.len() >= americasm_scripting::MAX_LOADING_SCREEN_OPS {
+                            return Ok(false);
+                        }
+                        br.loading_screen_ops.push((
+                            Arc::clone(&res),
+                            americasm_scripting::LoadingScreenOp::Message(json),
+                        ));
+                        Ok(true)
+                    })?,
+                )?;
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                let shutdown = lua.create_function(move |_, ()| {
+                    let mut br = bridge.lock_recover();
+                    if br.loading_screen_ops.len() < americasm_scripting::MAX_LOADING_SCREEN_OPS {
+                        br.loading_screen_ops.push((
+                            Arc::clone(&res),
+                            americasm_scripting::LoadingScreenOp::Shutdown,
+                        ));
+                    }
+                    Ok(())
+                })?;
+                globals.set("ShutdownLoadingScreenNui", shutdown)?;
             }
             {
                 let res = Arc::clone(&res_arc);

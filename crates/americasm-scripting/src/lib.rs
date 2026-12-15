@@ -55,7 +55,7 @@ pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{
     AppearancePatch, CapabilityPolicy, ClientWorldOp, CoalescedBagQueue,
     DEFAULT_DEFERRAL_TIMEOUT_MS, DeferralAction, DeferralKind, EntityOrphanMode, InMemoryHostApi,
-    LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES, MAX_MARKERS_PER_RESOURCE,
+    LoadingScreenOp, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_LOADING_SCREEN_OPS, MAX_HUD_TEXT_BYTES, MAX_MARKERS_PER_RESOURCE,
     MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES, MAX_WORLD_TEXTS_PER_RESOURCE,
     NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent, OwnedWeapon,
     RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
@@ -1276,6 +1276,16 @@ pub trait ScriptHostApi: Send + Sync {
     /// Sends a bounded JSON payload from client Lua to `resource`'s mounted NUI frame
     /// (`SendNUIMessage`, gated by `ResourceCapability::Nui`).
     fn send_nui_message(&self, _resource: &str, _payload_json: &str) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Passes a client script's message or shutdown to the server's loading screen page
+    /// (`SendLoadingScreenMessage`, `ShutdownLoadingScreenNui`).
+    fn loading_screen_op(
+        &self,
+        _resource: &str,
+        _op: LoadingScreenOp,
+    ) -> Result<(), ScriptError> {
         Ok(())
     }
 

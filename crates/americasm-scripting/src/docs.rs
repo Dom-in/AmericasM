@@ -2023,6 +2023,28 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "SendNUIMessage({ type = 'hud:update', speed = 64 })",
     },
     ApiDocEntry {
+        name: "SendLoadingScreenMessage",
+        category: "NUI",
+        side: "client",
+        summary: "Sends a JSON message (table or JSON object/array string, <= 64 KiB) to the server's loading screen page (a resource's `[nui].loadscreen`) while it is up. Any client resource may call it.",
+        params: &[ApiParamDoc {
+            name: "message",
+            lua_type: "table|string",
+            description: "Lua table serialized to JSON or pre-encoded JSON object/array string.",
+        }],
+        returns: "boolean",
+        example: "SendLoadingScreenMessage({ tip = 'Press F8 for the console.' })",
+    },
+    ApiDocEntry {
+        name: "ShutdownLoadingScreenNui",
+        category: "NUI",
+        side: "client",
+        summary: "Lets a loading screen page with `loadscreen_manual_shutdown = true` close. It closes once the player is in the world; without this call it closes two minutes after that.",
+        params: &[],
+        returns: "nil",
+        example: "AddEventHandler('cta:client:onPlayerSpawned', function() ShutdownLoadingScreenNui() end)",
+    },
+    ApiDocEntry {
         name: "SetNuiFocus",
         category: "NUI",
         side: "client",
