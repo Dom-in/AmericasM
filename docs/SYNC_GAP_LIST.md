@@ -10,7 +10,7 @@ Items 1–5 are on `dev/3.0`. Nothing below has been checked in game yet.
 |---|---|---|
 | 1 | Car damage: doors open or torn off, burst tyres, smashed windows, body, engine and fuel-tank health. Late joiners get it too. | Done. The game client never read or applied this before, though the server and protocol already supported it. |
 | 2 | Repairs: a repaired car is fixed on every screen. | Done. Damage the copy has but shouldn't triggers the game's own repair, then any remaining damage goes back on. |
-| 3 | Dirt: set by scripts (car wash, mechanic), shown on every copy. | Done on the client side. The game has no known way to read dirt, so only scripts can set it. A server script API to set it is still needed. |
+| 3 | Dirt: set by scripts (car wash, mechanic), shown on every copy. | Done on the client side. The game has no known way to read dirt, so only scripts can set it. Server scripts set it with `SetVehicleDirt(netId, 0..15)` (FiveM name `SetVehicleDirtLevel`); the server stores it and sends it to late joiners. |
 | 4 | Wrecked cars blow up for everyone, including late joiners (quietly for them). | Done. Small protocol change: all clients need this build. |
 | 5 | Burnouts show on other players' screens. | Done. |
 
@@ -46,7 +46,7 @@ Siren sound, horn and indicators: no native for them is known in this game build
 5. A blows the car up. B sees it explode. C (joining after) sees a burnt wreck with no blast.
 6. A does a burnout. B sees the wheels spin and the smoke.
 7. Someone gets into B's copy. The doors don't flap.
-8. Set dirt from a script (once the server API exists). Check that the 0–15 scale looks right.
+8. Set dirt from a script (`SetVehicleDirt`). Check that the 0–15 scale looks right.
 
 ## In-game check for 6 and 12
 

@@ -2426,6 +2426,26 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "DeleteServerVehicle(netId)",
     },
     ApiDocEntry {
+        name: "SetVehicleDirt",
+        category: "Vehicles",
+        side: "server",
+        summary: "Sets a server vehicle's dirt level (0 clean to 15 filthy, clamped) and syncs it to every client, including late joiners.",
+        params: &[
+            ApiParamDoc {
+                name: "netId",
+                lua_type: "integer",
+                description: "Authoritative vehicle NetEntityId (> 0).",
+            },
+            ApiParamDoc {
+                name: "level",
+                lua_type: "number",
+                description: "Dirt level, clamped to [0.0, 15.0].",
+            },
+        ],
+        returns: "boolean",
+        example: "SetVehicleDirt(netId, 0.0)",
+    },
+    ApiDocEntry {
         name: "SetDoorState",
         category: "World",
         side: "server",

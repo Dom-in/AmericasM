@@ -450,6 +450,16 @@ function Compat.SetVehicleNumberPlateTextServer(vehicle, text)
     return true
 end
 
+--- `SetVehicleDirtLevel(vehicle, level)`: dirt 0.0-15.0, synced to all clients by the server.
+function Compat.SetVehicleDirtLevelServer(vehicle, level)
+    local nid = math.tointeger(tonumber(vehicle))
+    level = tonumber(level)
+    if nid == nil or nid <= 0 or level == nil or type(SetVehicleDirt) ~= "function" then
+        return false
+    end
+    return SetVehicleDirt(nid, level) == true
+end
+
 --- Server ped handle of a player (the player ID itself).
 function Compat.GetPlayerPedServer(src)
     return toPlayerId(src) or 0
@@ -991,6 +1001,7 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "GetEntityModel", Compat.GetEntityModel },
         { "GetVehicleNumberPlateText", Compat.GetVehicleNumberPlateTextServer },
         { "SetVehicleNumberPlateText", Compat.SetVehicleNumberPlateTextServer },
+        { "SetVehicleDirtLevel", Compat.SetVehicleDirtLevelServer },
         { "NetworkGetEntityFromNetworkId", function(netId) return math.tointeger(tonumber(netId)) or 0 end },
         { "NetworkGetNetworkIdFromEntity", function(entity) return math.tointeger(tonumber(entity)) or 0 end },
         { "GetEntityRoutingBucket", Compat.GetEntityRoutingBucket },
@@ -1091,4 +1102,5 @@ if type(exports) == "function" or type(exports) == "table" then
     exports("FindDataVehicle", Compat.FindDataVehicle)
     exports("GetVehicleNumberPlateText", Compat.GetVehicleNumberPlateTextServer)
     exports("SetVehicleNumberPlateText", Compat.SetVehicleNumberPlateTextServer)
+    exports("SetVehicleDirtLevel", Compat.SetVehicleDirtLevelServer)
 end

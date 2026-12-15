@@ -3460,6 +3460,8 @@ local persId = SpawnServerVehicle(0x412894d2, 40.0, 50.0, 60.0, 0.5, {
 local tempId = SpawnServerVehicle(0x412894d2, 1.0, 2.0, 3.0, 0.0)
 assert(DeleteServerVehicle(tempId) == true)
 assert(SetDoorState(0xdeadbeef, true, 0.25) == true)
+assert(SetVehicleDirt(persId, 99.0) == true)
+assert(SetVehicleDirt(0, 5.0) == false)
 
 GlobalState.eph_id = ephId
 GlobalState.pers_id = persId
@@ -3530,6 +3532,11 @@ GlobalState.temp_id = tempId
     assert!(ops.iter().any(|op| matches!(
         op,
         ServerWorldOp::SetDoorState { door_hash: 0xdead_beef, locked: true, open_ratio } if (*open_ratio - 0.25).abs() < 1e-3
+    )));
+
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        ServerWorldOp::SetVehicleDirt { net_id, level } if *net_id == pers_id && *level == 15.0
     )));
 
     // Only `eph_id` remains owned by `v22-combat-veh` (`temp_id` deleted, `pers_id` has persist=true).
