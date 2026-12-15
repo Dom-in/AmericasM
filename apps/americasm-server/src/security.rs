@@ -918,6 +918,26 @@ pub fn validate_state_bag_write_policy(
 /// A player moving up or down slower than this on foot is standing on something.
 const GROUNDED_MAX_VERTICAL_SPEED_MPS: f32 = 1.0;
 
+/// A snap-back target this far below the last spot the player stood on is a point on a fall.
+pub const SNAP_FALL_DROP_M: f32 = 20.0;
+/// How far sideways from that spot a fall may have drifted and still be put back on it.
+pub const SNAP_FALL_SIDE_M: f32 = 60.0;
+
+/// Where a snap-back of a player on foot should land. `target` is the last accepted position
+/// and `grounded` the last spot the player stood on. A target well below that spot and close
+/// to it sideways is a point on a fall, often through ground that was not streamed in: a
+/// player put back there keeps falling and is snapped again, deeper each time. Such a player
+/// goes back to the spot stood on instead.
+pub fn snap_back_landing(target: [f32; 3], grounded: Option<[f32; 3]>) -> [f32; 3] {
+    let Some(g) = grounded else {
+        return target;
+    };
+    let (dx, dy) = (target[0] - g[0], target[1] - g[1]);
+    let on_a_fall = g[2] - target[2] > SNAP_FALL_DROP_M
+        && dx * dx + dy * dy <= SNAP_FALL_SIDE_M * SNAP_FALL_SIDE_M;
+    if on_a_fall { g } else { target }
+}
+
 /// Under the world inside its area: the player fell through it (ground not streamed in yet),
 /// which is no cheat; a cheater gains nothing down there.
 pub fn fell_out_of_world(pos: [f32; 3]) -> bool {
@@ -1073,9 +1093,34 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(guard.last_grounded_pos(), Some(standing.pos));
+        // A snap-back never lands on that fall: 26 m under the spot stood on, it goes back up.
+        assert_eq!(
+            snap_back_landing(falling.pos, guard.last_grounded_pos()),
+            standing.pos
+        );
         assert!(fell_out_of_world([-5329.2, 3435.8, -520.0]));
         assert!(!fell_out_of_world([-5329.2, 3435.8, 20.0]));
         assert!(!fell_out_of_world([MAX_WORLD_XY + 10.0, 0.0, -520.0]));
+    }
+
+    #[test]
+    fn a_snap_back_lands_where_the_player_stood_not_on_a_fall() {
+        let stood = [-5285.8, 3394.2, 65.0];
+        // Seen live: the last accepted position 383 m straight down, snapped to 37 times.
+        assert_eq!(
+            snap_back_landing([-5285.1, 3394.5, -318.3], Some(stood)),
+            stood
+        );
+        // A step down, a jump or a slope is no fall: the last accepted position stands.
+        let lower = [-5290.0, 3400.0, 65.0 - SNAP_FALL_DROP_M + 1.0];
+        assert_eq!(snap_back_landing(lower, Some(stood)), lower);
+        // Far below but far away too (a skydive, a long run downhill): not put back there.
+        let away = [-5285.8 + SNAP_FALL_SIDE_M + 5.0, 3394.2, -100.0];
+        assert_eq!(snap_back_landing(away, Some(stood)), away);
+        // Above the spot, or nowhere stood on yet: unchanged.
+        let above = [-5285.8, 3394.2, 120.0];
+        assert_eq!(snap_back_landing(above, Some(stood)), above);
+        assert_eq!(snap_back_landing(lower, None), lower);
     }
 
     #[test]

@@ -132,7 +132,7 @@ use crate::rcon::{RconServer, rcon_bind_is_loopback};
 use crate::resource_mgr::{EVENT_RESOURCE_HOT_RELOAD, EVENT_RESOURCE_STOPPED, ResourceManager};
 use crate::security::{
     AnticheatViolation, ClientGuard, IpGuard, MAX_WORLD_XY, MAX_WORLD_Z, MIN_WORLD_Z, StrikeAction,
-    TokenBucket, fell_out_of_world, is_authorized_admin,
+    TokenBucket, fell_out_of_world, is_authorized_admin, snap_back_landing,
 };
 use crate::voice_router::VoiceRouter;
 use crate::webhook::{WebhookDispatcher, WebhookHandle};
@@ -11829,10 +11829,16 @@ impl Server {
                     AnticheatViolation::ImpossibleSpeed { .. }
                         | AnticheatViolation::OutOfWorldBounds { .. }
                 ) {
+                    // On foot, a last accepted position that lies on a fall is no place to put
+                    // the player back: back to where the player last stood.
+                    let grounded = (!server_in_veh && state.veh_model == 0)
+                        .then(|| client.guard.last_grounded_pos())
+                        .flatten();
                     client
                         .guard
                         .last_accepted_pos()
                         .or_else(|| client.has_state.then_some(client.latest_state.pos))
+                        .map(|pos| snap_back_landing(pos, grounded))
                         .map(|pos| (pos, client.latest_state.heading, state.pos))
                 } else {
                     None
@@ -17121,8 +17127,12 @@ impl Server {
             AntiCheatAction::Log | AntiCheatAction::Warn => false,
             AntiCheatAction::Drop => true,
             AntiCheatAction::Snapback => {
-                if let Some(snap_pos) = finding.snapback_pos {
+                if let Some(mut snap_pos) = finding.snapback_pos {
                     let heading = if let Some(c) = self.clients.get_mut(&finding.player_id) {
+                        // On foot, never back onto a fall: back to where the player last stood.
+                        if c.latest_state.veh_model == 0 {
+                            snap_pos = snap_back_landing(snap_pos, c.guard.last_grounded_pos());
+                        }
                         // Sync ClientGuard with anticheat_v2 snapback so obeying the ForceTeleport
                         // inside < 50 ms never triggers a ClientGuard ping-pong snapback (`SEC-MED-01`).
                         let rejected_pos = c.latest_state.pos;
