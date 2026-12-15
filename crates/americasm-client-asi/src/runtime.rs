@@ -4857,8 +4857,9 @@ fn rebind_key_locked(
 }
 
 /// Tells the server at once that the player left when the game window closes, so other players
-/// do not see a frozen copy until the server's timeout (15 s). Runs on the window thread and never
-/// waits long for the runtime; sends once.
+/// do not see a frozen copy, and its scripts do not hold the player as online, until the server's
+/// timeout (15 s). Runs on the window thread and waits at most about a second for the runtime;
+/// sends once.
 pub fn leave_on_window_close() {
     static SENT: AtomicBool = AtomicBool::new(false);
     if SENT.swap(true, Ordering::AcqRel) {
@@ -4866,7 +4867,7 @@ pub fn leave_on_window_close() {
     }
     crate::process_audio::shutdown_and_restore_sync(Duration::from_millis(500));
     crate::game_volume::shutdown_and_restore_sync(Duration::from_millis(500));
-    for _ in 0..20 {
+    for _ in 0..200 {
         if let Ok(mut rt) = runtime_lock().try_lock() {
             crate::diag_log::log("disconnect", "reason=game window closed");
             next_connect_request();

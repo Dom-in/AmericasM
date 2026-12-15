@@ -10780,6 +10780,12 @@ impl Server {
             return;
         }
 
+        // A rejoin with the same identity (or from the same socket) replaces the old session
+        // before `playerConnecting` runs: its `playerDropped` fires first, so account scripts
+        // never see the player as still online and refuse the rejoin, and the stale session
+        // does not count against `max_players`.
+        self.evict_stale_sessions(&pending.identity_id, src, now);
+
         // Peek only: `finalize_client_join` consumes the hold and re-checks capacity.
         let slot = self.join_slot_claim(
             self.queue_grace.has_active_grace(pending.identity_id.as_str(), now),
@@ -11084,16 +11090,9 @@ impl Server {
         }
 
         // Evict any stale session with the same Ed25519 identity OR same UDP socket before joining
-        // so fast reconnects never duplicate accounts or orphan `addr_to_id` (`P1-07`).
-        let stale_ids: Vec<PlayerId> = self
-            .clients
-            .values()
-            .filter(|c| c.identity_id == pending.identity_id || c.addr == src)
-            .map(|c| c.player_id)
-            .collect();
-        for old_id in stale_ids {
-            self.remove_client(old_id, "reconnected", now);
-        }
+        // so fast reconnects never duplicate accounts or orphan `addr_to_id` (`P1-07`). Most are
+        // already gone before `playerConnecting`; this catches one that joined during a deferral.
+        self.evict_stale_sessions(&pending.identity_id, src, now);
 
         let now_unix = BanList::now_unix_secs();
         let has_priority_slot = self
@@ -18556,6 +18555,20 @@ impl Server {
         };
         self.tx_packets = self.tx_packets.saturating_add(sent);
         self.outbox_pending = left;
+    }
+
+    /// Ends every live session of `identity` or on `src` as "reconnected" (fires `playerDropped`).
+    fn evict_stale_sessions(&mut self, identity: &PlayerIdentityId, src: SocketAddr, now: Instant) {
+        let stale_ids: Vec<PlayerId> = self
+            .clients
+            .values()
+            .filter(|c| c.identity_id == *identity || c.addr == src)
+            .map(|c| c.player_id)
+            .collect();
+        for old_id in stale_ids {
+            tracing::info!(%old_id, %src, "replacing the old session of a rejoining player");
+            self.remove_client(old_id, "reconnected", now);
+        }
     }
 
     fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
