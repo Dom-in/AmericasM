@@ -275,8 +275,42 @@ impl americasm_script_lua::AssemblyLoader for NodeAllowList {
     }
 }
 
+struct PlayerEventBudget {
+    rate: u32,
+    tokens: crate::security::TokenBucket,
+    last_report: Option<Instant>,
+}
+
+impl PlayerEventBudget {
+    fn new(rate: u32, now: Instant) -> Self {
+        let per_second = f64::from(rate);
+        Self {
+            rate,
+            tokens: crate::security::TokenBucket::new(2.0 * per_second, per_second, now),
+            last_report: None,
+        }
+    }
+
+    fn check(&mut self, rate: u32, now: Instant) -> NetEventVerdict {
+        if self.rate != rate {
+            *self = Self::new(rate, now);
+        }
+        if self.tokens.allow(1.0, now) {
+            return NetEventVerdict::Allow;
+        }
+        let report = self.last_report.is_none_or(|last| {
+            now.saturating_duration_since(last) >= std::time::Duration::from_secs(1)
+        });
+        if report {
+            self.last_report = Some(now);
+        }
+        NetEventVerdict::Drop { report }
+    }
+}
+
 /// Manages discovered/running server resources and their sandboxed Lua 5.4, JS, and WASM VMs.
 pub struct ResourceManager {
+    player_event_budgets: Mutex<HashMap<PlayerId, PlayerEventBudget>>,
     catalog: ResourceCatalog,
     runtime: LuaScriptRuntime,
     /// Fraction of a millisecond left after the last tick, in units of 1 / tick_rate_hz.
@@ -332,6 +366,7 @@ impl ResourceManager {
         let mut catalog = ResourceCatalog::new(&resources_dir);
         catalog.set_prepare(typescript.clone().catalog_step());
         Self {
+            player_event_budgets: Mutex::default(),
             catalog,
             runtime: LuaScriptRuntime::new(ScriptSide::Server, sandbox),
             script_ms_remainder: 0,
@@ -945,6 +980,10 @@ impl ResourceManager {
     /// Dispatches the server-originated `playerDropped(src, reason)` event to all running server Lua VMs
     /// (uses `source: None` so untrusted clients cannot spoof `playerDropped` via `RegisterNetEvent`).
     pub fn dispatch_player_dropped(&mut self, player_id: PlayerId, reason: &str) {
+        self.player_event_budgets
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&player_id);
         if let Some(limiter) = self.host.net_event_limiter() {
             limiter.remove_player(player_id);
         }
@@ -1352,14 +1391,29 @@ impl ResourceManager {
         res
     }
 
-    /// Counts a client->server NetEvent against the limits scripts set with
-    /// `SetNetEventRateLimit`. A dropped one must not be dispatched.
+    /// Applies the player's aggregate budget before the resource-defined limits.
     pub fn check_net_event_limit(
         &self,
         sender_id: PlayerId,
         name: &str,
         now: Instant,
     ) -> NetEventVerdict {
+        let rate = self
+            .get_convar("sv_netEventRateLimit")
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(40);
+        if rate != 0 {
+            let verdict = self
+                .player_event_budgets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(sender_id)
+                .or_insert_with(|| PlayerEventBudget::new(rate, now))
+                .check(rate, now);
+            if verdict != NetEventVerdict::Allow {
+                return verdict;
+            }
+        }
         self.host
             .net_event_limiter()
             .map_or(NetEventVerdict::Allow, |l| l.check(sender_id, name, now))

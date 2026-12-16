@@ -16106,7 +16106,7 @@ impl Server {
                                 security_event = "script_event_rate_limit",
                                 %sender_id,
                                 event = %name,
-                                "dropping NetEvent over the limit a resource set"
+                                "dropping NetEvent over the player or resource limit"
                             );
                             self.sync_script_snapshot();
                             self.resource_mgr

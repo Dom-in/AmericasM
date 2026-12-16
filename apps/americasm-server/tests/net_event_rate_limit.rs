@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use americasm_proto::{ClientTransport, ConnectionStatus, PlayerId};
-use americasm_scripting::{NetEventVerdict, ScriptValue};
+use americasm_scripting::{NetEventVerdict, ScriptHostApi, ScriptValue};
 use americasm_server::{Server, ServerConfig};
 
 const WINDOW: Duration = Duration::from_millis(3_000);
@@ -167,6 +167,53 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn default_player_budget_spans_event_names_and_can_be_disabled() {
+    let manager = americasm_server::ResourceManager::new("resources", Default::default());
+    let now = Instant::now();
+    let check = |id, name: &str| manager.check_net_event_limit(PlayerId(id), name, now);
+    for index in 0..80 {
+        assert_eq!(check(1, &format!("event:{index}")), NetEventVerdict::Allow);
+    }
+    assert_eq!(check(1, "other"), NetEventVerdict::Drop { report: true });
+    assert_eq!(check(1, "another"), NetEventVerdict::Drop { report: false });
+    assert_eq!(check(2, "other"), NetEventVerdict::Allow);
+    assert_eq!(
+        manager.check_net_event_limit(PlayerId(1), "other", now + Duration::from_secs(1)),
+        NetEventVerdict::Allow
+    );
+    manager.set_convar("sv_netEventRateLimit", "1", false).unwrap();
+    assert_eq!(check(2, "first"), NetEventVerdict::Allow);
+    assert_eq!(check(2, "second"), NetEventVerdict::Allow);
+    assert_eq!(check(2, "third"), NetEventVerdict::Drop { report: true });
+    manager.set_convar("sv_netEventRateLimit", "0", false).unwrap();
+    for _ in 0..110 {
+        assert_eq!(check(2, "other"), NetEventVerdict::Allow);
+    }
+    manager
+        .host()
+        .net_event_limiter()
+        .unwrap()
+        .set("guard", "named", 1, 1000)
+        .unwrap();
+    assert_eq!(check(2, "named"), NetEventVerdict::Allow);
+    assert_eq!(check(2, "named"), NetEventVerdict::Drop { report: true });
+}
+
+#[test]
+fn default_player_budget_accepts_busy_roleplay_burst() {
+    let manager = americasm_server::ResourceManager::new("resources", Default::default());
+    let now = Instant::now();
+    let names = ["cta:lib:callbackRequest", "cta:chat:say", "cta:creator:submit"];
+    for i in 0_u64..100 {
+        let at = now + Duration::from_millis(i.saturating_sub(11_u64) * 125);
+        assert_eq!(
+            manager.check_net_event_limit(PlayerId(1), names[(i % 3) as usize], at),
+            NetEventVerdict::Allow
+        );
     }
 }
 
