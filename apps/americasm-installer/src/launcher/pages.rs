@@ -1,6 +1,6 @@
 //! Painting for the sidebar, the five pages, alerts and toasts.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_browser::{ApplicationStatus, FormFieldType};
 use americasm_installer::hub::HubServerEntry;
@@ -13,9 +13,8 @@ use americasm_installer::hub::media::{
 };
 use americasm_installer::hub::preflight::{PreflightKind, PreflightTone};
 use americasm_installer::hub::sanitize_direct_connect_addr;
-use americasm_installer::hub::trust::{
-    ServerTrustBadges, TrustBadgeKind, is_internal_trust_or_size_tag,
-};
+use americasm_installer::hub::server_detail::{PlayerListStatus, ResourceListStatus, ago_text};
+use americasm_installer::hub::trust::{ServerTrustBadges, is_internal_trust_or_size_tag};
 
 use super::gfx::{C, Gfx, R, T, Weight};
 use super::ui::{
@@ -25,7 +24,8 @@ use super::ui::{
 };
 use super::{
     Cursor, FILTERS, HEADER_H, Hit, Page, PrefetchUiState, RAIL_W_COMPACT, RAIL_W_FULL, SORTS,
-    State, ToastKind, WhitelistAnswer, WhitelistPhase, server_supports_in_launcher_apply,
+    ServerInfoState, State, ToastKind, WhitelistAnswer, WhitelistPhase,
+    server_supports_in_launcher_apply,
 };
 
 const PAD: f32 = 32.0;
@@ -267,22 +267,6 @@ pub fn paint(st: &mut State, g: &mut Gfx) {
     let main_w = (w - rw).max(200.0);
     let is_home = st.page == Page::Home;
 
-    // Smooth ~160ms slide-over animation for the Servers Inspector Drawer.
-    let insp_target = if st.page == Page::Servers && st.inspector.is_some() {
-        1.0
-    } else {
-        0.0
-    };
-    st.inspector_t = ui::approach(st.inspector_t, insp_target, st.anim.dt, 18.0);
-    if (st.inspector_t - insp_target).abs() > 0.002 {
-        st.anim.busy = true;
-    } else {
-        st.inspector_t = insp_target;
-        if st.inspector.is_none() {
-            st.inspector_last = None;
-        }
-    }
-
     // Home runs its cinematic hero under the transparent top bar; other pages
     // start cleanly below the solid top bar.
     let mut top = if is_home { 0.0 } else { HEADER_H };
@@ -326,11 +310,6 @@ pub fn paint(st: &mut State, g: &mut Gfx) {
     g.pop_clip();
     st.clip = None;
 
-    // Pinned slide-over Server Inspector Drawer on the Servers page.
-    if st.page == Page::Servers && st.inspector_t > 0.005 {
-        paint_inspector_drawer(st, g, st.view);
-    }
-
     let solid = if is_home {
         (scroll / 140.0).clamp(0.0, 1.0)
     } else {
@@ -346,11 +325,6 @@ fn scrollbar(st: &mut State, g: &mut Gfx, scroll: f32) {
     if st.content_h <= view.h + 1.0 {
         return;
     }
-    let drawer_inset = if st.page == Page::Servers && view.w >= 860.0 {
-        inspector_drawer_w(view.w) * ease_out(st.inspector_t)
-    } else {
-        0.0
-    };
     let frac = view.h / st.content_h;
     let th = (view.h * frac).max(40.0);
     let ty = view.y + (view.h - th) * (scroll / (st.content_h - view.h)).clamp(0.0, 1.0);
@@ -361,7 +335,7 @@ fn scrollbar(st: &mut State, g: &mut Gfx, scroll: f32) {
         10.0,
     );
     g.round(
-        R::new(view.right() - drawer_inset - 9.0, ty + 3.0, 5.0, th - 6.0),
+        R::new(view.right() - 9.0, ty + 3.0, 5.0, th - 6.0),
         2.5,
         TEXT_3.a(0.28 + 0.38 * near),
     );
@@ -1744,22 +1718,8 @@ fn news_split(st: &mut State, g: &mut Gfx, r: R) -> f32 {
     40.0 + list_h.max(dh)
 }
 
-const WHITELIST_NOTE: &str =
-    "This server only lets in approved players. Apply on their website or Discord first.";
-
-fn inspector_drawer_w(view_w: f32) -> f32 {
-    384.0f32.min((view_w - 48.0).max(300.0))
-}
-
 fn servers(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
-    let docked = st.view.w >= 860.0;
-    let drawer_inset = if docked {
-        inspector_drawer_w(st.view.w) * ease_out(st.inspector_t)
-    } else {
-        0.0
-    };
-    let list_w = (st.view.w - drawer_inset).max(320.0);
-    let (x, w) = content_column_in(st.view.x, list_w, MAX_W);
+    let (x, w) = content_column_in(st.view.x, st.view.w.max(320.0), MAX_W);
     let mut y = y0 + 28.0;
 
     let rows = st.filtered();
@@ -2267,25 +2227,16 @@ fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) 
     hit(st, id.clone(), rr);
     let hv = hover(st, &id);
     let pr = press(st, &id);
-    let selected = st
-        .inspector
-        .as_deref()
-        .is_some_and(|ep| ep.eq_ignore_ascii_case(&e.endpoint));
-    let sel_a = st.anim.to(&id, 5, if selected { 1.0 } else { 0.0 }, 16.0);
 
-    // Rows share one panel: a divider between rows, a fill on hover or selection.
+    // Rows share one panel: a divider between rows, a fill on hover.
     if i > 0 {
         g.fill(R::new(rr.x, rr.y, rr.w, 1.0), BORDER);
     }
-    let fill = (hv * 0.8 + sel_a * 0.65).min(1.0);
-    if fill > 0.01 {
+    if hv > 0.01 {
         g.fill(
             R::new(rr.x, rr.y + 1.0, rr.w, rr.h - 1.0),
-            BG_SURFACE_HI.a(fill),
+            BG_SURFACE_HI.a(hv * 0.8),
         );
-    }
-    if sel_a > 0.01 {
-        g.fill(R::new(rr.x, rr.y + 1.0, 3.0, rr.h - 1.0), GREEN_HI.a(sel_a));
     }
     if pr > 0.01 {
         g.fill(rr, C::rgb(255, 255, 255).a(0.03 * pr));
@@ -2352,10 +2303,7 @@ fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) 
         if cx + cw > tx + tw {
             break;
         }
-        let cr = R::new(cx, ty, cw, 20.0);
-        g.round(cr, 4.0, STEEL.a(0.08));
-        g.round_stroke(cr, 4.0, STEEL.a(0.16), 1.0);
-        g.text(t, cr, chip_t.center(), STEEL);
+        steel_chip(g, t, R::new(cx, ty, cw, 20.0), chip_t);
         cx += cw + 6.0;
     }
 
@@ -2457,434 +2405,267 @@ fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) 
     }
     g.alpha = old;
 }
-// ------------------------------------------------------------------ slide-over server inspector
+// ------------------------------------------------------------------ detail
 
-fn paint_inspector_drawer(st: &mut State, g: &mut Gfx, view: R) {
-    let Some(endpoint) = st.inspected_endpoint().map(str::to_owned) else {
-        return;
-    };
-    let e = st
-        .entry(&endpoint)
-        .cloned()
-        .unwrap_or_else(|| HubServerEntry {
-            endpoint: endpoint.clone(),
-            ..Default::default()
-        });
-    let sc = st.showcase_for(&endpoint);
-    let slide = ease_out(st.inspector_t);
-    let dw = inspector_drawer_w(view.w);
-    let dx = view.right() - dw * slide;
-    let dr = R::new(dx, view.y, dw, view.h);
+/// Players on the server page are never narrower than this.
+const PLAYER_CELL_MIN_W: f32 = 168.0;
+/// The website shows the first 24 resources until "Show all" is pressed.
+const RESOURCES_COLLAPSED: usize = 24;
+const DETAIL_SIDE_W: f32 = 380.0;
+const DETAIL_COL_GAP: f32 = 40.0;
+const DETAIL_ICON: f32 = 116.0;
+/// Space between sidebar cards.
+const DETAIL_CARD_GAP: f32 = 16.0;
+const AMBER_BG: C = ui::hex(0x2B2314);
+const AMBER_BORDER: C = ui::hex(0x59441D);
+const AMBER: C = ui::hex(0xE3B341);
+/// Link green used by the website for Website/Discord values.
+const LINK_GREEN: C = ui::hex(0xADE264);
 
-    // Narrow viewports dim the list behind the drawer and allow backdrop click-to-close.
-    if view.w < 860.0 {
-        g.fill(view, BG_INSET.a(0.48 * slide));
-        if slide > 0.2 {
-            hit(st, Id::InspectorBackdrop, view);
-        }
-    }
-
-    // Soft left drop shadow cast onto the server list.
-    let sh_w = 24.0;
-    g.gradient(
-        R::new(dr.x - sh_w, dr.y, sh_w, dr.h),
-        0.0,
-        (dr.x - sh_w, dr.y),
-        (dr.x, dr.y),
-        &[(0.0, C::rgb(0, 0, 0).a(0.0)), (1.0, C::rgb(0, 0, 0).a(0.36 * slide))],
-    );
-
-    g.fill(dr, BG_SIDEBAR);
-    g.fill(R::new(dr.x, dr.y, 1.0, dr.h), BORDER);
-
-    let prev_clip = st.clip;
-    st.clip = Some(dr);
-    g.push_clip(dr);
-
-    let pad = 20.0;
-    let inner_w = dw - pad * 2.0;
-
-    // Top mini banner with bottom fade into drawer surface.
-    let banner_h = 128.0;
-    let br = R::new(dr.x + 1.0, dr.y, dw - 1.0, banner_h);
-    let m = monogram_for_server(&e.name, &e.endpoint);
-    let tint = C::from_colorref(m.fg_color);
-    let banner = sc.banner_url.as_deref().and_then(|u| st.media_image(u));
-    g.push_clip(br);
-    if let Some(img) = banner.or(st.hero) {
-        g.image_cover(img, br, 0.5, 0.45, 1.02, 1.0);
-        if banner.is_none() {
-            g.fill(br, BG_RAIL.a(0.56));
-            g.gradient(
-                br,
-                0.0,
-                (br.x, br.y),
-                (br.right(), br.bottom()),
-                &[(0.0, tint.a(0.34)), (1.0, GREEN_DEEP.a(0.22))],
-            );
-        }
-    } else {
-        g.fill(br, BG_SURFACE);
-    }
-    g.gradient(
-        br,
-        0.0,
-        (0.0, br.y + 24.0),
-        (0.0, br.bottom()),
-        &[(0.0, BG_SIDEBAR.a(0.10)), (1.0, BG_SIDEBAR)],
-    );
-    g.pop_clip();
-
-    // Overlay top-right Expand (Full Detail) & Close buttons.
-    let btn_sz = 32.0;
-    let close_r = R::new(dr.right() - pad - btn_sz, dr.y + 14.0, btn_sz, btn_sz);
-    let exp_r = R::new(close_r.x - btn_sz - 8.0, dr.y + 14.0, btn_sz, btn_sz);
-    for (id, rr, ic) in [
-        (Id::InspectorFullDetail, exp_r, Icon::Expand),
-        (Id::InspectorClose, close_r, Icon::Close),
-    ] {
-        hit(st, id.clone(), rr);
-        let hv = hover(st, &id);
-        g.round(rr, 8.0, BG_TOPBAR.a(0.84).mix(BG_SURFACE_HI, hv));
-        g.round_stroke(rr, 8.0, BORDER.mix(GREEN_HI.a(0.65), hv), 1.0);
-        icon(
-            g,
-            ic,
-            rr.cx() - 8.0,
-            rr.cy() - 8.0,
-            16.0,
-            SILVER.mix(WHITE, hv),
-        );
-        if focused(st, &id) {
-            g.round_stroke(rr, 8.0, ui::BLUE, 2.0);
-        }
-    }
-
-    // Overlapping server icon + title + mode line.
-    let ic_r = R::new(dr.x + pad, br.bottom() - 32.0, 56.0, 56.0);
-    g.round(ic_r.inset(-3.0, -3.0), 15.0, BG_SIDEBAR);
-    server_icon(st, g, &e, ic_r, 12.0);
-
-    let mode = if e.gamemode.is_empty() {
-        "Freeroam".to_owned()
-    } else {
-        title_case(&e.gamemode)
-    };
-    let kind = if e.lan { "LAN" } else { "Internet" };
-    let title_x = ic_r.right() + 14.0;
-    let title_w = (dr.right() - pad - title_x).max(80.0);
-    g.text(
-        e.display_name(),
-        R::new(title_x, br.bottom() - 18.0, title_w, 24.0),
-        left(T::new(18.0, Weight::Semi).track(-0.2)),
-        WHITE,
-    );
-    g.text(
-        &format!("{mode} · {kind}"),
-        R::new(title_x, br.bottom() + 6.0, title_w, 18.0),
-        left(T::new(12.5, Weight::Regular)),
-        TEXT_2,
-    );
-
-    let mut y = ic_r.bottom() + 14.0;
-
-    // Trust & whitelist badges.
-    let trust = ServerTrustBadges::from_entry(&e);
-    let trust_badges = trust.badges();
-    let has_badge_row = !trust_badges.is_empty() || is_whitelisted(&e);
-    if has_badge_row {
-        let mut bx = dr.x + pad;
-        for badge in &trust_badges {
-            let (ic, fg, bg) = match badge.kind {
-                TrustBadgeKind::VerifiedIdentity => (Icon::Shield, OK, OK.a(0.14)),
-                TrustBadgeKind::SignedResources => (Icon::Check, ui::BLUE, ui::BLUE.a(0.14)),
-            };
-            let est = g.measure(badge.label, T::new(12.0, Weight::Semi), 160.0).0 + 36.0;
-            if bx + est <= dr.right() - pad {
-                bx += ui::icon_chip(g, ic, badge.label, bx, y, fg, bg) + 6.0;
-            }
-        }
-        if is_whitelisted(&e) {
-            let est = g.measure("Whitelist", T::new(12.0, Weight::Semi), 120.0).0 + 20.0;
-            if bx + est <= dr.right() - pad {
-                ui::chip(g, "Whitelist", bx, y, ui::BLUE, ui::BLUE.a(0.14));
-            }
-        }
-        y += 30.0;
-    }
-
-    // Primary Play/Connect CTA.
-    button(
-        st,
-        g,
-        Id::InspectorJoin,
-        R::new(dr.x + pad, y, inner_w, 44.0),
-        "Join server",
-        Some(Icon::Play),
-        BtnKind::Primary,
-    );
-    y += 54.0;
-
-    // Secondary actions row: Favorite, Copy IP, and optional Pre-download.
-    let fav_lbl = if e.favorite { "Favorited" } else { "Favorite" };
-    let fav_ic = if e.favorite {
-        Icon::StarFilled
-    } else {
-        Icon::Star
-    };
-    let delta_preview = st.delta_preview_for(&e);
-    let prefetch_state = st.prefetch_state_for(&e.endpoint);
-    let has_prefetch = st.has_prefetch_specs(&e.endpoint);
-    let sec_h = 36.0;
-    if has_prefetch {
-        let half = (inner_w - 8.0) / 2.0;
-        button(
-            st,
-            g,
-            Id::InspectorFavorite,
-            R::new(dr.x + pad, y, half, sec_h),
-            fav_lbl,
-            Some(fav_ic),
-            BtnKind::Secondary,
-        );
-        button(
-            st,
-            g,
-            Id::InspectorCopyAddr,
-            R::new(dr.x + pad + half + 8.0, y, half, sec_h),
-            "Copy IP",
-            Some(Icon::Copy),
-            BtnKind::Secondary,
-        );
-        y += sec_h + 8.0;
-        let (pre_lbl, pre_ic) = match &prefetch_state {
-            PrefetchUiState::Downloading { .. } => (
-                format!("Downloading {}%", prefetch_state.percent()),
-                Icon::Download,
-            ),
-            PrefetchUiState::Cached { .. } => ("Assets cached".to_owned(), Icon::Check),
-            _ if delta_preview.as_ref().is_some_and(|p| p.is_instant()) => {
-                ("Assets cached".to_owned(), Icon::Check)
-            }
-            _ => ("Pre-download assets".to_owned(), Icon::Download),
-        };
-        button(
-            st,
-            g,
-            Id::InspectorPreDownload,
-            R::new(dr.x + pad, y, inner_w, sec_h),
-            &pre_lbl,
-            Some(pre_ic),
-            BtnKind::Secondary,
-        );
-        y += sec_h + 14.0;
-    } else {
-        let half = (inner_w - 8.0) / 2.0;
-        button(
-            st,
-            g,
-            Id::InspectorFavorite,
-            R::new(dr.x + pad, y, half, sec_h),
-            fav_lbl,
-            Some(fav_ic),
-            BtnKind::Secondary,
-        );
-        button(
-            st,
-            g,
-            Id::InspectorCopyAddr,
-            R::new(dr.x + pad + half + 8.0, y, half, sec_h),
-            "Copy IP",
-            Some(Icon::Copy),
-            BtnKind::Secondary,
-        );
-        y += sec_h + 14.0;
-    }
-
-    // Live Metrics Card (Capacity bar, Ping dot, Download delta, Access, Endpoint).
-    let dl_text = match &prefetch_state {
-        PrefetchUiState::Downloading {
-            bytes_done,
-            bytes_total,
-            ..
-        } => {
-            let done_mb = *bytes_done as f64 / (1024.0 * 1024.0);
-            let total_mb = (*bytes_total as f64 / (1024.0 * 1024.0)).max(0.1);
-            (format!("{done_mb:.1} / {total_mb:.1} MB"), ui::BLUE)
-        }
-        PrefetchUiState::Cached { .. } => ("Instant join (cached)".to_owned(), OK),
-        _ => match &delta_preview {
-            Some(p) if p.is_instant() => (p.label(), OK),
-            Some(p) => (p.label(), SILVER),
-            None => ("Streams on join".to_owned(), TEXT_2),
-        },
-    };
-    let (pt, pc) = ping_text(&e);
-    let mcard_h = 152.0;
-    let mcard = R::new(dr.x + pad, y, inner_w, mcard_h);
-    g.round(mcard, 12.0, BG_SURFACE);
-    g.round_stroke(mcard, 12.0, BORDER, 1.0);
-    g.fill(
-        R::new(mcard.x + 12.0, mcard.y + 1.0, (mcard.w - 24.0).max(0.0), 1.0),
-        TOP_HIGHLIGHT,
-    );
-
-    let mx = mcard.x + 14.0;
-    let mw = mcard.w - 28.0;
-    let mut my = mcard.y + 12.0;
-    g.text("Players", R::new(mx, my, 90.0, 18.0), left(ts::SMALL), TEXT_3);
-    g.text(
-        &players_text(&e),
-        R::new(mx + 90.0, my, mw - 90.0, 18.0),
-        ts::SMALL_M.right(),
-        WHITE,
-    );
-    my += 22.0;
-    if let Some((p, m)) = e.players {
-        ui::paint_capacity_bar(g, R::new(mx, my, mw, 5.0), p, m);
-    } else {
-        g.round(R::new(mx, my, mw, 5.0), 2.5, BG_INSET);
-    }
-    my += 16.0;
-
-    g.text("Ping", R::new(mx, my, 80.0, 20.0), left(ts::SMALL), TEXT_3);
-    let (pt_w, _) = g.measure(&pt, ts::SMALL_M, 100.0);
-    ui::paint_ping_dot(g, mx + mw - pt_w - 10.0, my + 10.0, e.ping_ms, e.online);
-    g.text(
-        &pt,
-        R::new(mx + 80.0, my, mw - 80.0, 20.0),
-        ts::SMALL_M.right(),
-        pc,
-    );
-    my += 26.0;
-
-    g.text("Download", R::new(mx, my, 84.0, 20.0), left(ts::SMALL), TEXT_3);
-    g.text(
-        &dl_text.0,
-        R::new(mx + 84.0, my, mw - 84.0, 20.0),
-        ts::SMALL_M.right(),
-        dl_text.1,
-    );
-    my += 26.0;
-
-    g.text("Access", R::new(mx, my, 80.0, 20.0), left(ts::SMALL), TEXT_3);
-    let (acc_txt, acc_col) = if is_whitelisted(&e) {
-        ("Whitelist", ui::BLUE)
-    } else {
-        ("Public", TEXT)
-    };
-    g.text(
-        acc_txt,
-        R::new(mx + 80.0, my, mw - 80.0, 20.0),
-        ts::SMALL_M.right(),
-        acc_col,
-    );
-    my += 26.0;
-
-    g.text("Address", R::new(mx, my, 74.0, 20.0), left(ts::SMALL), TEXT_3);
-    g.text(
-        &e.endpoint,
-        R::new(mx + 74.0, my, mw - 74.0, 20.0),
-        T::new(12.5, Weight::Regular).mono().right(),
-        TEXT_2,
-    );
-    y = mcard.bottom() + 16.0;
-
-    // External actions reserved height at bottom if present.
-    let website = sc.website.as_deref().and_then(validate_website_url);
-    let discord = sc.discord.as_deref().and_then(validate_discord_invite_url);
-    let footer_links = usize::from(website.is_some()) + usize::from(discord.is_some());
-    let footer_h = if footer_links > 0 { 44.0 + 42.0 } else { 42.0 };
-    let body_bottom = dr.bottom() - pad - footer_h;
-
-    // About description + tag chips.
-    if y + 40.0 < body_bottom {
-        g.text(
-            "ABOUT",
-            R::new(dr.x + pad, y, inner_w, 16.0),
-            left(ts::EYEBROW),
-            TEXT_3,
-        );
-        y += 22.0;
-        let desc = sc
-            .description
-            .as_deref()
-            .and_then(sanitize_server_description)
-            .unwrap_or_else(|| {
-                "No server description provided yet. Join or open full details to learn more."
-                    .to_owned()
-            });
-        let tags = server_tags(&e, 5);
-        let tags_h = if tags.is_empty() { 0.0 } else { 32.0 };
-        let avail_desc = (body_bottom - y - tags_h - 8.0).max(20.0);
-        let desc_style = T::new(13.0, Weight::Regular).wrap(1.5);
-        let (_, dh) = g.measure(&desc, desc_style, inner_w);
-        let box_h = dh.min(avail_desc);
-        let desc_r = R::new(dr.x + pad, y, inner_w, box_h + 2.0);
-        g.push_clip(desc_r);
-        g.text(&desc, R::new(desc_r.x, desc_r.y, inner_w, dh + 4.0), desc_style, TEXT_2);
-        g.pop_clip();
-        y += box_h + 12.0;
-
-        if !tags.is_empty() && y + 24.0 <= body_bottom {
-            let mut tx = dr.x + pad;
-            for t in &tags {
-                let tw = g.measure(t, T::new(11.5, Weight::Medium), 140.0).0 + 18.0;
-                if tx + tw > dr.right() - pad {
-                    break;
-                }
-                let tr = R::new(tx, y, tw, 22.0);
-                g.round(tr, 6.0, BG_SURFACE);
-                g.round_stroke(tr, 6.0, BORDER, 1.0);
-                g.text(t, tr, T::new(11.5, Weight::Medium).center(), SILVER);
-                tx += tw + 6.0;
-            }
-        }
-    }
-
-    // Bottom pinned links + "Full details" button.
-    let mut fy = dr.bottom() - pad - 36.0;
-    button(
-        st,
-        g,
-        Id::InspectorFullDetail,
-        R::new(dr.x + pad, fy, inner_w, 36.0),
-        "Open full server page",
-        Some(Icon::Expand),
-        BtnKind::Ghost,
-    );
-    if footer_links > 0 {
-        fy -= 42.0;
-        let items: Vec<(Id, &str)> = [
-            website.map(|_| (Id::InspectorWebsite, "Website")),
-            discord.map(|_| (Id::InspectorDiscord, "Discord")),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let bw = (inner_w - 8.0 * (items.len().saturating_sub(1) as f32)) / items.len() as f32;
-        for (idx, (id, lbl)) in items.into_iter().enumerate() {
-            button(
-                st,
-                g,
-                id,
-                R::new(dr.x + pad + idx as f32 * (bw + 8.0), fy, bw, 36.0),
-                lbl,
-                Some(Icon::External),
-                BtnKind::Secondary,
-            );
-        }
-    }
-
-    g.pop_clip();
-    st.clip = prev_clip;
+/// Where the parts of the server page go, like the website's server page: a banner across
+/// the top, the icon overlapping its bottom edge, the name block beside the icon, and a
+/// sidebar of cards on the right (below the main column on narrow windows).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DetailFrame {
+    banner: R,
+    icon: R,
+    /// Name, description, facts and tags: (x, width), starting at `text_y`.
+    text: (f32, f32),
+    text_y: f32,
+    /// Main column (actions, players): (x, width).
+    main: (f32, f32),
+    /// Sidebar: (x, width). Equal to `main` when stacked.
+    side: (f32, f32),
+    /// Top of the sidebar when it sits beside the main column.
+    side_y: f32,
+    stacked: bool,
 }
 
-// ------------------------------------------------------------------ detail
+fn detail_frame(view: R, x: f32, w: f32, y0: f32) -> DetailFrame {
+    let banner_h = (view.h * 0.36).clamp(170.0, 300.0);
+    let banner = R::new(view.x, y0, view.w, banner_h);
+    let stacked = w < 860.0;
+    let main_w = if stacked {
+        w
+    } else {
+        w - DETAIL_SIDE_W - DETAIL_COL_GAP
+    };
+    let icon_s = if w < 640.0 { 88.0 } else { DETAIL_ICON };
+    let icon = R::new(x, banner.bottom() - icon_s * 0.8, icon_s, icon_s);
+    // The name sits beside the icon when there is room, else under it (website mobile layout).
+    let (text, text_y) = if main_w >= 520.0 {
+        let tx = icon.right() + 24.0;
+        ((tx, x + main_w - tx), banner.bottom() - 30.0)
+    } else {
+        ((x, main_w), icon.bottom() + 12.0)
+    };
+    DetailFrame {
+        banner,
+        icon,
+        text,
+        text_y,
+        main: (x, main_w),
+        side: if stacked {
+            (x, w)
+        } else {
+            (x + w - DETAIL_SIDE_W, DETAIL_SIDE_W)
+        },
+        side_y: banner.bottom() + 24.0,
+        stacked,
+    }
+}
+
+/// Places buttons of the given widths left to right from `x`, wrapping before `x + max_w`.
+fn action_row(x: f32, y: f32, max_w: f32, widths: &[f32], h: f32, gap: f32) -> Vec<R> {
+    let (offsets, _) = flow_layout(widths, max_w, gap, h + gap + gap);
+    offsets
+        .iter()
+        .zip(widths)
+        .map(|((dx, dy), w)| R::new(x + dx, y + dy, w.min(max_w), h))
+        .collect()
+}
+
+/// Columns and cell width for a grid whose cells are at least `min_w` wide.
+fn grid_cells(inner_w: f32, min_w: f32, gap: f32) -> (usize, f32) {
+    let cols = (((inner_w + gap) / (min_w + gap)).floor() as usize).max(1);
+    let cell_w = (inner_w - gap * (cols - 1) as f32) / cols as f32;
+    (cols, cell_w)
+}
+
+/// Wraps chips of the given widths into rows no wider than `max_w`. Returns each chip's
+/// offset and the total height (rows are `row_h` apart, the last one ends `gap` early).
+fn flow_layout(widths: &[f32], max_w: f32, gap: f32, row_h: f32) -> (Vec<(f32, f32)>, f32) {
+    let (mut x, mut y) = (0.0f32, 0.0f32);
+    let mut out = Vec::with_capacity(widths.len());
+    for &w in widths {
+        if x > 0.0 && x + w > max_w {
+            x = 0.0;
+            y += row_h;
+        }
+        out.push((x, y));
+        x += w + gap;
+    }
+    let h = if out.is_empty() { 0.0 } else { y + row_h - gap };
+    (out, h)
+}
+
+/// What the Players section of the server page shows.
+#[derive(Debug, PartialEq)]
+struct PlayersSection {
+    note: Option<String>,
+    names: Vec<String>,
+    count: Option<String>,
+    anonymous: bool,
+}
+
+fn players_section(info: Option<&ServerInfoState>, e: &HubServerEntry) -> PlayersSection {
+    let count = match (e.online, e.players) {
+        (Some(false), _) | (_, None) => None,
+        (_, Some((p, m))) => Some(format!("{p}/{m}")),
+    };
+    let mut out = PlayersSection {
+        note: None,
+        names: Vec::new(),
+        count,
+        anonymous: false,
+    };
+    let note = match info {
+        None | Some(ServerInfoState::Loading) => "Loading players…",
+        Some(ServerInfoState::NotListed) => "Player list not shared by this server.",
+        Some(ServerInfoState::Failed) => "Couldn't load the player list. Try again later.",
+        Some(ServerInfoState::Ready(d)) => match d.player_status {
+            PlayerListStatus::Synced => {
+                out.names = d.players.clone();
+                out.anonymous = d.player_privacy;
+                if d.player_privacy {
+                    "This server hides player names."
+                } else if d.players.is_empty() {
+                    "Nobody is playing right now."
+                } else {
+                    return out;
+                }
+            }
+            PlayerListStatus::Offline => "The server is offline.",
+            PlayerListStatus::Stale => {
+                "The player list is out of date. It updates when the server reports again."
+            }
+            PlayerListStatus::Unavailable => {
+                "This server hasn't sent its player list to AmericasM yet."
+            }
+        },
+    };
+    out.note = Some(note.to_owned());
+    out
+}
+
+/// What the Resources section of the server page shows.
+#[derive(Debug, PartialEq)]
+struct ResourcesSection {
+    note: Option<String>,
+    /// Resource name and whether it is started.
+    items: Vec<(String, bool)>,
+    count: Option<String>,
+}
+
+fn resources_section(info: Option<&ServerInfoState>, now_unix: u64) -> ResourcesSection {
+    let empty = |note: &str| ResourcesSection {
+        note: Some(note.to_owned()),
+        items: Vec::new(),
+        count: None,
+    };
+    let d = match info {
+        None | Some(ServerInfoState::Loading) => return empty("Loading resources…"),
+        Some(ServerInfoState::NotListed) => {
+            return empty("Resource list not shared by this server.");
+        }
+        Some(ServerInfoState::Failed) => {
+            return empty("Couldn't load the resource list. Try again later.");
+        }
+        Some(ServerInfoState::Ready(d)) => d,
+    };
+    if d.resource_status == ResourceListStatus::Unavailable {
+        return empty(
+            "Not received from this server yet. The list appears after the server's next update.",
+        );
+    }
+    let started = d.started_resources();
+    let stopped = d.resources.len() - started;
+    let synced = ago_text(now_unix, d.synced_unix.unwrap_or(0));
+    let note = if d.resource_status == ResourceListStatus::Stale {
+        format!("Last synced {synced}. {started} started.")
+    } else if stopped > 0 {
+        format!("{started} started, {stopped} stopped · synced {synced}")
+    } else {
+        format!("{started} started · synced {synced}")
+    };
+    ResourcesSection {
+        note: Some(note),
+        items: d
+            .resources
+            .iter()
+            .map(|r| (r.name.clone(), r.started))
+            .collect(),
+        count: Some(d.resources.len().to_string()),
+    }
+}
+
+/// A steel-blue tag chip, as on the website.
+fn steel_chip(g: &mut Gfx, text: &str, r: R, t: T) {
+    g.round(r, 4.0, STEEL.a(0.08));
+    g.round_stroke(r, 4.0, STEEL.a(0.16), 1.0);
+    g.text(text, r, t.center(), STEEL);
+}
+
+/// A section heading followed by a thin line, with an optional count at the right end.
+fn section_rule(g: &mut Gfx, x: f32, y: f32, w: f32, title: &str, count: Option<&str>) {
+    let t = T::new(14.0, Weight::Semi);
+    let (tw, _) = g.measure(title, t, w);
+    g.text(title, R::new(x, y, tw + 2.0, 22.0), left(t), TEXT);
+    let mut line_end = x + w;
+    if let Some(c) = count {
+        let ct = T::new(13.0, Weight::Semi);
+        let (cw, _) = g.measure(c, ct, w);
+        g.text(
+            c,
+            R::new(x + w - cw - 1.0, y, cw + 2.0, 22.0),
+            left(ct),
+            TEXT_3,
+        );
+        line_end -= cw + 10.0;
+    }
+    let lx = x + tw + 10.0;
+    if line_end > lx {
+        g.fill(R::new(lx, y + 11.0, line_end - lx, 1.0), BORDER);
+    }
+}
+
+/// A quiet sidebar card.
+fn side_card(g: &mut Gfx, r: R) {
+    g.round(r, 12.0, BG_SURFACE);
+    g.round_stroke(r, 12.0, BORDER, 1.0);
+}
+
+/// One label/value row of the Details card.
+struct DetailRow {
+    label: &'static str,
+    value: String,
+    color: C,
+    mono: bool,
+    link: Option<Id>,
+}
+
+fn detail_row(label: &'static str, value: String) -> DetailRow {
+    DetailRow {
+        label,
+        value,
+        color: TEXT,
+        mono: false,
+        link: None,
+    }
+}
 
 fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     let (x, w) = content_column(st, MAX_W);
-    let mut y = y0 + 26.0;
     let Some(endpoint) = st.detail.clone() else {
         return 0.0;
     };
@@ -2896,117 +2677,200 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
             ..Default::default()
         });
     let sc = st.showcase_for(&endpoint);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let info_state = st.server_info_for(&endpoint).cloned();
+    let ready = match &info_state {
+        Some(ServerInfoState::Ready(d)) => Some(d.as_ref().clone()),
+        _ => None,
+    };
+    let f = detail_frame(st.view, x, w, y0);
 
-    // Top bar.
-    let back_w = ui::button_width(g, "Servers", true);
-    button(
-        st,
-        g,
-        Id::Back,
-        R::new(x - 8.0, y, back_w, 40.0),
-        "Servers",
-        Some(Icon::Back),
-        BtnKind::Ghost,
-    );
-    let addr_left = button_rtl(
-        st,
-        g,
-        Id::CopyAddr,
-        x + w,
-        y,
-        40.0,
-        "Copy address",
-        Some(Icon::Copy),
-        BtnKind::Secondary,
-    );
-    button_rtl(
-        st,
-        g,
-        Id::CopyJoinLink,
-        addr_left - 10.0,
-        y,
-        40.0,
-        "Copy join link",
-        Some(Icon::Copy),
-        BtnKind::Secondary,
-    );
-    y += 56.0;
-
-    // Banner.
-    let banner_h = (st.view.h * 0.3).clamp(190.0, 270.0);
-    let br = R::new(x, y, w, banner_h);
-    g.shadow(br, 18.0, 0.6, 12.0);
+    // Banner: the server's own image, else a dark gradient band; fades into the page.
+    let br = f.banner;
     let m = monogram_for_server(&e.name, &e.endpoint);
     let tint = C::from_colorref(m.fg_color);
-    if g.push_round_clip(br, 18.0) {
-        let banner = sc.banner_url.as_deref().and_then(|u| st.media_image(u));
-        match banner.or(st.hero) {
-            Some(img) => {
-                g.image_cover(img, br, 0.5, 0.5, 1.0, 1.0);
-                if banner.is_none() {
-                    g.fill(br, BG_SIDEBAR.a(0.55));
-                    g.gradient(
-                        br,
-                        0.0,
-                        (br.x, br.y),
-                        (br.right(), br.bottom()),
-                        &[(0.0, tint.a(0.30)), (1.0, tint.a(0.0))],
-                    );
-                }
-            }
-            None => g.fill(br, BG_SURFACE),
+    match sc.banner_url.as_deref().and_then(|u| st.media_image(u)) {
+        Some(img) => g.image_cover(img, br, 0.5, 0.5, 1.0, 1.0),
+        None => {
+            g.gradient(
+                br,
+                0.0,
+                (br.x, br.y),
+                (br.right(), br.bottom()),
+                &[
+                    (0.0, ui::hex(0x1A2A3C)),
+                    (0.55, ui::hex(0x203042)),
+                    (1.0, ui::hex(0x1F3A22)),
+                ],
+            );
+            g.gradient(
+                br,
+                0.0,
+                (br.x, br.y),
+                (br.right(), br.y),
+                &[(0.0, tint.a(0.0)), (1.0, tint.a(0.14))],
+            );
         }
-        g.gradient(
-            br,
-            0.0,
-            (0.0, br.y + br.h * 0.45),
-            (0.0, br.bottom()),
-            &[(0.0, BG_CANVAS.a(0.0)), (1.0, BG_CANVAS.a(0.85))],
-        );
-        g.pop_layer();
     }
-    g.round_stroke(br, 18.0, BORDER, 1.0);
-
-    // Icon overlapping the banner.
-    let ic = R::new(x + 32.0, br.bottom() - 56.0, 104.0, 104.0);
-    g.round(ic.inset(-5.0, -5.0), 26.0, BG_CANVAS);
-    server_icon(st, g, &e, ic, 22.0);
-    y = br.bottom() + 14.0;
-
-    // Name, meta and actions.
-    let join_w = 170.0;
-    let actions_right = x + w;
-    let join_r = R::new(actions_right - join_w, y + 4.0, join_w, 50.0);
-    button(
-        st,
-        g,
-        Id::Join,
-        join_r,
-        "Join server",
-        Some(Icon::Play),
-        BtnKind::Primary,
+    g.gradient(
+        br,
+        0.0,
+        (0.0, br.y),
+        (0.0, br.bottom()),
+        &[
+            (0.0, BG_CANVAS.a(0.55)),
+            (0.3, BG_CANVAS.a(0.0)),
+            (0.5, BG_CANVAS.a(0.0)),
+            (1.0, BG_CANVAS),
+        ],
     );
+
+    // Back pill and breadcrumb over the banner.
+    let back_t = T::new(14.0, Weight::Semi);
+    let back_w = g.measure("All servers", back_t, 200.0).0 + 44.0;
+    let back_r = R::new(x, br.y + 18.0, back_w, 36.0);
+    hit(st, Id::Back, back_r);
+    let bhv = hover(st, &Id::Back);
+    g.round(back_r, 8.0, ui::hex(0x0C131B).a(0.72 + 0.18 * bhv));
+    g.round_stroke(back_r, 8.0, WHITE.a(0.14 + 0.14 * bhv), 1.0);
+    icon(
+        g,
+        Icon::Back,
+        back_r.x + 11.0,
+        back_r.cy() - 8.0,
+        16.0,
+        TEXT,
+    );
+    g.text(
+        "All servers",
+        R::new(back_r.x + 33.0, back_r.y, back_w - 36.0, back_r.h),
+        left(back_t),
+        TEXT,
+    );
+    if focused(st, &Id::Back) {
+        g.round_stroke(back_r.inset(-3.0, -3.0), 10.0, ui::BLUE, 2.0);
+    }
+    if w >= 640.0 {
+        let sx = back_r.right() + 12.0;
+        g.text(
+            "/",
+            R::new(sx, back_r.y, 12.0, back_r.h),
+            left(back_t),
+            WHITE.a(0.4),
+        );
+        g.text(
+            e.display_name(),
+            R::new(sx + 18.0, back_r.y, (x + w - sx - 18.0).max(0.0), back_r.h),
+            left(back_t),
+            WHITE.a(0.85),
+        );
+    }
+
+    // Icon overlapping the banner's bottom-left edge.
+    let ic = f.icon;
+    g.round(ic.inset(-4.0, -4.0), 22.0, BG_CANVAS);
+    server_icon(st, g, &e, ic, 18.0);
+
+    // Name, description, facts and tags.
+    let (tx, tw) = f.text;
+    let mut ty = f.text_y;
+    let name_t = T::new(if w < 640.0 { 26.0 } else { 36.0 }, Weight::Semi)
+        .track(-0.6)
+        .wrap(1.12);
+    let nh = g.measure(e.display_name(), name_t, tw).1;
+    g.text(
+        e.display_name(),
+        R::new(tx, ty, tw, nh + 4.0),
+        name_t,
+        WHITE,
+    );
+    ty += nh + 10.0;
+    if let Some(desc) = sc
+        .description
+        .as_deref()
+        .and_then(sanitize_server_description)
+    {
+        let dt = ts::BODY.wrap(1.55);
+        let dh = g.measure(&desc, dt, tw).1;
+        g.text(&desc, R::new(tx, ty, tw, dh + 4.0), dt, TEXT_2);
+        ty += dh + 12.0;
+    }
+    let trust = ServerTrustBadges::from_entry(&e);
+    let whitelisted = is_whitelisted(&e);
+    let mut facts: Vec<(String, C, Weight)> = Vec::new();
+    match e.players {
+        _ if e.online == Some(false) => facts.push(("Offline".to_owned(), DANGER, Weight::Semi)),
+        Some((p, mx)) => {
+            facts.push((format!("{p}/{mx}"), WHITE, Weight::Semi));
+            facts.push((" players".to_owned(), TEXT_2, Weight::Regular));
+        }
+        None => facts.push(("– players".to_owned(), TEXT_2, Weight::Regular)),
+    }
+    let sep = ("  ·  ".to_owned(), TEXT_3, Weight::Regular);
+    match ready.as_ref().and_then(|d| d.peak_24h) {
+        Some(peak) => {
+            facts.push(sep.clone());
+            facts.push((format!("{peak} peak (24h)"), TEXT_2, Weight::Regular));
+        }
+        None if e.ping_ms.is_some() => {
+            let (pt, pc) = ping_text(&e);
+            facts.push(sep.clone());
+            facts.push((pt, pc, Weight::Regular));
+        }
+        None => {}
+    }
+    if trust.verified_identity {
+        facts.push(sep.clone());
+        facts.push(("Verified".to_owned(), OK, Weight::Regular));
+    }
+    if whitelisted {
+        facts.push(sep.clone());
+        facts.push(("Whitelist".to_owned(), TEXT_2, Weight::Regular));
+    }
+    let mut fx = tx;
+    for (text, c, weight) in &facts {
+        let t = T::new(14.0, *weight);
+        let (fw, _) = g.measure(text, t, tw);
+        if fx + fw > tx + tw {
+            break;
+        }
+        g.text(text, R::new(fx, ty, fw + 2.0, 20.0), left(t), *c);
+        fx += fw;
+    }
+    ty += 30.0;
+    let tags = server_tags(&e, 12);
+    let chip_t = T::new(11.5, Weight::Medium);
+    let tag_widths: Vec<f32> = tags
+        .iter()
+        .map(|t| g.measure(t, chip_t, 200.0).0 + 16.0)
+        .collect();
+    let (tag_pos, tag_h) = flow_layout(&tag_widths, tw, 6.0, 26.0);
+    for (i, (cx, cy)) in tag_pos.iter().enumerate() {
+        steel_chip(
+            g,
+            &tags[i],
+            R::new(tx + cx, ty + cy, tag_widths[i], 20.0),
+            chip_t,
+        );
+    }
+    ty += tag_h;
+
+    // Actions: Connect, copy link, copy address, favorite, then pre-download when offered.
+    let (mx, mw) = f.main;
+    let mut y = ty.max(ic.bottom()) + 24.0;
     let fav_label = if e.favorite { "Favorited" } else { "Favorite" };
     let fav_icon = if e.favorite {
         Icon::StarFilled
     } else {
         Icon::Star
     };
-    let fav_left = button_rtl(
-        st,
-        g,
-        Id::Favorite,
-        join_r.x - 10.0,
-        y + 4.0,
-        50.0,
-        fav_label,
-        Some(fav_icon),
-        BtnKind::Secondary,
-    );
     let delta_preview = st.delta_preview_for(&e);
     let prefetch_state = st.prefetch_state_for(&e.endpoint);
-    let pre_left = if st.has_prefetch_specs(&e.endpoint) {
-        let (pre_label, pre_icon) = match &prefetch_state {
+    let pre = st
+        .has_prefetch_specs(&e.endpoint)
+        .then(|| match &prefetch_state {
             PrefetchUiState::Downloading { .. } => (
                 format!("Downloading {}%", prefetch_state.percent()),
                 Icon::Download,
@@ -3016,133 +2880,163 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
                 ("Cached".to_owned(), Icon::Check)
             }
             _ => ("Pre-download".to_owned(), Icon::Download),
-        };
-        button_rtl(
-            st,
-            g,
-            Id::PreDownload,
-            fav_left - 10.0,
-            y + 4.0,
-            50.0,
-            &pre_label,
-            Some(pre_icon),
-            BtnKind::Secondary,
-        )
-    } else {
-        fav_left
-    };
-    let tx = ic.right() + 26.0;
-    let tw = (pre_left - tx - 20.0).max(0.0);
-    g.text(
-        e.display_name(),
-        R::new(tx, y, tw, 38.0),
-        left(T::new(27.0, Weight::Semi).track(-0.4)),
-        TEXT,
-    );
-    let mut mx = tx;
-    let my = y + 40.0;
-    icon(g, Icon::Users, mx, my + 1.0, 17.0, TEXT_2);
-    mx += 24.0;
-    let ptxt = format!("{} players", players_text(&e));
-    let (pw, _) = g.measure(&ptxt, ts::BODY_M, 300.0);
-    g.text(
-        &ptxt,
-        R::new(mx, my, pw + 4.0, 20.0),
-        left(ts::BODY_M),
-        TEXT,
-    );
-    mx += pw + 18.0;
-    let (pt, pc) = ping_text(&e);
-    ui::paint_ping_dot(g, mx + 5.0, my + 10.0, e.ping_ms, e.online);
-    mx += 16.0;
-    let (pw, _) = g.measure(&pt, ts::BODY_M, 300.0);
-    g.text(&pt, R::new(mx, my, pw + 4.0, 20.0), left(ts::BODY_M), pc);
-    mx += pw + 18.0;
-    let mode = if e.gamemode.is_empty() {
-        "Freeroam".to_owned()
-    } else {
-        title_case(&e.gamemode)
-    };
-    let kind = if e.lan { "LAN" } else { "Internet" };
-    g.text(
-        &format!("{mode} · {kind}"),
-        R::new(mx, my, (pre_left - mx - 10.0).max(0.0), 20.0),
-        left(ts::BODY),
-        TEXT_2,
-    );
-    y += 92.0;
-
-    // About and info.
-    let info_w = if w >= 860.0 { 340.0 } else { w };
-    let about_w = if w >= 860.0 { w - info_w - 24.0 } else { w };
-    let pad = 26.0;
-    let desc = sc
-        .description
-        .as_deref()
-        .and_then(sanitize_server_description)
-        .unwrap_or_else(|| {
-            "The owner hasn't written a description for this server yet.".to_owned()
         });
-    let tags: Vec<String> = e
-        .tags
+    let mut actions: Vec<(Id, String, Option<Icon>, BtnKind)> = vec![
+        (
+            Id::Join,
+            "Connect".to_owned(),
+            Some(Icon::Play),
+            BtnKind::Primary,
+        ),
+        (
+            Id::CopyJoinLink,
+            "Copy server link".to_owned(),
+            None,
+            BtnKind::Secondary,
+        ),
+        (
+            Id::CopyAddr,
+            "Copy address".to_owned(),
+            None,
+            BtnKind::Secondary,
+        ),
+        (
+            Id::Favorite,
+            fav_label.to_owned(),
+            Some(fav_icon),
+            BtnKind::Secondary,
+        ),
+    ];
+    if let Some((label, ic)) = pre {
+        actions.push((Id::PreDownload, label, Some(ic), BtnKind::Secondary));
+    }
+    let widths: Vec<f32> = actions
         .iter()
-        .filter(|t| {
-            !matches!(
-                t.to_ascii_lowercase().as_str(),
-                "lan" | "whitelisted" | "whitelist" | "whitelist-apps" | "apply"
-            ) && !is_internal_trust_or_size_tag(t)
+        .map(|(id, label, ic, _)| {
+            let bw = ui::button_width(g, label, ic.is_some());
+            if *id == Id::Join { bw.max(160.0) } else { bw }
         })
-        .map(|t| title_case(t))
         .collect();
-    let dh = g.measure(&desc, ts::BODY.wrap(1.6), about_w - pad * 2.0).1;
-    let about_h = pad + 30.0 + dh + if tags.is_empty() { 0.0 } else { 46.0 } + pad;
-    let ar = R::new(x, y, about_w, about_h);
-    card(g, ar);
-    g.text(
-        "About",
-        R::new(ar.x + pad, ar.y + pad - 4.0, 200.0, 24.0),
-        left(ts::H3),
-        TEXT,
-    );
-    let mut ay = ar.y + pad + 30.0;
-    let desc_c = if sc.description.is_some() {
-        TEXT_2
-    } else {
-        TEXT_3
-    };
-    ay += g.measure(&desc, ts::BODY.wrap(1.6), about_w - pad * 2.0).1;
-    g.text(
-        &desc,
-        R::new(ar.x + pad, ar.y + pad + 30.0, about_w - pad * 2.0, dh + 6.0),
-        ts::BODY.wrap(1.6),
-        desc_c,
-    );
-    if !tags.is_empty() {
-        let mut cx = ar.x + pad;
-        ay += 16.0;
-        for t in &tags {
-            if cx + 80.0 > ar.right() - pad {
-                break;
-            }
-            cx += ui::chip(g, t, cx, ay, TEXT_2, BG_SURFACE_HI) + 8.0;
+    let rects = action_row(mx, y, mw, &widths, 42.0, 10.0);
+    for ((id, label, ic, kind), r) in actions.into_iter().zip(&rects) {
+        button(st, g, id, *r, &label, ic, kind);
+    }
+    y = rects.iter().map(|r| r.bottom()).fold(y, f32::max) + 28.0;
+
+    // Players.
+    let players = players_section(info_state.as_ref(), &e);
+    section_rule(g, mx, y, mw, "Players", players.count.as_deref());
+    y += 34.0;
+    if let Some(note) = players.note.as_deref() {
+        let nt = ts::SMALL.wrap(1.45);
+        let nh = g.measure(note, nt, mw).1;
+        g.text(note, R::new(mx, y, mw, nh + 4.0), nt, TEXT_3);
+        y += nh + 14.0;
+    }
+    let (pl_cols, pl_cell_w) = grid_cells(mw, PLAYER_CELL_MIN_W, 6.0);
+    for (i, name) in players.names.iter().enumerate() {
+        let (c, r) = (i % pl_cols, i / pl_cols);
+        let cell = R::new(
+            mx + c as f32 * (pl_cell_w + 6.0),
+            y + r as f32 * 40.0,
+            pl_cell_w,
+            34.0,
+        );
+        if cell.y > st.view.bottom() + 40.0 || cell.bottom() < st.view.y - 40.0 {
+            continue;
         }
+        g.round(cell, 7.0, BG_SURFACE_HI);
+        g.circle(cell.x + 15.0, cell.cy(), 6.0, GREEN_HI.a(0.15));
+        g.circle(cell.x + 15.0, cell.cy(), 3.5, GREEN_HI);
+        g.text(
+            name,
+            R::new(cell.x + 28.0, cell.y, cell.w - 36.0, cell.h),
+            left(ts::SMALL_M),
+            if players.anonymous { TEXT_2 } else { TEXT },
+        );
+    }
+    y += players.names.len().div_ceil(pl_cols) as f32 * 40.0;
+    let mut main_bottom = y;
+    let supports_f02 = server_supports_in_launcher_apply(&e);
+    if supports_f02 {
+        main_bottom = paint_whitelist_form_card(st, g, &endpoint, mx, main_bottom + 18.0, mw)
+            .unwrap_or(main_bottom);
     }
 
-    let (ix, iy) = if w >= 860.0 {
-        (x + about_w + 24.0, y)
+    // Sidebar cards.
+    let (sx, sw) = f.side;
+    let pad = 20.0;
+    let inner = sw - pad * 2.0;
+    let mut sy = if f.stacked {
+        main_bottom + 28.0
     } else {
-        (x, y + about_h + 24.0)
+        f.side_y
     };
+
+    // Whitelist notice, or the in-launcher application status for servers that take them.
+    if supports_f02 {
+        let r = R::new(sx, sy, sw, 30.0 + 98.0 + pad);
+        side_card(g, r);
+        g.text(
+            "Whitelist",
+            R::new(r.x + pad, r.y + 16.0, inner, 22.0),
+            left(T::new(14.0, Weight::Semi)),
+            TEXT,
+        );
+        paint_whitelist_status(st, g, &endpoint, r, pad, r.y + 44.0);
+        sy = r.bottom() + DETAIL_CARD_GAP;
+    } else if whitelisted {
+        let text = "You need to be accepted by this server before you can play. Check its Discord or website.";
+        let nt = ts::SMALL.wrap(1.45);
+        let nh = g.measure(text, nt, inner - 26.0).1;
+        let r = R::new(sx, sy, sw, 14.0 + 22.0 + nh + 16.0);
+        g.round(r, 10.0, AMBER_BG);
+        g.round_stroke(r, 10.0, AMBER_BORDER, 1.0);
+        icon(g, Icon::Alert, r.x + 14.0, r.y + 15.0, 17.0, AMBER);
+        g.text(
+            "Whitelist",
+            R::new(r.x + 40.0, r.y + 13.0, inner, 22.0),
+            left(T::new(13.5, Weight::Semi)),
+            AMBER,
+        );
+        g.text(
+            text,
+            R::new(r.x + 40.0, r.y + 36.0, inner - 26.0, nh + 4.0),
+            nt,
+            TEXT_2,
+        );
+        sy = r.bottom() + DETAIL_CARD_GAP;
+    }
+
+    // Details.
     let website = sc.website.as_deref().and_then(validate_website_url);
     let discord = sc.discord.as_deref().and_then(validate_discord_invite_url);
-    let trust = ServerTrustBadges::from_entry(&e);
-    let trust_badges = trust.badges();
-    let mut info_rows: Vec<(&str, String, bool)> = vec![
-        ("Address", endpoint.clone(), true),
-        ("Mode", mode.clone(), false),
-        ("Players", players_text(&e), false),
-        ("Ping", pt.clone(), false),
-    ];
+    let mut rows = vec![detail_row("Players", players_text(&e).replace(' ', ""))];
+    if e.online == Some(false) {
+        rows[0].value = "Offline".to_owned();
+    }
+    if let Some(peak) = ready.as_ref().and_then(|d| d.peak_24h) {
+        rows.push(detail_row("Peak (24h)", peak.to_string()));
+    }
+    let (pt, pc) = ping_text(&e);
+    rows.push(DetailRow {
+        color: pc,
+        ..detail_row("Ping", pt)
+    });
+    let profile = ready
+        .as_ref()
+        .and_then(|d| d.profile.clone())
+        .or_else(|| (!e.profile.trim().is_empty()).then(|| e.profile.clone()));
+    if let Some(p) = profile {
+        rows.push(detail_row("Profile", p));
+    }
+    if let Some(d) = &ready {
+        rows.push(detail_row("Last update", ago_text(now, d.last_seen_unix)));
+    }
+    rows.push(DetailRow {
+        mono: true,
+        ..detail_row("Address", endpoint.clone())
+    });
     match &prefetch_state {
         PrefetchUiState::Downloading {
             bytes_done,
@@ -3152,276 +3046,286 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         } => {
             let done_mb = *bytes_done as f64 / (1024.0 * 1024.0);
             let total_mb = (*bytes_total as f64 / (1024.0 * 1024.0)).max(0.1);
-            info_rows.push((
+            rows.push(detail_row(
                 "Download",
                 format!("{done_mb:.1} / {total_mb:.1} MB ({files_done}/{files_total})"),
-                false,
             ));
         }
-        PrefetchUiState::Cached { .. } => {
-            info_rows.push(("Download", "Instant join (cached)".to_owned(), false));
-        }
+        PrefetchUiState::Cached { .. } => rows.push(DetailRow {
+            color: OK,
+            ..detail_row("Download", "Instant join (cached)".to_owned())
+        }),
         _ => {
             if let Some(ref preview) = delta_preview {
-                info_rows.push(("Download", preview.label(), false));
+                rows.push(DetailRow {
+                    color: if preview.is_instant() { OK } else { TEXT },
+                    ..detail_row("Download", preview.label())
+                });
             }
         }
     }
-    if is_whitelisted(&e) {
-        info_rows.push(("Access", "Whitelist".to_owned(), false));
+    if trust.signed_resources {
+        rows.push(DetailRow {
+            color: ui::BLUE,
+            ..detail_row("Resources", "Signed".to_owned())
+        });
     }
-    let trust_section_h = if trust_badges.is_empty() { 0.0 } else { 34.0 };
-    let supports_f02 = server_supports_in_launcher_apply(&e);
-    // The approved-players note wraps to as many lines as the panel width needs.
-    let wl_note_h = g.measure(WHITELIST_NOTE, ts::SMALL.wrap(1.45), info_w - pad * 2.0).1;
-    let wl_section_h = if supports_f02 {
-        98.0
-    } else if is_whitelisted(&e) {
-        wl_note_h + 16.0
-    } else {
-        0.0
-    };
-    let links = usize::from(website.is_some()) + usize::from(discord.is_some());
-    let info_h = pad
-        + 30.0
-        + trust_section_h
-        + info_rows.len() as f32 * 34.0
-        + if links > 0 {
-            16.0 + links as f32 * 52.0
-        } else {
-            0.0
+    for (id, label, url) in [
+        (Id::Website, "Website", website),
+        (Id::Discord, "Discord", discord),
+    ] {
+        if let Some(u) = url {
+            rows.push(DetailRow {
+                color: LINK_GREEN,
+                link: Some(id),
+                ..detail_row(label, u.trim_start_matches("https://").to_owned())
+            });
         }
-        + pad
-        - 6.0
-        + wl_section_h;
-    let ir = R::new(ix, iy, info_w, info_h);
-    card(g, ir);
-    g.text(
-        "Server info",
-        R::new(ir.x + pad, ir.y + pad - 4.0, 200.0, 24.0),
-        left(ts::H3),
-        TEXT,
+    }
+    let row_h = 39.0;
+    let dr = R::new(
+        sx,
+        sy,
+        sw,
+        16.0 + 22.0 + 12.0 + rows.len() as f32 * row_h + 10.0,
     );
-    let mut ry = ir.y + pad + 34.0;
-    if !trust_badges.is_empty() {
-        let mut bx = ir.x + pad;
-        for badge in &trust_badges {
-            let (ic, fg, bg) = match badge.kind {
-                TrustBadgeKind::VerifiedIdentity => (Icon::Shield, OK, OK.a(0.14)),
-                TrustBadgeKind::SignedResources => (Icon::Check, ui::BLUE, ui::BLUE.a(0.14)),
-            };
-            bx += ui::icon_chip(g, ic, badge.label, bx, ry - 4.0, fg, bg) + 8.0;
+    side_card(g, dr);
+    section_rule(g, dr.x + pad, dr.y + 16.0, inner, "Details", None);
+    let mut ry = dr.y + 16.0 + 22.0 + 12.0;
+    for (i, row) in rows.iter().enumerate() {
+        let rr = R::new(dr.x + pad, ry, inner, row_h);
+        if i > 0 {
+            g.fill(R::new(rr.x, rr.y, rr.w, 1.0), BORDER.a(0.7));
         }
-        ry += trust_section_h;
-    }
-    for (label, value, mono) in &info_rows {
+        let mut c = row.color;
+        if let Some(id) = &row.link {
+            hit(st, id.clone(), rr);
+            let hv = hover(st, id);
+            c = c.mix(WHITE, hv * 0.4);
+            if focused(st, id) {
+                g.round_stroke(rr, 6.0, ui::BLUE, 2.0);
+            }
+        }
         g.text(
-            label,
-            R::new(ir.x + pad, ry, 90.0, 24.0),
+            row.label,
+            R::new(rr.x, rr.y, 110.0, rr.h),
             left(ts::SMALL),
             TEXT_3,
         );
-        let t = if *mono {
-            T::new(13.5, Weight::Regular).mono().right()
+        let vt = if row.mono {
+            T::new(13.0, Weight::Regular).mono().right()
         } else {
             ts::SMALL_M.right()
         };
-        let c = if *label == "Ping" {
-            pc
-        } else if *label == "Download" && delta_preview.as_ref().is_some_and(|d| d.is_instant()) {
-            OK
-        } else {
-            TEXT
-        };
         g.text(
-            value,
-            R::new(ir.x + pad + 80.0, ry, info_w - pad * 2.0 - 80.0, 24.0),
-            t,
+            &row.value,
+            R::new(rr.x + 100.0, rr.y, rr.w - 100.0, rr.h),
+            vt,
             c,
         );
-        ry += 34.0;
+        ry += row_h;
     }
-    if supports_f02 {
-        ry += 4.0;
-        let iw = info_w - pad * 2.0;
-        let phase_summary = st
-            .whitelist
-            .as_ref()
-            .filter(|w| w.endpoint.eq_ignore_ascii_case(&endpoint))
-            .map(|w| match &w.phase {
-                WhitelistPhase::Loading => (
-                    "Checking application status...",
-                    TEXT_2,
-                    None::<(&'static str, C, C)>,
-                    None::<(Id, &'static str, BtnKind)>,
-                    None::<(Id, &'static str)>,
-                ),
-                WhitelistPhase::Unavailable => (
-                    "Apply on this server's website or Discord.",
-                    TEXT_2,
-                    Some(("External apply", ui::BLUE, BG_SURFACE_HI)),
-                    None,
-                    Some((Id::WhitelistRefresh, "Retry")),
-                ),
-                WhitelistPhase::Ready {
-                    status,
-                    form_open,
-                    submitting,
-                    ..
-                } => {
-                    let active = status.as_ref().and_then(|s| s.active_application.as_ref());
-                    match active.map(|a| a.status) {
-                        Some(ApplicationStatus::Accepted) => (
-                            "Your player ID is whitelisted on this server.",
-                            OK,
-                            Some(("Approved", OK, OK.a(0.14))),
-                            None,
-                            Some((Id::WhitelistRefresh, "Refresh")),
-                        ),
-                        Some(ApplicationStatus::Pending) => (
-                            "Application submitted and awaiting staff review.",
-                            WARN,
-                            Some(("Pending review", WARN, WARN.a(0.14))),
-                            Some((
-                                Id::WhitelistWithdraw,
-                                if *submitting { "Withdrawing..." } else { "Withdraw" },
+    sy = dr.bottom() + DETAIL_CARD_GAP;
+
+    // Resources.
+    let res = resources_section(info_state.as_ref(), now);
+    let res_t = T::new(12.0, Weight::Regular).mono();
+    let res_shown = if st.resources_expanded {
+        res.items.len()
+    } else {
+        res.items.len().min(RESOURCES_COLLAPSED)
+    };
+    let res_widths: Vec<f32> = res.items[..res_shown]
+        .iter()
+        .map(|(n, _)| (g.measure(n, res_t, inner).0 + 18.0).min(inner))
+        .collect();
+    let (res_pos, res_flow_h) = flow_layout(&res_widths, inner, 6.0, 30.0);
+    let nt = ts::SMALL.wrap(1.45);
+    let res_note_h = res
+        .note
+        .as_deref()
+        .map_or(0.0, |n| g.measure(n, nt, inner).1 + 12.0);
+    let res_toggle = res.items.len() > RESOURCES_COLLAPSED;
+    let res_h =
+        16.0 + 22.0 + 14.0 + res_note_h + res_flow_h + if res_toggle { 46.0 } else { 0.0 } + 16.0;
+    let rr = R::new(sx, sy, sw, res_h);
+    side_card(g, rr);
+    section_rule(
+        g,
+        rr.x + pad,
+        rr.y + 16.0,
+        inner,
+        "Resources",
+        res.count.as_deref(),
+    );
+    let mut ry = rr.y + 16.0 + 22.0 + 14.0;
+    if let Some(note) = res.note.as_deref() {
+        g.text(note, R::new(rr.x + pad, ry, inner, res_note_h), nt, TEXT_2);
+        ry += res_note_h;
+    }
+    for (i, (cx, cy)) in res_pos.iter().enumerate() {
+        let (name, started) = &res.items[i];
+        let cr = R::new(rr.x + pad + cx, ry + cy, res_widths[i], 24.0);
+        g.round(cr, 5.0, BG_SURFACE_HI);
+        g.round_stroke(cr, 5.0, BORDER, 1.0);
+        let c = if *started { TEXT } else { TEXT_3 };
+        g.text(name, cr, res_t.center(), c);
+        if !started {
+            g.fill(R::new(cr.x + 8.0, cr.cy(), cr.w - 16.0, 1.0), TEXT_3);
+        }
+    }
+    if res_toggle {
+        let label = if st.resources_expanded {
+            "Show less".to_owned()
+        } else {
+            format!("Show all {}", res.items.len())
+        };
+        let bw = ui::button_width(g, &label, false);
+        button(
+            st,
+            g,
+            Id::ResourcesToggle,
+            R::new(rr.x + pad - 6.0, ry + res_flow_h + 10.0, bw, 34.0),
+            &label,
+            None,
+            BtnKind::Ghost,
+        );
+    }
+
+    main_bottom.max(rr.bottom()) + 40.0 - y0
+}
+
+/// The in-launcher whitelist application status and its buttons, inside `ir`.
+fn paint_whitelist_status(st: &mut State, g: &mut Gfx, endpoint: &str, ir: R, pad: f32, ry: f32) {
+    let info_w = ir.w;
+    let iw = info_w - pad * 2.0;
+    let phase_summary = st
+        .whitelist
+        .as_ref()
+        .filter(|w| w.endpoint.eq_ignore_ascii_case(endpoint))
+        .map(|w| match &w.phase {
+            WhitelistPhase::Loading => (
+                "Checking application status...",
+                TEXT_2,
+                None::<(&'static str, C, C)>,
+                None::<(Id, &'static str, BtnKind)>,
+                None::<(Id, &'static str)>,
+            ),
+            WhitelistPhase::Unavailable => (
+                "Apply on this server's website or Discord.",
+                TEXT_2,
+                Some(("External apply", ui::BLUE, BG_SURFACE_HI)),
+                None,
+                Some((Id::WhitelistRefresh, "Retry")),
+            ),
+            WhitelistPhase::Ready {
+                status,
+                form_open,
+                submitting,
+                ..
+            } => {
+                let active = status.as_ref().and_then(|s| s.active_application.as_ref());
+                match active.map(|a| a.status) {
+                    Some(ApplicationStatus::Accepted) => (
+                        "Your player ID is whitelisted on this server.",
+                        OK,
+                        Some(("Approved", OK, OK.a(0.14))),
+                        None,
+                        Some((Id::WhitelistRefresh, "Refresh")),
+                    ),
+                    Some(ApplicationStatus::Pending) => (
+                        "Application submitted and awaiting staff review.",
+                        WARN,
+                        Some(("Pending review", WARN, WARN.a(0.14))),
+                        Some((
+                            Id::WhitelistWithdraw,
+                            if *submitting {
+                                "Withdrawing..."
+                            } else {
+                                "Withdraw"
+                            },
+                            BtnKind::Secondary,
+                        )),
+                        Some((Id::WhitelistRefresh, "Check status")),
+                    ),
+                    Some(ApplicationStatus::Rejected) => {
+                        let can_reapply = status.as_ref().is_none_or(|s| s.can_submit);
+                        (
+                            if can_reapply {
+                                "Previous application was declined."
+                            } else {
+                                "Previous application declined (cooldown active)."
+                            },
+                            DANGER,
+                            Some(("Declined", DANGER, DANGER.a(0.14))),
+                            can_reapply.then_some((
+                                Id::WhitelistToggleForm,
+                                if *form_open {
+                                    "Close form"
+                                } else {
+                                    "Apply again"
+                                },
                                 BtnKind::Secondary,
                             )),
-                            Some((Id::WhitelistRefresh, "Check status")),
-                        ),
-                        Some(ApplicationStatus::Rejected) => {
-                            let can_reapply = status.as_ref().is_none_or(|s| s.can_submit);
-                            (
-                                if can_reapply {
-                                    "Previous application was declined."
-                                } else {
-                                    "Previous application declined (cooldown active)."
-                                },
-                                DANGER,
-                                Some(("Declined", DANGER, DANGER.a(0.14))),
-                                can_reapply.then_some((
-                                    Id::WhitelistToggleForm,
-                                    if *form_open { "Close form" } else { "Apply again" },
-                                    BtnKind::Secondary,
-                                )),
-                                Some((Id::WhitelistRefresh, "Refresh")),
-                            )
-                        }
-                        _ => (
-                            "Apply right here using your AmericasM player ID.",
-                            TEXT_2,
-                            Some(("Applications open", ui::BLUE, ui::BLUE.a(0.14))),
-                            Some((
-                                Id::WhitelistToggleForm,
-                                if *form_open { "Close form" } else { "Apply to server" },
-                                BtnKind::Primary,
-                            )),
-                            None,
-                        ),
+                            Some((Id::WhitelistRefresh, "Refresh")),
+                        )
                     }
+                    _ => (
+                        "Apply right here using your AmericasM player ID.",
+                        TEXT_2,
+                        Some(("Applications open", ui::BLUE, ui::BLUE.a(0.14))),
+                        Some((
+                            Id::WhitelistToggleForm,
+                            if *form_open {
+                                "Close form"
+                            } else {
+                                "Apply to server"
+                            },
+                            BtnKind::Primary,
+                        )),
+                        None,
+                    ),
                 }
-            })
-            .unwrap_or((
-                "Apply right here using your AmericasM player ID.",
-                TEXT_2,
-                Some(("Applications open", ui::BLUE, ui::BLUE.a(0.14))),
-                Some((Id::WhitelistRefresh, "Load form", BtnKind::Secondary)),
-                None,
-            ));
+            }
+        })
+        .unwrap_or((
+            "Apply right here using your AmericasM player ID.",
+            TEXT_2,
+            Some(("Applications open", ui::BLUE, ui::BLUE.a(0.14))),
+            Some((Id::WhitelistRefresh, "Load form", BtnKind::Secondary)),
+            None,
+        ));
 
-        if let Some((chip_txt, fg, bg)) = phase_summary.2 {
-            ui::chip(g, chip_txt, ir.x + pad, ry, fg, bg);
-        }
-        g.text(
-            phase_summary.0,
-            R::new(ir.x + pad, ry + 28.0, iw, 22.0),
-            left(ts::SMALL),
-            phase_summary.1,
-        );
-        let mut bx = ir.x + pad;
-        let by = ry + 54.0;
-        if let Some((bid, blbl, bkind)) = phase_summary.3 {
-            let bw = (g.measure(blbl, ts::BODY_M, 260.0).0 + 32.0).clamp(96.0, iw);
-            button(st, g, bid, R::new(bx, by, bw, 36.0), blbl, None, bkind);
-            bx += bw + 8.0;
-        }
-        if let Some((gid, glbl)) = phase_summary.4 {
-            let gw = (g.measure(glbl, ts::BODY_M, 200.0).0 + 24.0).max(68.0);
-            if bx + gw <= ir.right() - pad + 4.0 {
-                button(
-                    st,
-                    g,
-                    gid,
-                    R::new(bx, by, gw, 36.0),
-                    glbl,
-                    None,
-                    BtnKind::Ghost,
-                );
-            }
-        }
-        ry += 94.0;
-    } else if is_whitelisted(&e) {
-        g.text(
-            WHITELIST_NOTE,
-            R::new(ir.x + pad, ry + 2.0, info_w - pad * 2.0, wl_note_h + 4.0),
-            ts::SMALL.wrap(1.45),
-            ui::BLUE,
-        );
-        ry += wl_note_h + 16.0;
+    if let Some((chip_txt, fg, bg)) = phase_summary.2 {
+        ui::chip(g, chip_txt, ir.x + pad, ry, fg, bg);
     }
-    if links > 0 {
-        ry += 8.0;
-        g.fill(
-            R::new(ir.x + pad, ry, info_w - pad * 2.0, 1.0),
-            C::rgb(255, 255, 255).a(0.06),
-        );
-        ry += 12.0;
-        for (id, label, url) in [
-            (Id::Website, "Website", website),
-            (Id::Discord, "Discord", discord),
-        ] {
-            let Some(url) = url else { continue };
-            let lr = R::new(ir.x + pad, ry, info_w - pad * 2.0, 44.0);
-            hit(st, id.clone(), lr);
-            let hv = hover(st, &id);
-            g.round(lr, 10.0, BG_INSET.mix(BG_SURFACE_HI, hv));
-            g.text(
-                label,
-                R::new(lr.x + 14.0, lr.y, 90.0, lr.h),
-                left(ts::SMALL_M),
-                TEXT,
-            );
-            let host = url
-                .trim_start_matches("https://")
-                .split('/')
-                .next()
-                .unwrap_or_default()
-                .to_owned();
-            g.text(
-                &host,
-                R::new(lr.x + 90.0, lr.y, lr.w - 130.0, lr.h),
-                ts::SMALL.right(),
-                TEXT_3.mix(TEXT_2, hv),
-            );
-            icon(
+    g.text(
+        phase_summary.0,
+        R::new(ir.x + pad, ry + 28.0, iw, 22.0),
+        left(ts::SMALL),
+        phase_summary.1,
+    );
+    let mut bx = ir.x + pad;
+    let by = ry + 54.0;
+    if let Some((bid, blbl, bkind)) = phase_summary.3 {
+        let bw = (g.measure(blbl, ts::BODY_M, 260.0).0 + 32.0).clamp(96.0, iw);
+        button(st, g, bid, R::new(bx, by, bw, 36.0), blbl, None, bkind);
+        bx += bw + 8.0;
+    }
+    if let Some((gid, glbl)) = phase_summary.4 {
+        let gw = (g.measure(glbl, ts::BODY_M, 200.0).0 + 24.0).max(68.0);
+        if bx + gw <= ir.right() - pad + 4.0 {
+            button(
+                st,
                 g,
-                Icon::External,
-                lr.right() - 30.0,
-                lr.cy() - 8.0,
-                16.0,
-                TEXT_3.mix(TEXT, hv),
+                gid,
+                R::new(bx, by, gw, 36.0),
+                glbl,
+                None,
+                BtnKind::Ghost,
             );
-            if focused(st, &id) {
-                g.round_stroke(lr, 10.0, ui::BLUE, 2.0);
-            }
-            ry += 52.0;
         }
     }
-    let mut bottom = (ar.bottom()).max(ir.bottom());
-    if supports_f02 {
-        bottom = paint_whitelist_form_card(st, g, &endpoint, x, bottom + 24.0, w).unwrap_or(bottom);
-    }
-    bottom + 40.0 - y0
 }
 
 fn paint_whitelist_form_card(
@@ -4499,5 +4403,139 @@ mod server_row_layout_tests {
         assert!(narrow.rank.is_none() && narrow.join.is_none() && !narrow.tags);
         assert_eq!(server_row_height(420.0), 72.0);
         assert_eq!(server_row_height(700.0), 88.0);
+    }
+}
+
+#[cfg(test)]
+mod server_page_layout_tests {
+    use super::*;
+    use americasm_installer::hub::server_detail::{ServerDetail, ServerResource};
+
+    fn overlaps(a: R, b: R) -> bool {
+        a.x < b.right() - 0.01
+            && b.x < a.right() - 0.01
+            && a.y < b.bottom() - 0.01
+            && b.y < a.bottom() - 0.01
+    }
+
+    #[test]
+    fn frame_keeps_main_and_sidebar_apart_and_stacks_when_narrow() {
+        for view_w in [600.0_f32, 760.0, 900.0, 1060.0, 1400.0, 1700.0] {
+            let view = R::new(220.0, 56.0, view_w, 744.0);
+            let (x, w) = content_column_in(view.x, view.w, MAX_W);
+            let f = detail_frame(view, x, w, view.y);
+            assert!(f.icon.y < f.banner.bottom() && f.icon.bottom() > f.banner.bottom());
+            assert!(f.text.0 >= f.main.0 && f.text.0 + f.text.1 <= f.main.0 + f.main.1 + 0.01);
+            assert!(f.main.0 + f.main.1 <= x + w + 0.01 && f.side.0 + f.side.1 <= x + w + 0.01);
+            if f.stacked {
+                assert_eq!(
+                    f.side,
+                    (x, w),
+                    "{view_w}px stacks the sidebar under the main column"
+                );
+            } else {
+                assert!(
+                    f.main.0 + f.main.1 + DETAIL_COL_GAP <= f.side.0 + 0.01,
+                    "main column runs into the sidebar at {view_w}px"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn action_buttons_wrap_inside_the_column_without_overlap() {
+        let widths = [160.0, 150.0, 130.0, 120.0, 150.0];
+        for max_w in [300.0_f32, 480.0, 576.0, 900.0] {
+            let rects = action_row(10.0, 100.0, max_w, &widths, 42.0, 10.0);
+            for (i, a) in rects.iter().enumerate() {
+                assert!(
+                    a.x >= 10.0 && a.right() <= 10.0 + max_w + 0.01,
+                    "{a:?} at {max_w}"
+                );
+                for b in &rects[i + 1..] {
+                    assert!(!overlaps(*a, *b), "{a:?} overlaps {b:?} at {max_w}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flow_and_grid_stay_inside_their_width() {
+        let (pos, h) = flow_layout(&[80.0, 120.0, 60.0, 200.0], 220.0, 6.0, 30.0);
+        assert_eq!(pos, vec![(0.0, 0.0), (86.0, 0.0), (0.0, 30.0), (0.0, 60.0)]);
+        assert_eq!(h, 84.0);
+        assert_eq!(flow_layout(&[], 220.0, 6.0, 30.0).1, 0.0);
+        let (cols, cell) = grid_cells(700.0, PLAYER_CELL_MIN_W, 6.0);
+        assert_eq!(cols, 4);
+        assert!(cell >= PLAYER_CELL_MIN_W && cols as f32 * cell + 3.0 * 6.0 <= 700.01);
+        assert_eq!(grid_cells(100.0, PLAYER_CELL_MIN_W, 6.0).0, 1);
+    }
+
+    fn ready(players: Vec<&str>, privacy: bool) -> ServerInfoState {
+        ServerInfoState::Ready(Box::new(ServerDetail {
+            online: true,
+            last_seen_unix: 100,
+            peak_24h: Some(9),
+            profile: None,
+            player_privacy: privacy,
+            player_status: PlayerListStatus::Synced,
+            players: players.into_iter().map(str::to_owned).collect(),
+            resource_status: ResourceListStatus::Synced,
+            resources: vec![
+                ServerResource {
+                    name: "chat".to_owned(),
+                    started: true,
+                },
+                ServerResource {
+                    name: "jobs".to_owned(),
+                    started: false,
+                },
+            ],
+            synced_unix: Some(100),
+        }))
+    }
+
+    #[test]
+    fn sections_show_real_lists_or_say_why_they_are_empty() {
+        let e = HubServerEntry {
+            players: Some((2, 64)),
+            online: Some(true),
+            ..Default::default()
+        };
+        let p = players_section(Some(&ready(vec!["Ava", "Ben"], false)), &e);
+        assert_eq!(p.names, ["Ava", "Ben"]);
+        assert_eq!(p.note, None);
+        assert_eq!(p.count.as_deref(), Some("2/64"));
+        let hidden = players_section(Some(&ready(vec!["Player"], true)), &e);
+        assert!(hidden.anonymous);
+        assert_eq!(
+            hidden.note.as_deref(),
+            Some("This server hides player names.")
+        );
+        let not_listed = players_section(Some(&ServerInfoState::NotListed), &e);
+        assert!(not_listed.names.is_empty());
+        assert_eq!(
+            not_listed.note.as_deref(),
+            Some("Player list not shared by this server.")
+        );
+
+        let r = resources_section(Some(&ready(vec![], false)), 130);
+        assert_eq!(
+            r.items,
+            [("chat".to_owned(), true), ("jobs".to_owned(), false)]
+        );
+        assert_eq!(
+            r.note.as_deref(),
+            Some("1 started, 1 stopped · synced just now")
+        );
+        assert_eq!(r.count.as_deref(), Some("2"));
+        let loading = resources_section(Some(&ServerInfoState::Loading), 0);
+        assert!(loading.items.is_empty() && loading.count.is_none());
+        assert_eq!(
+            resources_section(Some(&ServerInfoState::NotListed), 0)
+                .note
+                .as_deref(),
+            Some("Resource list not shared by this server.")
+        );
     }
 }

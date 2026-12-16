@@ -59,15 +59,7 @@ pub enum Id {
     Row(usize),
     RowStar(usize),
     RowJoin(usize),
-    InspectorBackdrop,
-    InspectorClose,
-    InspectorFullDetail,
-    InspectorJoin,
-    InspectorFavorite,
-    InspectorCopyAddr,
-    InspectorPreDownload,
-    InspectorWebsite,
-    InspectorDiscord,
+    ResourcesToggle,
     Back,
     CopyAddr,
     CopyJoinLink,
@@ -189,8 +181,6 @@ pub enum Icon {
     Star,
     StarFilled,
     Back,
-    Copy,
-    External,
     Folder,
     Shield,
     FileText,
@@ -204,7 +194,6 @@ pub enum Icon {
     Clock,
     SortDown,
     SortUp,
-    Expand,
     Lock,
 }
 
@@ -279,12 +268,6 @@ pub fn icon(g: &mut Gfx, ic: Icon, x: f32, y: f32, size: f32, c: C) {
                 w,
                 false,
             );
-        }
-        Icon::Expand => {
-            g.polyline(&[p(14.0, 4.5), p(19.5, 4.5), p(19.5, 10.0)], c, w, false);
-            g.line(x + 19.5 * s, y + 4.5 * s, x + 13.0 * s, y + 11.0 * s, c, w);
-            g.polyline(&[p(10.0, 19.5), p(4.5, 19.5), p(4.5, 14.0)], c, w, false);
-            g.line(x + 4.5 * s, y + 19.5 * s, x + 11.0 * s, y + 13.0 * s, c, w);
         }
         Icon::Globe => {
             g.circle_stroke(x + 12.0 * s, y + 12.0 * s, 8.5 * s, c, w);
@@ -365,42 +348,6 @@ pub fn icon(g: &mut Gfx, ic: Icon, x: f32, y: f32, size: f32, c: C) {
         Icon::Back => {
             g.polyline(&[p(11.0, 5.5), p(4.5, 12.0), p(11.0, 18.5)], c, w, false);
             g.line(x + 5.0 * s, y + 12.0 * s, x + 19.5 * s, y + 12.0 * s, c, w);
-        }
-        Icon::Copy => {
-            g.round_stroke(
-                R::new(x + 8.0 * s, y + 8.0 * s, 12.5 * s, 12.5 * s),
-                2.5 * s,
-                c,
-                w,
-            );
-            g.polyline(
-                &[
-                    p(15.5, 4.8),
-                    p(15.5, 4.0),
-                    p(4.0, 4.0),
-                    p(4.0, 15.5),
-                    p(4.8, 15.5),
-                ],
-                c,
-                w,
-                false,
-            );
-        }
-        Icon::External => {
-            g.polyline(&[p(13.5, 4.0), p(20.0, 4.0), p(20.0, 10.5)], c, w, false);
-            g.line(x + 20.0 * s, y + 4.0 * s, x + 11.0 * s, y + 13.0 * s, c, w);
-            g.polyline(
-                &[
-                    p(17.5, 14.0),
-                    p(17.5, 20.0),
-                    p(4.0, 20.0),
-                    p(4.0, 6.5),
-                    p(10.0, 6.5),
-                ],
-                c,
-                w,
-                false,
-            );
         }
         Icon::Folder => g.polyline(
             &[
@@ -547,19 +494,6 @@ pub fn chip(g: &mut Gfx, text: &str, x: f32, y: f32, fg: C, bg: C) -> f32 {
     let w = tw + 18.0;
     g.round(R::new(x, y, w, 22.0), 11.0, bg);
     g.text(text, R::new(x, y, w, 22.0), t.center(), fg);
-    w
-}
-
-/// A pill-shaped trust/status badge chip with a leading icon. Returns its width.
-pub fn icon_chip(g: &mut Gfx, ic: Icon, text: &str, x: f32, y: f32, fg: C, bg: C) -> f32 {
-    let t = T::new(12.0, Weight::Semi);
-    let (tw, _) = g.measure(text, t, 400.0);
-    let w = tw + 34.0;
-    let r = R::new(x, y, w, 24.0);
-    g.round(r, 12.0, bg);
-    g.round_stroke(r, 12.0, fg.a(0.28), 1.0);
-    icon(g, ic, x + 9.0, y + 5.5, 13.0, fg);
-    g.text(text, R::new(x + 25.0, y, tw + 4.0, 24.0), left(t), fg);
     w
 }
 

@@ -12,6 +12,7 @@ pub mod media;
 pub mod news;
 pub mod preflight;
 pub mod refresh;
+pub mod server_detail;
 pub mod trust;
 
 use std::cmp::Ordering;

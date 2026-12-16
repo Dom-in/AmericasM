@@ -38,6 +38,7 @@ use americasm_installer::hub::preflight::{
     PreflightKind, PreflightReport, PreflightTone, start_preflight_check,
 };
 use americasm_installer::hub::refresh::{self, Update};
+use americasm_installer::hub::server_detail::{ServerDetail, fetch_server_detail};
 use americasm_installer::hub::trust::{
     DeltaDownloadPreview, LocalResourceCacheIndex, ServerAssetPreviewSource,
     parse_advertised_size_from_tags, resolve_resource_cache_dir,
@@ -98,6 +99,7 @@ const WM_APP_MEDIA: u32 = WM_APP + 43;
 const WM_APP_WHITELIST: u32 = WM_APP + 44;
 const WM_APP_PREFETCH: u32 = WM_APP + 45;
 const WM_APP_CACHE_SCAN: u32 = WM_APP + 46;
+const WM_APP_SERVER_INFO: u32 = WM_APP + 47;
 
 const TIMER_CARET: usize = 3102;
 const TIMER_TOAST: usize = 3103;
@@ -246,6 +248,26 @@ pub enum WhitelistPhase {
         submitting: bool,
         error: Option<String>,
     },
+}
+
+/// Where the server page's players and resources come from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerInfoState {
+    /// Asking the masterlist.
+    Loading,
+    /// The masterlist answered.
+    Ready(Box<ServerDetail>),
+    /// The masterlist didn't answer.
+    Failed,
+    /// Not in the masterlist (LAN or a saved address), so nothing is shared.
+    NotListed,
+}
+
+/// The server page's masterlist load, tagged with the server it belongs to.
+#[derive(Clone, Debug)]
+pub struct ServerInfoLoad {
+    pub endpoint: String,
+    pub state: ServerInfoState,
 }
 
 /// State for the Server Detail page's F02 Whitelist Apply / Status / Withdraw flow.
@@ -448,6 +470,12 @@ pub struct State {
     pub whitelist: Option<WhitelistPanel>,
     whitelist_tx: Sender<WhitelistEvent>,
     whitelist_rx: Receiver<WhitelistEvent>,
+    /// Players, resources and peak for the open server page, from the masterlist.
+    pub server_info: Option<ServerInfoLoad>,
+    server_info_tx: Sender<(String, Option<ServerDetail>)>,
+    server_info_rx: Receiver<(String, Option<ServerDetail>)>,
+    /// The server page shows every resource instead of the first few rows.
+    pub resources_expanded: bool,
     #[cfg(test)]
     pub whitelist_base_override: Option<String>,
     #[cfg(test)]
@@ -457,9 +485,6 @@ pub struct State {
     pub page: Page,
     pub page_t: f32,
     pub detail: Option<String>,
-    pub inspector: Option<String>,
-    pub inspector_last: Option<String>,
-    pub inspector_t: f32,
     pub filter: usize,
     pub hide_empty: bool,
     pub hide_full: bool,
@@ -571,6 +596,7 @@ impl State {
             .unwrap_or_default();
         let (media_tx, media_rx) = mpsc::channel();
         let (whitelist_tx, whitelist_rx) = mpsc::channel();
+        let (server_info_tx, server_info_rx) = mpsc::channel();
         let (prefetch_tx, prefetch_rx) = mpsc::channel();
         let (cache_scan_tx, cache_scan_rx) = mpsc::channel();
         let resource_cache_dir =
@@ -626,6 +652,10 @@ impl State {
             whitelist: None,
             whitelist_tx,
             whitelist_rx,
+            server_info: None,
+            server_info_tx,
+            server_info_rx,
+            resources_expanded: false,
             #[cfg(test)]
             whitelist_base_override: None,
             #[cfg(test)]
@@ -633,9 +663,6 @@ impl State {
             page: start_page(onboarding_dismissed),
             page_t: 0.0,
             detail: None,
-            inspector: None,
-            inspector_last: None,
-            inspector_t: 0.0,
             filter: 0,
             hide_empty: false,
             hide_full: false,
@@ -1036,22 +1063,6 @@ impl State {
         out
     }
 
-    pub fn open_inspector(&mut self, endpoint: &str) {
-        self.inspector = Some(endpoint.to_owned());
-        self.inspector_last = Some(endpoint.to_owned());
-        self.start_local_resource_cache_scan();
-        self.invalidate();
-    }
-
-    pub fn close_inspector(&mut self) {
-        self.inspector = None;
-        self.invalidate();
-    }
-
-    pub fn inspected_endpoint(&self) -> Option<&str> {
-        self.inspector.as_deref().or(self.inspector_last.as_deref())
-    }
-
     pub fn showcase_for(&self, endpoint: &str) -> Showcase {
         self.showcase
             .get(&canonical_endpoint_key(endpoint))
@@ -1420,7 +1431,9 @@ impl State {
     pub fn open_detail(&mut self, endpoint: &str) {
         self.detail = Some(endpoint.to_owned());
         self.scroll.insert(Page::Detail, (0.0, 0.0));
+        self.resources_expanded = false;
         self.start_local_resource_cache_scan();
+        self.start_server_info_load(endpoint);
         self.go(Page::Detail);
         if self
             .entry(endpoint)
@@ -1430,6 +1443,79 @@ impl State {
         } else {
             self.whitelist = None;
         }
+    }
+
+    /// Loads players, resources and peak for the server page from the masterlist, like the
+    /// website. Servers the masterlist doesn't list (LAN, saved addresses) have nothing to load.
+    pub fn start_server_info_load(&mut self, endpoint: &str) {
+        let server_id = self
+            .entry(endpoint)
+            .filter(|e| e.listed && !e.lan)
+            .map(|e| e.server_id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        let Some(server_id) = server_id else {
+            self.server_info = Some(ServerInfoLoad {
+                endpoint: endpoint.to_owned(),
+                state: ServerInfoState::NotListed,
+            });
+            return;
+        };
+        self.server_info = Some(ServerInfoLoad {
+            endpoint: endpoint.to_owned(),
+            state: ServerInfoState::Loading,
+        });
+        if self.hwnd.is_null() {
+            return;
+        }
+        let tx = self.server_info_tx.clone();
+        let w = self.hwnd as usize;
+        let ep = endpoint.to_owned();
+        let base = refresh::masterlist_url();
+        let _ = std::thread::Builder::new()
+            .name("launcher-server-info".to_owned())
+            .spawn(move || {
+                let detail = fetch_server_detail(&base, &server_id, Duration::from_secs(4));
+                if tx.send((ep, detail)).is_ok() && w != 0 {
+                    unsafe {
+                        PostMessageW(w as HWND, WM_APP_SERVER_INFO, 0, 0);
+                    }
+                }
+            });
+    }
+
+    /// Takes finished server-page loads; answers for a page that was left are dropped.
+    pub fn apply_server_info(&mut self) {
+        while let Ok((ep, detail)) = self.server_info_rx.try_recv() {
+            if let Some(load) = self.server_info.as_mut()
+                && load.endpoint.eq_ignore_ascii_case(&ep)
+            {
+                load.state = match detail {
+                    Some(d) => ServerInfoState::Ready(Box::new(d)),
+                    None => ServerInfoState::Failed,
+                };
+                self.invalidate();
+            }
+        }
+    }
+
+    /// The server-page data for `endpoint`, if that page's load is the current one.
+    pub fn server_info_for(&self, endpoint: &str) -> Option<&ServerInfoState> {
+        self.server_info
+            .as_ref()
+            .filter(|l| l.endpoint.eq_ignore_ascii_case(endpoint))
+            .map(|l| &l.state)
+    }
+
+    /// Esc: leave a text box, else leave the server page, else clear the search.
+    pub fn on_escape(&mut self) {
+        if self.focus.as_ref().is_some_and(Id::is_input) {
+            self.focus = None;
+        } else if self.page == Page::Detail {
+            self.go(Page::Servers);
+        } else if self.page == Page::Servers && !self.search.text.is_empty() {
+            self.search.set("");
+        }
+        self.invalidate();
     }
 
     fn whitelist_base_url(&self, endpoint: &str) -> Option<String> {
@@ -2444,8 +2530,7 @@ impl State {
             }
             Id::HomeServer(i) => {
                 if let Some(e) = self.popular_servers(3).get(i).map(|e| e.endpoint.clone()) {
-                    self.go(Page::Servers);
-                    self.open_inspector(&e);
+                    self.open_detail(&e);
                 }
             }
             Id::NewsTab(i) => self.news_tab = i,
@@ -2481,7 +2566,7 @@ impl State {
             Id::Refresh => self.refresh_servers(),
             Id::Row(i) => {
                 if let Some(e) = self.filtered().get(i).map(|e| e.endpoint.clone()) {
-                    self.open_inspector(&e);
+                    self.open_detail(&e);
                 }
             }
             Id::RowStar(i) => {
@@ -2494,50 +2579,7 @@ impl State {
                     self.connect(&e);
                 }
             }
-            Id::InspectorBackdrop | Id::InspectorClose => self.close_inspector(),
-            Id::InspectorFullDetail => {
-                if let Some(ep) = self.inspector.clone() {
-                    self.open_detail(&ep);
-                }
-            }
-            Id::InspectorJoin => {
-                if let Some(ep) = self.inspector.clone() {
-                    self.connect(&ep);
-                }
-            }
-            Id::InspectorFavorite => {
-                if let Some(ep) = self.inspector.clone() {
-                    self.toggle_favorite(&ep);
-                }
-            }
-            Id::InspectorCopyAddr => {
-                if let Some(ep) = self.inspector.clone() {
-                    self.copy(&ep, "Server address");
-                }
-            }
-            Id::InspectorPreDownload => {
-                if let Some(ep) = self.inspector.clone() {
-                    self.start_explicit_prefetch(&ep);
-                }
-            }
-            Id::InspectorWebsite | Id::InspectorDiscord => {
-                if let Some(ep) = self.inspector.clone() {
-                    let sc = self.showcase_for(&ep);
-                    let url = if id == Id::InspectorWebsite {
-                        sc.website.as_deref().and_then(validate_website_url)
-                    } else {
-                        sc.discord.as_deref().and_then(validate_discord_invite_url)
-                    };
-                    match url {
-                        Some(u) => {
-                            if !self.shell_open("open", &u) {
-                                self.toast("Couldn't open your web browser.", ToastKind::Error);
-                            }
-                        }
-                        None => self.toast("That link isn't safe to open.", ToastKind::Error),
-                    }
-                }
-            }
+            Id::ResourcesToggle => self.resources_expanded = !self.resources_expanded,
             Id::Back => self.go(Page::Servers),
             Id::CopyAddr => {
                 if let Some(d) = self.detail.clone() {
@@ -3181,6 +3223,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 st.apply_whitelist();
                 0
             }
+            WM_APP_SERVER_INFO => {
+                st.apply_server_info();
+                0
+            }
             WM_APP_PREFETCH => {
                 st.apply_prefetch();
                 0
@@ -3310,18 +3356,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 match vk {
                     VK_TAB => st.move_focus(GetKeyState(i32::from(VK_SHIFT)) < 0),
-                    VK_ESCAPE => {
-                        if st.focus.as_ref().is_some_and(Id::is_input) {
-                            st.focus = None;
-                        } else if st.page == Page::Servers && st.inspector.is_some() {
-                            st.close_inspector();
-                        } else if st.page == Page::Detail {
-                            st.go(Page::Servers);
-                        } else if st.page == Page::Servers && !st.search.text.is_empty() {
-                            st.search.set("");
-                        }
-                        st.invalidate();
-                    }
+                    VK_ESCAPE => st.on_escape(),
                     VK_RETURN => match st.focus.clone() {
                         Some(Id::DirectInput) => st.click(Id::Connect),
                         Some(Id::Search) => {}
@@ -3384,15 +3419,15 @@ pub fn render_offscreen_png(
     dpi: f32,
     out: &std::path::Path,
 ) -> Result<()> {
-    render_offscreen_png_with_inspector(page, detail, None, entries, showcase, size, dpi, out)
+    render_offscreen_png_with_info(page, detail, None, entries, showcase, size, dpi, out)
 }
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn render_offscreen_png_with_inspector(
+pub fn render_offscreen_png_with_info(
     page: Page,
     detail: Option<&str>,
-    inspector: Option<&str>,
+    server_info: Option<ServerInfoState>,
     entries: Vec<HubServerEntry>,
     showcase: Vec<(String, Showcase)>,
     size: (f32, f32),
@@ -3426,9 +3461,11 @@ pub fn render_offscreen_png_with_inspector(
         .collect();
     st.page = page;
     st.detail = detail.map(str::to_owned);
-    if let Some(ep) = inspector {
-        st.inspector = Some(ep.to_owned());
-        st.inspector_last = Some(ep.to_owned());
+    if let (Some(ep), Some(state)) = (detail, server_info) {
+        st.server_info = Some(ServerInfoLoad {
+            endpoint: ep.to_owned(),
+            state,
+        });
     }
     if page == Page::Direct {
         st.direct = TextBox::new("harbor.example.net:30120");
@@ -3636,16 +3673,16 @@ mod render_tests {
                 )
                 .unwrap();
             }
-            let insp_path = std::path::Path::new(&out).join(format!("servers_inspector_{tag}.png"));
-            render_offscreen_png_with_inspector(
-                Page::Servers,
-                None,
+            let info_path = std::path::Path::new(&out).join(format!("detail_info_{tag}.png"));
+            render_offscreen_png_with_info(
+                Page::Detail,
                 Some("harbor.example.net:30120"),
+                Some(ServerInfoState::Ready(Box::new(sample_detail()))),
                 sample(),
                 showcase.clone(),
                 sz,
                 dpi,
-                &insp_path,
+                &info_path,
             )
             .unwrap();
         }
@@ -4428,8 +4465,17 @@ mod render_tests {
         let join_hit = st.hits.iter().find(|h| h.id == Id::Join).expect("Join hit").r;
         let fav_hit = st.hits.iter().find(|h| h.id == Id::Favorite).expect("Favorite hit").r;
         let pre_hit = st.hits.iter().find(|h| h.id == Id::PreDownload).expect("Pre-download hit").r;
-        assert!(pre_hit.right() < fav_hit.x, "Pre-download must sit left of Favorite with gap");
-        assert!(fav_hit.right() < join_hit.x, "Favorite must sit left of Join with gap");
+        // Website order: Connect first, then Favorite, then Pre-download (wrapping to a new
+        // row is fine), never touching.
+        let before = |a: R, b: R| (a.y == b.y && a.right() < b.x) || a.bottom() < b.y;
+        assert!(
+            before(join_hit, fav_hit),
+            "Connect must come before Favorite with gap"
+        );
+        assert!(
+            before(fav_hit, pre_hit),
+            "Favorite must come before Pre-download with gap"
+        );
 
         // Explicit user click runs parallel prefetch and transitions to Cached!
         st.click(Id::PreDownload);
@@ -4599,14 +4645,20 @@ mod render_tests {
         st.click(Id::Sort(1));
         assert_eq!(st.filtered()[0].name, "Local Dev Lobby");
 
-        // Clicking a server row opens the slide-over inspector WITHOUT leaving Page::Servers or resetting scroll!
+        // Clicking a server row opens its full server page, like the website, without
+        // resetting the list's scroll position.
         st.scroll.insert(Page::Servers, (120.0, 120.0));
         st.click(Id::Row(0));
-        assert_eq!(st.page, Page::Servers);
-        assert_eq!(st.inspector.as_deref(), Some("192.168.1.20:30120"));
+        assert_eq!(st.page, Page::Detail);
+        assert_eq!(st.detail.as_deref(), Some("192.168.1.20:30120"));
         assert_eq!(st.scroll.get(&Page::Servers), Some(&(120.0, 120.0)));
+        // A LAN server isn't in the masterlist, so its page says nothing is shared.
+        assert_eq!(
+            st.server_info_for("192.168.1.20:30120"),
+            Some(&ServerInfoState::NotListed)
+        );
 
-        // Paint offscreen with Inspector open -> Inspector action hit targets present.
+        // The page has Back, Connect, copy link, copy address and Favorite.
         let _com = crate::gui::ComGuard::init();
         let mut g = Gfx::new().unwrap();
         let _bmp = g.offscreen_target(1280, 800, 96.0).unwrap();
@@ -4616,13 +4668,120 @@ mod render_tests {
             st.paint_frame(&mut g);
             g.end().unwrap();
         }
-        assert!(st.hits.iter().any(|h| h.id == Id::InspectorJoin));
-        assert!(st.hits.iter().any(|h| h.id == Id::InspectorClose));
-        assert!(st.hits.iter().any(|h| h.id == Id::InspectorFullDetail));
+        for id in [
+            Id::Back,
+            Id::Join,
+            Id::CopyJoinLink,
+            Id::CopyAddr,
+            Id::Favorite,
+        ] {
+            assert!(st.hits.iter().any(|h| h.id == id), "{id:?} missing");
+        }
 
-        // Expanding to full detail transitions cleanly to Page::Detail.
-        st.click(Id::InspectorFullDetail);
-        assert_eq!(st.page, Page::Detail);
-        assert_eq!(st.detail.as_deref(), Some("192.168.1.20:30120"));
+        // Esc goes back to the list, which keeps its scroll position.
+        st.on_escape();
+        assert_eq!(st.page, Page::Servers);
+        assert_eq!(st.scroll.get(&Page::Servers), Some(&(120.0, 120.0)));
+    }
+
+    fn sample_detail() -> ServerDetail {
+        use americasm_installer::hub::server_detail::{
+            PlayerListStatus, ResourceListStatus, ServerResource,
+        };
+        let names = [
+            "Ava", "Ben", "Cleo", "Dario", "Eli", "Fynn", "Gia", "Hugo", "Iris", "Jon",
+        ];
+        let res = [
+            ("chat", true),
+            ("dispatch", true),
+            ("garages", true),
+            ("housing", false),
+            ("inventory", true),
+            ("jobs", true),
+            ("phone", true),
+            ("radio", true),
+            ("vehicles", true),
+            ("weather", true),
+        ];
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        ServerDetail {
+            online: true,
+            last_seen_unix: now.saturating_sub(10),
+            peak_24h: Some(57),
+            profile: Some("standard".to_owned()),
+            player_privacy: false,
+            player_status: PlayerListStatus::Synced,
+            players: names.iter().map(|n| (*n).to_owned()).collect(),
+            resource_status: ResourceListStatus::Synced,
+            resources: res
+                .iter()
+                .map(|(n, started)| ServerResource {
+                    name: (*n).to_owned(),
+                    started: *started,
+                })
+                .collect(),
+            synced_unix: Some(now.saturating_sub(40)),
+        }
+    }
+
+    /// The server page's Back, Connect and sections stay on screen and apart at every
+    /// window size and Windows scaling.
+    #[test]
+    fn server_page_back_and_connect_hit_test_at_every_size() {
+        let _com = crate::gui::ComGuard::init();
+        for (size, dpi) in [
+            ((1280.0_f32, 800.0_f32), 96.0_f32),
+            ((960.0, 620.0), 96.0),
+            ((1920.0, 1040.0), 96.0),
+            ((1280.0, 800.0), 144.0),
+            ((820.0, 700.0), 120.0),
+        ] {
+            let mut st = State::new(None);
+            st.entries = sample();
+            st.refreshed_once = true;
+            st.onboarding_dismissed = true;
+            st.open_detail("harbor.example.net:30120");
+            st.server_info = Some(ServerInfoLoad {
+                endpoint: "harbor.example.net:30120".to_owned(),
+                state: ServerInfoState::Ready(Box::new(sample_detail())),
+            });
+            let mut g = Gfx::new().unwrap();
+            let s = dpi / 96.0;
+            let _bmp = g
+                .offscreen_target((size.0 * s) as u32, (size.1 * s) as u32, dpi)
+                .unwrap();
+            st.size = size;
+            for _ in 0..20 {
+                st.last_frame = Some(Instant::now() - Duration::from_millis(20));
+                st.paint_frame(&mut g);
+                g.end().unwrap();
+            }
+            let find = |id: Id| st.hits.iter().find(|h| h.id == id).map(|h| h.r);
+            let back = find(Id::Back).expect("Back button");
+            let join = find(Id::Join).expect("Connect button");
+            let fav = find(Id::Favorite).expect("Favorite button");
+            for r in [back, join, fav] {
+                assert!(
+                    r.x >= st.view.x && r.right() <= st.view.right() + 0.5,
+                    "{r:?} leaves the page at {size:?}"
+                );
+            }
+            assert!(
+                back.bottom() < join.y,
+                "Back sits above Connect at {size:?}"
+            );
+            assert!(
+                join.right() <= fav.x || join.bottom() <= fav.y,
+                "Connect overlaps Favorite"
+            );
+            let (cx, cy) = (join.x + join.w / 2.0, join.y + join.h / 2.0);
+            assert_eq!(st.hit_at(cx, cy).map(|h| h.id.clone()), Some(Id::Join));
+            let (bx, by) = (back.x + back.w / 2.0, back.y + back.h / 2.0);
+            assert_eq!(st.hit_at(bx, by).map(|h| h.id.clone()), Some(Id::Back));
+            st.click(Id::Back);
+            assert_eq!(st.page, Page::Servers, "Back returns to the list");
+        }
     }
 }
