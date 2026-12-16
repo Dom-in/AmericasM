@@ -321,3 +321,124 @@ fn typescript_server_scripts_run_with_their_types_stripped() {
     rt.unload_resource_with_host("ts", &host).unwrap();
     let _ = fs::remove_dir_all(&root);
 }
+
+fn node_or_skip() -> Option<PathBuf> {
+    let node =
+        americasm_script_node::node_command(&std::env::var("AMERICASM_NODE").unwrap_or_default());
+    match americasm_script_node::check_node(&node) {
+        Ok(_) => Some(node),
+        Err(_) => {
+            assert!(
+                std::env::var_os("AMERICASM_NODE_TESTS").is_none(),
+                "Node.js 22+ is missing"
+            );
+            eprintln!("skipped: no Node.js 22+");
+            None
+        }
+    }
+}
+
+/// Node's built-in type stripping, which `.ts` modules need (22.18+, on by default).
+fn node_strips_types(node: &Path) -> bool {
+    std::process::Command::new(node)
+        .args(["-p", "process.features.typescript ? 1 : 0"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() != "0")
+}
+
+#[test]
+fn typescript_modules_import_each_other_by_typescript_paths() {
+    let Some(node) = node_or_skip() else { return };
+    if !node_strips_types(&node) {
+        eprintln!("skipped: Node.js without built-in type stripping");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("americasm_node_tsmod_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ts = make_resource(
+        &root.join("tsmod"),
+        "tsmod",
+        &[
+            (
+                "server/main.ts",
+                "import { add } from './math';\n\
+                 import { label } from './text.js';\n\
+                 import { unit } from './units';\n\
+                 const total: number = add(2, 3);\n\
+                 console.log(`${label('sum')} ${total}${unit}`);\n\
+                 on('tsmod:boom', (): void => { throw new Error(`bad ${total}`); });\n\
+                 export {};\n",
+            ),
+            (
+                "server/math.ts",
+                "export function add(a: number, b: number): number { return a + b; }\n",
+            ),
+            (
+                "server/text.ts",
+                "export const label = (s: string): string => `[${s}]`;\n",
+            ),
+            (
+                "server/units/index.ts",
+                "export const unit: string = 'kg';\n",
+            ),
+        ],
+        &["server/main.ts"],
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.set_node_loader(Some(Arc::new(NodeLoader { node })));
+    let loaded = rt.load_resource(&ts, &host);
+    let mut out = Vec::new();
+    logs(&host, &mut out);
+    loaded.unwrap_or_else(|e| panic!("load: {e}\n{out:?}"));
+    // An error thrown in a .ts module points at the .ts file and line.
+    if let Err(e) = rt.dispatch_event(
+        &ScriptEvent {
+            name: "tsmod:boom".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &host,
+    ) {
+        out.push(e.to_string());
+    }
+    logs(&host, &mut out);
+    let all = out.join("\n");
+    assert!(all.contains("[sum] 5kg"), "{all}");
+    assert!(all.contains("main.ts:6"), "no main.ts:6 in:\n{all}");
+    rt.unload_resource_with_host("tsmod", &host).unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn typescript_syntax_errors_name_the_file_and_line() {
+    let Some(node) = node_or_skip() else { return };
+    let root = std::env::temp_dir().join(format!("americasm_node_tsbad_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ts = make_resource(
+        &root.join("tsbad"),
+        "tsbad",
+        &[(
+            "server/broken.ts",
+            "const ok: number = 1;\nfunction f(x: string {\n  return x;\n}\n",
+        )],
+        &["server/broken.ts"],
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.set_node_loader(Some(Arc::new(NodeLoader { node })));
+    let err = rt
+        .load_resource(&ts, &host)
+        .expect_err("a syntax error must fail the load")
+        .to_string();
+    let _ = fs::remove_dir_all(&root);
+    let want = format!(
+        "{}:2",
+        root.join("tsbad")
+            .join("server")
+            .join("broken.ts")
+            .display()
+    );
+    assert!(err.contains(&want), "no {want:?} in:\n{err}");
+    assert!(err.contains("SyntaxError"), "{err}");
+}

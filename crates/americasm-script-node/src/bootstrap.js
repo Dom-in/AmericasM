@@ -260,8 +260,59 @@ g.exports = new Proxy((name, fn) => invoke('exports', [name, fn]), {
 
 function needTypeStripping(file) {
   if (!process.features.typescript) {
-    throw new Error(`${file}: .mts and .cts files need Node.js with built-in TypeScript (22.18 or newer; this is ${process.version})`);
+    throw new Error(`${file}: .mts and .cts files and .ts files with import or export need Node.js with built-in TypeScript (22.18 or newer; this is ${process.version})`);
   }
+}
+
+// Strips a listed `.ts` file's types. Node reports a syntax error with the line but not the
+// file (":2"), so the file goes in front. Types become blanks, so lines and columns in later
+// errors still point into the `.ts` file and no source map is needed.
+function stripTypes(file, code) {
+  if (typeof stripTypeScriptTypes !== 'function') {
+    throw new Error(`${file}: TypeScript needs Node.js 22.13 or newer (this is ${process.version})`);
+  }
+  try {
+    return stripTypeScriptTypes(code);
+  } catch (e) {
+    if (e && typeof e.stack === 'string') {
+      e.stack = e.stack.startsWith(':') ? file + e.stack : `${file}\n${e.stack}`;
+    }
+    throw e;
+  }
+}
+
+// Whether compiling a script failed because the file is an ES module.
+function isModuleSyntax(e) {
+  return e instanceof SyntaxError
+    && /import statement outside a module|Unexpected token 'export'|'import\.meta' outside a module|await is only valid in async functions and the top level bodies of modules/.test(e.message);
+}
+
+// TypeScript imports name the file without its extension (`./util`) or with the `.js` it
+// compiles to (`./util.js`). Node's resolver wants the real file, so a relative import from a
+// TypeScript file that Node cannot find is tried again as `.ts` (`.mts` / `.cts` for `.mjs` /
+// `.cjs`), then `.mts`, `.cts` and `/index.ts`. Needs `module.registerHooks` (Node 22.15+).
+function resolveTypeScriptImports() {
+  const { registerHooks } = require('module');
+  if (typeof registerHooks !== 'function' || !process.features.typescript) return;
+  registerHooks({
+    resolve(specifier, context, next) {
+      try {
+        return next(specifier, context);
+      } catch (e) {
+        if (!['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND', 'ERR_UNSUPPORTED_DIR_IMPORT'].includes(e.code)
+          || !/^\.\.?\//.test(specifier) || !context.parentURL
+          || !/\.[cm]?ts$/i.test(new URL(context.parentURL).pathname)) throw e;
+        const js = /\.([cm]?)js$/i.exec(specifier);
+        const tries = js
+          ? [`${specifier.slice(0, -js[0].length)}.${js[1]}ts`]
+          : ['.ts', '.mts', '.cts', '/index.ts'].map((x) => specifier + x);
+        for (const t of tries) {
+          try { return next(t, context); } catch (_) { /* try the next one */ }
+        }
+        throw e;
+      }
+    },
+  });
 }
 
 // ---- boot ----
@@ -269,6 +320,7 @@ const boot = waitFor((m) => m.t === 'boot');
 defineApi(boot.api || []);
 g.require = createRequire(path.join(boot.root, 'package.json'));
 g.GetResourcePath = g.GetResourcePath || (() => boot.root);
+resolveTypeScriptImports();
 
 (async () => {
   try {
@@ -276,7 +328,8 @@ g.GetResourcePath = g.GetResourcePath || (() => boot.root);
       // TypeScript has its types stripped by Node itself: only erasable syntax (no enum,
       // namespace or constructor parameter properties). `.mts` / `.cts` (and `.ts` files a
       // script requires) need Node's built-in type stripping; a listed `.ts` file only needs
-      // `module.stripTypeScriptTypes` (Node 22.13+).
+      // `module.stripTypeScriptTypes` (Node 22.13+). A `.ts` file with `import` / `export`
+      // loads as a module and needs Node's built-in type stripping too.
       if (/\.m[jt]s$/i.test(file)) {
         if (/\.mts$/i.test(file)) needTypeStripping(file);
         await import(pathToFileURL(file).href);
@@ -285,13 +338,20 @@ g.GetResourcePath = g.GetResourcePath || (() => boot.root);
         g.require(file);
       } else {
         let code = fs.readFileSync(file, 'utf8').replace(/^﻿/, '').replace(/^#!.*/, '');
-        if (/\.ts$/i.test(file)) {
-          if (typeof stripTypeScriptTypes !== 'function') {
-            throw new Error(`${file}: TypeScript needs Node.js 22.13 or newer (this is ${process.version})`);
-          }
-          code = stripTypeScriptTypes(code);
+        const ts = /\.ts$/i.test(file);
+        if (ts) code = stripTypes(file, code);
+        let script;
+        try {
+          script = new vm.Script(code, { filename: file, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
+        } catch (e) {
+          // A `.ts` file written as a module (`import` / `export`) loads as one, so files can
+          // import each other the way TypeScript is usually written.
+          if (!ts || !isModuleSyntax(e)) throw e;
+          needTypeStripping(file);
+          await import(pathToFileURL(file).href);
+          continue;
         }
-        vm.runInThisContext(code, { filename: file, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
+        script.runInThisContext();
       }
     }
     send({ t: 'ready' });
