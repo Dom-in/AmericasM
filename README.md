@@ -105,6 +105,8 @@ cargo build --locked --release -p americasm-server -p americasm-webpanel -p amer
 ./target/release/americasm-server --bind 0.0.0.0:30120 --name "My City" --asset-http-bind 0.0.0.0:30122
 ```
 
+To start the standalone staff panel on Linux or macOS, create a private token file first: `openssl rand -hex 32 > admin_token.txt && chmod 600 admin_token.txt`, then run `./target/release/americasm-webpanel --api-token-file admin_token.txt` (the server takes the same file with `--admin-api-token-file admin_token.txt`).
+
 ```powershell
 # Windows: from the release package or your own build
 .\americasm-server.exe --bind 0.0.0.0:30120 --name "My City" --asset-http-bind 0.0.0.0:30122
