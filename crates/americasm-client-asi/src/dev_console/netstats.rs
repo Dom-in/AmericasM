@@ -117,7 +117,13 @@ pub fn validate_stats_file_name(raw: &str) -> Result<String, String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         && !name.starts_with('.');
-    if !stem_ok || !name.to_ascii_lowercase().ends_with(".csv") || name.contains("..") {
+    // Windows opens a device, not a file, for these names with any extension (`NUL.csv`).
+    let base = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((base.starts_with("COM") || base.starts_with("LPT"))
+            && base.len() == 4
+            && base.as_bytes()[3].is_ascii_digit());
+    if !stem_ok || reserved || !name.to_ascii_lowercase().ends_with(".csv") || name.contains("..") {
         return Err(format!(
             "'{name}' is not a valid file name: use a plain name ending in .csv (letters, digits, _ - .)"
         ));
@@ -418,6 +424,33 @@ mod tests {
             ".hidden.csv",
         ] {
             assert!(validate_stats_file_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn stats_file_names_refuse_windows_device_names() {
+        for bad in [
+            "CON.csv",
+            "nul.csv",
+            "Aux.csv",
+            "prn.CSV",
+            "COM1.csv",
+            "com9.csv",
+            "LPT1.csv",
+            "lpt9.csv",
+            "NUL.txt.csv",
+            "con.stats.csv",
+        ] {
+            assert!(validate_stats_file_name(bad).is_err(), "{bad}");
+        }
+        for ok in [
+            "console.csv",
+            "nuls.csv",
+            "com10.csv",
+            "lpt.csv",
+            "auxx.csv",
+        ] {
+            assert!(validate_stats_file_name(ok).is_ok(), "{ok}");
         }
     }
 

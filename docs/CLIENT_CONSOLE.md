@@ -102,7 +102,8 @@ out_bytes_s, fps`. The name must be a plain file name ending in `.csv`.
 
 Variables a server replicates (`setr <name> <value>`) show in `cmdlist` with `(server)` and cannot
 be changed in the console. When you leave the server your own value, if any, applies again.
-`sv_` variables can only come from a server.
+`sv_` variables can only come from a server. The built-in client variables (`cl_drawfps`,
+`netgraph`, `net_statsFile` and the other overlays) stay yours: a server cannot set them.
 
 ## Saved settings
 

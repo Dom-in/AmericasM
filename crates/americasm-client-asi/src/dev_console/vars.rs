@@ -294,11 +294,13 @@ impl VarStore {
     }
 
     /// Replaces the server's values with `entries`; returns the names whose value changed.
+    /// The built-in client variables (overlays, `net_statsFile`) stay the player's own: a
+    /// server cannot force them, so those entries are ignored.
     pub fn sync_replicated(&mut self, entries: &[(String, String)]) -> Vec<String> {
         let mut changed = Vec::new();
         let mut incoming: BTreeMap<String, (&str, &str)> = BTreeMap::new();
         for (name, value) in entries {
-            if is_valid_var_name(name) {
+            if is_valid_var_name(name) && builtin_var(name).is_none() {
                 let value = if value.chars().count() > MAX_VAR_VALUE_CHARS {
                     &value[..value
                         .char_indices()
@@ -475,6 +477,30 @@ mod tests {
         assert_eq!(vars.get("ui_brand").as_deref(), Some("#111111"));
         assert!(!vars.get_bool(VAR_DEV_MODE));
         assert!(!vars.list().iter().any(|v| v.name == "sv_devMode"));
+    }
+
+    #[test]
+    fn server_cannot_force_builtin_client_vars() {
+        let mut vars = VarStore::new();
+        vars.set(VAR_DRAW_FPS, "true", true).unwrap();
+        let changed = vars.sync_replicated(&[
+            (VAR_NET_STATS_FILE.to_owned(), "NUL.csv".to_owned()),
+            ("NETGRAPH".to_owned(), "true".to_owned()),
+            (VAR_DRAW_FPS.to_owned(), "false".to_owned()),
+            (VAR_DRAW_PERF.to_owned(), "true".to_owned()),
+            (VAR_RESMON.to_owned(), "true".to_owned()),
+            (VAR_DEV_MODE.to_owned(), "true".to_owned()),
+        ]);
+        assert_eq!(changed, vec![VAR_DEV_MODE.to_owned()]);
+        assert!(vars.get_bool(VAR_DEV_MODE));
+        assert_eq!(vars.get(VAR_NET_STATS_FILE).as_deref(), Some(""));
+        assert!(!vars.get_bool(VAR_NETGRAPH));
+        assert!(!vars.get_bool(VAR_DRAW_PERF));
+        assert!(!vars.get_bool(VAR_RESMON));
+        // The player's own saved value stays in effect and editable.
+        assert!(vars.get_bool(VAR_DRAW_FPS));
+        assert!(!vars.is_replicated(VAR_DRAW_FPS));
+        assert!(vars.set(VAR_NETGRAPH, "true", false).is_ok());
     }
 
     #[test]
