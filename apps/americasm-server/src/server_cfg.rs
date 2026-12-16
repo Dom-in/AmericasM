@@ -456,6 +456,9 @@ impl CfgEval {
         };
         if let Err(err) = check_cfg_value(file, line_no, name, &setting, &value) {
             if matches!(setting.key.as_str(), "database_url" | "sv_database_url") {
+                // Kept even when invalid, as the old reader did: a caller that only takes
+                // `config` still reaches the startup check instead of falling back to SQLite.
+                self.cfg.database_url = Some(value.trim().to_owned());
                 self.error.get_or_insert(err);
             } else {
                 self.warn(
@@ -831,6 +834,9 @@ sv_hostname "AmericasM Dedicated Server"
 endpoint_add_udp "0.0.0.0:30120"
 # TCP address that serves resource files to players ("off" turns it off).
 asset_http_bind "0.0.0.0:30122"
+# Web page with a Connect button for people who open http://<your server>:30120 in a
+# browser (TCP on the game port; also on the asset port above). Needs asset_http_bind.
+sv_connect_page true
 # Hardware tier: high (64 default slots) or standard (32 default slots).
 sv_profile high
 # Most players at once (1 to 1024).
@@ -1468,7 +1474,11 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("sv_database_url"), "{text}");
         assert!(!text.contains("supersecret"), "{text}");
-        assert!(load.config.database_url.is_none());
+        // The raw value stays in the config for the startup check, which drops it in sanitize().
+        let mut cfg = load.config;
+        assert_eq!(cfg.database_url.as_deref(), Some("postgres://user:supersecret@"));
+        cfg.sanitize();
+        assert!(cfg.database_url.is_none());
         let ok = load_cfg_text(
             "server.cfg",
             "sv_database_url postgres://u:p@127.0.0.1:5432/americasm\n",
@@ -1476,6 +1486,24 @@ mod tests {
         );
         assert!(ok.error.is_none());
         assert!(ok.config.database_url.is_some());
+    }
+
+    #[test]
+    fn connect_page_is_read_from_server_cfg() {
+        assert!(ServerConfig::parse_cfg("").connect_page);
+        assert!(ServerConfig::parse_cfg(DEFAULT_SERVER_CFG).connect_page);
+        for line in ["sv_connect_page false", "connect_page false", "sv_connect_page \"off\""] {
+            let load = load_cfg_text("server.cfg", &format!("{line}\n"), None);
+            assert!(load.warnings.is_empty(), "{line}: {:?}", load.warnings);
+            assert!(!load.config.connect_page, "{line}");
+        }
+        // A later line wins.
+        let cfg = ServerConfig::parse_cfg("sv_connect_page false\nsv_connect_page true\n");
+        assert!(cfg.connect_page);
+        // `set` only stores a convar, as with every other server setting.
+        let load = load_cfg_text("server.cfg", "set sv_connect_page false\n", None);
+        assert!(load.config.connect_page);
+        assert_eq!(load.warnings.len(), 1, "{:?}", load.warnings);
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
