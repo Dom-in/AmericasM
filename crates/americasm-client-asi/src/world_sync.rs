@@ -3243,6 +3243,8 @@ struct RemoteVehicle {
     last_rot_quat: [f32; 4],
     interp: VehicleInterpBuffer,
     last_flags: u16,
+    /// The driver's engine bit went off and this copy's engine was switched off.
+    engine_off: bool,
     /// Front wheels seen turned once (logged once per car).
     steer_seen: bool,
     inputs: crate::vehicle_inputs::RemoteInputs,
@@ -9081,6 +9083,7 @@ impl StandaloneWorldSync {
                             last_rot_quat: quat_normalize(st.rot_quat),
                             interp,
                             last_flags: 0,
+                            engine_off: false,
                             steer_seen: false,
                             inputs: crate::vehicle_inputs::RemoteInputs::default(),
                             last_plate: String::new(),
@@ -15065,6 +15068,15 @@ unsafe fn engine_apply_vehicle_visuals(
             ind_pending =
                 !unsafe { apply_vehicle_indicators_native(base, cv, rv.veh_ptr, eff_flags) };
         }
+        // Engine: only the driver's switch-off and the switch back on are applied. Cars that never
+        // had the bit (parked, older senders) are left to the game.
+        let engine_on = eff_flags & vehicle_flags::ENGINE_ON != 0;
+        let had_engine_bit = rv.last_flags & vehicle_flags::ENGINE_ON != 0;
+        if (engine_on && rv.engine_off) || (!engine_on && had_engine_bit) {
+            // SAFETY: live tracked car on the main script thread.
+            unsafe { engine_set_veh_engine_and_handbrake(base, cv, rv.veh_ptr, engine_on, false) };
+            rv.engine_off = !engine_on;
+        }
         let mut lock_pending = false;
         if (flags_diff & vehicle_flags::LOCKED) != 0 {
             let locked = (eff_flags & vehicle_flags::LOCKED) != 0;
@@ -17342,10 +17354,11 @@ pub unsafe fn apply_vehicle_lights_comp(
     true
 }
 
-/// Light, siren and indicator bits of `flags` replaced by those already applied, for the car the
-/// local player drives.
+/// Light, siren, indicator and engine bits of `flags` replaced by those already applied, for the
+/// car the local player drives.
 fn keep_own_light_flags(flags: u16, applied: u16) -> u16 {
-    let mask = vehicle_flags::HEADLIGHTS
+    let mask = vehicle_flags::ENGINE_ON
+        | vehicle_flags::HEADLIGHTS
         | vehicle_flags::HIGHBEAMS
         | vehicle_flags::BRAKE_LIGHTS
         | vehicle_flags::SIREN_LIGHTS
@@ -19241,6 +19254,7 @@ mod layout_tests {
                 last_rot_quat: rot,
                 interp: VehicleInterpBuffer::new(rot),
                 last_flags: 0,
+                engine_off: false,
                 steer_seen: false,
                 inputs: crate::vehicle_inputs::RemoteInputs::default(),
                 last_plate: String::new(),
@@ -19659,6 +19673,7 @@ mod layout_tests {
             last_rot_quat: [0.0, 0.0, 0.0, 1.0],
             interp: VehicleInterpBuffer::default(),
             last_flags: 0,
+            engine_off: false,
             steer_seen: false,
             inputs: crate::vehicle_inputs::RemoteInputs::default(),
             last_plate: String::new(),
@@ -21766,9 +21781,13 @@ mod layout_tests {
     #[test]
     fn the_local_drivers_car_keeps_its_own_lights() {
         let own = vehicle_flags::HEADLIGHTS | vehicle_flags::HIGHBEAMS;
-        let echo = vehicle_flags::ENGINE_ON | vehicle_flags::LOCKED;
+        let echo = vehicle_flags::LOCKED;
         assert_eq!(keep_own_light_flags(echo, own), echo | own);
         assert_eq!(keep_own_light_flags(echo | own, 0), echo);
+        // The server's late echo never switches the driver's own engine either way.
+        let engine = vehicle_flags::ENGINE_ON;
+        assert_eq!(keep_own_light_flags(echo, own | engine), echo | own | engine);
+        assert_eq!(keep_own_light_flags(echo | engine, own), echo | own);
     }
 
     #[test]

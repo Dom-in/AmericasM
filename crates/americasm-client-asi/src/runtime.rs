@@ -134,6 +134,9 @@ const WORLD_READY_SETTLE: Duration = Duration::from_secs(5);
 /// (#162, #189).
 const STORY_INTRO_HOLD: Duration = Duration::from_secs(50);
 
+/// Brake input (0-255) from which the driver's brake lights count as on.
+const BRAKE_LIGHT_MIN: u8 = 32;
+
 /// How long the question about a server's own game files waits before the join goes on without
 /// them (#189).
 const STREAM_CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -10882,7 +10885,7 @@ fn run_script_tick_inner(paused: bool) {
                             .get_state_bag(BagTarget::Entity(veh_net_id), "veh:locked"),
                         Some(BagValue::Bool(true))
                     );
-                let mut vflags = vehicle_flags::ENGINE_ON;
+                let mut vflags = 0;
                 if locked {
                     vflags |= vehicle_flags::LOCKED;
                 }
@@ -10899,11 +10902,14 @@ fn run_script_tick_inner(paused: bool) {
                             p,
                         )
                     };
-                    vflags |= DRIVER_LIGHTS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_or_insert_default()
-                        .step(p, guid.map(|g| g.0));
+                    let mut lights = DRIVER_LIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+                    let lights = lights.get_or_insert_default();
+                    vflags |= lights.step(p, guid.map(|g| g.0));
+                    if lights.engine_on() {
+                        vflags |= vehicle_flags::ENGINE_ON;
+                    }
+                } else {
+                    vflags |= vehicle_flags::ENGINE_ON;
                 }
                 // Full orientation (pitch and roll on slopes and in turns) and velocities measured
                 // from successive poses, so observers can dead-reckon and the server can relay
@@ -10948,6 +10954,10 @@ fn run_script_tick_inner(paused: bool) {
                         )
                     }
                 });
+                // Brake lights while the driver brakes; receivers light them with the light bits.
+                if inputs.is_some_and(|i| i.brake >= BRAKE_LIGHT_MIN) {
+                    vflags |= vehicle_flags::BRAKE_LIGHTS;
+                }
                 let veh_state = VehicleState {
                     net_id: veh_net_id,
                     owner: local_pid,
