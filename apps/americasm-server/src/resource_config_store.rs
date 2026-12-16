@@ -198,6 +198,7 @@ impl ResourceConfigStore {
             std::fs::create_dir_all(parent)
                 .map_err(|e| ConfigStoreError::Storage(format!("create_dir_all failed: {e}")))?;
         }
+        crate::config::precreate_private_db_file(db_path);
         let conn = Connection::open(db_path)
             .map_err(|e| ConfigStoreError::Storage(format!("sqlite open failed: {e}")))?;
         let mut store = Self {

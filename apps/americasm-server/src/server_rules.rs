@@ -806,6 +806,7 @@ impl RulesSqliteStore {
             std::fs::create_dir_all(parent)
                 .map_err(|e| RulesError::StorageError(format!("create db dir: {e}")))?;
         }
+        crate::config::precreate_private_db_file(path);
         let conn = Connection::open(path)
             .map_err(|e| RulesError::StorageError(format!("open sqlite {}: {e}", path.display())))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");

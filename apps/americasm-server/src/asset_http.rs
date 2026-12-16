@@ -399,6 +399,7 @@ impl PublicWhitelistBackend {
         if is_in_memory_sqlite_path(path) {
             return Ok(());
         }
+        crate::config::precreate_private_db_file(path);
         let mut conn = rusqlite::Connection::open(path)
             .map_err(|e| format!("open whitelist sqlite failed: {e}"))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");

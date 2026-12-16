@@ -751,6 +751,7 @@ impl PersistentTaskBridge for SharedPersistentTaskService {
 }
 
 fn open_task_db_connection(path: &Path) -> Result<Connection, String> {
+    crate::config::precreate_private_db_file(path);
     let conn =
         Connection::open(path).map_err(|e| format!("failed to open task sqlite db: {e}"))?;
     conn.execute_batch(

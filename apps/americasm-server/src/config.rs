@@ -1073,6 +1073,23 @@ pub fn private_file_options() -> OpenOptions {
     options
 }
 
+/// Creates an empty owner-only file at `path` before SQLite opens it, so a new database (and the
+/// WAL and journal files SQLite gives the same mode) is not readable by other users of a shared
+/// Linux host. Does nothing for an existing file, an in-memory path, or on Windows.
+pub fn precreate_private_db_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        if crate::webhook_queue::is_in_memory_sqlite_path(path)
+            || path.to_string_lossy().trim_start().starts_with("file:")
+        {
+            return;
+        }
+        let _ = private_file_options().create_new(true).open(path);
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// Writes `text` to a temporary file next to `path` and renames it into place, so an
 /// interrupted save never leaves a truncated config (audit setup-01).
 pub fn write_config_atomically(path: &Path, text: &str) -> io::Result<()> {
@@ -4296,6 +4313,37 @@ fn parse_bool(s: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn new_databases_and_their_wal_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("americasm_db_mode_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let db = dir.join("server.db");
+        precreate_private_db_file(&db);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+            .unwrap();
+        assert_eq!(mode(&db), 0o600);
+        assert_eq!(mode(&dir.join("server.db-wal")), 0o600);
+        drop(conn);
+        let backup = crate::db::backup_sqlite_database_named(&db, &dir.join("backups"), "b.db")
+            .unwrap();
+        assert_eq!(mode(&backup), 0o600);
+        let check = rusqlite::Connection::open(&backup).unwrap();
+        let n: i64 = check.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        // An existing database keeps its mode, and in-memory paths are left alone.
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o640)).unwrap();
+        precreate_private_db_file(&db);
+        assert_eq!(mode(&db), 0o640);
+        precreate_private_db_file(Path::new(":memory:"));
+        assert!(!Path::new(":memory:").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[cfg(unix)]
     #[test]

@@ -544,6 +544,7 @@ impl SqliteKeyValueStore {
 
     /// Opens a file-backed SQLite WAL KV store at `path`.
     pub fn open_file(path: &std::path::Path) -> Result<Self, StorageError> {
+        crate::config::precreate_private_db_file(path);
         let conn = Connection::open(path)
             .map_err(|e| StorageError::Backend(format!("sqlite open failed: {e}")))?;
         let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");

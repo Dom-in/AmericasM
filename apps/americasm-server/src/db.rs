@@ -169,6 +169,8 @@ pub fn backup_sqlite_database_named(
         .to_str()
         .ok_or_else(|| "backup destination path is not valid UTF-8".to_owned())?;
 
+    // VACUUM INTO writes into an empty file: make it owner-only first, like the database.
+    crate::config::precreate_private_db_file(&dest_path);
     let conn = Connection::open(source_db_path)
         .map_err(|e| format!("failed to open source SQLite database: {e}"))?;
     conn.busy_timeout(Duration::from_secs(5))
@@ -958,6 +960,7 @@ impl ServerDb {
                 .map_err(|e| format!("failed to create DB directory {}: {e}", parent.display()))?;
         }
 
+        crate::config::precreate_private_db_file(db_path);
         let mut conn = Connection::open(db_path)
             .map_err(|e| format!("failed to open SQLite DB {}: {e}", db_path.display()))?;
         configure_wal_pragmas(&conn)?;
