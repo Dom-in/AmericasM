@@ -8533,8 +8533,6 @@ const WATCHDOG_QUARANTINE_STRIKES: u32 = 3;
 /// Score added per overrun; one clean tick removes 1 (audit lua-03). A resource that overruns on
 /// more than one tick in `WATCHDOG_STRIKE_WEIGHT + 1` keeps climbing until it is quarantined.
 const WATCHDOG_STRIKE_WEIGHT: u32 = 4;
-/// One step (OnTick or coroutine resume) this long is a runaway whatever its strikes.
-const WATCHDOG_HARD_RUNAWAY_US: u64 = 15_000;
 
 fn next_watchdog_strike_score(score: u32, overran: bool) -> u32 {
     if overran {
@@ -8878,13 +8876,6 @@ impl ScriptRuntime for LuaScriptRuntime {
 
             let run_one =
                 |vm: &mut ResourceVm, func: Function, spent: &mut u64| -> Option<ScriptError> {
-                    if *spent >= hard_budget_us {
-                        return Some(ScriptError::WatchdogTimeout {
-                            resource: vm.name.clone(),
-                            elapsed_us: *spent,
-                            budget_us: hard_budget_us,
-                        });
-                    }
                     let remaining = hard_budget_us.saturating_sub(*spent).max(1);
                     let res = {
                         let _guard = vm.watchdog.arm(Some(remaining));
@@ -8925,7 +8916,6 @@ impl ScriptRuntime for LuaScriptRuntime {
                         vm.consecutive_watchdog_strikes =
                             next_watchdog_strike_score(vm.consecutive_watchdog_strikes, true);
                         let should_quarantine = hook_tripped
-                            || *spent >= WATCHDOG_HARD_RUNAWAY_US
                             || watchdog_strikes_exhausted(vm.consecutive_watchdog_strikes);
                         if should_quarantine {
                             let err = ScriptError::WatchdogTimeout {
@@ -8969,6 +8959,9 @@ impl ScriptRuntime for LuaScriptRuntime {
                 }
                 TickFuncs::Many(list) => {
                     for f in list {
+                        if spent_us >= hard_budget_us {
+                            break;
+                        }
                         if let Some(err) = run_one(&mut vm, f, &mut spent_us) {
                             if matches!(err, ScriptError::WatchdogTimeout { .. }) {
                                 to_quarantine.push((vm.name.clone(), None));
@@ -9221,11 +9214,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                             );
                         }
 
-                        // As for `OnTick` handlers: a thread the watchdog had to interrupt, or one
-                        // step of 15 ms, is a runaway. A step that finished but took the tick over
-                        // budget (a busy game frame, the OS taking the CPU away) is a strike, once
-                        // per tick.
-                        let mut stop = hook_tripped || spent_us >= WATCHDOG_HARD_RUNAWAY_US;
+                        let mut stop = hook_tripped;
                         if tripped && !stop && !struck_this_tick {
                             struck_this_tick = true;
                             vm.consecutive_watchdog_strikes =
@@ -10383,6 +10372,50 @@ fn parse_lua_shop_appearance_patch(
 #[cfg(test)]
 mod watchdog_strike_tests {
     use super::*;
+
+    #[test]
+    fn watchdog_counts_completed_slow_steps_once_per_tick() {
+        let host = americasm_scripting::InMemoryHostApi::new();
+        let dir = std::env::temp_dir().join(format!("watchdog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            "[resource]\nname = 'slow-step'\nversion = '1.0.0'\n[scripts]\nserver = ['main.lua']\n",
+        )
+        .unwrap();
+        for script in [
+            "OnTick(function() delay() end)",
+            "OnTick(function() delay() end) OnTick(function() error('budget spent') end)",
+            "CreateThread(function() while true do delay() Wait(0) end end)",
+        ] {
+            std::fs::write(dir.join("main.lua"), script).unwrap();
+            let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+            let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+            rt.load_resource(&bundle, &host).unwrap();
+            {
+                let vm = rt.vms.lock_recover()["slow-step"].clone();
+                let vm = vm.lock_recover();
+                let delay = vm
+                    .lua
+                    .create_function(|_, ()| {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok(())
+                    })
+                    .unwrap();
+                vm.lua.globals().set("delay", delay).unwrap();
+            }
+            for _ in 0..2 {
+                rt.tick(40, &host).unwrap();
+                assert!(!rt.is_quarantined("slow-step"), "{script}");
+            }
+            assert!(matches!(
+                rt.tick(40, &host),
+                Err(ScriptError::WatchdogTimeout { .. })
+            ));
+            assert!(rt.is_quarantined("slow-step"), "{script}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn overrun_every_other_tick_reaches_quarantine() {
