@@ -4313,6 +4313,42 @@ mod nui_attach_tests {
     use super::*;
 
     #[test]
+    fn hiding_a_frame_hands_script_and_surface_focus_back_together() {
+        let mut mgr = ClientResourceManager::new();
+        for name in ["selector", "welcome"] {
+            mgr.nui
+                .mount_frame(
+                    name,
+                    &format!("https://americasm-nui.local/{name}/ui/index.html"),
+                    NuiLayer::Modal,
+                )
+                .unwrap();
+            mgr.host.set_nui_focus(name, true, true).unwrap();
+        }
+        mgr.drain_flush();
+        assert!(mgr.sync_streamer_nui_visibility_with(true, |r| r == "welcome"));
+        assert_eq!(mgr.nui.focus_owner(), Some("selector"));
+        assert_eq!(mgr.host.nui_focus_owner().as_deref(), Some("selector"));
+        mgr.host.set_nui_focus("selector", false, false).unwrap();
+        mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), None);
+        assert_eq!(mgr.host.nui_focus_owner(), None);
+    }
+
+    #[test]
+    fn emergency_focus_lockout_drops_rejected_script_claims() {
+        let mut mgr = ClientResourceManager::new();
+        mgr.host.set_nui_focus("selector", true, true).unwrap();
+        mgr.host.set_nui_focus("welcome", true, true).unwrap();
+        mgr.drain_flush();
+        mgr.emergency_release_nui_focus();
+        mgr.host.set_nui_focus("welcome", true, true).unwrap();
+        mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), None);
+        assert_eq!(mgr.host.nui_focus_owner(), None);
+    }
+
+    #[test]
     fn headless_welcome_keeps_the_request_but_never_captures_input() {
         let mut mgr = ClientResourceManager::new();
         mgr.host

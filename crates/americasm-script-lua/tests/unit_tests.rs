@@ -3159,6 +3159,54 @@ end, false)
 }
 
 #[test]
+fn is_nui_focused_tracks_pending_grants_handback_and_emergency_release() {
+    let (dir, _) = make_resource(
+        "focus_guard",
+        "focus-guard",
+        r#"
+assert(not IsNuiFocused())
+SetNuiFocus(true, true)
+assert(IsNuiFocused())
+RegisterNUICallback("probe", function(data, cb)
+    if data.release then SetNuiFocus(false, false) end
+    cb({ focused = IsNuiFocused() })
+end)
+"#,
+    );
+    fs::write(
+        dir.join("resource.toml"),
+        r#"[resource]
+name = "focus-guard"
+version = "1.0.0"
+api_version = 2
+[capabilities]
+nui = true
+[scripts]
+client = ["server/main.lua"]
+"#,
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    host.acquire_nui_focus("selector");
+    host.acquire_nui_focus("focus-guard");
+    let mut probe = |payload| {
+        let (ok, reply) = rt
+            .dispatch_nui_callback(Some("focus-guard"), "probe", payload, &host)
+            .unwrap();
+        assert!(ok, "{reply}");
+        reply
+    };
+    assert_eq!(probe(r#"{"release":true}"#), r#"{"focused":true}"#);
+    assert_eq!(host.nui_focus_owner().as_deref(), Some("selector"));
+    host.release_nui_focus("selector");
+    assert_eq!(probe("{}"), r#"{"focused":false}"#);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn v2_1_client_lua_nui_bridge_capability_gating_ownership_and_watchdog() {
     let root = std::env::temp_dir().join(format!(
         "americasm_lua_v2_1_nui_{}_{}",
