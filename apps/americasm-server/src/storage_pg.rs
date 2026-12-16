@@ -18,6 +18,9 @@ use crate::db::CURRENT_SCHEMA_VERSION;
 /// Default TCP port for PostgreSQL connections.
 pub const DEFAULT_POSTGRES_PORT: u16 = 5432;
 
+/// Default MySQL / MariaDB TCP port.
+pub const DEFAULT_MYSQL_PORT: u16 = 3306;
+
 /// Canonical set of core tables guaranteed by the PostgreSQL v7 parity schema.
 pub const POSTGRES_REQUIRED_TABLES: &[&str] = &[
     "schema_migrations",
@@ -38,6 +41,7 @@ pub const POSTGRES_REQUIRED_TABLES: &[&str] = &[
 pub enum StorageBackendKind {
     Sqlite,
     Postgres,
+    MySql,
 }
 
 impl fmt::Display for StorageBackendKind {
@@ -45,6 +49,7 @@ impl fmt::Display for StorageBackendKind {
         match self {
             Self::Sqlite => f.write_str("sqlite"),
             Self::Postgres => f.write_str("postgres"),
+            Self::MySql => f.write_str("mysql"),
         }
     }
 }
@@ -73,14 +78,14 @@ impl fmt::Display for StorageDsnError {
             Self::UnsupportedScheme(s) => {
                 write!(
                     f,
-                    "unsupported database_url scheme '{s}' (expected sqlite://, postgres://, or postgresql://)"
+                    "unsupported database_url scheme '{s}' (expected sqlite://, postgres://, postgresql://, mysql:// or mariadb://)"
                 )
             }
-            Self::MissingHost => f.write_str("postgres database_url is missing a host"),
-            Self::InvalidHost(h) => write!(f, "invalid postgres host '{h}'"),
-            Self::InvalidPort(p) => write!(f, "invalid postgres port '{p}' (expected 1..=65535)"),
-            Self::MissingDatabase => f.write_str("postgres database_url is missing /<database>"),
-            Self::InvalidDatabase(d) => write!(f, "invalid postgres database name '{d}'"),
+            Self::MissingHost => f.write_str("database_url is missing a host"),
+            Self::InvalidHost(h) => write!(f, "invalid database host '{h}'"),
+            Self::InvalidPort(p) => write!(f, "invalid database port '{p}' (expected 1..=65535)"),
+            Self::MissingDatabase => f.write_str("database_url is missing /<database>"),
+            Self::InvalidDatabase(d) => write!(f, "invalid database name '{d}'"),
             Self::InvalidSqlitePath(p) => write!(f, "invalid sqlite path '{p}'"),
         }
     }
@@ -121,10 +126,24 @@ pub enum StorageDsn {
         ssl_mode: Option<String>,
         params: BTreeMap<String, String>,
     },
+    /// `mysql://` or `mariadb://` (the same protocol; told apart once connected).
+    MySql {
+        host: String,
+        port: u16,
+        database: String,
+        username: Option<String>,
+        password: Option<String>,
+        /// `ssl-mode` (or `sslmode`) from the query string.
+        ssl_mode: Option<String>,
+        params: BTreeMap<String, String>,
+        /// Written as `mariadb://`.
+        mariadb: bool,
+    },
 }
 
 impl StorageDsn {
-    /// Parses and strictly validates a `sqlite://`, `postgres://`, or `postgresql://` DSN.
+    /// Parses and strictly validates a `sqlite://`, `postgres://`, `postgresql://`, `mysql://` or
+    /// `mariadb://` DSN.
     pub fn parse(raw: &str) -> Result<Self, StorageDsnError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -153,13 +172,43 @@ impl StorageDsn {
 
         match scheme.as_str() {
             "sqlite" => Self::parse_sqlite(rest),
-            "postgres" | "postgresql" => Self::parse_postgres(rest).map_err(|err| {
-                if rest.contains('@') {
-                    err.without_dsn_text()
-                } else {
-                    err
-                }
-            }),
+            "postgres" | "postgresql" => {
+                Self::parse_postgres(rest, DEFAULT_POSTGRES_PORT).map_err(|err| {
+                    if rest.contains('@') {
+                        err.without_dsn_text()
+                    } else {
+                        err
+                    }
+                })
+            }
+            "mysql" | "mariadb" => match Self::parse_postgres(rest, DEFAULT_MYSQL_PORT) {
+                Ok(Self::Postgres {
+                    host,
+                    port,
+                    database,
+                    username,
+                    password,
+                    params,
+                    ..
+                }) => Ok(Self::MySql {
+                    ssl_mode: params
+                        .iter()
+                        .find(|(k, _)| {
+                            k.eq_ignore_ascii_case("ssl-mode") || k.eq_ignore_ascii_case("sslmode")
+                        })
+                        .map(|(_, v)| v.clone()),
+                    host,
+                    port,
+                    database,
+                    username,
+                    password,
+                    params,
+                    mariadb: scheme == "mariadb",
+                }),
+                Ok(_) => Err(StorageDsnError::MissingHost),
+                Err(err) if rest.contains('@') => Err(err.without_dsn_text()),
+                Err(err) => Err(err),
+            },
             other => Err(StorageDsnError::UnsupportedScheme(other.to_owned())),
         }
     }
@@ -192,7 +241,7 @@ impl StorageDsn {
         })
     }
 
-    fn parse_postgres(rest: &str) -> Result<Self, StorageDsnError> {
+    fn parse_postgres(rest: &str, default_port: u16) -> Result<Self, StorageDsnError> {
         let (authority_and_path, query_opt) = match rest.split_once('?') {
             Some((before, query)) => (before, Some(query)),
             None => (rest, None),
@@ -228,7 +277,7 @@ impl StorageDsn {
             None => (None, None, authority),
         };
 
-        let (host, port) = parse_pg_host_port(host_port)?;
+        let (host, port) = parse_pg_host_port(host_port, default_port)?;
 
         let database = path_raw.trim();
         if database.is_empty() {
@@ -274,6 +323,7 @@ impl StorageDsn {
         match self {
             Self::Sqlite { .. } => StorageBackendKind::Sqlite,
             Self::Postgres { .. } => StorageBackendKind::Postgres,
+            Self::MySql { .. } => StorageBackendKind::MySql,
         }
     }
 
@@ -295,8 +345,21 @@ impl StorageDsn {
                 password,
                 params,
                 ..
+            }
+            | Self::MySql {
+                host,
+                port,
+                database,
+                username,
+                password,
+                params,
+                ..
             } => {
-                let mut out = String::from("postgres://");
+                let mut out = String::from(match self {
+                    Self::MySql { mariadb: true, .. } => "mariadb://",
+                    Self::MySql { .. } => "mysql://",
+                    _ => "postgres://",
+                });
                 if let Some(user) = username {
                     out.push_str(user);
                     if password.is_some() {
@@ -329,6 +392,7 @@ impl StorageDsn {
                         if matches!(
                             k.to_ascii_lowercase().as_str(),
                             "sslmode"
+                                | "ssl-mode"
                                 | "connect_timeout"
                                 | "application_name"
                                 | "target_session_attrs"
@@ -387,11 +451,34 @@ impl fmt::Debug for StorageDsn {
                 .field("ssl_mode", ssl_mode)
                 .field("params_count", &params.len())
                 .finish(),
+            Self::MySql {
+                host,
+                port,
+                database,
+                username,
+                password,
+                ssl_mode,
+                params,
+                mariadb,
+            } => f
+                .debug_struct("StorageDsn::MySql")
+                .field("host", host)
+                .field("port", port)
+                .field("database", database)
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| "***"))
+                .field("ssl_mode", ssl_mode)
+                .field("params_count", &params.len())
+                .field("mariadb", mariadb)
+                .finish(),
         }
     }
 }
 
-fn parse_pg_host_port(host_port: &str) -> Result<(String, u16), StorageDsnError> {
+fn parse_pg_host_port(
+    host_port: &str,
+    default_port: u16,
+) -> Result<(String, u16), StorageDsnError> {
     if host_port.is_empty() {
         return Err(StorageDsnError::MissingHost);
     }
@@ -408,7 +495,7 @@ fn parse_pg_host_port(host_port: &str) -> Result<(String, u16), StorageDsnError>
             return Err(StorageDsnError::InvalidHost(ipv6.to_owned()));
         }
         let port = if rest.is_empty() {
-            DEFAULT_POSTGRES_PORT
+            default_port
         } else if let Some(p_str) = rest.strip_prefix(':') {
             parse_valid_port(p_str)?
         } else {
@@ -419,7 +506,7 @@ fn parse_pg_host_port(host_port: &str) -> Result<(String, u16), StorageDsnError>
 
     let (host, port) = match host_port.rsplit_once(':') {
         Some((h, p_str)) => (h, parse_valid_port(p_str)?),
-        None => (host_port, DEFAULT_POSTGRES_PORT),
+        None => (host_port, default_port),
     };
 
     if host.is_empty() {
@@ -903,7 +990,7 @@ mod tests {
             Err(StorageDsnError::ControlCharacters)
         );
         assert!(matches!(
-            StorageDsn::parse("mysql://u:p@localhost/db"),
+            StorageDsn::parse("oracle://u:p@localhost/db"),
             Err(StorageDsnError::UnsupportedScheme(_))
         ));
         assert!(matches!(
@@ -963,6 +1050,39 @@ mod tests {
         assert!(kv.delete("shop", "item:1").unwrap());
         assert!(!kv.delete("shop", "item:1").unwrap());
         assert_eq!(kv.get("shop", "item:1").unwrap(), None);
+    }
+
+    #[test]
+    fn parses_mysql_and_mariadb_urls_without_showing_the_password() {
+        let dsn = StorageDsn::parse(
+            "mysql://game:S3cret%40x@db.lan/city?ssl-mode=REQUIRED&charset=utf8mb4",
+        )
+        .unwrap();
+        assert_eq!(dsn.backend_kind(), StorageBackendKind::MySql);
+        let StorageDsn::MySql {
+            port,
+            ssl_mode,
+            mariadb,
+            ..
+        } = &dsn
+        else {
+            panic!("{dsn:?}")
+        };
+        assert_eq!((*port, ssl_mode.as_deref(), *mariadb), (3306, Some("REQUIRED"), false));
+        let shown = format!("{dsn} | {dsn:?}");
+        assert!(!shown.contains("S3cret"), "{shown}");
+        assert_eq!(
+            dsn.to_string(),
+            "mysql://game:***@db.lan:3306/city?charset=***&ssl-mode=REQUIRED"
+        );
+        let maria = StorageDsn::parse("MariaDB://root@127.0.0.1:3307/city").unwrap();
+        assert_eq!(maria.to_string(), "mariadb://root@127.0.0.1:3307/city");
+        let err = StorageDsn::parse("mysql://app:abc/TOPSECRET@db/city").unwrap_err();
+        assert!(!format!("{err} {err:?}").contains("TOPSECRET"));
+        assert_eq!(
+            StorageDsn::parse("mariadb://u:p@db/"),
+            Err(StorageDsnError::MissingDatabase)
+        );
     }
 
     #[test]

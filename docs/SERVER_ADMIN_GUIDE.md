@@ -235,10 +235,12 @@ In the built-in panel, open Dashboard and choose **Upload Resource Pack**. Selec
 |---|---|
 | SQLite (the default) | Nothing. The server keeps everything in the local file `americasm.db`. |
 | PostgreSQL | Set `database_url` in `server.toml`, `sv_database_url` in `server.cfg`, or the `AMERICASM_DATABASE_URL` environment variable to a `postgres://` address. |
+| MySQL or MariaDB | The same setting, with a `mysql://` or `mariadb://` address. |
 
-The server can't connect to a MySQL or MariaDB server. Resources written for MySQL still work: their
-queries run against the database above. The setting applies to the whole server, not to single
-resources, and is read at start.
+With PostgreSQL, MySQL or MariaDB the server still keeps a working copy in `americasm.db`, and the
+database server is the store of record. Resources written for MySQL work with all of them: their
+queries run on the working copy. The setting applies to the whole server, not to single resources,
+and is read at start.
 
 ### Use PostgreSQL
 
@@ -268,6 +270,34 @@ tables) and their key-value storage (KVP). Scripts need no changes.
 - Give each server its own PostgreSQL database. One server owns the script data in a database. A
   server that already has script data of its own keeps it local instead of replacing it, and logs a
   warning.
+
+### Use MySQL or MariaDB
+
+Set `database_url = "mysql://user:password@host:3306/database"` (`mariadb://` works the same). Create
+the database first, for example `CREATE DATABASE americasm;`. The user needs to create tables in it.
+Everything in "Use PostgreSQL" above applies, with these differences:
+
+- Logins use `mysql_native_password` or `caching_sha2_password` (the MySQL 8 default).
+  `caching_sha2_password` sends the full password only over TLS: keep TLS on, or log in once with
+  the `mysql` client so the server caches the password. Special characters in the password must be
+  %-encoded (`@` is `%40`).
+- TLS is chosen with `ssl-mode` in the address, for example `mysql://...?ssl-mode=required`:
+
+  | `ssl-mode` | Meaning |
+  |---|---|
+  | `preferred` (default) | TLS when the server offers it, without checking its certificate |
+  | `disabled` | No TLS |
+  | `required` | TLS or no connection, without checking the certificate |
+  | `verify_identity` | TLS, and the certificate must be valid for the host name (public certificates only) |
+
+- Text keys (player IDs, ACE names, script table names) can be up to 255 characters. Tables are
+  created with InnoDB and `utf8mb4` with a binary collation, so `cta:AB` and `cta:ab` stay two
+  different keys.
+- MySQL can't store NaN or infinity. A number like that is saved as 0 (NaN) or as the largest
+  number MySQL can hold (infinity).
+- Script rows are JSON text in `americasm_script_rows.data`. To read a table, in MySQL 8.0.21 or
+  later and MariaDB 10.2.3 or later:
+  `SELECT JSON_VALUE(data, '$.identifier'), JSON_VALUE(data, '$.money') FROM americasm_script_rows WHERE table_name = 'res_mysql__users';`
 
 ## 10. Backup and restore
 

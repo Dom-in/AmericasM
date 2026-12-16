@@ -744,6 +744,8 @@ fn format_bind_startup_error(
     let msg_lc = msg.to_ascii_lowercase();
     if let Some(raw_url) = snap.database_url.as_deref()
         && (msg_lc.contains("postgres")
+            || msg_lc.contains("mysql")
+            || msg_lc.contains("mariadb")
             || msg_lc.contains("database")
             || msg_lc.contains("connect")
             || msg_lc.contains("refused")
@@ -753,7 +755,7 @@ fn format_bind_startup_error(
             .map(|dsn| dsn.redacted_url())
             .unwrap_or_else(|_| "<configured database_url>".to_owned());
         return format!(
-            "Startup error: cannot reach the configured database ({target}).\n  Detail: {msg}\n  Fix: Make sure PostgreSQL is running and reachable, check 'database_url' under [server] in {config_label} (or the AMERICASM_DATABASE_URL environment variable), or remove 'database_url' to use the local SQLite database."
+            "Startup error: cannot reach the configured database ({target}).\n  Detail: {msg}\n  Fix: Make sure the database server is running and reachable, check 'database_url' under [server] in {config_label} (or the AMERICASM_DATABASE_URL environment variable), or remove 'database_url' to use the local SQLite database."
         );
     }
     if msg_lc.contains("sqlite") || msg_lc.contains("unable to open database") {

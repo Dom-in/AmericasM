@@ -955,6 +955,24 @@ impl ServerDb {
         legacy_bans: Option<&Path>,
         postgres: Option<crate::pg_wire::PgConfig>,
     ) -> Result<(Self, LoadedDbSnapshot), String> {
+        Self::open_with_remote(
+            db_path,
+            legacy_characters,
+            legacy_economy,
+            legacy_bans,
+            postgres.map(crate::remote_db::RemoteConfig::Postgres),
+        )
+    }
+
+    /// Like [`Self::open`], with PostgreSQL, MySQL or MariaDB as the store of record when
+    /// `remote` is set (see [`crate::pg_mirror`]). Fails if that database cannot be reached.
+    pub fn open_with_remote(
+        db_path: &Path,
+        legacy_characters: Option<&Path>,
+        legacy_economy: Option<&Path>,
+        legacy_bans: Option<&Path>,
+        postgres: Option<crate::remote_db::RemoteConfig>,
+    ) -> Result<(Self, LoadedDbSnapshot), String> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -970,26 +988,30 @@ impl ServerDb {
         crate::player_blocks::ensure_player_blocks_schema(&conn)?;
         let mut synced_scripts = None;
         if let Some(cfg) = &postgres {
+            let (product, target) = (cfg.product(), cfg.target());
             let report = crate::pg_mirror::startup_sync(&mut conn, cfg)
-                .map_err(|e| format!("PostgreSQL ({}:{}): {e}", cfg.host, cfg.port))?;
+                .map_err(|e| format!("{product} ({target}): {e}"))?;
             if report.pulled {
                 tracing::info!(
                     rows = report.rows,
-                    "loaded core data from PostgreSQL (store of record)"
+                    database = product,
+                    "loaded core data from the database (store of record)"
                 );
             } else if report.pushed_unsynced {
                 tracing::warn!(
                     rows = report.rows,
-                    "uploaded local changes PostgreSQL missed during the last run"
+                    database = product,
+                    "uploaded local changes the database missed during the last run"
                 );
             } else {
                 tracing::info!(
                     rows = report.rows,
-                    "PostgreSQL was empty: uploaded the local data to it once"
+                    database = product,
+                    "the database was empty: uploaded the local data to it once"
                 );
             }
             synced_scripts = crate::pg_script_mirror::startup_sync(&conn, cfg)
-                .map_err(|e| format!("PostgreSQL ({}:{}): {e}", cfg.host, cfg.port))?;
+                .map_err(|e| format!("{product} ({target}): {e}"))?;
         }
 
         let mut snapshot = LoadedDbSnapshot {
@@ -1059,7 +1081,7 @@ impl ServerDb {
                 || snapshot.imported_legacy_bans > 0)
         {
             crate::pg_mirror::push_all(&conn, cfg)
-                .map_err(|e| format!("PostgreSQL: upload imported legacy data: {e}"))?;
+                .map_err(|e| format!("{}: upload imported legacy data: {e}", cfg.product()))?;
         }
         snapshot.whitelist_ids = load_whitelist(&conn)?;
         snapshot.world_vehicles = load_world_vehicles(&conn)?;
@@ -1224,7 +1246,7 @@ impl ServerDb {
         if let Some(mut m) = mirror
             && let Err(err) = m.shutdown()
         {
-            tracing::warn!(%err, "PostgreSQL: not every change was saved before shutdown");
+            tracing::warn!(%err, "database: not every change was saved before shutdown");
         }
         let scripts = self
             .handle
@@ -1236,7 +1258,7 @@ impl ServerDb {
         if let Some(mut m) = scripts
             && let Err(err) = m.shutdown()
         {
-            tracing::warn!(%err, "PostgreSQL: not all script data was saved before shutdown");
+            tracing::warn!(%err, "database: not all script data was saved before shutdown");
         }
         res
     }

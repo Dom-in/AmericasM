@@ -1,6 +1,8 @@
-//! PostgreSQL backend for the server's core tables.
+//! PostgreSQL, MySQL or MariaDB backend for the server's core tables.
 //!
-//! When `database_url` is a `postgres://` URL, PostgreSQL is the store of record for the core
+//! The docs below say PostgreSQL; MySQL and MariaDB (`mysql://`, `mariadb://`) work the same way
+//! through [`crate::remote_db`]. When `database_url` is a `postgres://` URL, PostgreSQL is the
+//! store of record for the core
 //! server data: characters, economy accounts, bans, whitelist, persisted world vehicles and
 //! props, and ACE principals/rules. The local SQLite file stays as the server's fast working
 //! copy. Script data has its own mirror ([`crate::pg_script_mirror`]). For the core tables:
@@ -33,7 +35,7 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 
-use crate::pg_wire::{PgConfig, PgConn, PgError};
+use crate::remote_db::{DbError, Dialect, RemoteConfig, RemoteConn};
 
 /// Core tables mirrored to PostgreSQL (SQLite name; PostgreSQL name is prefixed).
 pub const MIRRORED_TABLES: &[&str] = &[
@@ -92,25 +94,21 @@ impl TableInfo {
             .collect::<Vec<_>>()
             .join(", ")
     }
-    fn upsert_sql(&self) -> String {
+    fn upsert_sql(&self, dialect: Dialect) -> String {
         let placeholders: Vec<String> = (1..=self.cols.len()).map(|i| format!("${i}")).collect();
         let updates: Vec<String> = self
             .cols
             .iter()
             .filter(|c| !self.pk.contains(&c.name))
-            .map(|c| format!("{0} = EXCLUDED.{0}", qi(&c.name)))
+            .map(|c| qi(&c.name))
             .collect();
-        let conflict = if updates.is_empty() {
-            "DO NOTHING".to_owned()
-        } else {
-            format!("DO UPDATE SET {}", updates.join(", "))
-        };
+        let keys: Vec<String> = self.pk.iter().map(|c| qi(c)).collect();
         format!(
-            "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) {conflict}",
+            "INSERT INTO {} ({}) VALUES ({}){}",
             qi(&self.pg_name()),
             self.col_list(),
             placeholders.join(", "),
-            self.pk.iter().map(|c| qi(c)).collect::<Vec<_>>().join(", ")
+            dialect.upsert_tail(&keys, &updates)
         )
     }
 }
@@ -187,30 +185,50 @@ fn load_infos(conn: &Connection) -> Result<Vec<TableInfo>, String> {
         .collect()
 }
 
-fn pg_type(kind: ColKind) -> &'static str {
+fn pg_type(kind: ColKind, dialect: Dialect, is_key: bool) -> &'static str {
     match kind {
         ColKind::Int => "BIGINT",
-        ColKind::Real => "DOUBLE PRECISION",
-        ColKind::Text => "TEXT",
+        ColKind::Real => dialect.double(),
+        ColKind::Text if is_key => dialect.key_text(),
+        ColKind::Text => dialect.text(),
     }
 }
 
-fn ensure_pg_schema(pg: &mut PgConn, infos: &[TableInfo]) -> Result<(), PgError> {
-    let mut ddl = format!(
-        "CREATE TABLE IF NOT EXISTS {META_TABLE} (key TEXT PRIMARY KEY, value TEXT NOT NULL);\n"
-    );
+/// The meta table: `key`/`value` text pairs (`"key"` is quoted: MySQL reserves the word).
+pub(crate) fn meta_table_ddl(dialect: Dialect) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {META_TABLE} (\"key\" {} PRIMARY KEY, value {} NOT NULL){}",
+        dialect.key_text(),
+        dialect.text(),
+        dialect.table_options()
+    )
+}
+
+/// `DEFAULT ...` for `c`, or nothing.
+fn default_sql(c: &Column, dialect: Dialect) -> String {
+    c.default_sql
+        .as_deref()
+        .map(|def| dialect.default_clause(def, c.kind == ColKind::Text))
+        .unwrap_or_default()
+}
+
+fn ensure_pg_schema(pg: &mut RemoteConn, infos: &[TableInfo]) -> Result<(), DbError> {
+    let dialect = pg.dialect();
+    let mut ddl = vec![meta_table_ddl(dialect)];
     for t in infos {
         let mut defs: Vec<String> = t
             .cols
             .iter()
             .map(|c| {
-                let mut d = format!("{} {}", qi(&c.name), pg_type(c.kind));
+                let mut d = format!(
+                    "{} {}",
+                    qi(&c.name),
+                    pg_type(c.kind, dialect, t.pk.contains(&c.name))
+                );
                 if c.not_null {
                     d.push_str(" NOT NULL");
                 }
-                if let Some(def) = &c.default_sql {
-                    d.push_str(&format!(" DEFAULT {def}"));
-                }
+                d.push_str(&default_sql(c, dialect));
                 d
             })
             .collect();
@@ -218,38 +236,60 @@ fn ensure_pg_schema(pg: &mut PgConn, infos: &[TableInfo]) -> Result<(), PgError>
             "PRIMARY KEY ({})",
             t.pk.iter().map(|c| qi(c)).collect::<Vec<_>>().join(", ")
         ));
-        ddl.push_str(&format!(
-            "CREATE TABLE IF NOT EXISTS {} ({});\n",
+        ddl.push(format!(
+            "CREATE TABLE IF NOT EXISTS {} ({}){}",
             qi(&t.pg_name()),
-            defs.join(", ")
+            defs.join(", "),
+            dialect.table_options()
         ));
+    }
+    for stmt in &ddl {
+        pg.batch(stmt)?;
+    }
+    for t in infos {
+        // Columns added by later SQLite migrations: NOT NULL only when a default fills old rows.
+        // (MySQL has no `ADD COLUMN IF NOT EXISTS`, so the existing columns are looked up.)
+        let existing = match dialect {
+            Dialect::Postgres => None,
+            _ => Some(pg.columns(&t.pg_name())?),
+        };
         for c in &t.cols {
-            // Columns added by later SQLite migrations: NOT NULL only when a default fills old rows.
+            if existing
+                .as_ref()
+                .is_some_and(|have| have.contains(&c.name.to_ascii_lowercase()))
+            {
+                continue;
+            }
             let mut d = format!(
-                "ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {}",
+                "ALTER TABLE {} ADD COLUMN {}{} {}",
                 qi(&t.pg_name()),
+                if existing.is_none() { "IF NOT EXISTS " } else { "" },
                 qi(&c.name),
-                pg_type(c.kind)
+                pg_type(c.kind, dialect, false)
             );
-            if let Some(def) = &c.default_sql {
-                d.push_str(&format!(" DEFAULT {def}"));
+            if c.default_sql.is_some() {
+                d.push_str(&default_sql(c, dialect));
                 if c.not_null {
                     d.push_str(" NOT NULL");
                 }
             }
-            ddl.push_str(&d);
-            ddl.push_str(";\n");
+            pg.batch(&d)?;
         }
     }
-    pg.batch(&ddl)
+    Ok(())
 }
 
-fn sqlite_value_text(v: ValueRef<'_>) -> Result<Option<String>, String> {
+/// `v` as text for the database. MySQL and MariaDB can't store NaN or infinity: there NaN
+/// becomes 0 and infinity the largest finite value.
+fn sqlite_value_text(v: ValueRef<'_>, dialect: Dialect) -> Result<Option<String>, String> {
     Ok(match v {
         ValueRef::Null => None,
         ValueRef::Integer(i) => Some(i.to_string()),
         ValueRef::Real(f) => Some(if f.is_finite() {
             format!("{f:?}")
+        } else if dialect != Dialect::Postgres {
+            let clamped = if f.is_nan() { 0.0 } else { f.clamp(f64::MIN, f64::MAX) };
+            format!("{clamped:?}")
         } else if f.is_nan() {
             "NaN".to_owned()
         } else if f > 0.0 {
@@ -266,6 +306,7 @@ fn read_sqlite_rows(
     conn: &Connection,
     t: &TableInfo,
     where_pk: Option<&str>,
+    dialect: Dialect,
 ) -> Result<Vec<Vec<Option<String>>>, String> {
     let mut sql = format!("SELECT {} FROM {}", t.col_list(), qi(t.name));
     if where_pk.is_some() {
@@ -276,7 +317,7 @@ fn read_sqlite_rows(
     let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Vec<Option<String>>> {
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            out.push(sqlite_value_text(r.get_ref(i)?).map_err(|e| {
+            out.push(sqlite_value_text(r.get_ref(i)?, dialect).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Blob, e.into())
             })?);
         }
@@ -291,11 +332,15 @@ fn read_sqlite_rows(
         .map_err(|e| e.to_string())
 }
 
-fn push_rows(pg: &mut PgConn, t: &TableInfo, rows: &[Vec<Option<String>>]) -> Result<(), PgError> {
+fn push_rows(
+    pg: &mut RemoteConn,
+    t: &TableInfo,
+    rows: &[Vec<Option<String>>],
+) -> Result<(), DbError> {
     if rows.is_empty() {
         return Ok(());
     }
-    let sql = t.upsert_sql();
+    let sql = t.upsert_sql(pg.dialect());
     for chunk in rows.chunks(500) {
         let sets: Vec<Vec<Option<&str>>> = chunk
             .iter()
@@ -306,16 +351,23 @@ fn push_rows(pg: &mut PgConn, t: &TableInfo, rows: &[Vec<Option<String>>]) -> Re
     Ok(())
 }
 
-fn replace_pg_table(pg: &mut PgConn, t: &TableInfo, sqlite: &Connection) -> Result<(), PgError> {
-    let rows = read_sqlite_rows(sqlite, t, None).map_err(|e| PgError {
-        code: String::new(),
-        message: format!("read local {}: {e}", t.name),
-    })?;
+fn replace_pg_table(
+    pg: &mut RemoteConn,
+    t: &TableInfo,
+    sqlite: &Connection,
+) -> Result<usize, DbError> {
+    let rows = read_sqlite_rows(sqlite, t, None, pg.dialect())
+        .map_err(|e| DbError::local(format!("read local {}: {e}", t.name)))?;
     pg.batch(&format!("DELETE FROM {}", qi(&t.pg_name())))?;
-    push_rows(pg, t, &rows)
+    push_rows(pg, t, &rows)?;
+    Ok(rows.len())
 }
 
-fn pull_pg_table(pg: &mut PgConn, t: &TableInfo, sqlite: &Connection) -> Result<usize, String> {
+fn pull_pg_table(
+    pg: &mut RemoteConn,
+    t: &TableInfo,
+    sqlite: &Connection,
+) -> Result<usize, String> {
     let rows = pg
         .query(
             &format!(
@@ -326,7 +378,7 @@ fn pull_pg_table(pg: &mut PgConn, t: &TableInfo, sqlite: &Connection) -> Result<
             ),
             &[],
         )
-        .map_err(|e| format!("read PostgreSQL {}: {e}", t.pg_name()))?;
+        .map_err(|e| format!("read {} {}: {e}", pg.dialect().name(), t.pg_name()))?;
     sqlite
         .execute(&format!("DELETE FROM {}", qi(t.name)), [])
         .map_err(|e| format!("clear local {}: {e}", t.name))?;
@@ -447,10 +499,10 @@ pub(crate) fn local_instance_id(conn: &Connection) -> Result<String, String> {
     read_meta(conn, INSTANCE_KEY).ok_or_else(|| "local database identity is missing".to_owned())
 }
 
-pub(crate) fn pg_meta(pg: &mut PgConn, key: &str) -> Result<Option<String>, PgError> {
+pub(crate) fn pg_meta(pg: &mut RemoteConn, key: &str) -> Result<Option<String>, DbError> {
     Ok(pg
         .query(
-            &format!("SELECT value FROM {META_TABLE} WHERE key = $1"),
+            &format!("SELECT value FROM {META_TABLE} WHERE \"key\" = $1"),
             &[Some(key)],
         )?
         .into_iter()
@@ -459,24 +511,30 @@ pub(crate) fn pg_meta(pg: &mut PgConn, key: &str) -> Result<Option<String>, PgEr
 }
 
 /// Records in PostgreSQL that it holds every change of `instance` up to `seq`.
-fn set_pg_sync(pg: &mut PgConn, instance: &str, seq: i64) -> Result<(), PgError> {
-    let sql = format!(
-        "INSERT INTO {META_TABLE} (key, value) VALUES ($1, $2) \
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
-    );
+fn set_pg_sync(pg: &mut RemoteConn, instance: &str, seq: i64) -> Result<(), DbError> {
+    let sql = meta_upsert_sql(pg.dialect());
     pg.query(&sql, &[Some("synced_instance"), Some(instance)])?;
     pg.query(&sql, &[Some("synced_seq"), Some(&seq.to_string())])?;
     Ok(())
 }
 
-/// Connects, creates/extends the PostgreSQL schema and reconciles the local SQLite copy
+/// `INSERT` of a meta `key`/`value` pair (`$1`, `$2`) that replaces an existing value.
+pub(crate) fn meta_upsert_sql(dialect: Dialect) -> String {
+    format!(
+        "INSERT INTO {META_TABLE} (\"key\", value) VALUES ($1, $2){}",
+        dialect.upsert_tail(&["\"key\"".to_owned()], &["value".to_owned()])
+    )
+}
+
+/// Connects, creates/extends the database schema and reconciles the local SQLite copy
 /// (see module docs). `sqlite` must have the core tables migrated already.
-pub fn startup_sync(sqlite: &mut Connection, cfg: &PgConfig) -> Result<StartupSync, String> {
+pub fn startup_sync(sqlite: &mut Connection, cfg: &RemoteConfig) -> Result<StartupSync, String> {
     let infos = load_infos(sqlite)?;
     let instance = local_instance_id(sqlite)?;
     let local_seq = read_local_seq(sqlite);
-    let mut pg = PgConn::connect(cfg).map_err(|e| e.to_string())?;
-    ensure_pg_schema(&mut pg, &infos).map_err(|e| format!("create PostgreSQL tables: {e}"))?;
+    let mut pg = RemoteConn::connect(cfg).map_err(|e| e.to_string())?;
+    let name = pg.dialect().name();
+    ensure_pg_schema(&mut pg, &infos).map_err(|e| format!("create {name} tables: {e}"))?;
     let seeded = pg_meta(&mut pg, "seeded")
         .map_err(|e| e.to_string())?
         .is_some();
@@ -504,32 +562,30 @@ pub fn startup_sync(sqlite: &mut Connection, cfg: &PgConfig) -> Result<StartupSy
         // From now on PostgreSQL tracks this local database's changes (a failure here only
         // means the next start pulls again, which is safe).
         if let Err(e) = set_pg_sync(&mut pg, &instance, local_seq) {
-            tracing::warn!(error = %e, "PostgreSQL: could not record the sync state");
+            tracing::warn!(error = %e, database = name, "could not record the sync state");
         }
     } else {
         if action == StartupAction::PushUnsynced {
             tracing::warn!(
                 local_changes = local_seq - synced_seq.unwrap_or(0),
-                "PostgreSQL missed changes from the last run (it stopped during an outage); \
+                database = name,
+                "the database missed changes from the last run (it stopped during an outage); \
                  uploading the local copy instead of pulling older data over it"
             );
         }
         pg.batch("BEGIN").map_err(|e| e.to_string())?;
-        let res = (|| -> Result<usize, PgError> {
+        let res = (|| -> Result<usize, DbError> {
             let mut n = 0;
             for t in &infos {
-                replace_pg_table(&mut pg, t, sqlite)?;
-                n += read_sqlite_rows(sqlite, t, None)
-                    .map(|r| r.len())
-                    .unwrap_or(0);
+                n += replace_pg_table(&mut pg, t, sqlite)?;
             }
             if action == StartupAction::Upload {
                 pg.query(
-                    &format!(
-                        "INSERT INTO {META_TABLE} (key, value) VALUES ('seeded', $1) \
-                         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
-                    ),
-                    &[Some(&format!("from local SQLite at unix {}", unix_now()))],
+                    &meta_upsert_sql(pg.dialect()),
+                    &[
+                        Some("seeded"),
+                        Some(&format!("from local SQLite at unix {}", unix_now())),
+                    ],
                 )?;
             }
             set_pg_sync(&mut pg, &instance, local_seq)?;
@@ -543,17 +599,17 @@ pub fn startup_sync(sqlite: &mut Connection, cfg: &PgConfig) -> Result<StartupSy
             }
             Err(e) => {
                 let _ = pg.batch("ROLLBACK");
-                return Err(format!("upload local data to PostgreSQL: {e}"));
+                return Err(format!("upload local data to {name}: {e}"));
             }
         }
     }
     Ok(report)
 }
 
-/// Pushes every mirrored table to PostgreSQL (used after a legacy JSON import at startup).
-pub fn push_all(sqlite: &Connection, cfg: &PgConfig) -> Result<(), String> {
+/// Pushes every mirrored table to the database (used after a legacy JSON import at startup).
+pub fn push_all(sqlite: &Connection, cfg: &RemoteConfig) -> Result<(), String> {
     let infos = load_infos(sqlite)?;
-    let mut pg = PgConn::connect(cfg).map_err(|e| e.to_string())?;
+    let mut pg = RemoteConn::connect(cfg).map_err(|e| e.to_string())?;
     pg.batch("BEGIN").map_err(|e| e.to_string())?;
     for t in &infos {
         if let Err(e) = replace_pg_table(&mut pg, t, sqlite) {
@@ -584,7 +640,7 @@ enum MirrorMsg {
     Shutdown(mpsc::SyncSender<Result<(), String>>),
 }
 
-/// Handle to the background PostgreSQL push thread.
+/// Handle to the background push thread.
 pub struct PgMirror {
     tx: mpsc::Sender<MirrorMsg>,
     join: Option<JoinHandle<()>>,
@@ -592,9 +648,9 @@ pub struct PgMirror {
 
 impl PgMirror {
     /// Starts the push thread; it reads the rows to push from its own connection to `db_path`.
-    pub fn spawn(db_path: &Path, cfg: PgConfig) -> Result<Self, String> {
+    pub fn spawn(db_path: &Path, cfg: RemoteConfig) -> Result<Self, String> {
         let sqlite = Connection::open(db_path)
-            .map_err(|e| format!("open {} for PostgreSQL mirror: {e}", db_path.display()))?;
+            .map_err(|e| format!("open {} for the database mirror: {e}", db_path.display()))?;
         let _ = sqlite.busy_timeout(Duration::from_secs(2));
         let infos = load_infos(&sqlite)?;
         let instance = local_instance_id(&sqlite)?;
@@ -603,7 +659,7 @@ impl PgMirror {
         let join = thread::Builder::new()
             .name("americasm-pg-mirror".to_owned())
             .spawn(move || mirror_loop(sqlite, path, infos, cfg, instance, rx))
-            .map_err(|e| format!("spawn PostgreSQL mirror thread: {e}"))?;
+            .map_err(|e| format!("spawn database mirror thread: {e}"))?;
         Ok(Self {
             tx,
             join: Some(join),
@@ -626,7 +682,7 @@ impl PgMirror {
         let res = if self.tx.send(MirrorMsg::Shutdown(reply_tx)).is_ok() {
             reply_rx
                 .recv_timeout(SHUTDOWN_DRAIN + Duration::from_secs(5))
-                .map_err(|_| "PostgreSQL mirror did not finish in time".to_owned())
+                .map_err(|_| "the database mirror did not finish in time".to_owned())
                 .and_then(|r| r)
         } else {
             Ok(())
@@ -643,12 +699,13 @@ impl Drop for PgMirror {
 }
 
 fn push_pending(
-    pg: &mut PgConn,
+    pg: &mut RemoteConn,
     sqlite: &Connection,
     infos: &[TableInfo],
     pending: &BTreeSet<Dirty>,
     sync: (&str, i64),
-) -> Result<(), PgError> {
+) -> Result<(), DbError> {
+    let dialect = pg.dialect();
     let whole: BTreeSet<&str> = pending
         .iter()
         .filter_map(|d| match d {
@@ -656,12 +713,9 @@ fn push_pending(
             Dirty::Row(..) => None,
         })
         .collect();
-    let local_err = |e: String| PgError {
-        code: String::new(),
-        message: format!("read local database: {e}"),
-    };
+    let local_err = |e: String| DbError::local(format!("read local database: {e}"));
     pg.batch("BEGIN")?;
-    let res = (|| -> Result<(), PgError> {
+    let res = (|| -> Result<(), DbError> {
         for t in infos {
             if whole.contains(t.name) {
                 replace_pg_table(pg, t, sqlite)?;
@@ -672,7 +726,7 @@ fn push_pending(
                 if *table != t.name {
                     continue;
                 }
-                let rows = read_sqlite_rows(sqlite, t, Some(key)).map_err(local_err)?;
+                let rows = read_sqlite_rows(sqlite, t, Some(key), dialect).map_err(local_err)?;
                 if rows.is_empty() {
                     pg.query(
                         &format!(
@@ -687,7 +741,7 @@ fn push_pending(
                 }
             }
         }
-        // Same transaction: PostgreSQL holds every local batch up to `sync.1`.
+        // Same transaction: the database holds every local batch up to `sync.1`.
         set_pg_sync(pg, sync.0, sync.1)
     })();
     match res {
@@ -703,14 +757,15 @@ fn mirror_loop(
     sqlite: Connection,
     db_path: PathBuf,
     infos: Vec<TableInfo>,
-    cfg: PgConfig,
+    cfg: RemoteConfig,
     instance: String,
     rx: mpsc::Receiver<MirrorMsg>,
 ) {
+    let product = cfg.product();
     let mut pending: BTreeSet<Dirty> = BTreeSet::new();
     // Newest local write batch whose changes are in `pending`.
     let mut pending_seq: i64 = 0;
-    let mut pg: Option<PgConn> = None;
+    let mut pg: Option<RemoteConn> = None;
     let mut backoff = Duration::from_secs(1);
     let mut next_try = Instant::now();
     let mut outage_logged = false;
@@ -761,16 +816,16 @@ fn mirror_loop(
         }
 
         if !pending.is_empty() && Instant::now() >= next_try {
-            if pg.as_ref().is_none_or(PgConn::is_broken) {
-                pg = PgConn::connect(&cfg).ok();
+            if pg.as_ref().is_none_or(RemoteConn::is_broken) {
+                pg = RemoteConn::connect(&cfg).ok();
             }
             let result = match pg.as_mut() {
                 Some(conn) => {
                     push_pending(conn, &sqlite, &infos, &pending, (&instance, pending_seq))
                 }
-                None => Err(PgError {
-                    code: String::new(),
-                    message: "PostgreSQL unreachable".to_owned(),
+                None => Err(DbError {
+                    message: format!("{product} unreachable"),
+                    connection: true,
                 }),
             };
             match result {
@@ -778,7 +833,10 @@ fn mirror_loop(
                     pending.clear();
                     backoff = Duration::from_secs(1);
                     if outage_logged {
-                        tracing::info!("PostgreSQL is reachable again; pending changes were saved");
+                        tracing::info!(
+                            database = product,
+                            "the database is reachable again; pending changes were saved"
+                        );
                         outage_logged = false;
                     }
                 }
@@ -790,7 +848,8 @@ fn mirror_loop(
                         tracing::warn!(
                             error = %e,
                             db = %db_path.display(),
-                            "could not save changes to PostgreSQL; they are kept locally and \
+                            database = product,
+                            "could not save changes to the database; they are kept locally and \
                              retried"
                         );
                         outage_logged = true;
@@ -808,7 +867,7 @@ fn mirror_loop(
                     Ok(())
                 } else {
                     Err(format!(
-                        "{} PostgreSQL change(s) were not saved before shutdown (they are in \
+                        "{} database change(s) were not saved before shutdown (they are in \
                          the local database, which is uploaded at the next start instead of \
                          pulled)",
                         pending.len()
@@ -856,9 +915,32 @@ mod tests {
             pk: vec!["cta_id".into()],
         };
         assert_eq!(
-            t.upsert_sql(),
+            t.upsert_sql(Dialect::Postgres),
             "INSERT INTO \"americasm_whitelist\" (\"cta_id\", \"added_unix_secs\") VALUES ($1, $2) \
              ON CONFLICT (\"cta_id\") DO UPDATE SET \"added_unix_secs\" = EXCLUDED.\"added_unix_secs\""
         );
+        assert_eq!(
+            t.upsert_sql(Dialect::MariaDb),
+            "INSERT INTO \"americasm_whitelist\" (\"cta_id\", \"added_unix_secs\") VALUES ($1, $2) \
+             ON DUPLICATE KEY UPDATE \"added_unix_secs\" = VALUES(\"added_unix_secs\")"
+        );
+    }
+
+    #[test]
+    fn mysql_gets_finite_numbers_and_postgres_keeps_nan() {
+        let text = |f: f64, d| sqlite_value_text(ValueRef::Real(f), d).unwrap().unwrap();
+        assert_eq!(text(f64::NAN, Dialect::Postgres), "NaN");
+        assert_eq!(text(f64::NEG_INFINITY, Dialect::Postgres), "-Infinity");
+        assert_eq!(text(f64::NAN, Dialect::MySql), "0.0");
+        assert_eq!(text(f64::INFINITY, Dialect::MariaDb).parse::<f64>().unwrap(), f64::MAX);
+        assert_eq!(text(1.5, Dialect::MySql), "1.5");
+    }
+
+    #[test]
+    fn mysql_keys_are_bounded_text() {
+        assert_eq!(pg_type(ColKind::Text, Dialect::MySql, true), "VARCHAR(255)");
+        assert_eq!(pg_type(ColKind::Text, Dialect::MySql, false), "LONGTEXT");
+        assert_eq!(pg_type(ColKind::Text, Dialect::Postgres, true), "TEXT");
+        assert!(meta_table_ddl(Dialect::MySql).contains("\"key\" VARCHAR(255) PRIMARY KEY"));
     }
 }

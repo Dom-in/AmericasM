@@ -1852,7 +1852,7 @@ fn validate_typed_toml_value(
                     key: Some(key.to_owned()),
                     message: format!("invalid '{key}' ({reason})"),
                     fix: format!(
-                        "Fix '{key}' (for example: postgres://user:pass@host:5432/db) or remove it to use the local SQLite database."
+                        "Fix '{key}' (for example: postgres://user:pass@host:5432/db or mysql://user:pass@host:3306/db) or remove it to use the local SQLite database."
                     ),
                 });
             }
@@ -2473,7 +2473,8 @@ pub struct ServerConfig {
     /// Optional path to crash-safe off-tick SQLite WAL database (default `Some("cta_server.db")`
     /// in CLI binary; auto-imports legacy `characters.json`/`economy.json`/`bans.json` on first boot).
     pub db_path: Option<PathBuf>,
-    /// Optional database DSN (`sqlite://...` or `postgres://...` / `postgresql://...`).
+    /// Optional database DSN (`sqlite://...`, `postgres://...` / `postgresql://...`, `mysql://...`
+    /// or `mariadb://...`).
     /// Defaults to `None` -> zero-config SQLite WAL (`americasm.db`).
     pub database_url: Option<String>,
     /// Optional path to persistent `bans.json` (default `Some("bans.json")` in CLI binary).

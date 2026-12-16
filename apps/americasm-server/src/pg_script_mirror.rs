@@ -28,8 +28,8 @@ use americasm_script_cs::json::J;
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
-use crate::pg_mirror::{META_TABLE, local_instance_id, pg_meta, qi};
-use crate::pg_wire::{PgConfig, PgConn, PgError};
+use crate::pg_mirror::{META_TABLE, local_instance_id, meta_upsert_sql, pg_meta, qi};
+use crate::remote_db::{DbError, Dialect, RemoteConfig, RemoteConn};
 
 const KVP_TABLE: &str = "resource_kvp";
 /// `server_meta` key: number of script writes. Present once PostgreSQL has been used, and counted
@@ -43,11 +43,20 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
 const ROWS_PER_BATCH: usize = 500;
 
-const SCHEMA: &str = "\
-CREATE TABLE IF NOT EXISTS americasm_script_tables (\
- name TEXT PRIMARY KEY, schema JSONB NOT NULL, autoincrement BIGINT);\
-CREATE TABLE IF NOT EXISTS americasm_script_rows (\
- table_name TEXT NOT NULL, id BIGINT NOT NULL, data JSONB NOT NULL, PRIMARY KEY (table_name, id));";
+/// The two script data tables (`"schema"` is quoted: MySQL reserves the word).
+fn schema_sql(d: Dialect) -> [String; 2] {
+    let (key, json, opts) = (d.key_text(), d.json(), d.table_options());
+    [
+        format!(
+            "CREATE TABLE IF NOT EXISTS americasm_script_tables (name {key} PRIMARY KEY, \
+             \"schema\" {json} NOT NULL, autoincrement BIGINT){opts}"
+        ),
+        format!(
+            "CREATE TABLE IF NOT EXISTS americasm_script_rows (table_name {key} NOT NULL, \
+             id BIGINT NOT NULL, data {json} NOT NULL, PRIMARY KEY (table_name, id)){opts}"
+        ),
+    ]
+}
 
 /// One script table as PostgreSQL has it.
 #[derive(Debug, PartialEq, Eq)]
@@ -280,32 +289,26 @@ fn plan_table(
     Ok(state)
 }
 
-fn set_meta(pg: &mut PgConn, key: &str, value: &str) -> Result<(), PgError> {
-    pg.query(
-        &format!(
-            "INSERT INTO {META_TABLE} (key, value) VALUES ($1, $2) \
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
-        ),
-        &[Some(key), Some(value)],
-    )
-    .map(|_| ())
+fn set_meta(pg: &mut RemoteConn, key: &str, value: &str) -> Result<(), DbError> {
+    pg.query(&meta_upsert_sql(pg.dialect()), &[Some(key), Some(value)])
+        .map(|_| ())
 }
 
 /// Why a push did not happen.
 enum PushError {
-    Pg(PgError),
+    Pg(DbError),
     /// Another server took over the script data in this database.
     NotOwner,
 }
 
-impl From<PgError> for PushError {
-    fn from(e: PgError) -> Self {
+impl From<DbError> for PushError {
+    fn from(e: DbError) -> Self {
         Self::Pg(e)
     }
 }
 
 /// Sends `plan` in one transaction. `claim`: become the owner instead of checking for it.
-fn push(pg: &mut PgConn, plan: &Plan, instance: &str, claim: bool) -> Result<(), PushError> {
+fn push(pg: &mut RemoteConn, plan: &Plan, instance: &str, claim: bool) -> Result<(), PushError> {
     pg.batch("BEGIN")?;
     match push_in_transaction(pg, plan, instance, claim) {
         Ok(()) => Ok(pg.batch("COMMIT")?),
@@ -317,7 +320,7 @@ fn push(pg: &mut PgConn, plan: &Plan, instance: &str, claim: bool) -> Result<(),
 }
 
 fn push_in_transaction(
-    pg: &mut PgConn,
+    pg: &mut RemoteConn,
     plan: &Plan,
     instance: &str,
     claim: bool,
@@ -327,7 +330,7 @@ fn push_in_transaction(
     } else {
         // Locked until COMMIT, so a server that takes over waits for this push.
         let owner = pg.query(
-            &format!("SELECT value FROM {META_TABLE} WHERE key = $1 FOR UPDATE"),
+            &format!("SELECT value FROM {META_TABLE} WHERE \"key\" = $1 FOR UPDATE"),
             &[Some(PG_OWNER)],
         )?;
         let owner = owner.first().and_then(|r| r.first());
@@ -348,12 +351,19 @@ fn push_in_transaction(
             &[Some(name)],
         )?;
     }
+    let dialect = pg.dialect();
+    let table_upsert = format!(
+        "INSERT INTO americasm_script_tables (name, \"schema\", autoincrement) \
+         VALUES ($1, $2, $3){}",
+        dialect.upsert_tail(
+            &["name".to_owned()],
+            &["\"schema\"".to_owned(), "autoincrement".to_owned()]
+        )
+    );
     for name in &plan.tables {
         let t = &plan.next[name];
         pg.query(
-            "INSERT INTO americasm_script_tables (name, schema, autoincrement) \
-             VALUES ($1, $2, $3) ON CONFLICT (name) DO UPDATE SET \
-             schema = EXCLUDED.schema, autoincrement = EXCLUDED.autoincrement",
+            &table_upsert,
             &[
                 Some(name),
                 Some(&t.schema),
@@ -383,8 +393,13 @@ fn push_in_transaction(
             })
             .collect();
         pg.pipeline(
-            "INSERT INTO americasm_script_rows (table_name, id, data) VALUES ($1, $2, $3) \
-             ON CONFLICT (table_name, id) DO UPDATE SET data = EXCLUDED.data",
+            &format!(
+                "INSERT INTO americasm_script_rows (table_name, id, data) VALUES ($1, $2, $3){}",
+                dialect.upsert_tail(
+                    &["table_name".to_owned(), "id".to_owned()],
+                    &["data".to_owned()]
+                )
+            ),
             &sets,
         )?;
     }
@@ -392,7 +407,7 @@ fn push_in_transaction(
     Ok(())
 }
 
-/// A script table as read from PostgreSQL.
+/// A script table as read from the database.
 struct StoredTable {
     name: String,
     schema: String,
@@ -400,11 +415,11 @@ struct StoredTable {
     rows: Vec<(i64, String)>,
 }
 
-fn fetch(pg: &mut PgConn) -> Result<Vec<StoredTable>, String> {
+fn fetch(pg: &mut RemoteConn) -> Result<Vec<StoredTable>, String> {
     let bad = |what: &str| format!("americasm_script_{what} has an unreadable row");
     let tables = pg
         .query(
-            "SELECT name, schema, autoincrement FROM americasm_script_tables ORDER BY name",
+            "SELECT name, \"schema\", autoincrement FROM americasm_script_tables ORDER BY name",
             &[],
         )
         .map_err(|e| format!("read script tables: {e}"))?;
@@ -568,12 +583,15 @@ fn start_action(
     }
 }
 
-/// What PostgreSQL holds after [`startup_sync`], for [`PgScriptMirror::spawn`].
+/// What the database holds after [`startup_sync`], for [`PgScriptMirror::spawn`].
 pub struct SyncedScripts(Pushed);
 
-/// Reconciles the local script data with PostgreSQL (after the core tables' own sync, which
+/// Reconciles the local script data with the database (after the core tables' own sync, which
 /// creates the meta table). `None`: the script data stays local.
-pub fn startup_sync(sqlite: &Connection, cfg: &PgConfig) -> Result<Option<SyncedScripts>, String> {
+pub fn startup_sync(
+    sqlite: &Connection,
+    cfg: &RemoteConfig,
+) -> Result<Option<SyncedScripts>, String> {
     let instance = local_instance_id(sqlite)?;
     sqlite
         .execute(
@@ -582,9 +600,12 @@ pub fn startup_sync(sqlite: &Connection, cfg: &PgConfig) -> Result<Option<Synced
         )
         .map_err(|e| format!("create script write counter: {e}"))?;
     let local_seq = read_seq(sqlite)?.unwrap_or(0);
-    let mut pg = PgConn::connect(cfg).map_err(|e| e.to_string())?;
-    pg.batch(SCHEMA)
-        .map_err(|e| format!("create script data tables: {e}"))?;
+    let mut pg = RemoteConn::connect(cfg).map_err(|e| e.to_string())?;
+    let name = pg.dialect().name();
+    for stmt in schema_sql(pg.dialect()) {
+        pg.batch(&stmt)
+            .map_err(|e| format!("create script data tables: {e}"))?;
+    }
     let owner = pg_meta(&mut pg, PG_OWNER).map_err(|e| e.to_string())?;
     let pg_seq = pg_meta(&mut pg, PG_SEQ)
         .map_err(|e| e.to_string())?
@@ -600,28 +621,30 @@ pub fn startup_sync(sqlite: &Connection, cfg: &PgConfig) -> Result<Option<Synced
     match action {
         Start::StayLocal => {
             tracing::warn!(
-                "PostgreSQL holds the script data of another server, and this server has script \
-                 data of its own: it stays in the local database. Give each server its own \
-                 PostgreSQL database to store script data there"
+                database = name,
+                "the database holds the script data of another server, and this server has \
+                 script data of its own: it stays in the local database. Give each server its \
+                 own database to store script data there"
             );
             return Ok(None);
         }
         Start::Pull => {
             let rows = restore(sqlite, &fetch(&mut pg)?)?;
-            tracing::info!(rows, "loaded script data from PostgreSQL");
+            tracing::info!(rows, database = name, "loaded script data from the database");
         }
         Start::Upload => {}
     }
     let mut plan = plan(sqlite, None)?;
     if action == Start::Pull {
-        // PostgreSQL has these rows already; only the owner and the counter change.
+        // The database has these rows already; only the owner and the counter change.
         plan.full = false;
         plan.tables.clear();
         plan.upserts.clear();
     } else {
         tracing::info!(
             rows = plan.upserts.len(),
-            "uploading script data to PostgreSQL"
+            database = name,
+            "uploading script data to the database"
         );
     }
     match push(&mut pg, &plan, &instance, true) {
@@ -653,7 +676,11 @@ pub struct PgScriptMirror {
 }
 
 impl PgScriptMirror {
-    pub fn spawn(db_path: &Path, cfg: PgConfig, synced: SyncedScripts) -> Result<Self, String> {
+    pub fn spawn(
+        db_path: &Path,
+        cfg: RemoteConfig,
+        synced: SyncedScripts,
+    ) -> Result<Self, String> {
         let sqlite = Connection::open(db_path)
             .map_err(|e| format!("open {} for script data: {e}", db_path.display()))?;
         let _ = sqlite.busy_timeout(Duration::from_secs(2));
@@ -669,7 +696,7 @@ impl PgScriptMirror {
         let join = thread::Builder::new()
             .name("americasm-pg-script".to_owned())
             .spawn(move || pusher.run(&rx))
-            .map_err(|e| format!("spawn PostgreSQL script data thread: {e}"))?;
+            .map_err(|e| format!("spawn script data thread: {e}"))?;
         Ok(Self {
             tx,
             join: Some(join),
@@ -707,9 +734,9 @@ impl Drop for PgScriptMirror {
 
 struct Pusher {
     sqlite: Connection,
-    cfg: PgConfig,
+    cfg: RemoteConfig,
     instance: String,
-    pg: Option<PgConn>,
+    pg: Option<RemoteConn>,
     /// `None` after a failed push: it may or may not have been applied, so the next sends all.
     pushed: Option<Pushed>,
 }
@@ -745,7 +772,10 @@ impl Pusher {
                     next = Instant::now() + PUSH_INTERVAL;
                     backoff = Duration::from_secs(1);
                     if outage_logged {
-                        tracing::info!("script data is saved to PostgreSQL again");
+                        tracing::info!(
+                            database = self.cfg.product(),
+                            "script data is saved to the database again"
+                        );
                         outage_logged = false;
                     }
                 }
@@ -756,16 +786,17 @@ impl Pusher {
                     if !outage_logged {
                         tracing::warn!(
                             error = %e,
-                            "could not save script data to PostgreSQL; it is kept locally and \
-                             retried"
+                            database = self.cfg.product(),
+                            "could not save script data to the database; it is kept locally \
+                             and retried"
                         );
                         outage_logged = true;
                     }
                 }
                 Err(None) => {
                     tracing::error!(
-                        "another server took over the script data in this PostgreSQL database; \
-                         this server's script data is now only saved locally"
+                        "another server took over the script data in this database; this \
+                         server's script data is now only saved locally"
                     );
                     return;
                 }
@@ -778,7 +809,7 @@ impl Pusher {
         let plan = plan(&self.sqlite, self.pushed.as_ref()).map_err(Some)?;
         let mut pg = match self.pg.take() {
             Some(pg) if !pg.is_broken() => pg,
-            _ => PgConn::connect(&self.cfg).map_err(|e| Some(e.to_string()))?,
+            _ => RemoteConn::connect(&self.cfg).map_err(|e| Some(e.to_string()))?,
         };
         self.pushed = None;
         match push(&mut pg, &plan, &self.instance, false) {
