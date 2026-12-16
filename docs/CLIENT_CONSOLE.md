@@ -76,6 +76,7 @@ Developer mode is on when either is true:
 | `gadget <rod\|binoculars\|flashlight\|off>` | Holds a gadget. |
 | `hudhide <wheel\|off\|id,id,...>`, `hudshow <id\|off>` | Hide or keep game HUD parts. |
 | `streamproof [folder]` | Checks custom content mounting. |
+| `streamreset` | Forget the current server's saved game-file choice for the next join. Verified servers still skip the prompt. Restart the game to unload files already mounted. |
 | `voice_vol <id> <0.0-2.0>`, `voice_mute <id>`, `voice_vad [on\|off]`, `voice_test` | Voice settings. |
 | `block`, `unblock`, `blocks` | Player blocking, see [player blocking](PLAYER_BLOCKING.md). |
 
