@@ -455,6 +455,8 @@ interface AmericasmExports_americasm_queue {
 
 /** Live server and client resource performance monitor (/resmon) wired to runtime telemetry & Flat Industrial HUD (v2.0.0) */
 interface AmericasmExports_americasm_resmon {
+  /** Returns each player's latest client Lua tick report (avgUs, peakUs, at). */
+  GetClientSamples(): Record<string, any>[];
   /** Returns client peak tick duration, sample count, and latest server snapshot. */
   GetClientTelemetry(): Record<string, any>;
   /** Returns bounded telemetry history ring buffer. */

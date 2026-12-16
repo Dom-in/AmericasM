@@ -9,6 +9,8 @@ local resourceSamples = {} -- [resName] = { lastMs, peakMs, samples }
 local history = {}
 local lastSnapshotRequestAt = {} -- [playerId] = unixTimestamp
 local SNAPSHOT_COOLDOWN_SECS = 2
+local clientSamples = {} -- [playerId] = { avgUs, peakUs, at }
+local CLIENT_SAMPLE_MIN_SECS = 1
 
 local function parsePlayerId(raw)
     local n = tonumber(raw)
@@ -169,10 +171,30 @@ RegisterNetEvent("cta:resmon:requestSnapshot", function()
     TriggerClientEvent("cta:resmon:snapshot", pid, publishTelemetry())
 end)
 
+-- Client Lua tick report (sent every 2 s while the overlay or client sampling is on).
+RegisterNetEvent("resmon:client_sample", function(avgUs, peakUs)
+    local pid = parsePlayerId(source)
+    if pid == nil then
+        return
+    end
+    local avg, peak = tonumber(avgUs), tonumber(peakUs)
+    if not ResmonIsFiniteNumber(avg) or not ResmonIsFiniteNumber(peak)
+        or avg < 0 or peak < 0 or avg > 1e7 or peak > 1e7 then
+        return
+    end
+    local now = os.time()
+    local prev = clientSamples[pid]
+    if prev ~= nil and now - prev.at < CLIENT_SAMPLE_MIN_SECS then
+        return
+    end
+    clientSamples[pid] = { avgUs = math.floor(avg), peakUs = math.floor(peak), at = now }
+end)
+
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
         lastSnapshotRequestAt[pid] = nil
+        clientSamples[pid] = nil
     end
 end)
 
@@ -206,6 +228,14 @@ end)
 
 exports("GetSampleHistory", function()
     return history
+end)
+
+exports("GetClientSamples", function()
+    local out = {}
+    for pid, sample in pairs(clientSamples) do
+        out[#out + 1] = { playerId = pid, avgUs = sample.avgUs, peakUs = sample.peakUs, at = sample.at }
+    end
+    return out
 end)
 
 AddEventHandler("onResourceStart", function(resName)

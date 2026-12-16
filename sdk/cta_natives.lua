@@ -259,6 +259,7 @@ lib = {}
 ---@field SetPriorityTier fun(identifier: string, tier: string): boolean Assigns a queue priority tier override.
 
 ---@class AmericasmExports_americasm_resmon
+---@field GetClientSamples fun(): table[] Returns each player's latest client Lua tick report (avgUs, peakUs, at).
 ---@field GetClientTelemetry fun(): table Returns client peak tick duration, sample count, and latest server snapshot.
 ---@field GetSampleHistory fun(): table[] Returns bounded telemetry history ring buffer.
 ---@field GetTelemetrySnapshot fun(): table Returns live server tick & resource performance telemetry snapshot.

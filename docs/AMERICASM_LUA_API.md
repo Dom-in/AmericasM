@@ -3390,6 +3390,7 @@ Live server and client resource performance monitor (/resmon) wired to runtime t
 | `exports["americasm-resmon"].GetTelemetrySnapshot` | `()` | `table` | Returns live server tick & resource performance telemetry snapshot. |
 | `exports["americasm-resmon"].RecordResourceSample` | `(resName: string, ms: number)` | `table` | Records a bounded per-resource tick sample. |
 | `exports["americasm-resmon"].GetSampleHistory` | `()` | `table[]` | Returns bounded telemetry history ring buffer. |
+| `exports["americasm-resmon"].GetClientSamples` | `()` | `table[]` | Returns each player's latest client Lua tick report (avgUs, peakUs, at). |
 
 #### Client Exports
 

@@ -19,6 +19,7 @@ server = [
     { name = "GetTelemetrySnapshot", params = [], returns = "table", description = "Returns live server tick & resource performance telemetry snapshot." },
     { name = "RecordResourceSample", params = ["resName: string", "ms: number"], returns = "table", description = "Records a bounded per-resource tick sample." },
     { name = "GetSampleHistory", params = [], returns = "table[]", description = "Returns bounded telemetry history ring buffer." },
+    { name = "GetClientSamples", params = [], returns = "table[]", description = "Returns each player's latest client Lua tick report (avgUs, peakUs, at)." },
 ]
 client = [
     { name = "IsResmonVisible", params = [], returns = "boolean", description = "Returns true when the client resmon HUD strip is visible." },
