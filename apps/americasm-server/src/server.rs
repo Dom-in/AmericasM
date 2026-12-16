@@ -12220,9 +12220,13 @@ impl Server {
                 .get(c.identity_id.as_str())
                 .is_some_and(|r| r.locked);
             if locked {
+                // Create can lock the record while the player is still on the stage (the
+                // Creator is closing), so the one exit off the stage stays allowed. No entry.
                 c.creator_stage_entry_allowed = false;
-                c.in_character_creator = false;
-                return false;
+                if target_on_stage {
+                    return false;
+                }
+                return std::mem::take(&mut c.in_character_creator);
             }
             if target_on_stage {
                 if c.in_character_creator {
@@ -14592,9 +14596,10 @@ impl Server {
                     {
                         self.set_player_routing_bucket(client_id, DEFAULT_ROUTING_BUCKET);
                     }
+                    // Keep `in_character_creator`: the move off the stage to wherever the server
+                    // spawns the new character is the one exit, consumed in the state handler.
                     if let Some(c) = self.clients.get_mut(&client_id) {
                         c.creator_stage_entry_allowed = false;
-                        c.in_character_creator = false;
                     }
                     // The client now moves the player back from the Creator stage.
                     if let Some(pos) = self

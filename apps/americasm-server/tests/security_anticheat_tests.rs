@@ -1360,6 +1360,69 @@ fn sec_high_01_unlocked_player_cannot_repeatable_teleport_via_creator_stage() {
     );
 }
 
+/// Live 3.2.0 (ASX identity): the character is saved and locked while the player is still in the
+/// Creator, and stage positions keep arriving until the Creator closes. The one exit off the stage
+/// must still be accepted after that; jumping back onto the stage must not.
+#[test]
+fn sec_high_01_character_locked_on_stage_still_gets_its_one_exit() {
+    let (Some((stage, _)), Some((landing, _))) = (
+        americasm_proto::CREATOR_STAGE,
+        americasm_proto::NEW_CHARACTER_SPAWN,
+    ) else {
+        return;
+    };
+    let mut sim = TestSim::new(ServerConfig {
+        enable_anticheat: true,
+        anticheat: AntiCheatConfig {
+            enabled: true,
+            policy: AntiCheatPolicy {
+                teleport: AntiCheatAction::Snapback,
+                ..Default::default()
+            },
+        },
+        ..ServerConfig::default()
+    });
+    let player = sim.join("LockedOnStage");
+    let spawn = [stage[0] + 4000.0, stage[1] + 4000.0, 60.0];
+    sim.send_pos(player, spawn);
+    sim.pump(Duration::from_millis(120));
+    sim.send_pos(player, stage);
+    sim.pump(Duration::from_millis(120));
+    // Time in the Creator outlasts the entry grace.
+    sim.pump(Duration::from_millis(5200));
+    sim.send_pos(player, stage);
+    sim.pump(Duration::from_millis(120));
+    let _ = sim.clients[player].send_character_create(&americasm_proto::CharacterCreateRequest {
+        appearance: americasm_proto::CharacterAppearance {
+            first_name: "Locked".to_owned(),
+            last_name: "Exit".to_owned(),
+            ped_model: 0x682F_7549_0EDA_43FB,
+            ..americasm_proto::CharacterAppearance::default()
+        },
+    });
+    sim.pump(Duration::from_millis(200));
+    // Locked now, but the Creator is still closing.
+    sim.send_pos(player, [stage[0] + 0.2, stage[1], stage[2]]);
+    sim.pump(Duration::from_millis(120));
+    sim.send_pos(player, landing);
+    sim.pump(Duration::from_millis(120));
+    let after_exit = sim.force_teleports[player].len();
+    assert_eq!(
+        after_exit, 0,
+        "leaving the Creator stage after the character was locked was snapped back"
+    );
+
+    sim.pump(Duration::from_millis(5200));
+    sim.send_pos(player, landing);
+    sim.pump(Duration::from_millis(60));
+    sim.send_pos(player, stage);
+    sim.pump(Duration::from_millis(120));
+    assert!(
+        sim.force_teleports[player].len() > after_exit,
+        "a locked character jumped back onto the Creator stage without a snap-back"
+    );
+}
+
 #[test]
 fn sec_high_02_raw_shop_appearance_without_paid_order_is_rejected_when_shops_active() {
     let mut cfg = ServerConfig {
