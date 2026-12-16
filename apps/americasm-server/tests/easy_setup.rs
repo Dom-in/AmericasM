@@ -249,9 +249,15 @@ fn startup_error_unknown_key_suggests_closest_valid_key() {
 fn startup_public_ip_hint_respects_existing_privacy_setting() {
     let dir = unique_tmp_dir("privacy_hint");
     let hint = "server IP is public in the server list; set sv_privacy = true to hide it";
-    for (setting, expected) in [("sv_privacy = false", 1), ("sv_privacy = true", 0), ("", 0)] {
+    for (visibility, setting, expected) in [
+        ("private", "sv_privacy = false", 0),
+        ("public", "sv_privacy = false", 1),
+        ("public-whitelisted", "sv_privacy = false", 1),
+        ("public", "sv_privacy = true", 0),
+        ("public", "", 0),
+    ] {
         let config = format!(
-            "[visibility]\n{setting}\n[resources]\nresources_dir = \"missing\"\nenabled_resources = [\"americasm-lib\"]\n"
+            "[visibility]\nvisibility = \"{visibility}\"\n{setting}\n[resources]\nresources_dir = \"missing\"\nenabled_resources = [\"americasm-lib\"]\n"
         );
         let path = dir.join("server.toml");
         fs::write(&path, &config).unwrap();
