@@ -908,12 +908,14 @@ fn run_init_setup(cli: &Cli) -> Result<()> {
 
     let toml_text = render_server_toml(&setup);
     if cli.preset.is_some() {
-        let mut file = std::fs::File::create_new(&cli.config)
+        let mut file = americasm_server::config::private_file_options()
+            .create_new(true)
+            .open(&cli.config)
             .with_context(|| format!("--preset needs a new config path: {}", cli.config.display()))?;
         file.write_all(toml_text.as_bytes())
             .with_context(|| format!("failed to write {}", cli.config.display()))?;
     } else {
-        std::fs::write(&cli.config, toml_text)
+        americasm_server::config::write_config_atomically(&cli.config, &toml_text)
             .with_context(|| format!("failed to write {}", cli.config.display()))?;
     }
     let token_path = cli

@@ -1060,6 +1060,19 @@ pub fn patch_server_toml_keys(existing: &str, updates: &[(&str, &[&str], String)
     out
 }
 
+/// Options for creating a file that can hold passwords or tokens: on Unix it is created readable
+/// and writable by its owner only (Windows keeps the folder's permissions).
+pub fn private_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
 /// Writes `text` to a temporary file next to `path` and renames it into place, so an
 /// interrupted save never leaves a truncated config (audit setup-01).
 pub fn write_config_atomically(path: &Path, text: &str) -> io::Result<()> {
@@ -1069,7 +1082,19 @@ pub fn write_config_atomically(path: &Path, text: &str) -> io::Result<()> {
         .unwrap_or_default();
     tmp_name.push(".tmp");
     let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, text)?;
+    {
+        let mut file = private_file_options().truncate(true).open(&tmp_path)?;
+        // The config can hold passwords and tokens: a new one is readable by its owner only, and
+        // a save keeps whatever the host's admin set on the existing file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+    }
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -1228,7 +1253,7 @@ pub fn format_startup_summary_card_with_asset_port(
 /// Atomically creates a default `server.toml` at `path` if it does not already exist.
 /// Returns `Ok(true)` if a new file was written, or `Ok(false)` if it already existed.
 pub fn write_default_server_toml(path: &Path) -> io::Result<bool> {
-    match OpenOptions::new().write(true).create_new(true).open(path) {
+    match private_file_options().create_new(true).open(path) {
         Ok(mut file) => {
             file.write_all(DEFAULT_SERVER_TOML.as_bytes())?;
             file.flush()?;
@@ -1284,7 +1309,7 @@ pub fn render_first_run_server_toml(resources_dir: Option<&Path>) -> String {
 /// Atomically creates a commented first-run `server.toml` at `path` if it does not already exist.
 /// Returns `Ok(true)` if a new file was written, or `Ok(false)` if it already existed.
 pub fn write_first_run_server_toml(path: &Path, resources_dir: Option<&Path>) -> io::Result<bool> {
-    match OpenOptions::new().write(true).create_new(true).open(path) {
+    match private_file_options().create_new(true).open(path) {
         Ok(mut file) => {
             let content = render_first_run_server_toml(resources_dir);
             file.write_all(content.as_bytes())?;
@@ -4271,6 +4296,29 @@ fn parse_bool(s: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_config_is_private_and_a_save_keeps_the_mode_the_admin_chose() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("americasm_cfg_mode_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.toml");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        write_config_atomically(&path, "name = \"a\"\n").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        let first_run = dir.join("first-run.toml");
+        assert!(write_first_run_server_toml(&first_run, None).unwrap());
+        assert_eq!(mode(&first_run), 0o600);
+        let default = dir.join("default.toml");
+        assert!(write_default_server_toml(&default).unwrap());
+        assert_eq!(mode(&default), 0o600);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        write_config_atomically(&path, "name = \"b\"\n").unwrap();
+        assert_eq!(mode(&path), 0o640);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "name = \"b\"\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn story_section_sets_switches_and_rejects_typos() {
