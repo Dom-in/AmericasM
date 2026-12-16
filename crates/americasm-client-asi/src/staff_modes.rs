@@ -7,7 +7,7 @@
 //!   sits behind the ped and the ped is moved with it, so the server and the area streaming
 //!   follow. The server hides the player from everyone else meanwhile.
 //! - `admin:spectate`: a camera that orbits the watched player (arrows turn, `W`/`S` zoom). The
-//!   frozen staff ped waits under the target so the server keeps streaming that area; it is
+//!   frozen staff ped waits beside the target so the server keeps streaming that area; it is
 //!   hidden from everyone else.
 //!
 //! This module holds the maths; the runtime owns freezing the ped, gating game input, polling
@@ -39,8 +39,9 @@ pub const SPECTATE_DIST_DEFAULT_M: f32 = 6.0;
 pub const SPECTATE_DIST_MIN_M: f32 = 2.0;
 pub const SPECTATE_DIST_MAX_M: f32 = 25.0;
 pub const SPECTATE_ZOOM_MPS: f32 = 8.0;
-/// The spectating ped waits this far under the target.
-pub const SPECTATE_PED_BELOW_M: f32 = 3.0;
+/// The spectating ped stands this far beside the target, on the target's ground (a spot under
+/// the ground let it fall through the map).
+pub const SPECTATE_PED_SIDE_M: f32 = 1.5;
 /// The spectating ped is moved again once the target is this far from it.
 pub const SPECTATE_FOLLOW_SLACK_M: f32 = 15.0;
 
@@ -194,9 +195,9 @@ impl Orbit {
     }
 }
 
-/// Where the spectating ped waits for a target at `target`.
+/// Where the spectating ped waits for a target at `target`: beside it, at its height.
 pub fn spectate_ped_spot(target: [f32; 3]) -> [f32; 3] {
-    [target[0], target[1], target[2] - SPECTATE_PED_BELOW_M]
+    [target[0] + SPECTATE_PED_SIDE_M, target[1], target[2]]
 }
 
 /// Whether the spectating ped at `ped` should move to `spot` again.
@@ -301,7 +302,8 @@ mod tests {
     #[test]
     fn the_spectating_ped_follows_with_slack() {
         let spot = spectate_ped_spot([0.0, 0.0, 10.0]);
-        assert!(close(spot[2], 10.0 - SPECTATE_PED_BELOW_M));
+        assert!(close(spot[2], 10.0), "never under the ground");
+        assert!(close(spot[0], SPECTATE_PED_SIDE_M));
         assert!(spectate_needs_follow(None, spot));
         assert!(!spectate_needs_follow(Some(spot), spot));
         assert!(!spectate_needs_follow(Some([5.0, 5.0, spot[2]]), spot));

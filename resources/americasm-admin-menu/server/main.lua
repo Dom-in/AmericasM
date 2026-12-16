@@ -217,7 +217,7 @@ local function executeAdminAction(src, action, args)
         spectateTarget[actorPid] = targetPid
         SetStateBag("player:" .. tostring(actorPid), "admin:spectate", targetPid, true)
         if type(SetPlayerCoords) == "function" then
-            pcall(SetPlayerCoords, actorPid, tx, ty, tz - 3.0)
+            pcall(SetPlayerCoords, actorPid, tx + 1.5, ty, tz)
         end
         TriggerClientEvent("cta:adminmenu:setSpectate", actorPid, targetPid)
         appendAudit(actorPid, "spectate", "target=#" .. tostring(targetPid))
@@ -345,6 +345,24 @@ RegisterNetEvent("cta:adminmenu:action", function(action, args)
     end
     local ok, msg = executeAdminAction(pid, action, args)
     notifyStaff(pid, ok and msg or ("[DENIED] " .. tostring(msg)))
+end)
+
+-- Staff who die (traffic, a fall) leave noclip and spectate, so they don't respawn hidden.
+AddEventHandler("playerDied", function(playerId)
+    local pid = parsePlayerId(playerId) or parsePlayerId(source)
+    if pid == nil then
+        return
+    end
+    if noclipActive[pid] then
+        noclipActive[pid] = nil
+        SetStateBag("player:" .. tostring(pid), "admin:noclip", false, true)
+        TriggerClientEvent("cta:adminmenu:setNoclip", pid, false)
+        appendAudit(pid, "noclip", "off (died)")
+    end
+    if spectateTarget[pid] ~= nil then
+        endSpectate(pid, false)
+        appendAudit(pid, "spectate", "off (died)")
+    end
 end)
 
 AddEventHandler("playerDropped", function(playerId)

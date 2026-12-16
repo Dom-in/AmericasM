@@ -41,3 +41,4 @@ Test.assert(type(r4) == "table" and r4.ok == false, "spectating a player who is 
 Test.grantAce("identifier.cta:0000000000000001", "admin.dv", true)
 local r5 = Test.callServerExport("americasm-admin-menu", "ExecuteAction", 1, "dv", {})
 Test.assert(type(r5) == "table" and r5.ok == false and string.find(r5.message, "no vehicle", 1, true) ~= nil, "dv with no car near reports it: " .. tostring(r5 and r5.message))
+

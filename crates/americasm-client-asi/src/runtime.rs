@@ -1305,6 +1305,10 @@ struct StaffSession {
     /// Freeze is applied again now and then: photo mode or a respawn can lift it.
     last_freeze: Option<Instant>,
     last_teleport: Option<Instant>,
+    /// Where `admin:frozen` holds the ped (freeze without a staff camera).
+    freeze_anchor: Option<([f32; 3], f32)>,
+    /// Health is topped up while a staff camera is on: traffic can't kill a hovering admin.
+    last_heal: Option<Instant>,
 }
 
 /// Which staff camera (and which spectate target), to spot a change of mode.
@@ -1326,6 +1330,10 @@ impl StaffSession {
 const STAFF_REFREEZE_EVERY: Duration = Duration::from_secs(1);
 /// Noclip moves the ped at most this often (the camera itself moves every frame).
 const STAFF_NOCLIP_TELEPORT_EVERY: Duration = Duration::from_millis(33);
+/// A frozen player who drifted further than this from the freeze spot is put back.
+const STAFF_FREEZE_DRIFT_M: f32 = 0.3;
+const STAFF_FREEZE_SNAP_EVERY: Duration = Duration::from_millis(100);
+const STAFF_HEAL_EVERY: Duration = Duration::from_millis(500);
 
 fn staff_release(rt: &mut AsiRuntime, title: DiscoveredTitle, local_ped: usize, reason: &str) {
     let had_camera = rt.staff.owns_camera();
@@ -1404,6 +1412,19 @@ fn tick_staff_modes(
         (None, _) => StaffCamera::Off,
     };
     let entering = staff_camera_kind(rt.staff.camera) != staff_camera_kind(wanted);
+    // Freeze without a camera holds the ped on the spot where the freeze began; the physics
+    // freeze alone does not stop scripted or pad movement.
+    if matches!(wanted, StaffCamera::Off) && bags.frozen {
+        if rt.staff.freeze_anchor.is_none() {
+            rt.staff.freeze_anchor = Some((lp.pos, lp.heading));
+            crate::diag_log::log(
+                "staff_mode",
+                &format!("on=frozen pos=[{:.1},{:.1},{:.1}]", lp.pos[0], lp.pos[1], lp.pos[2]),
+            );
+        }
+    } else {
+        rt.staff.freeze_anchor = None;
+    }
     if entering {
         if !matches!(wanted, StaffCamera::Off) && rt.photo.is_some() {
             stop_photo_mode(rt, title, "staff camera", None);
@@ -1457,8 +1478,44 @@ fn tick_staff_modes(
         crate::photo_mode::PhotoInput::default()
     };
 
+    if rt.staff.owns_camera()
+        && rt
+            .staff
+            .last_heal
+            .is_none_or(|t| now.saturating_duration_since(t) >= STAFF_HEAL_EVERY)
+    {
+        rt.staff.last_heal = Some(now);
+        let _ = unsafe {
+            engine_set_ped_health(
+                title.base,
+                &title.combat_veh_sync,
+                local_ped,
+                SERVER_FULL_HEALTH,
+                false,
+            )
+        };
+    }
+
     match &mut rt.staff.camera {
-        StaffCamera::Off => {}
+        StaffCamera::Off => {
+            if let Some((anchor, heading)) = rt.staff.freeze_anchor {
+                let drift = (lp.pos[0] - anchor[0]).hypot(lp.pos[1] - anchor[1]);
+                if drift > STAFF_FREEZE_DRIFT_M
+                    && lp.flags & player_flags::IN_VEHICLE == 0
+                    && rt.staff.last_teleport.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= STAFF_FREEZE_SNAP_EVERY
+                    })
+                {
+                    rt.staff.last_teleport = Some(now);
+                    let _ = unsafe {
+                        StandaloneWorldSync::teleport_local_ped(title, local_ped, anchor, heading)
+                    };
+                    let _ = unsafe {
+                        StandaloneWorldSync::set_local_ped_frozen(title, local_ped, true)
+                    };
+                }
+            }
+        }
         StaffCamera::Noclip(n) => {
             let moved = n.step(input, dt);
             let (pos, yaw, frame) = (n.pos, n.yaw, n.camera_frame());
