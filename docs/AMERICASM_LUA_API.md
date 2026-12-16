@@ -3861,7 +3861,7 @@ ASX police: cuffs, escort, search, fines, jail, dispatch calls and the MDT (peop
 
 ### `asx-radiostation` (`v0.2.0`)
 
-The server's own 24/7 station on the radio wheel, with its name and picture. The car radio sync plays it for everyone in and around the car.
+The server's own 24/7 station on the radio wheel, with its name and picture. With car radio sync on, everyone in and around the car hears it.
 
 #### Server Exports
 

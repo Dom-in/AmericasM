@@ -1,8 +1,7 @@
 -- asx-radiostation client.
 --
--- Puts the server's own 24/7 station on the radio wheel. Everything else is the client's own
--- car radio sync: anyone in a car picks the station on the wheel like any other, and everyone
--- in and around that car hears it.
+-- Puts the server's own 24/7 station on the radio wheel; players pick it like any other.
+-- With the client's car radio sync on, everyone in and around that car hears it too.
 
 -- Named again once the client is running: a call made while the resource loads can come
 -- before the game is ready for it.

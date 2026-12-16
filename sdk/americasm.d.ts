@@ -785,7 +785,7 @@ interface AmericasmExports_asx_police {
   RecentCalls(): Record<string, any>;
 }
 
-/** The server's own 24/7 station on the radio wheel, with its name and picture. The car radio sync plays it for everyone in and around the car. (v0.2.0) */
+/** The server's own 24/7 station on the radio wheel, with its name and picture. With car radio sync on, everyone in and around the car hears it. (v0.2.0) */
 interface AmericasmExports_asx_radiostation {
   /** The station: { name, url }. */
   GetStation(): Record<string, any>;

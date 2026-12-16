@@ -5,12 +5,12 @@
 -- you may play to your players.
 RadioConfig = {
     -- Name on the radio wheel.
-    Name = "Radio Eska",
+    Name = "Server Radio",
     -- Picture on the radio wheel: a PNG of this resource, listed under [stream] assets in
     -- resource.toml. Square works best; it is cropped to a square and scaled to 256 x 256.
     Picture = "media/station.png",
-    -- The live stream.
-    Url = "https://waw.ic.smcdn.pl/2330-1.mp3",
+    -- The live stream: replace this placeholder with your station's stream address.
+    Url = "https://example.com/live.mp3",
     -- Volume, 0.0 to 1.0, on top of each player's own radio volume.
     Volume = 0.8,
 }
