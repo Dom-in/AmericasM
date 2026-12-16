@@ -17,6 +17,80 @@ pub(crate) const MAX_SOUNDS_PER_PLAYER_PER_SEC: u32 = 10;
 /// A server-originated event for one resource, dispatched once the op batch is done.
 pub(crate) type ResourceEvent = (String, ScriptEvent);
 
+#[cfg(test)]
+#[test]
+fn server_ped_damage_reaches_only_the_owning_js_resource() {
+    use crate::resource_mgr::ResourceManager;
+    use americasm_script_lua::sandbox::LuaSandboxConfig;
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!(
+        "americasm_js_ped_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    for name in ["owner", "observer"] {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("resource.toml"),
+            format!(
+                "[resource]\nname = \"{name}\"\nversion = \"1.0.0\"\nruntime = \"js\"\n[scripts]\nserver = [\"main.js\"]\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("main.js"),
+            r#"
+let hit = [];
+let death = [];
+AddEventHandler("pedDamaged", (id, attacker, weapon, damage, left, lethal) => {
+    hit = [id, attacker, weapon, damage, left, lethal];
+});
+AddEventHandler("pedDied", (id, killer, weapon) => {
+    death = [id, killer, weapon];
+});
+exports.register("events", () => [hit, death]);
+"#,
+        )
+        .unwrap();
+    }
+    let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+    let (count, errors) = mgr.refresh();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(count, 2);
+    mgr.start("owner").unwrap();
+    mgr.start("observer").unwrap();
+    let death = ped_died_event(NetEntityId(42), PlayerId(7), 99);
+    let mut hit = ScriptEvent {
+        name: "pedDamaged".to_owned(),
+        source: None,
+        args: death.args.clone(),
+    };
+    hit.args.extend([
+        ScriptValue::Float(12.5),
+        ScriptValue::Float(0.0),
+        ScriptValue::Bool(true),
+    ]);
+    mgr.dispatch_event_to_resource("owner", &hit);
+    mgr.dispatch_event_to_resource("owner", &death);
+    assert_eq!(
+        mgr.call_export("owner", "events", vec![]).unwrap(),
+        ScriptValue::Array(vec![
+            ScriptValue::Array(hit.args),
+            ScriptValue::Array(death.args)
+        ])
+    );
+    assert_eq!(
+        mgr.call_export("observer", "events", vec![]).unwrap(),
+        ScriptValue::Array(vec![ScriptValue::Array(vec![]); 2])
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn ped_died_event(net_id: NetEntityId, killer: PlayerId, weapon_hash: u32) -> ScriptEvent {
     ScriptEvent {
         name: "pedDied".to_owned(),
