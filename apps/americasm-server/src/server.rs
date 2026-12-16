@@ -16261,6 +16261,19 @@ impl Server {
             }
         };
         if !authorized {
+            // A rider's radio write races their seat: one sent as they leave the car lands after
+            // the server has them out of it. Dropped, never a kick.
+            if matches!(delta.target, BagTarget::Entity(_))
+                && is_occupant_writable_entity_bag_key(&delta.key)
+            {
+                tracing::debug!(
+                    %sender_id,
+                    target = ?delta.target,
+                    key = %delta.key,
+                    "ignored car radio write from a player not in the car"
+                );
+                return;
+            }
             tracing::warn!(
                 security_event = "unauthorized_state_bag",
                 %sender_id,
@@ -24789,6 +24802,59 @@ mod tests {
             server.state_bags.get(BagTarget::Entity(car_id), "entity:radio"),
             Some(&BagValue::Int(0x1234)),
             "a player outside the car may not change its radio"
+        );
+        assert!(
+            server.clients.contains_key(&bystander),
+            "a refused radio write is ignored, never a kick"
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_radio_write_that_lands_after_leaving_the_car_is_ignored_not_kicked() {
+        let mut server = review_server();
+        let (driver, _c1) = review_connect(&mut server);
+        let (passenger, _c2) = review_connect(&mut server);
+        let now = server.started_at + Duration::from_secs(1);
+        let in_car = |pid: PlayerId, seat: i8, veh_net_id: NetEntityId| PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 1_000,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: seat,
+            pos: [10.0, 20.0, 30.0],
+            veh_net_id,
+            veh_pos: [10.0, 20.0, 30.0],
+            veh_model: 0x56c8_a501,
+            ..PlayerState::default()
+        };
+        server.handle_local_state(driver, in_car(driver, 0, NetEntityId::NONE), now);
+        let (car_id, _) = server.entity_authority.player_seat(driver).unwrap();
+        server.handle_local_state(
+            passenger,
+            in_car(passenger, 1, car_id),
+            now + Duration::from_millis(10),
+        );
+        server.exit_player_vehicle(passenger, now + Duration::from_millis(20));
+        assert_eq!(server.entity_authority.player_seat(passenger), None);
+        server.handle_state_bag_write(
+            passenger,
+            StateBagDelta {
+                target: BagTarget::Entity(car_id),
+                key: "entity:radio".to_owned(),
+                value: BagValue::Int(0x1234),
+                revision: 1,
+                replicated: true,
+            },
+            now + Duration::from_millis(30),
+        );
+        assert!(server.clients.contains_key(&passenger), "still connected");
+        assert!(
+            server
+                .state_bags
+                .get(BagTarget::Entity(car_id), "entity:radio")
+                .is_none(),
+            "and the write did not land"
         );
         server.shutdown();
     }
