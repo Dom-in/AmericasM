@@ -68,7 +68,7 @@ visibility = "public"
 # list only gets "Player" once per connected player. Set sv_privacy_player = false to publish the
 # real names. Raise sv_privacy_join_epoch to get a new join link; the old one stops working.
 # The list of resources is always public.
-sv_privacy = false
+sv_privacy = true
 # sv_privacy_player = false
 sv_privacy_join_epoch = 0
 

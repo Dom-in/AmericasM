@@ -28345,7 +28345,10 @@ mod tests {
         parsed.verify(BanList::now_unix_secs()).unwrap();
         // A later heartbeat never carries an older timestamp.
         assert!(server.build_signed_heartbeat().timestamp_unix >= hb.timestamp_unix);
-        let plain = review_server().build_signed_heartbeat();
+        let mut default_server = review_server();
+        assert!(default_server.build_signed_heartbeat().privacy);
+        default_server.config.privacy = false;
+        let plain = default_server.build_signed_heartbeat();
         assert!(plain.privacy_settings().is_default());
         assert!(!plain.to_json().contains("privacy"));
     }

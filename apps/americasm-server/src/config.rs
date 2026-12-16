@@ -427,7 +427,7 @@ visibility = "public"
 # list only gets "Player" once per connected player. Set sv_privacy_player = false to publish the
 # real names. Raise sv_privacy_join_epoch to get a new join link; the old one stops working.
 # The list of resources is always public.
-sv_privacy = false
+sv_privacy = true
 # sv_privacy_player = false
 sv_privacy_join_epoch = 0
 
@@ -2988,7 +2988,7 @@ impl Default for ServerConfig {
             description: None,
             website: None,
             discord: None,
-            privacy: false,
+            privacy: true,
             privacy_player: None,
             privacy_join_epoch: 0,
             ensured_resources: Vec::new(),
@@ -3076,7 +3076,7 @@ impl ServerConfig {
     pub fn server_privacy(&self) -> ServerPrivacy {
         ServerPrivacy {
             hide_endpoint: self.privacy,
-            // Signed only when the owner set it, so default heartbeats keep their old bytes.
+            // Player names are already masked locally unless explicitly enabled.
             hide_player_names: self.privacy_player == Some(true),
             join_id_epoch: self.privacy_join_epoch,
         }
@@ -5126,11 +5126,23 @@ discord = "https://discord.com/channels/1/2"
     }
 
     #[test]
+    fn directory_privacy_defaults_to_join_links_and_accepts_explicit_opt_out() {
+        assert!(ServerConfig::default().server_privacy().hide_endpoint);
+        assert!(ServerConfig::parse_toml(DEFAULT_SERVER_TOML).server_privacy().hide_endpoint);
+        assert!(!ServerConfig::parse_cfg("sv_privacy false\n").server_privacy().hide_endpoint);
+        assert!(!ServerConfig::parse_toml("sv_privacy = false\n").server_privacy().hide_endpoint);
+    }
+
+    #[test]
     fn server_list_convars_parse_from_toml_and_cfg() {
         let privacy = |c: &ServerConfig| c.server_privacy();
-        assert!(privacy(&ServerConfig::default()).is_default());
+        let defaults = ServerPrivacy {
+            hide_endpoint: true,
+            ..ServerPrivacy::default()
+        };
+        assert_eq!(privacy(&ServerConfig::default()), defaults);
         let fresh = ServerConfig::parse_toml(DEFAULT_SERVER_TOML);
-        assert!(privacy(&fresh).is_default());
+        assert_eq!(privacy(&fresh), defaults);
         // Player names are opt-in: only an explicit `false` publishes them.
         assert!(!fresh.publishes_player_names());
         assert!(!ServerConfig::default().publishes_player_names());
@@ -5215,7 +5227,7 @@ sv_privacy_join_epoch 7
         let odd = ServerConfig::parse_cfg(
             "sv_privacy maybe\nsv_privacy_join_epoch -1\nsv_icon_url http://x.example/i.png\n",
         );
-        assert!(privacy(&odd).is_default());
+        assert_eq!(privacy(&odd), defaults);
         assert_eq!(odd.icon_url, None);
         assert!(validate_server_toml("server.toml", "sv_privacy = maybe\n").is_err());
         assert!(validate_server_toml("server.toml", "sv_privacy_join_epoch = -1\n").is_err());
