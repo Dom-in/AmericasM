@@ -1338,6 +1338,11 @@ pub trait ScriptHostApi: Send + Sync {
         Ok(())
     }
 
+    /// Active and waiting NUI leases at script entry, before queued focus changes.
+    fn nui_focus_holders(&self) -> Vec<Arc<str>> {
+        Vec::new()
+    }
+
     /// Updates WebView2 NUI keyboard/mouse focus lease for `resource`
     /// (`SetNuiFocus`, gated by `ResourceCapability::Nui`).
     fn set_nui_focus(

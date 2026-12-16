@@ -459,6 +459,7 @@ struct BridgeState {
     nui_callback_regs: Vec<(Arc<str>, String)>,
     nui_messages: Vec<(Arc<str>, String)>,
     loading_screen_ops: Vec<(Arc<str>, americasm_scripting::LoadingScreenOp)>,
+    nui_focus_holders: Vec<Arc<str>>,
     nui_focus_ops: Vec<(Arc<str>, bool, bool)>,
     nui_keep_input_ops: Vec<(Arc<str>, bool)>,
     bag_watcher_ops: Vec<BagWatcherOp>,
@@ -552,6 +553,7 @@ impl Default for BridgeState {
             nui_callback_regs: Vec::new(),
             nui_messages: Vec::new(),
             loading_screen_ops: Vec::new(),
+            nui_focus_holders: Vec::new(),
             nui_focus_ops: Vec::new(),
             nui_keep_input_ops: Vec::new(),
             bag_watcher_ops: Vec::new(),
@@ -608,6 +610,7 @@ impl BridgeState {
     }
 
     fn sync_from_host(&mut self, host: &dyn ScriptHostApi) {
+        self.nui_focus_holders = host.nui_focus_holders();
         self.player_count = host.player_count();
         self.capability_policy = host.capability_policy();
         if let Some(ace) = host.ace_engine() {
@@ -7238,6 +7241,28 @@ impl LuaScriptRuntime {
                     Ok(())
                 })?;
                 globals.set("ShutdownLoadingScreenNui", shutdown)?;
+            }
+            {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "IsNuiFocused",
+                    lua.create_function(move |_, ()| {
+                        let br = bridge.lock_recover();
+                        // SetNuiFocus is flushed after the callback. Apply queued changes in
+                        // order so releasing one UI still reports any waiting UI as focused.
+                        if br.nui_focus_ops.is_empty() {
+                            return Ok(!br.nui_focus_holders.is_empty());
+                        }
+                        let mut holders = br.nui_focus_holders.clone();
+                        for (res, focus, cursor) in &br.nui_focus_ops {
+                            holders.retain(|owner| owner != res);
+                            if *focus || *cursor {
+                                holders.push(Arc::clone(res));
+                            }
+                        }
+                        Ok(!holders.is_empty())
+                    })?,
+                )?;
             }
             {
                 let res = Arc::clone(&res_arc);

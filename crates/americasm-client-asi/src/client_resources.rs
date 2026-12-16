@@ -2009,7 +2009,7 @@ impl ClientResourceManager {
             // hides unclassified/sensitive NUI frames fail-closed with zero visible flash.
             crate::overlay_d3d12::register_nui_resource_privacy(&name, nui_privacy);
             let hide_now = crate::overlay_d3d12::should_hide_nui_resource(&name);
-            self.nui.set_frame_hidden(&name, hide_now);
+            self.set_nui_frame_hidden(&name, hide_now);
             let _ = self
                 .host
                 .register_owned_handle(&name, OwnedKind::NuiFrame(name.clone()));
@@ -2062,6 +2062,14 @@ impl ClientResourceManager {
         )
     }
 
+    fn set_nui_frame_hidden(&mut self, resource: &str, hidden: bool) -> bool {
+        let changed = self.nui.set_frame_hidden(resource, hidden);
+        if changed && hidden {
+            self.host.release_nui_focus(resource);
+        }
+        changed
+    }
+
     fn sync_streamer_nui_visibility_with(
         &mut self,
         streamer_enabled: bool,
@@ -2071,7 +2079,7 @@ impl ClientResourceManager {
         let mut changed = false;
         for frame in frames {
             let hide = should_hide(&frame.resource);
-            if self.nui.set_frame_hidden(&frame.resource, hide) {
+            if self.set_nui_frame_hidden(&frame.resource, hide) {
                 changed = true;
             }
         }
@@ -2435,10 +2443,17 @@ impl ClientResourceManager {
             if (upd.has_focus || upd.has_cursor)
                 && crate::overlay_d3d12::should_hide_nui_resource(&upd.resource)
             {
+                self.host.release_nui_focus(&upd.resource);
                 continue;
             }
             self.nui
                 .set_nui_focus_for(&upd.resource, upd.has_focus, upd.has_cursor);
+            // Hidden frames and grants during the Shift+Esc lockout are rejected.
+            if (upd.has_focus || upd.has_cursor)
+                && self.nui.focus_owner() != Some(upd.resource.as_str())
+            {
+                self.host.release_nui_focus(&upd.resource);
+            }
             focus_changed = true;
         }
         for ki in self.host.drain_nui_keep_input_updates() {

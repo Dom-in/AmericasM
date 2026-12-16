@@ -129,6 +129,18 @@ impl ResourceOwnershipRegistry {
         self.nui_focus_owner.as_deref()
     }
 
+    /// Include waiting leases so a pending release can reveal the previous holder.
+    pub(crate) fn nui_focus_holders(&self) -> Vec<Arc<str>> {
+        if self.nui_focus_owner.is_none() {
+            return Vec::new();
+        }
+        self.entries
+            .values()
+            .filter(|(_, kind)| matches!(kind, OwnedKind::NuiFocusLease))
+            .map(|(owner, _)| Arc::clone(owner))
+            .collect()
+    }
+
     /// Unregisters a single handle owned by `resource` (refuses cross-resource tampering).
     pub fn unregister(&mut self, resource: &str, handle: OwnedHandle) -> Option<OwnedKind> {
         let owned = self
