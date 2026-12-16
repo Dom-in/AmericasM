@@ -261,10 +261,10 @@ fn hyperport_builtin_sets_dual_prefix_vodka_mouse_fix_and_checks_d3d12() {
             spec.env["LARP_DATA_DIR"],
             install.join("data-mp").to_string_lossy()
         );
-        assert_eq!(
-            spec.env["HYPERPORT_CACHE_DIR"],
-            install.join("cache").to_string_lossy()
-        );
+        // Hyperport (built on VODKA) refuses a cache inside its folder; both prefixes share one.
+        let cache = Path::new(&spec.env["HYPERPORT_CACHE_DIR"]);
+        assert!(!cache.starts_with(&install), "{}", cache.display());
+        assert_eq!(spec.env["LARP_CACHE_DIR"], spec.env["HYPERPORT_CACHE_DIR"]);
         assert_eq!(
             spec.env["HYPERPORT_MODS_DIR"],
             install.join("mods").to_string_lossy()

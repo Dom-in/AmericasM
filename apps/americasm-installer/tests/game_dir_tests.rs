@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use americasm_installer::game_dir::{GAME_DIR_FILENAME, GameDirHeal, heal_game_dir_file};
 use americasm_installer::wizard::build_game_launch_spec;
 use americasm_installer::{
-    ASI_FILENAME, ASI_SIDECAR_FILENAME, InstallRequest, SIGNATURES_TOML_FILENAME,
-    StagedUpdatePayload, apply_verified_staged_update, install_verified,
+    ASI_FILENAME, ASI_SIDECAR_FILENAME, AppDataLayout, InstallRequest, SIGNATURES_TOML_FILENAME,
+    StagedUpdatePayload, apply_verified_staged_update, build_game_launch_spec_with_appdata,
+    install_verified,
 };
 use americasm_proto::{PlayerIdentity, encode_ed25519_pubkey_hex, sign_asi_bytes};
 
@@ -109,19 +110,29 @@ fn install_and_repair_keep_the_runtime_shader_cache_in_one_place() {
     let cache = target.join("cache");
     let legacy = target.join("data-mp/cache");
     fs::create_dir_all(cache.join("pipelines")).unwrap();
-    let warm = cache.join("pipelines/warm");
-    fs::write(&warm, b"compiled").unwrap();
+    fs::write(cache.join("pipelines/warm"), b"compiled").unwrap();
 
     install(&rel, &target);
-    let spec = build_game_launch_spec(&target).unwrap();
-    // VODKA refuses a cache inside its own folder, so the launch cache lives outside it.
-    assert!(!Path::new(&spec.env["LARP_CACHE_DIR"]).starts_with(&target));
+    // A temp AppData root, so the test never moves anything into the real one.
+    let layout = AppDataLayout::from_root(root.join("AppData").join("AmericasM"));
+    let spec = build_game_launch_spec_with_appdata(&target, None, false, Some(&layout)).unwrap();
+    // VODKA refuses a cache inside its own folder, so the launch cache lives outside it, and
+    // the cache already built in `<target>\cache` moves there instead of being rebuilt.
+    let host_cache = layout.data_mp_dir.join("host-cache").join("vodka");
+    assert_eq!(Path::new(&spec.env["LARP_CACHE_DIR"]), host_cache);
+    let warm = host_cache.join("pipelines/warm");
+    assert_eq!(fs::read(&warm).unwrap(), b"compiled");
+    assert!(
+        !cache.exists(),
+        "the old cache was left behind as a second copy"
+    );
     assert!(!legacy.exists(), "setup created an unused shader cache");
 
     fs::create_dir_all(&legacy).unwrap();
     fs::write(legacy.join("existing"), b"keep").unwrap();
     install(&rel, &target);
     assert_eq!(fs::read(warm).unwrap(), b"compiled");
+    assert!(!cache.exists(), "a repair created a second shader cache");
     assert_eq!(fs::read(legacy.join("existing")).unwrap(), b"keep");
     fs::remove_dir_all(root).unwrap();
 }

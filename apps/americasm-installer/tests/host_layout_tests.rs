@@ -203,13 +203,19 @@ fn hyperport_dual_prefix_follows_the_selected_layout_and_shares_cache() {
     fs::write(runtime.join("data/save"), b"singleplayer").unwrap();
 
     let portable = runtime.join("data-mp");
+    let host_cache = layout.data_mp_dir.join("host-cache").join("hyperport");
     for (mode, data) in [(None, &portable), (Some(&layout), &layout.data_mp_dir)] {
         let spec = build_game_launch_spec_with_appdata(&runtime, None, true, mode).unwrap();
         assert_path(&spec, "AMERICASM_DATA_DIR", data);
         assert_path(&spec, "HYPERPORT_DATA_DIR", data);
         assert_path(&spec, "LARP_DATA_DIR", data);
-        assert_path(&spec, "HYPERPORT_CACHE_DIR", &runtime.join("cache"));
-        assert_path(&spec, "LARP_CACHE_DIR", &runtime.join("cache"));
+        // Hyperport (built on VODKA) refuses a cache inside its folder; both prefixes share one.
+        let cache = Path::new(&spec.env["HYPERPORT_CACHE_DIR"]);
+        assert!(!cache.starts_with(&runtime), "{}", cache.display());
+        assert_path(&spec, "LARP_CACHE_DIR", cache);
+        if mode.is_some() {
+            assert_eq!(cache, host_cache);
+        }
         assert_eq!(spec.env["LARP_MOUSE_RAW_THREAD"], "0");
         assert!(!spec.env.contains_key("LOCALAPPDATA"));
         assert!(!spec.env.contains_key("APPDATA"));
@@ -217,7 +223,8 @@ fn hyperport_dual_prefix_follows_the_selected_layout_and_shares_cache() {
 
     prepare_isolated_launch_dirs_with_appdata(&runtime, Some(&layout)).unwrap();
     assert!(layout.data_mp_dir.is_dir());
-    assert!(runtime.join("cache").is_dir());
+    assert!(host_cache.is_dir());
+    assert!(!runtime.join("cache").exists());
     assert!(!portable.exists());
     assert_eq!(
         fs::read(runtime.join("data/save")).unwrap(),
