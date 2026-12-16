@@ -1329,6 +1329,7 @@ client = ["client/notifications.lua"]
         root_dir: core_ui_dir,
         files,
         resolved_imports: std::collections::BTreeMap::new(),
+        compiled: None,
     };
 
     let mut runtime = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());

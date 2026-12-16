@@ -372,6 +372,38 @@ pub struct ExportsManifest {
     pub client: Vec<ExportSignatureDoc>,
 }
 
+/// What to do with type errors in a resource's TypeScript (`[typescript].check`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum TypeCheck {
+    /// Print them and start the resource.
+    #[default]
+    Warn,
+    /// Do not start the resource.
+    Error,
+    /// Do not look for them.
+    Off,
+}
+
+/// `[typescript]`: how the `.ts` and `.tsx` scripts compile to Lua. Every key is optional.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TypeScriptManifest {
+    pub check: TypeCheck,
+    /// TypeScript's `strict` option.
+    pub strict: bool,
+    /// The function a JSX element in a `.tsx` script calls.
+    pub jsx_factory: String,
+}
+
+impl Default for TypeScriptManifest {
+    fn default() -> Self {
+        Self {
+            check: TypeCheck::Warn,
+            strict: true,
+            jsx_factory: "h".to_owned(),
+        }
+    }
+}
+
 /// Deterministic WebView2 NUI frame z-order layer (`[nui].layer`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum NuiLayer {
@@ -631,6 +663,7 @@ pub struct ResourceManifest {
     pub stream: StreamManifest,
     pub exports: ExportsManifest,
     pub events: TypedEventsManifest,
+    pub typescript: TypeScriptManifest,
 }
 
 impl ResourceManifest {
@@ -984,7 +1017,7 @@ pub fn resolve_confined_path(
 
 /// Pure-Rust zero-dependency parser for `resource.toml`
 /// (`[resource]`, `[capabilities]`, `[imports]`, `[scripts]`, `[nui]`, `[stream]`, `[exports]`,
-/// `[events]`, `[[events]]`).
+/// `[events]`, `[[events]]`, `[typescript]`).
 pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError> {
     let mut manifest = ResourceManifest::default();
     let mut section = String::new();
@@ -1081,6 +1114,22 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             }
             ("exports", "client") => {
                 manifest.exports.client = parse_toml_export_array(val)?;
+            }
+            ("typescript", "check") => {
+                manifest.typescript.check = match parse_toml_string(val)?.as_str() {
+                    "warn" => TypeCheck::Warn,
+                    "error" => TypeCheck::Error,
+                    "off" => TypeCheck::Off,
+                    other => {
+                        return Err(ResourceError::InvalidManifest(format!(
+                            "invalid [typescript].check '{other}' (expected 'warn', 'error' or 'off')"
+                        )));
+                    }
+                };
+            }
+            ("typescript", "strict") => manifest.typescript.strict = parse_toml_bool(val)?,
+            ("typescript", "jsx_factory") => {
+                manifest.typescript.jsx_factory = parse_toml_string(val)?;
             }
             ("events", "strict") => {
                 manifest.events.strict = parse_toml_bool(val)?;

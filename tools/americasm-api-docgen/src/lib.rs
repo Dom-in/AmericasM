@@ -17,12 +17,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use americasm_resources::{ExportSignatureDoc, ResourceManifest};
+use americasm_scripting::ts_types::{
+    Dialect, format_ts_api_params, format_ts_export_params, lua_return_to_ts, sanitize_jsdoc,
+};
 use americasm_scripting::{ApiDocEntry, BUILTIN_API_DOCS};
 
 mod csharp;
 pub use csharp::render_csharp;
 pub mod events;
 pub mod named_natives;
+pub mod ts_for_lua;
 
 /// Typed `[exports]` metadata extracted from a single `resource.toml` manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -83,6 +87,9 @@ pub fn scan_resource_exports(resources_dir: &Path) -> io::Result<Vec<ResourceExp
     Ok(results)
 }
 
+/// Folder for the type files of TypeScript that compiles to Lua, inside the output folder.
+pub const TYPESCRIPT_DIR: &str = "typescript";
+
 /// Generates and writes `AMERICASM_LUA_API.md`, `americasm_natives.lua`, `americasm.d.ts`, `API.g.cs`,
 /// and legacy `CTA_LUA_API.md` / `cta_natives.lua` compatibility files into `out_dir`.
 pub fn generate_docs(out_dir: &Path, resources_dir: Option<&Path>) -> io::Result<DocgenReport> {
@@ -120,6 +127,13 @@ pub fn generate_docs(out_dir: &Path, resources_dir: Option<&Path>) -> io::Result
         files.push(("americasm_named_natives.lua", named_lua.as_str()));
     }
     let mut written_files = Vec::with_capacity(files.len());
+    let ts_dir = out_dir.join(TYPESCRIPT_DIR);
+    fs::create_dir_all(&ts_dir)?;
+    for (filename, content) in ts_for_lua::render(BUILTIN_API_DOCS, &named) {
+        let path = ts_dir.join(filename);
+        fs::write(&path, content)?;
+        written_files.push(path);
+    }
     for (filename, content) in files {
         let path = out_dir.join(filename);
         fs::write(&path, content)?;
@@ -538,11 +552,11 @@ pub fn render_typescript_dts_with_exports(
                 if !exp.description.is_empty() {
                     out.push_str(&format!("  /** {} */\n", sanitize_jsdoc(&exp.description)));
                 }
-                let params_ts = format_ts_export_params(&exp.params);
+                let params_ts = format_ts_export_params(&exp.params, Dialect::Js);
                 let ret_ts = if exp.returns.trim().is_empty() {
                     "any".to_owned()
                 } else {
-                    lua_return_to_ts(exp.returns.trim())
+                    lua_return_to_ts(exp.returns.trim(), Dialect::Js)
                 };
                 out.push_str(&format!("  {}({params_ts}): {ret_ts};\n", exp.name));
             }
@@ -584,8 +598,8 @@ pub fn render_typescript_dts_with_exports(
         }
         out.push_str(" */\n");
 
-        let ts_params = format_ts_api_params(e.params);
-        let ts_ret = lua_return_to_ts(e.returns);
+        let ts_params = format_ts_api_params(e.params, Dialect::Js);
+        let ts_ret = lua_return_to_ts(e.returns, Dialect::Js);
         out.push_str(&format!(
             "declare function {}({}): {};\n\n",
             e.name, ts_params, ts_ret
@@ -594,234 +608,6 @@ pub fn render_typescript_dts_with_exports(
 
     out.push_str(&events::render_ts());
     out
-}
-
-fn sanitize_jsdoc(raw: &str) -> String {
-    raw.replace("*/", "* /")
-}
-
-fn sanitize_ts_param_name(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('?');
-    match trimmed {
-        "default" | "function" | "class" | "var" | "let" | "const" | "new" | "delete" | "in"
-        | "of" | "export" | "import" | "typeof" | "void" | "switch" | "case" | "return"
-        | "package" | "interface" | "enum" => format!("{trimmed}_"),
-        other => other.to_owned(),
-    }
-}
-
-fn format_ts_api_params(params: &[americasm_scripting::ApiParamDoc]) -> String {
-    let parsed: Vec<(String, bool, bool, String)> = params
-        .iter()
-        .flat_map(|p| {
-            if p.name == "..." {
-                vec![(
-                    "args".to_owned(),
-                    false,
-                    true,
-                    lua_type_to_ts(p.lua_type),
-                )]
-            } else {
-                let optional = p.name.ends_with('?') || p.lua_type.trim().ends_with('?');
-                let ty = lua_type_to_ts(p.lua_type.trim_end_matches('?'));
-                // One doc row may name several numbers ("x1, y1, z1").
-                p.name
-                    .split(',')
-                    .map(|n| (sanitize_ts_param_name(n.trim()), optional, false, ty.clone()))
-                    .collect()
-            }
-        })
-        .collect();
-    render_ts_param_list(&parsed)
-}
-
-fn format_ts_export_params(params: &[String]) -> String {
-    let parsed: Vec<(String, bool, bool, String)> = params
-        .iter()
-        .map(|raw| {
-            let trimmed = raw.trim();
-            if trimmed == "..." || trimmed.starts_with("...:") {
-                let ty = trimmed
-                    .split_once(':')
-                    .map(|(_, t)| lua_type_to_ts(t.trim()))
-                    .unwrap_or_else(|| "any".to_owned());
-                ("args".to_owned(), false, true, ty)
-            } else if let Some((name_part, type_part)) = trimmed.split_once(':') {
-                let optional = name_part.trim().ends_with('?') || type_part.trim().ends_with('?');
-                let clean = sanitize_ts_param_name(name_part);
-                let ty = lua_type_to_ts(type_part.trim().trim_end_matches('?'));
-                (clean, optional, false, ty)
-            } else {
-                let optional = trimmed.ends_with('?');
-                let clean = sanitize_ts_param_name(trimmed);
-                (clean, optional, false, "any".to_owned())
-            }
-        })
-        .collect();
-    render_ts_param_list(&parsed)
-}
-
-fn render_ts_param_list(params: &[(String, bool, bool, String)]) -> String {
-    let mut out = Vec::with_capacity(params.len());
-    for (idx, (name, optional, is_rest, ty)) in params.iter().enumerate() {
-        if *is_rest {
-            let elem = if ty.contains('|') || ty.contains("=>") {
-                format!("({ty})")
-            } else {
-                ty.clone()
-            };
-            out.push(format!("...{name}: {elem}[]"));
-            continue;
-        }
-        // TypeScript forbids `a?: T, b: U` (optional parameter before required non-rest parameter)
-        // or `a?: T, ...args: U[]`. Convert earlier optional params to `a: T | undefined` if needed.
-        let has_following_required_or_rest = params[idx + 1..]
-            .iter()
-            .any(|(_, next_opt, next_rest, _)| !next_opt || *next_rest);
-        if *optional && has_following_required_or_rest {
-            out.push(format!("{name}: {ty} | undefined"));
-        } else if *optional {
-            out.push(format!("{name}?: {ty}"));
-        } else {
-            out.push(format!("{name}: {ty}"));
-        }
-    }
-    out.join(", ")
-}
-
-fn lua_return_to_ts(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "nil" {
-        return "void".to_owned();
-    }
-    let parts = split_top_level(trimmed, ',');
-    if parts.len() > 1 {
-        let elems = parts
-            .into_iter()
-            .map(|p| lua_type_to_ts(p.trim()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("[{elems}]")
-    } else {
-        lua_type_to_ts(trimmed)
-    }
-}
-
-fn lua_type_to_ts(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "any".to_owned();
-    }
-    // Top-level union `A | B`
-    let union_parts = split_top_level(trimmed, '|');
-    if union_parts.len() > 1 {
-        return union_parts
-            .into_iter()
-            .map(|p| lua_type_to_ts(p.trim()))
-            .collect::<Vec<_>>()
-            .join(" | ");
-    }
-    // Optional suffix `T?`
-    if let Some(inner) = trimmed.strip_suffix('?') {
-        let inner_ts = lua_type_to_ts(inner);
-        return format!("{inner_ts} | null");
-    }
-    // Array suffix `T[]`
-    if let Some(inner) = trimmed.strip_suffix("[]") {
-        let inner_ts = lua_type_to_ts(inner);
-        if inner_ts.contains('|') || inner_ts.contains("=>") {
-            return format!("({inner_ts})[]");
-        }
-        return format!("{inner_ts}[]");
-    }
-    // Function type `fun(params): ret` or `fun(params)`
-    if let Some(rest) = trimmed.strip_prefix("fun(")
-        && let Some(close_idx) = find_matching_paren(rest)
-    {
-        let params_raw = &rest[..close_idx];
-        let after_paren = rest[close_idx + 1..].trim();
-        let ret_ts = if let Some(ret_raw) = after_paren.strip_prefix(':') {
-            lua_return_to_ts(ret_raw)
-        } else {
-            "void".to_owned()
-        };
-        let params_ts = if params_raw.trim().is_empty() {
-            String::new()
-        } else {
-            let param_items: Vec<String> = split_top_level(params_raw, ',')
-                .into_iter()
-                .map(|s| s.trim().to_owned())
-                .collect();
-            format_ts_export_params(&param_items)
-        };
-        return format!("({params_ts}) => {ret_ts}");
-    }
-    // Generic `table<K, V>`
-    if let Some(inner) = trimmed
-        .strip_prefix("table<")
-        .and_then(|s| s.strip_suffix('>'))
-    {
-        let kv = split_top_level(inner, ',');
-        if kv.len() == 2 {
-            let k = lua_type_to_ts(kv[0].trim());
-            let v = lua_type_to_ts(kv[1].trim());
-            return format!("Record<{k}, {v}>");
-        }
-        return "Record<string, any>".to_owned();
-    }
-
-    match trimmed {
-        "integer" | "number" => "number".to_owned(),
-        "string" => "string".to_owned(),
-        "boolean" => "boolean".to_owned(),
-        "nil" => "null".to_owned(),
-        "any" | "..." => "any".to_owned(),
-        "table" => "Record<string, any>".to_owned(),
-        // Lua-only type names are not TypeScript types; an unknown name made the whole
-        // americasm.d.ts fail to load in editors.
-        "function" | "fun" => "(...args: any[]) => any".to_owned(),
-        "userdata" | "lightuserdata" | "thread" | "unknown" => "any".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-fn find_matching_paren(after_open: &str) -> Option<usize> {
-    let mut depth = 1usize;
-    for (idx, ch) in after_open.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(idx);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn split_top_level(input: &str, sep: char) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut paren_depth = 0usize;
-    let mut angle_depth = 0usize;
-    let mut start = 0usize;
-    for (idx, ch) in input.char_indices() {
-        match ch {
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '<' => angle_depth += 1,
-            '>' => angle_depth = angle_depth.saturating_sub(1),
-            c if c == sep && paren_depth == 0 && angle_depth == 0 => {
-                parts.push(&input[start..idx]);
-                start = idx + c.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    parts.push(&input[start..]);
-    parts
 }
 
 #[cfg(test)]
@@ -924,7 +710,7 @@ server = [
         let report = generate_docs(&out_dir, Some(&res_dir)).expect("generate docs");
         assert_eq!(report.resource_count, 1);
         assert_eq!(report.export_count, 2);
-        assert_eq!(report.written_files.len(), 6);
+        assert_eq!(report.written_files.len(), 14);
 
         let lua_meta = fs::read_to_string(out_dir.join("americasm_natives.lua")).expect("read lua");
         assert!(lua_meta.contains("---@class AmericasmExports_sample_bank"));

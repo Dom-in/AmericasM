@@ -66,6 +66,9 @@ pub fn fingerprint(root: &Path) -> Fingerprint {
     fp
 }
 
+/// Work done on the watcher thread for a changed resource folder before it is reported.
+pub type Prewarm = Arc<dyn Fn(&Path) + Send + Sync>;
+
 struct Watched {
     root: PathBuf,
     last: Option<Fingerprint>,
@@ -76,6 +79,7 @@ struct Watched {
 pub struct HotReloader {
     enabled: Arc<AtomicBool>,
     roots: Arc<Mutex<BTreeMap<String, PathBuf>>>,
+    prewarm: Arc<Mutex<Option<Prewarm>>>,
     stop: Arc<AtomicBool>,
     rx: Receiver<String>,
 }
@@ -86,13 +90,15 @@ impl HotReloader {
         let roots: Arc<Mutex<BTreeMap<String, PathBuf>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let (e, r, s) = (enabled.clone(), roots.clone(), stop.clone());
+        let prewarm: Arc<Mutex<Option<Prewarm>>> = Arc::default();
+        let (e, r, s, p) = (enabled.clone(), roots.clone(), stop.clone(), prewarm.clone());
         let _ = std::thread::Builder::new()
             .name("hot-reload".into())
-            .spawn(move || watch_loop(&e, &r, &s, &tx));
+            .spawn(move || watch_loop(&e, &r, &p, &s, &tx));
         Self {
             enabled,
             roots,
+            prewarm,
             stop,
             rx,
         }
@@ -118,6 +124,13 @@ impl HotReloader {
         }
     }
 
+    /// Runs `prewarm` on a changed folder before reporting it, on the watcher thread.
+    pub fn set_prewarm(&self, prewarm: Prewarm) {
+        if let Ok(mut guard) = self.prewarm.lock() {
+            *guard = Some(prewarm);
+        }
+    }
+
     /// Resources whose files changed since the last call.
     pub fn drain(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
@@ -139,6 +152,7 @@ impl Drop for HotReloader {
 fn watch_loop(
     enabled: &AtomicBool,
     roots: &Mutex<BTreeMap<String, PathBuf>>,
+    prewarm: &Mutex<Option<Prewarm>>,
     stop: &AtomicBool,
     tx: &Sender<String>,
 ) {
@@ -168,6 +182,10 @@ fn watch_loop(
                 Some(_) => {
                     if w.changed_at.is_some_and(|t| now.duration_since(t) >= SETTLE) {
                         w.changed_at = None;
+                        let work = prewarm.lock().ok().and_then(|p| p.clone());
+                        if let Some(work) = work {
+                            work(&w.root);
+                        }
                         if tx.send(name).is_err() {
                             return;
                         }
