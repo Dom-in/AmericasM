@@ -1502,3 +1502,41 @@ fn svg_namespace_names_pass_the_csp_audit_but_real_urls_do_not() {
         assert!(americasm_nui::security::audit_nui_asset_csp("ui/assets/logo.svg", bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn closing_one_frame_hands_nui_focus_back_to_the_frame_that_still_wants_it() {
+    let mut nui = NuiManager::new_headless();
+    nui.set_nui_focus_for("selector", true, true);
+    nui.set_nui_focus_keep_input(false);
+    nui.set_nui_focus_for("welcome", true, true);
+    assert_eq!(nui.focus_owner(), Some("welcome"));
+
+    // The welcome card closes (Esc): the selector gets focus and cursor back.
+    nui.set_nui_focus_for("welcome", false, false);
+    assert_eq!(nui.focus_owner(), Some("selector"));
+    assert!(nui.focus().has_focus && nui.focus().has_cursor);
+    assert!(!nui.focus().should_pass_input_to_game());
+
+    // A waiting frame releasing its grant leaves the owner alone.
+    nui.set_nui_focus_for("welcome", true, true);
+    nui.set_nui_focus_for("selector", false, false);
+    assert_eq!(nui.focus_owner(), Some("welcome"));
+    assert!(nui.focus().has_focus);
+    nui.set_nui_focus_for("welcome", false, false);
+    assert_eq!(nui.focus_owner(), None);
+    assert!(!nui.focus().has_focus && !nui.focus().has_cursor);
+
+    // A stopping owner hands focus on too.
+    nui.set_nui_focus_for("selector", true, true);
+    nui.set_nui_focus_for("welcome", true, true);
+    assert!(nui.unregister_resource("welcome"));
+    assert_eq!(nui.focus_owner(), Some("selector"));
+
+    // Shift+Esc still clears everything: nothing waits to take focus back.
+    nui.set_nui_focus_for("welcome", true, true);
+    nui.emergency_release_focus();
+    assert_eq!(nui.focus_owner(), None);
+    nui.set_nui_focus_for("welcome", false, false);
+    assert_eq!(nui.focus_owner(), None);
+    assert!(!nui.focus().has_focus);
+}

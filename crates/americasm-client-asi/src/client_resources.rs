@@ -913,7 +913,11 @@ impl ClientResourceManager {
 
     /// Executes the unblockable `Shift+Esc` emergency escape hatch releasing NUI focus & cursor.
     pub fn emergency_release_nui_focus(&mut self) {
-        if let Some(owner) = self.host.nui_focus_owner() {
+        // Releasing the owner hands focus to the next waiting lease, so release them all.
+        for _ in 0..64 {
+            let Some(owner) = self.host.nui_focus_owner() else {
+                break;
+            };
             let _ = self.host.release_nui_focus(&owner);
         }
         self.nui.user_emergency_release_focus_at(Instant::now());
