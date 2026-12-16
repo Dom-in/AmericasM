@@ -17,7 +17,8 @@
 //! hash is not settled, so each apply is read back and retried a few times, and the outcome goes
 //! to the diagnostics log.
 //!
-//! `AMERICASM_VEH_RADIO=0` turns the sync off, to compare in game.
+//! Off by default until it has been tested in game with several players: `AMERICASM_VEH_RADIO=1`
+//! turns it on.
 
 use std::sync::OnceLock;
 
@@ -61,10 +62,15 @@ pub const CHANGE_ENTITY_RADIO_STATION: u64 = 0xBB47_85FF_35F1_69D8;
 /// `_TURN_ENTITY_RADIO_*` natives pushed.
 pub const REMOVE_ENTITY_RADIO_STATE_OVERRIDE: u64 = 0x4ED9_D3B8_5094_E07B;
 
-/// Whether the sync is on (`AMERICASM_VEH_RADIO=0` turns it off).
+/// Whether the sync is on: off unless `AMERICASM_VEH_RADIO=1`.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("AMERICASM_VEH_RADIO").is_ok_and(|v| v.trim() == "0"))
+    *ON.get_or_init(|| switched_on(std::env::var("AMERICASM_VEH_RADIO").ok().as_deref()))
+}
+
+/// The `AMERICASM_VEH_RADIO` value that turns the sync on.
+fn switched_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 /// A car radio: off, or on and tuned to a station (its 32-bit name hash).
@@ -527,6 +533,15 @@ mod tests {
             sync.step(tick(5_500, false, Some(ours), Some(JAZZ))),
             Some(RadioAction::Publish(JAZZ))
         );
+    }
+
+    #[test]
+    fn the_sync_is_off_unless_switched_on() {
+        assert!(!switched_on(None));
+        assert!(!switched_on(Some("0")));
+        assert!(!switched_on(Some("")));
+        assert!(switched_on(Some("1")));
+        assert!(switched_on(Some(" 1 ")));
     }
 
     #[test]
