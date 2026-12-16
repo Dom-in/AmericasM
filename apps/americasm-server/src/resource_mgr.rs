@@ -192,13 +192,13 @@ impl TypeScriptStep {
 
     fn catalog_step(self) -> americasm_resources::PrepareBundle {
         Box::new(move |bundle, others| {
-            *self.others.lock().unwrap_or_else(|e| e.into_inner()) = others.clone();
-            let name = bundle.name().to_owned();
             if let Some(report) = self.compile(bundle, others, true)? {
+                *self.others.lock().unwrap_or_else(|e| e.into_inner()) = others.clone();
+                let name = bundle.name();
                 for d in &report.warnings {
                     tracing::warn!("{name}/{d}");
                 }
-                for line in report.lines(&name).into_iter().skip(report.warnings.len()) {
+                for line in report.lines(name).into_iter().skip(report.warnings.len()) {
                     tracing::info!("{line}");
                 }
             }
@@ -1795,6 +1795,17 @@ mod tests {
         std::fs::write(dir.join("resource.toml"), toml).unwrap();
         std::fs::write(dir.join("server/main.lua"), server_lua).unwrap();
         dir
+    }
+
+    #[test]
+    fn typescript_prewarm_skips_catalog_copy_for_plain_lua() {
+        let root = make_temp_bundle_root("no_ts_snapshot");
+        let mut bundle = ResourceBundle::load_from_dir(&root.join("signed_demo")).unwrap();
+        let others = BTreeMap::from([(bundle.name().to_owned(), bundle.clone())]);
+        let step = TypeScriptStep::new(root.join("cache"), true, Arc::default());
+        step.clone().catalog_step()(&mut bundle, &others).unwrap();
+        assert!(step.others.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
