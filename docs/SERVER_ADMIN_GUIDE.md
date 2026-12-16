@@ -28,7 +28,7 @@ Open PowerShell (or a terminal) in your server folder and run the server:
 .\americasm-server.exe
 ```
 
-On first launch with no config file, the server writes a commented default `server.cfg` (`AmericasM 3.0 Official Server`, safe defaults and the bundled resources), generates `admin_token.txt` (keep this file private), prints the join address and listening UDP port, and stays running. `server.example.cfg` in the repository is the same file. A folder that already has a `server.toml` keeps using it, see [The config file](#the-config-file-servercfg).
+On first launch with no config file, the server writes a commented default `server.cfg` (`AmericasM 3.0 Official Server`, safe defaults and the bundled resources), generates `admin_token.txt` (keep this file private), prints the join address and listening UDP port, and stays running. `server.example.cfg` in the repository is the same file. A folder that already has a `server.toml` keeps using it, see [The config file](#the-config-file).
 
 On Linux or macOS, build from the repository root with Rust 1.88 or later and run from the same directory so it finds `resources/`:
 
@@ -56,7 +56,7 @@ Then connect to `127.0.0.1:30120` locally (or your server IP and port for remote
 
 To change built-in modes later from the panel, open World & Presets and choose **Save for next start** twice (or edit the config file directly and restart). **Apply live controls** updates world settings for connected players without rewriting the file.
 
-### The config file (server.cfg)
+### The config file
 
 Without `--config`, the server reads `server.toml` when the folder has one and `server.cfg` otherwise, and logs which one it uses. When both are present, `server.toml` wins and the server warns that `server.cfg` is ignored. `--config <file>` picks one; a missing `server.cfg` or `server.toml` named there is created with the defaults.
 
