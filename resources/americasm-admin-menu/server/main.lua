@@ -3,6 +3,7 @@
 
 local noclipActive = {}    -- [playerId] = true
 local spectateTarget = {}  -- [playerId] = targetPlayerId
+local spectateOrigin = {}  -- [playerId] = { x, y, z } where staff stood before spectating
 local auditLog = {}        -- ring buffer of recent staff actions
 
 local function parsePlayerId(raw)
@@ -103,6 +104,54 @@ local function notifyStaff(src, msg)
     end
 end
 
+-- The client camera follows the target; the staff ped travels with it (hidden from others)
+-- so the server keeps streaming the target's area. Back to the start spot afterwards.
+local function endSpectate(staffPid, restore)
+    spectateTarget[staffPid] = nil
+    SetStateBag("player:" .. tostring(staffPid), "admin:spectate", 0, true)
+    TriggerClientEvent("cta:adminmenu:setSpectate", staffPid, 0)
+    local origin = spectateOrigin[staffPid]
+    spectateOrigin[staffPid] = nil
+    if restore and origin ~= nil and type(SetPlayerCoords) == "function" then
+        pcall(SetPlayerCoords, staffPid, origin.x, origin.y, origin.z)
+    end
+end
+
+local DV_NEARBY_RADIUS_M = 8.0
+
+-- The car the staff member sits in, else the closest known car within a few metres.
+local function vehicleToDelete(pid)
+    if type(GetPlayerVehicle) == "function" then
+        local ok, netId = pcall(GetPlayerVehicle, pid)
+        if ok and AdminIsFiniteNumber(netId) and netId > 0 then
+            return netId
+        end
+    end
+    if type(GetKnownVehicles) ~= "function" or type(GetVehicleState) ~= "function" then
+        return nil
+    end
+    local px, py, pz = GetPlayerCoords(pid)
+    if not AdminIsFiniteNumber(px) or not AdminIsFiniteNumber(py) or not AdminIsFiniteNumber(pz) then
+        return nil
+    end
+    local okList, ids = pcall(GetKnownVehicles)
+    if not okList or type(ids) ~= "table" then
+        return nil
+    end
+    local best, bestD2 = nil, DV_NEARBY_RADIUS_M * DV_NEARBY_RADIUS_M
+    for _, netId in ipairs(ids) do
+        local okState, st = pcall(GetVehicleState, netId)
+        if okState and type(st) == "table" and AdminIsFiniteNumber(st.x) and AdminIsFiniteNumber(st.y) and AdminIsFiniteNumber(st.z) then
+            local dx, dy, dz = st.x - px, st.y - py, st.z - pz
+            local d2 = dx * dx + dy * dy + dz * dz
+            if d2 <= bestD2 then
+                best, bestD2 = netId, d2
+            end
+        end
+    end
+    return best
+end
+
 local function executeAdminAction(src, action, args)
     if not AdminMenuConfig.enabled then
         return false, "admin menu is disabled"
@@ -124,6 +173,9 @@ local function executeAdminAction(src, action, args)
             return false, "noclip requires an in-game player"
         end
         local nextState = not (noclipActive[actorPid] == true)
+        if nextState and type(IsPlayerInVehicle) == "function" and IsPlayerInVehicle(actorPid) then
+            return false, "leave the vehicle first"
+        end
         noclipActive[actorPid] = nextState or nil
         SetStateBag("player:" .. tostring(actorPid), "admin:noclip", nextState, true)
         TriggerClientEvent("cta:adminmenu:setNoclip", actorPid, nextState)
@@ -137,9 +189,7 @@ local function executeAdminAction(src, action, args)
         end
         local arg1 = args[1]
         if arg1 == nil or string.lower(tostring(arg1)) == "off" then
-            spectateTarget[actorPid] = nil
-            SetStateBag("player:" .. tostring(actorPid), "admin:spectate", 0, true)
-            TriggerClientEvent("cta:adminmenu:setSpectate", actorPid, 0)
+            endSpectate(actorPid, true)
             appendAudit(actorPid, "spectate", "off")
             return true, "Stopped spectating."
         end
@@ -151,8 +201,24 @@ local function executeAdminAction(src, action, args)
             appendAudit(actorPid, "denied:spectate", "rank target=#" .. tostring(targetPid))
             return false, "target #" .. tostring(targetPid) .. " has an equal or higher rank"
         end
+        if spectateTarget[actorPid] == nil and type(IsPlayerInVehicle) == "function" and IsPlayerInVehicle(actorPid) then
+            return false, "leave the vehicle first"
+        end
+        local tx, ty, tz = GetPlayerCoords(targetPid)
+        if not AdminIsFiniteNumber(tx) or not AdminIsFiniteNumber(ty) or not AdminIsFiniteNumber(tz) then
+            return false, "player #" .. tostring(targetPid) .. " is not in the world"
+        end
+        if spectateOrigin[actorPid] == nil then
+            local ox, oy, oz = GetPlayerCoords(actorPid)
+            if AdminIsFiniteNumber(ox) and AdminIsFiniteNumber(oy) and AdminIsFiniteNumber(oz) then
+                spectateOrigin[actorPid] = { x = ox, y = oy, z = oz }
+            end
+        end
         spectateTarget[actorPid] = targetPid
         SetStateBag("player:" .. tostring(actorPid), "admin:spectate", targetPid, true)
+        if type(SetPlayerCoords) == "function" then
+            pcall(SetPlayerCoords, actorPid, tx, ty, tz - 3.0)
+        end
         TriggerClientEvent("cta:adminmenu:setSpectate", actorPid, targetPid)
         appendAudit(actorPid, "spectate", "target=#" .. tostring(targetPid))
         return true, "Spectating player #" .. tostring(targetPid) .. "."
@@ -204,9 +270,18 @@ local function executeAdminAction(src, action, args)
         if actorPid == nil then
             return false, "dv requires an in-game player"
         end
-        TriggerClientEvent("cta:adminmenu:deleteVehicle", actorPid, {})
-        appendAudit(actorPid, "dv", "nearby")
-        return true, "Requested deletion of current/nearby vehicle."
+        local netId = vehicleToDelete(actorPid)
+        if netId == nil then
+            return false, "no vehicle within " .. tostring(math.floor(DV_NEARBY_RADIUS_M)) .. " m"
+        end
+        local ok, deleted = pcall(DeleteServerVehicle, netId)
+        if not ok or deleted ~= true then
+            appendAudit(actorPid, "dv_failed", "#" .. tostring(netId))
+            return false, "vehicle could not be deleted"
+        end
+        TriggerClientEvent("cta:adminmenu:deleteVehicle", actorPid, { net_id = netId })
+        appendAudit(actorPid, "dv", "#" .. tostring(netId))
+        return true, "Deleted vehicle #" .. tostring(netId) .. "."
     end
 
     if action == "car" then
@@ -277,11 +352,11 @@ AddEventHandler("playerDropped", function(playerId)
     if pid ~= nil then
         noclipActive[pid] = nil
         spectateTarget[pid] = nil
+        spectateOrigin[pid] = nil
         for staffPid, targetPid in pairs(spectateTarget) do
             if targetPid == pid then
-                spectateTarget[staffPid] = nil
-                SetStateBag("player:" .. tostring(staffPid), "admin:spectate", 0, true)
-                TriggerClientEvent("cta:adminmenu:setSpectate", staffPid, 0)
+                endSpectate(staffPid, true)
+                notifyStaff(staffPid, "Spectate stopped: player #" .. tostring(pid) .. " left.")
             end
         end
     end
@@ -294,11 +369,11 @@ AddEventHandler("onResourceStop", function(resName)
             TriggerClientEvent("cta:adminmenu:setNoclip", pid, false)
         end
         for pid in pairs(spectateTarget) do
-            SetStateBag("player:" .. tostring(pid), "admin:spectate", 0, true)
-            TriggerClientEvent("cta:adminmenu:setSpectate", pid, 0)
+            endSpectate(pid, true)
         end
         noclipActive = {}
         spectateTarget = {}
+        spectateOrigin = {}
     end
 end)
 

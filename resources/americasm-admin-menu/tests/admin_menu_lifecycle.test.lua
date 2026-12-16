@@ -29,3 +29,15 @@ Test.advanceTicks(1)
 local cliState = Test.callClientExport("americasm-admin-menu", "GetAdminClientState")
 Test.assertEq(cliState.noclip, false, "client onResourceStop clears noclip")
 Test.assertEq(cliState.spectateTarget, 0, "client onResourceStop clears spectateTarget")
+
+-- Spectate off and an unknown target.
+local r3 = Test.callServerExport("americasm-admin-menu", "ExecuteAction", 1, "spectate", { "off" })
+Test.assert(type(r3) == "table" and r3.ok == true, "spectate off succeeds")
+Test.assertEq(Test.callServerExport("americasm-admin-menu", "GetSpectateTarget", 1), 0, "spectate cleared")
+local r4 = Test.callServerExport("americasm-admin-menu", "ExecuteAction", 1, "spectate", { 77 })
+Test.assert(type(r4) == "table" and r4.ok == false, "spectating a player who is not in the world fails")
+
+-- Delete vehicle: really deletes, and says so when nothing is near.
+Test.grantAce("identifier.cta:0000000000000001", "admin.dv", true)
+local r5 = Test.callServerExport("americasm-admin-menu", "ExecuteAction", 1, "dv", {})
+Test.assert(type(r5) == "table" and r5.ok == false and string.find(r5.message, "no vehicle", 1, true) ~= nil, "dv with no car near reports it: " .. tostring(r5 and r5.message))

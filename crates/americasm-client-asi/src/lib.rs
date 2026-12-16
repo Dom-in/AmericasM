@@ -87,6 +87,7 @@ pub mod sp_isolation;
 pub mod spawn_budget;
 pub mod splitscreen_pads;
 pub mod sprint_assist;
+pub mod staff_modes;
 pub mod stability_hooks;
 pub mod stall_watch;
 pub mod story_abilities;

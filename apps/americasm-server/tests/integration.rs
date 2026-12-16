@@ -1804,9 +1804,20 @@ fn players_still_loading_in_cannot_be_hit() {
     assert_eq!(shoot(&mut server, &mut alice, &mut bob, 1), Some(false));
     assert_eq!(server.lag_comp().health(bob_id), health_before);
 
-    place(&mut server, &mut alice, &mut bob, 0);
+    // A client can't hide itself: only the server's staff bags set the staff bit.
+    place(&mut server, &mut alice, &mut bob, player_flags::STAFF_HIDDEN);
     assert_eq!(shoot(&mut server, &mut alice, &mut bob, 2), Some(true));
     assert!(server.lag_comp().health(bob_id) < health_before);
+    let health_hit = server.lag_comp().health(bob_id);
+
+    // Staff in noclip are hidden from everyone: no hits either way.
+    server.set_player_state_bag(bob_id, "admin:noclip", BagValue::Bool(true), true);
+    place(&mut server, &mut alice, &mut bob, 0);
+    assert_eq!(shoot(&mut server, &mut alice, &mut bob, 3), Some(false));
+    assert_eq!(server.lag_comp().health(bob_id), health_hit);
+    server.set_player_state_bag(bob_id, "admin:noclip", BagValue::Bool(false), true);
+    place(&mut server, &mut alice, &mut bob, 0);
+    assert_eq!(shoot(&mut server, &mut alice, &mut bob, 4), Some(true));
 
     alice.disconnect("done");
     bob.disconnect("done");

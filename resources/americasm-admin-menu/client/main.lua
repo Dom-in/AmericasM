@@ -131,13 +131,13 @@ end, false)
 
 RegisterNetEvent("cta:adminmenu:setNoclip", function(enabled)
     clientAdminState.noclip = (enabled == true)
-    notifyAdmin("Admin", "Noclip: " .. (clientAdminState.noclip and "ON" or "OFF"), "info")
+    notifyAdmin("Admin", clientAdminState.noclip and "Noclip ON: WASD move, Q/E down/up, arrows look, Shift fast" or "Noclip OFF", "info")
 end)
 
 RegisterNetEvent("cta:adminmenu:setSpectate", function(targetId)
     clientAdminState.spectateTarget = math.floor(tonumber(targetId) or 0)
     if clientAdminState.spectateTarget > 0 then
-        notifyAdmin("Admin", "Spectating player #" .. tostring(clientAdminState.spectateTarget), "info")
+        notifyAdmin("Admin", "Spectating player #" .. tostring(clientAdminState.spectateTarget) .. " (arrow keys turn, W/S zoom)", "info")
     else
         notifyAdmin("Admin", "Spectate stopped.", "info")
     end
@@ -154,8 +154,9 @@ RegisterNetEvent("cta:adminmenu:heal", function(_info)
     notifyAdmin("Admin", "Health & stamina restored by staff.", "success")
 end)
 
-RegisterNetEvent("cta:adminmenu:deleteVehicle", function(_info)
-    notifyAdmin("Admin", "Vehicle removed.", "info")
+RegisterNetEvent("cta:adminmenu:deleteVehicle", function(info)
+    local id = type(info) == "table" and tonumber(info.net_id) or nil
+    notifyAdmin("Admin", id and ("Vehicle #" .. tostring(id) .. " removed.") or "Vehicle removed.", "info")
 end)
 
 RegisterNetEvent("cta:adminmenu:spawnVehicle", function(info)

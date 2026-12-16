@@ -11817,6 +11817,11 @@ impl Server {
         }
     }
 
+    /// Staff noclip or spectate is on for this player (server-owned `admin:*` bags).
+    fn staff_camera_active(&self, client_id: PlayerId) -> bool {
+        americasm_proto::staff::staff_bags(&self.state_bags, client_id).camera_active()
+    }
+
     #[cfg(test)]
     fn handle_local_state(&mut self, client_id: PlayerId, state: PlayerState, now: Instant) {
         self.handle_local_state_packet(client_id, state, 0, now);
@@ -11838,6 +11843,13 @@ impl Server {
         // Also with the anticheat off: NaN/inf must never reach grids, history or peers.
         if !player_state_finite(&state) {
             return;
+        }
+        // Staff noclip / spectate hide the player from everyone else; only the server's own
+        // bags decide that, never the client's bit.
+        state.flags &= !player_flags::STAFF_HIDDEN;
+        let staff_cam = self.staff_camera_active(client_id);
+        if staff_cam {
+            state.flags |= player_flags::STAFF_HIDDEN;
         }
         // Reordered/duplicate UDP state must not roll back seat/vehicle/lag-comp.
         if let Some(c) = self.clients.get(&client_id) {
@@ -11876,13 +11888,10 @@ impl Server {
                 state.vel = [v[0] * k, v[1] * k, v[2] * k];
             }
         }
-        // Staff noclip (americasm-admin-menu sets the server-owned `admin:noclip` bag): free
-        // flight is allowed, so keep both movement checks re-anchored on every packet.
-        if matches!(
-            self.state_bags
-                .get(BagTarget::Player(client_id), "admin:noclip"),
-            Some(BagValue::Bool(true))
-        ) {
+        // Staff noclip and spectate (americasm-admin-menu sets the server-owned `admin:noclip`
+        // / `admin:spectate` bags): free flight and following the target are allowed, so keep
+        // both movement checks re-anchored on every packet.
+        if staff_cam {
             if let Some(c) = self.clients.get_mut(&client_id) {
                 c.guard.grant_teleport_grace(now + Duration::from_secs(2));
             }
@@ -13594,11 +13603,11 @@ impl Server {
                 }
                 ev.shooter_id = client_id;
                 let victim_id = ev.claimed_target.unwrap_or(PlayerId::NONE);
-                // A player still loading in is hidden from everyone else (#164): they can't
-                // shoot, and nobody can hit them.
+                // A player still loading in (#164) or in staff noclip / spectate is hidden from
+                // everyone else: they can't shoot, and nobody can hit them.
                 let loading = |id: PlayerId| {
                     self.clients.get(&id).is_some_and(|c| {
-                        c.has_state && c.latest_state.flags & player_flags::LOADING != 0
+                        c.has_state && c.latest_state.flags & player_flags::HIDDEN != 0
                     })
                 };
                 let hidden_shot =

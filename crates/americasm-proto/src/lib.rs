@@ -29,6 +29,7 @@ pub mod quant;
 pub mod reliability;
 pub mod script_audio;
 pub mod shared_npc;
+pub mod staff;
 pub mod state_bag;
 pub mod sync;
 pub mod types;
@@ -330,6 +331,8 @@ mod landing_tests {
         assert!(hidden_from_others(street, player_flags::LOADING));
         assert!(hidden_from_others(street, player_flags::LOADING | player_flags::IN_VEHICLE));
         assert_eq!(player_flags::LOADING & player_flags::ACTIONS, 0);
+        assert!(hidden_from_others(street, player_flags::STAFF_HIDDEN));
+        assert_eq!(player_flags::STAFF_HIDDEN & (player_flags::ACTIONS | player_flags::LOADING), 0);
     }
 
     #[test]

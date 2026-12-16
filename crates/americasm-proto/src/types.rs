@@ -125,12 +125,17 @@ pub mod player_flags {
     /// Still behind the loading screen: the world or the spawn is loading. Other players
     /// don't show this character yet (#164). Older clients ignore the bit.
     pub const LOADING: u32 = 1 << 9;
+    /// Staff noclip or spectate (`admin:noclip` / `admin:spectate`): other players leave this
+    /// character out. Set by the server only; a client's own bit is dropped.
+    pub const STAFF_HIDDEN: u32 = 1 << 10;
+    /// Bits that keep a player out of everyone else's world.
+    pub const HIDDEN: u32 = LOADING | STAFF_HIDDEN;
 }
 
-/// Whether other players leave this player out of their world: still loading in, or making
-/// a character on the Creator stage.
+/// Whether other players leave this player out of their world: still loading in, staff noclip
+/// or spectate, or making a character on the Creator stage.
 pub fn hidden_from_others(pos: [f32; 3], flags: u32) -> bool {
-    flags & player_flags::LOADING != 0 || crate::on_creator_stage(pos)
+    flags & player_flags::HIDDEN != 0 || crate::on_creator_stage(pos)
 }
 
 /// Unique per-session player identifier (`0` is reserved for server / none).

@@ -1201,6 +1201,8 @@ fn tick_photo_mode(
             Some("not in the world yet")
         } else if creator_open {
             Some("close the character creator first")
+        } else if rt.staff.owns_camera() {
+            Some("staff noclip or spectate is on")
         } else if rt.local_downed {
             Some("not while downed")
         } else {
@@ -1277,6 +1279,229 @@ fn tick_photo_mode(
     StandaloneWorldSync::zero_local_ped_velocity(title, local_ped);
     set_creator_camera_override(Some(frame));
     set_photo_overlay(true, hint);
+}
+
+/// What the staff bags have the local player doing right now.
+#[derive(Clone, Copy, Debug, Default)]
+enum StaffCamera {
+    #[default]
+    Off,
+    Noclip(crate::staff_modes::Noclip),
+    Spectate {
+        target: PlayerId,
+        orbit: crate::staff_modes::Orbit,
+        /// Where the hidden staff ped was last put under the target.
+        ped_spot: Option<[f32; 3]>,
+    },
+}
+
+/// Staff freeze / noclip / spectate in progress (`admin:*` bags, see [`crate::staff_modes`]).
+#[derive(Debug, Default)]
+struct StaffSession {
+    camera: StaffCamera,
+    /// The ped we froze (0 when none).
+    frozen_ped: usize,
+    last_step: Option<Instant>,
+    /// Freeze is applied again now and then: photo mode or a respawn can lift it.
+    last_freeze: Option<Instant>,
+    last_teleport: Option<Instant>,
+}
+
+/// Which staff camera (and which spectate target), to spot a change of mode.
+fn staff_camera_kind(c: StaffCamera) -> (u8, u16) {
+    match c {
+        StaffCamera::Off => (0, 0),
+        StaffCamera::Noclip(_) => (1, 0),
+        StaffCamera::Spectate { target, .. } => (2, target.raw()),
+    }
+}
+
+impl StaffSession {
+    fn owns_camera(&self) -> bool {
+        !matches!(self.camera, StaffCamera::Off)
+    }
+}
+
+/// Re-apply the staff freeze this often (photo mode, a respawn or a ped swap can lift it).
+const STAFF_REFREEZE_EVERY: Duration = Duration::from_secs(1);
+/// Noclip moves the ped at most this often (the camera itself moves every frame).
+const STAFF_NOCLIP_TELEPORT_EVERY: Duration = Duration::from_millis(33);
+
+fn staff_release(rt: &mut AsiRuntime, title: DiscoveredTitle, local_ped: usize, reason: &str) {
+    let had_camera = rt.staff.owns_camera();
+    let frozen = rt.staff.frozen_ped;
+    rt.staff = StaffSession::default();
+    if had_camera && !crate::overlay_d3d12::is_creator_open() && rt.photo.is_none() {
+        set_creator_camera_override(None);
+    }
+    // Leave the freeze to whoever else holds it (Creator, photo mode, downed).
+    if frozen != 0
+        && frozen == local_ped
+        && rt.photo.is_none()
+        && rt.downed_frozen_ped == 0
+        && !crate::overlay_d3d12::is_creator_open()
+    {
+        let _ = unsafe { StandaloneWorldSync::set_local_ped_frozen(title, local_ped, false) };
+    }
+    if had_camera || frozen != 0 {
+        crate::diag_log::log("staff_mode", &format!("off reason={reason}"));
+    }
+}
+
+/// Staff modes from the server's `admin:frozen` / `admin:noclip` / `admin:spectate` bags
+/// (americasm-admin `/freeze`, americasm-admin-menu noclip and spectate). Runs after photo
+/// mode so its camera override wins this tick.
+fn tick_staff_modes(
+    rt: &mut AsiRuntime,
+    title: DiscoveredTitle,
+    local_ped: usize,
+    local_state: Option<&PlayerState>,
+    now: Instant,
+) {
+    use crate::staff_modes::{Noclip, Orbit, spectate_needs_follow, spectate_ped_spot};
+
+    let bags = rt
+        .transport
+        .local_player_id()
+        .filter(|_| rt.transport.status() == ConnectionStatus::Connected)
+        .map(|me| americasm_proto::staff::staff_bags(rt.transport.state_bags(), me))
+        .unwrap_or_default();
+    let creator_open = crate::overlay_d3d12::is_creator_open();
+    let lp = local_state.filter(|_| rt.world_ready && local_ped != 0 && !creator_open);
+    let Some(lp) = lp else {
+        if rt.staff.owns_camera() || rt.staff.frozen_ped != 0 {
+            staff_release(rt, title, local_ped, "not in the world");
+        }
+        return;
+    };
+    if lp.flags & player_flags::DEAD != 0 || rt.local_downed {
+        if rt.staff.owns_camera() || rt.staff.frozen_ped != 0 {
+            staff_release(rt, title, local_ped, "dead or downed");
+        }
+        return;
+    }
+    if !bags.frozen && !bags.camera_active() {
+        if rt.staff.owns_camera() || rt.staff.frozen_ped != 0 {
+            staff_release(rt, title, local_ped, "server");
+        }
+        return;
+    }
+    if rt.staff.frozen_ped != 0 && rt.staff.frozen_ped != local_ped {
+        // The ped was swapped (model change): the new one is frozen below.
+        rt.staff.frozen_ped = 0;
+    }
+
+    // The camera mode the bags ask for, keeping the current one's state.
+    let wanted = match (bags.spectate, rt.staff.camera) {
+        (Some(t), StaffCamera::Spectate { target, .. }) if t == target => rt.staff.camera,
+        (Some(t), _) => StaffCamera::Spectate {
+            target: t,
+            orbit: Orbit::new(lp.heading),
+            ped_spot: None,
+        },
+        (None, StaffCamera::Noclip(n)) if bags.noclip => StaffCamera::Noclip(n),
+        (None, _) if bags.noclip => StaffCamera::Noclip(Noclip::new(lp.pos, lp.heading)),
+        (None, _) => StaffCamera::Off,
+    };
+    let entering = staff_camera_kind(rt.staff.camera) != staff_camera_kind(wanted);
+    if entering {
+        if !matches!(wanted, StaffCamera::Off) && rt.photo.is_some() {
+            stop_photo_mode(rt, title, "staff camera", None);
+        }
+        if matches!(wanted, StaffCamera::Off) && rt.photo.is_none() {
+            set_creator_camera_override(None);
+        }
+        let what = match wanted {
+            StaffCamera::Off => "frozen".to_owned(),
+            StaffCamera::Noclip(_) => "noclip".to_owned(),
+            StaffCamera::Spectate { target, .. } => format!("spectate #{}", target.raw()),
+        };
+        crate::diag_log::log("staff_mode", &format!("on={what}"));
+        if !matches!(wanted, StaffCamera::Off) {
+            crate::overlay_d3d12::push_console_log(match wanted {
+                StaffCamera::Noclip(_) => "NOCLIP ON: WASD fly, Q/E down/up, arrows look, Shift fast, Ctrl slow".to_owned(),
+                _ => "SPECTATE ON: arrows turn the camera, W/S zoom".to_owned(),
+            });
+        }
+        rt.staff.last_step = None;
+    }
+    rt.staff.camera = wanted;
+
+    // Every staff mode holds the ped still; noclip and spectate move it themselves.
+    let refreeze = rt.staff.frozen_ped == 0
+        || rt
+            .staff
+            .last_freeze
+            .is_none_or(|t| now.saturating_duration_since(t) >= STAFF_REFREEZE_EVERY);
+    if refreeze && rt.photo.is_none() {
+        if unsafe { StandaloneWorldSync::set_local_ped_frozen(title, local_ped, true) } {
+            rt.staff.frozen_ped = local_ped;
+        }
+        rt.staff.last_freeze = Some(now);
+    }
+    StandaloneWorldSync::zero_local_ped_velocity(title, local_ped);
+
+    let dt = rt
+        .staff
+        .last_step
+        .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+    rt.staff.last_step = Some(now);
+    #[cfg(windows)]
+    let foreground = game_window_is_foreground();
+    #[cfg(not(windows))]
+    let foreground = false;
+    let ui_busy = crate::overlay_d3d12::is_gameplay_input_suppressed();
+    let input = if foreground && !ui_busy {
+        crate::photo_mode::PhotoInput::from_keys(photo_key_down)
+    } else {
+        crate::photo_mode::PhotoInput::default()
+    };
+
+    match &mut rt.staff.camera {
+        StaffCamera::Off => {}
+        StaffCamera::Noclip(n) => {
+            let moved = n.step(input, dt);
+            let (pos, yaw, frame) = (n.pos, n.yaw, n.camera_frame());
+            if moved
+                && rt.staff.last_teleport.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= STAFF_NOCLIP_TELEPORT_EVERY
+                })
+            {
+                rt.staff.last_teleport = Some(now);
+                let _ = unsafe { StandaloneWorldSync::teleport_local_ped(title, local_ped, pos, yaw) };
+                let _ = unsafe { StandaloneWorldSync::set_local_ped_frozen(title, local_ped, true) };
+            }
+            set_creator_camera_override(Some(frame));
+        }
+        StaffCamera::Spectate {
+            target,
+            orbit,
+            ped_spot,
+        } => {
+            orbit.step(input, dt);
+            let render_ms = rt.transport.render_server_time_ms();
+            let target_pos = rt.transport.remote_player(*target).and_then(|p| {
+                render_ms
+                    .and_then(|ms| p.sample_rendered(ms).map(|s| s.pos))
+                    .or_else(|| p.latest_state().map(|s| s.pos))
+            });
+            if let Some(tp) = target_pos
+                && let Some(frame) = orbit.camera_frame(tp)
+            {
+                let spot = spectate_ped_spot(tp);
+                if spectate_needs_follow(*ped_spot, spot) {
+                    *ped_spot = Some(spot);
+                    let _ = unsafe {
+                        StandaloneWorldSync::teleport_local_ped(title, local_ped, spot, lp.heading)
+                    };
+                    let _ =
+                        unsafe { StandaloneWorldSync::set_local_ped_frozen(title, local_ped, true) };
+                }
+                set_creator_camera_override(Some(frame));
+            }
+            // Target not streamed in yet: the server moved us there; keep the last camera.
+        }
+    }
 }
 
 /// Runs client resource commands bound with `RegisterKeyMapping` (`+cmd` / `-cmd` on hold).
@@ -2490,6 +2715,8 @@ pub struct AsiRuntime {
     stream_signatures_warned: bool,
     /// Photo mode session (free camera, frozen ped, HUD hidden) while active.
     photo: Option<PhotoSession>,
+    /// Staff freeze / noclip / spectate from the server's `admin:*` bags.
+    staff: StaffSession,
     /// F8 `photo` / chat `/photo` asked to toggle photo mode on the next in-world tick.
     photo_toggle_requested: bool,
     photo_key_edge: crate::photo_mode::KeyEdge,
@@ -3492,6 +3719,7 @@ impl AsiRuntime {
             stream_proof_requested: None,
             stream_signatures_warned: false,
             photo: None,
+            staff: StaffSession::default(),
             photo_toggle_requested: false,
             photo_key_edge: crate::photo_mode::KeyEdge::default(),
             photo_exit_edge: crate::photo_mode::KeyEdge::default(),
@@ -9699,6 +9927,7 @@ fn run_script_tick_inner(paused: bool) {
         }
 
         tick_photo_mode(&mut rt, title, local_ped, local_state.as_ref(), now);
+        tick_staff_modes(&mut rt, title, local_ped, local_state.as_ref(), now);
         tick_weapon_drops(&mut rt, title, local_ped, local_state.as_ref(), now);
         tick_capture_key(&mut rt, title, local_state.as_ref());
         flush_cam_trace();
@@ -9756,8 +9985,9 @@ fn run_script_tick_inner(paused: bool) {
     // and emit `ReliableMsg::WeaponFire(WeaponFireEvent)` to server `LagCompensator`.
     // Strictly suppressed whenever Chat, F8 Console, focused NUI, or Pause Menu has focus!
     // Photo mode is a camera of ours: game controls, resource keys and shots wait until it ends.
-    let input_suppressed_now =
-        crate::overlay_d3d12::is_gameplay_input_suppressed() || rt.photo.is_some();
+    let input_suppressed_now = crate::overlay_d3d12::is_gameplay_input_suppressed()
+        || rt.photo.is_some()
+        || rt.staff.owns_camera();
     if input_suppressed_now {
         PENDING_LOCAL_SHOTS.store(0, Ordering::Release);
         rt.prev_fire_key_down = false;
@@ -9836,7 +10066,11 @@ fn run_script_tick_inner(paused: bool) {
         rt.photo_release_vk = None;
     }
     crate::input_gate::set_gated(
-        nui_owns_keys || overlay_owns_keys || rt.photo.is_some() || rt.photo_release_vk.is_some(),
+        nui_owns_keys
+            || overlay_owns_keys
+            || rt.photo.is_some()
+            || rt.photo_release_vk.is_some()
+            || rt.staff.owns_camera(),
     );
     if !input_suppressed_now
         && let Some(ref lp) = local_state
@@ -10794,7 +11028,10 @@ fn run_script_tick_inner(paused: bool) {
             // Photo mode too: E or F reaching a resource opened a shop prompt behind the camera.
             let (paused_sup, nui_sup, overlay_sup) =
                 crate::overlay_d3d12::gameplay_input_suppression_reasons();
-            let force_release_holds = paused_sup || overlay_sup || rt_ref.photo.is_some();
+            let force_release_holds = paused_sup
+                || overlay_sup
+                || rt_ref.photo.is_some()
+                || rt_ref.staff.owns_camera();
             let input_suppressed = force_release_holds || nui_sup;
             if input_suppressed != rt_ref.last_input_suppressed {
                 rt_ref.last_input_suppressed = input_suppressed;
