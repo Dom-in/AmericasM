@@ -9548,6 +9548,7 @@ impl StandaloneWorldSync {
                 last_rot_quat: quat_normalize(st.rot_quat),
                 interp,
                 last_flags: bound_car_first_flags(st.flags),
+                engine_off: false,
                 steer_seen: false,
                 inputs: crate::vehicle_inputs::RemoteInputs::default(),
                 last_plate: String::new(),
