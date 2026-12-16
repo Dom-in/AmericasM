@@ -293,7 +293,9 @@ impl ResourceBundle {
                         ),
                     });
                 }
-                let Some(dep_bundle) = available_deps.get(&dep_name) else {
+                let Some((_, dep_bundle)) =
+                    crate::graph::resolve_provider(available_deps, &dep_name, |b| &b.manifest)?
+                else {
                     return Err(ResourceError::InvalidImport {
                         resource: res_name,
                         import: spec.clone(),
@@ -1045,7 +1047,18 @@ impl ResourceCatalog {
                     dep.name.clone(),
                 ]));
             }
-            let Some(running_dep) = self.running.get(&dep.name) else {
+            let Some((provider, _)) =
+                crate::graph::resolve_provider(&self.discovered, &dep.name, |b| &b.manifest)?
+            else {
+                return Err(ResourceError::MissingDependency {
+                    resource: name.to_owned(),
+                    dependency: dep.name.clone(),
+                });
+            };
+            if provider == name {
+                return Err(ResourceError::DependencyCycle(vec![name.to_owned(), name.to_owned()]));
+            }
+            let Some(running_dep) = self.running.get(provider) else {
                 return Err(ResourceError::MissingDependency {
                     resource: name.to_owned(),
                     dependency: dep.name.clone(),

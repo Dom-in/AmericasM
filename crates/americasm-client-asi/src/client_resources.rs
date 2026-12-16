@@ -3190,6 +3190,7 @@ fn run_sync_job(
                         author: decl.resource.author,
                         description: decl.resource.description,
                         dependencies: decl.resource.dependencies,
+                        provides: decl.resource.provides,
                     },
                     capabilities: decl.capabilities,
                     imports: ImportsManifest {
@@ -3229,6 +3230,7 @@ fn run_sync_job(
                         author: String::new(),
                         description: String::new(),
                         dependencies: Vec::new(),
+                        provides: Vec::new(),
                     },
                     capabilities: CapabilitiesManifest::default(),
                     imports: ImportsManifest {
