@@ -3680,21 +3680,50 @@ impl Server {
             }
             _ => None,
         };
-        if let Some(http) = asset_http.as_mut().filter(|_| config.connect_page) {
-            http.set_server_card(crate::connect_page::ServerCard {
-                name: config.name.clone(),
-                players: 0,
-                max_players: config.max_players,
-                game_port: local_addr.port(),
-                meta: config.server_metadata(),
-            });
+        let web_api = crate::web_api::WebApi::new(crate::web_api::WebApiSettings {
+            info: config.webapi_info,
+            players: config.webapi_players,
+            dynamic: config.webapi_dynamic,
+            players_token: config.webapi_players_token.clone(),
+            icon_png: config.server_icon.as_deref().and_then(|icon| {
+                let path = match config
+                    .config_path
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                {
+                    Some(dir) if icon.is_relative() => dir.join(icon),
+                    _ => icon.to_path_buf(),
+                };
+                crate::web_api::load_icon(&path)
+                    .inspect_err(|err| {
+                        tracing::warn!("server_icon: {err}; /info.json has no icon");
+                    })
+                    .ok()
+            }),
+        });
+        if let Some(http) = asset_http
+            .as_mut()
+            .filter(|_| config.connect_page || web_api.is_some())
+        {
+            if config.connect_page {
+                http.set_server_card(crate::connect_page::ServerCard {
+                    name: config.name.clone(),
+                    players: 0,
+                    max_players: config.max_players,
+                    game_port: local_addr.port(),
+                    meta: config.server_metadata(),
+                });
+            }
+            if let Some(api) = web_api {
+                http.set_web_api(api);
+            }
             // An ephemeral game port is a test or a local tool: nobody types it into a browser.
             if !config.bind.trim().ends_with(":0")
                 && let Err(err) = http.bind_page_listener(local_addr)
             {
                 tracing::warn!(
                     %err,
-                    "connect page: TCP {local_addr} is not available, so http://<server>:{} shows nothing; the page is still on the asset port",
+                    "connect page: TCP {local_addr} is not available, so http://<server>:{} shows nothing; the page and the web API are still on the asset port",
                     local_addr.port()
                 );
             }
@@ -10172,7 +10201,7 @@ impl Server {
         // 5b. Poll pure-Rust HTTP/1.1 BLAKE3 asset server (when enabled).
         if let Some(mut http) = self.asset_http.take() {
             http.update_server_card(&self.config.name, self.clients.len());
-            http.poll(self.resource_mgr.catalog(), now);
+            http.poll_with(self.resource_mgr.catalog(), now, Some(&*self));
             self.asset_http = Some(http);
         }
 
@@ -20264,6 +20293,45 @@ fn joaat_ascii_lower(s: &str) -> u32 {
     hash = hash.wrapping_add(hash << 3);
     hash ^= hash >> 11;
     hash.wrapping_add(hash << 15)
+}
+
+/// `/info.json`, `/players.json` and `/dynamic.json` (see [`crate::web_api`]).
+impl crate::web_api::WebApiSource for Server {
+    fn web_api_info(&self) -> crate::web_api::InfoData {
+        crate::web_api::InfoData {
+            resources: self
+                .resource_mgr
+                .catalog()
+                .running()
+                .keys()
+                .cloned()
+                .collect(),
+            server_info: self.resource_mgr.server_info_convars(),
+            sync_mode: self.config.onesync_population_mode.to_string(),
+            enforced_game_builds: self.config.allowed_client_builds.clone(),
+        }
+    }
+
+    fn web_api_players(&self) -> Vec<crate::web_api::PlayerRow> {
+        self.clients
+            .values()
+            .map(|c| crate::web_api::PlayerRow {
+                id: u32::from(c.player_id.raw()),
+                name: c.nickname.clone(),
+                ping: c.rtt_ms,
+            })
+            .collect()
+    }
+
+    fn web_api_dynamic(&self) -> crate::web_api::DynamicData {
+        crate::web_api::DynamicData {
+            hostname: self.config.name.clone(),
+            clients: self.clients.len(),
+            max_clients: self.config.max_players,
+            gametype: self.gametype().unwrap_or_default(),
+            mapname: self.mapname().unwrap_or_default(),
+        }
+    }
 }
 
 impl Server {
