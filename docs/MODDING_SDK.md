@@ -54,6 +54,32 @@ Each resource runs in its own Lua 5.4 VM. These are the defaults in `crates/amer
 - A replicated State Bag key reaches every client. For data only its player may see (salary, job details), call `SetPlayerStatePrivate(source, "job:salary")` in a server script, then write the key as usual: `SetStateBag("player:" .. source, "job:salary", 1200, true)`. Only that player receives it; server scripts and their State Bag change handlers work as before. Turning it on for a public key removes the value from the other clients, and `SetPlayerStatePrivate(source, "job:salary", false)` sends the current value to everyone. The setting lasts until the player leaves, so set it again on each join. It also works in JavaScript (Node) and C#. `economy:*`, `player:economy:*`, `cash` and `bank` are always private.
 - The API reference also covers `GetPlayersCount`, `GetPlayerCoords`, `GetShopZones` and `OnTick`.
 
+### Calling between Lua and JavaScript
+
+On the server, Lua resources and Node.js resources (section 5, JavaScript or TypeScript) share one set of exports and local events. Each resource keeps its own language; only values cross between them.
+
+| From | Call another resource's export | Register an export | Events |
+| --- | --- | --- | --- |
+| Lua | `exports.res:fn(a, b)` or `exports["res"].fn(a, b)` | `exports("fn", function(a, b) ... end)` | `TriggerEvent` / `AddEventHandler` |
+| Node (JS / TS) | `exports.res.fn(a, b)` | `exports("fn", (a, b) => ...)` | `emit` / `on` (or `TriggerEvent` / `AddEventHandler`) |
+
+Lua calls Node exports and Node calls Lua exports the same way it calls any other resource. An event triggered in either language reaches the handlers in both.
+
+How values cross:
+
+- Numbers: integers stay integers and fractions stay floats. JavaScript has one number type, so a whole-number float from Lua (`3.0`) can come back as the integer `3`. Do not send `NaN` or infinities: depending on the path, the call fails or the value arrives as `null`.
+- Strings, booleans, arrays and objects cross as they are, nested up to 16 levels. A Lua table with keys `1..n` and nothing else is an array; any other table is an object (number keys become strings).
+- `nil`, `null` and `undefined` are all "no value". An argument that is `null` or `undefined` arrives in Lua as `nil` without moving the later arguments. An object field set to `null` or `undefined` disappears, because a Lua table cannot hold `nil`. A `null` inside an array leaves a hole: `[1, null, 3]` is `{1, nil, 3}` in Lua, and that table goes back to JavaScript as the object `{"1": 1, "3": 3}`. A trailing `null` is dropped.
+- Functions do not cross between resources. Passing one as an argument or return value fails with `cannot pass Lua function across VM or network boundary`. Return a value or trigger an event instead of passing a callback. Inside one Node resource, its own Lua and JavaScript can still pass functions to each other.
+- An export gives its caller one value. A Lua export that returns several values passes only the first to another resource, so return a table instead.
+
+Errors and results:
+
+- An export that fails raises an error in the caller. `pcall` catches it in Lua and `try`/`catch` catches it in Node. The message names the resource and export, then gives the original error, for example `export 'shop:buy' failed: ... Error: out of stock`. Nested calls show each export in the chain.
+- A missing export gives `export 'res:fn' not found`, and a resource that is not running gives `export target resource 'res' is not loaded`.
+- A call cannot come back into a resource that is still waiting for that call. For example, Lua `a` calls Node `b`, which calls `a` again. That gives a `re-entrant cross-resource export cycle` error.
+- A Node export may be `async` or return a Promise. The caller gets the value it resolves to, or an error if it rejects. The server waits for it on the simulation thread, for at most 10 seconds, so keep async exports short. For slow work such as HTTP or a database, reply with an event instead. An async export reached by a call that came back into its own resource while that resource waits on the server cannot be awaited and fails with `cannot be awaited`. Event handlers are not awaited: an `async` handler runs in the background.
+
 ---
 
 ## 3. Add a WebView2 interface

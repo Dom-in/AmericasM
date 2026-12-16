@@ -1438,17 +1438,22 @@ impl ResourceVm {
         let tripped = self.watchdog.tripped();
         self.record_sample(elapsed, warned, tripped);
 
+        // A failed export names itself, so the caller (any runtime) sees which call failed.
+        let failed = |message: String| ScriptError::Runtime {
+            resource: self.name.clone(),
+            message: format!("export '{}:{export_name}' failed: {message}", self.name),
+        };
         match res {
-            Ok(v) => lua_to_script_value(v, 0).map_err(|e| ScriptError::Runtime {
-                resource: self.name.clone(),
-                message: e.to_string(),
-            }),
+            Ok(v) => lua_to_script_value(v, 0).map_err(|e| failed(e.to_string())),
             Err(_e) if tripped => Err(ScriptError::WatchdogTimeout {
                 resource: self.name.clone(),
                 elapsed_us: elapsed,
                 budget_us: self.watchdog.hard_us(),
             }),
-            Err(e) => Err(map_lua_error(&self.name, e)),
+            Err(e) => Err(match map_lua_error(&self.name, e) {
+                ScriptError::Runtime { message, .. } => failed(message),
+                other => other,
+            }),
         }
     }
 }

@@ -128,6 +128,29 @@ function first(results) {
 
 // ---- the bridge ----
 const stash = new Map();
+// How many calls into the server are waiting for their answer right now.
+let waiting = 0;
+// Marks the functions registered as exports: a promise one returns is awaited for the caller.
+const AWAITED = Symbol('awaited export');
+
+function errorText(e) {
+  return (e && e.stack) || String(e);
+}
+
+function answer(id, value) {
+  try {
+    return { t: 'ret', id, ok: true, v: value() };
+  } catch (e) {
+    return { t: 'ret', id, ok: false, e: errorText(e) };
+  }
+}
+
+function asExport(fn) {
+  if (typeof fn !== 'function') return fn;
+  const wrapped = function (...args) { return fn.apply(this, args); };
+  wrapped[AWAITED] = true;
+  return wrapped;
+}
 
 function readOne() {
   const seen = Atomics.load(sig, 0);
@@ -154,7 +177,13 @@ function request(msg) {
   const id = nextCall++;
   msg.id = id;
   send(msg);
-  const got = stash.has(id) ? stash.get(id) : waitFor((m) => m.t === 'res' && m.id === id);
+  waiting++;
+  let got;
+  try {
+    got = stash.has(id) ? stash.get(id) : waitFor((m) => m.t === 'res' && m.id === id);
+  } finally {
+    waiting--;
+  }
   stash.delete(id);
   if (!got.ok) throw new Error(got.e);
   return dec(got.v);
@@ -178,6 +207,19 @@ function runCall(msg) {
     if (!f) throw new Error('that JavaScript function is gone');
     let r = f(...dec(msg.args || []));
     if (r && typeof r.then === 'function') {
+      if (f[AWAITED]) {
+        // An export's promise is the answer: the server waits for it to settle.
+        if (waiting > 0) {
+          r.catch(() => {});
+          throw new Error('this export returned a Promise while its resource was itself waiting on the server (a call that came back into the same resource), so it cannot be awaited; return a plain value here');
+        }
+        const id = msg.id;
+        r.then(
+          (v) => send(answer(id, () => enc(v))),
+          (e) => send({ t: 'ret', id, ok: false, e: errorText(e) }),
+        );
+        return;
+      }
       r.catch((e) => console.error(e));
       r = undefined;
     }
@@ -254,7 +296,7 @@ function resourceExports(resource) {
       : undefined),
   });
 }
-g.exports = new Proxy((name, fn) => invoke('exports', [name, fn]), {
+g.exports = new Proxy((name, fn) => invoke('exports', [name, asExport(fn)]), {
   get: (target, resource) => (typeof resource === 'string' ? resourceExports(resource) : target[resource]),
 });
 
