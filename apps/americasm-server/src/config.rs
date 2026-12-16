@@ -371,6 +371,14 @@ asset_http_bind = "0.0.0.0:30122"
 # (TCP on the game port; also on the asset port above).
 connect_page = true
 
+# Public JSON for server lists and tools on the same two ports: /info.json, /players.json and
+# /dynamic.json. /players.json shows only the player count unless a request sends
+# webapi_players_token (16 characters or more) in its X-Players-Token header.
+webapi_info = true
+webapi_players = true
+webapi_dynamic = true
+# webapi_players_token = "a-long-random-string"
+
 # Hardware tier profile: "high" (64 default slots) or "standard" (32 default slots).
 profile = "high"
 
@@ -1360,6 +1368,13 @@ const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "sv_asset_http_bind",
     "connect_page",
     "sv_connect_page",
+    "webapi_info",
+    "sv_webapi_info",
+    "webapi_players",
+    "sv_webapi_players",
+    "webapi_dynamic",
+    "sv_webapi_dynamic",
+    "webapi_players_token",
     "asset_cdn_url",
     "sv_asset_cdn_url",
     "profile",
@@ -1717,6 +1732,12 @@ fn validate_typed_toml_value(
         | "script_player_ips"
         | "connect_page"
         | "sv_connect_page"
+        | "webapi_info"
+        | "sv_webapi_info"
+        | "webapi_players"
+        | "sv_webapi_players"
+        | "webapi_dynamic"
+        | "sv_webapi_dynamic"
         | "masterlist_v2_enabled"
         | "masterlist_v2" => {
             if parse_bool(unq).is_none() {
@@ -2518,6 +2539,15 @@ pub struct ServerConfig {
     /// Serve a web page with the server's card and a Connect button on the asset port and on TCP
     /// at the game port (default `true`; needs `asset_http_bind`).
     pub connect_page: bool,
+    /// Serve `/info.json` on the same ports as the connect page (default `true`).
+    pub webapi_info: bool,
+    /// Serve `/players.json` (default `true`; names and ids only with the players token).
+    pub webapi_players: bool,
+    /// Serve `/dynamic.json` (default `true`).
+    pub webapi_dynamic: bool,
+    /// Secret a `/players.json` request sends in `X-Players-Token` to see names, ids, pings and
+    /// identifiers (`webapi_players_token`, `sv_playersToken` in `server.cfg`).
+    pub webapi_players_token: Option<String>,
     /// Optional external CDN base URL (`https://...` or `http://127.0.0.1[:port]` for local tests)
     /// advertised in `/manifest` and used for `302 Found` stream asset redirects while preserving
     /// authoritative BLAKE3 hashes on `/manifest`.
@@ -2730,6 +2760,10 @@ impl fmt::Debug for ServerConfig {
                 "webpanel_delegation_token",
                 &self.webpanel_delegation_token.as_ref().map(|_| "***"),
             )
+            .field(
+                "webapi_players_token",
+                &self.webapi_players_token.as_ref().map(|_| "***"),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -2783,6 +2817,10 @@ impl Default for ServerConfig {
             rcon_allow_remote: false,
             asset_http_bind: Some(DEFAULT_ASSET_HTTP_BIND.to_owned()),
             connect_page: true,
+            webapi_info: true,
+            webapi_players: true,
+            webapi_dynamic: true,
+            webapi_players_token: None,
             asset_cdn_url: None,
             admin_api_token: None,
             webpanel_delegation_token: None,
@@ -3229,6 +3267,25 @@ impl ServerConfig {
                         cfg.connect_page = b;
                     }
                 }
+                "webapi_info" | "sv_webapi_info" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.webapi_info = b;
+                    }
+                }
+                "webapi_players" | "sv_webapi_players" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.webapi_players = b;
+                    }
+                }
+                "webapi_dynamic" | "sv_webapi_dynamic" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.webapi_dynamic = b;
+                    }
+                }
+                "webapi_players_token" => {
+                    cfg.webapi_players_token =
+                        Some(unquoted.trim().to_owned()).filter(|t| !t.is_empty());
+                }
                 "asset_cdn_url" | "sv_asset_cdn_url" => {
                     let trimmed = unquoted.trim();
                     if trimmed.is_empty()
@@ -3632,6 +3689,26 @@ impl ServerConfig {
                     if let Some(b) = parse_bool(&tokens[1]) {
                         cfg.connect_page = b;
                     }
+                }
+                "sv_webapi_info" | "webapi_info" | "sv_webapi_players" | "webapi_players"
+                | "sv_webapi_dynamic" | "webapi_dynamic"
+                    if tokens.len() >= 2 =>
+                {
+                    if let Some(b) = parse_bool(&tokens[1]) {
+                        match tokens[0].to_ascii_lowercase().trim_start_matches("sv_") {
+                            "webapi_info" => cfg.webapi_info = b,
+                            "webapi_players" => cfg.webapi_players = b,
+                            _ => cfg.webapi_dynamic = b,
+                        }
+                    }
+                }
+                // Also `set sv_playersToken <token>`; `sets` would publish it, `setr` would send
+                // it to every player.
+                "sv_playerstoken" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    cfg.webapi_players_token = Some(tokens[1].clone());
+                }
+                "set" if tokens.len() >= 3 && tokens[1].eq_ignore_ascii_case("sv_playersToken") => {
+                    cfg.webapi_players_token = Some(tokens[2].clone());
                 }
                 "sv_asset_cdn_url" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     if let Ok(valid) = validate_asset_cdn_url(&tokens[1]) {
@@ -4416,6 +4493,36 @@ mod tests {
         assert!(ServerConfig::parse_toml(DEFAULT_SERVER_TOML).connect_page);
         assert!(!ServerConfig::parse_toml("connect_page = false\n").connect_page);
         assert!(!ServerConfig::parse_cfg("sv_connect_page false\n").connect_page);
+    }
+
+    #[test]
+    fn web_api_endpoints_are_on_unless_turned_off() {
+        let on = |c: &ServerConfig| [c.webapi_info, c.webapi_players, c.webapi_dynamic];
+        assert_eq!(on(&ServerConfig::default()), [true; 3]);
+        assert_eq!(on(&ServerConfig::parse_toml(DEFAULT_SERVER_TOML)), [true; 3]);
+        let toml = "webapi_info = false\nsv_webapi_players = false\nwebapi_dynamic = false\n";
+        assert_eq!(on(&ServerConfig::parse_toml(toml)), [false; 3]);
+        let cfg = "sv_webapi_info false\nwebapi_players false\nSV_WEBAPI_DYNAMIC 0\n";
+        assert_eq!(on(&ServerConfig::parse_cfg(cfg)), [false; 3]);
+        let cfg = ServerConfig::parse_cfg("webapi_players false\n");
+        assert_eq!(on(&cfg), [true, false, true]);
+        assert!(
+            validate_server_toml("server.toml", "webapi_info = maybe\n").is_err()
+        );
+    }
+
+    #[test]
+    fn players_token_comes_from_toml_or_cfg_and_stays_out_of_debug() {
+        assert_eq!(ServerConfig::parse_toml(DEFAULT_SERVER_TOML).webapi_players_token, None);
+        let toml = ServerConfig::parse_toml("webapi_players_token = \"TOML_TOKEN_0123456789\"\n");
+        assert_eq!(toml.webapi_players_token.as_deref(), Some("TOML_TOKEN_0123456789"));
+        for line in ["sv_playersToken CFG_TOKEN_0123", "set SV_PLAYERSTOKEN CFG_TOKEN_0123"] {
+            let cfg = ServerConfig::parse_cfg(line);
+            assert_eq!(cfg.webapi_players_token.as_deref(), Some("CFG_TOKEN_0123"), "{line}");
+            assert!(cfg.convars.is_empty(), "scripts must not read the token: {line}");
+            assert!(!format!("{cfg:?}").contains("CFG_TOKEN_0123"));
+        }
+        assert!(!format!("{toml:?}").contains("TOML_TOKEN"));
     }
 
     #[test]

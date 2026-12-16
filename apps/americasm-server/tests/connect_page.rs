@@ -23,6 +23,10 @@ fn server(port: u16, connect_page: bool) -> Server {
         bind: format!("127.0.0.1:{port}"),
         asset_http_bind: Some("127.0.0.1:0".to_owned()),
         connect_page,
+        // The JSON endpoints keep the game port open on their own (tests/web_api.rs).
+        webapi_info: connect_page,
+        webapi_players: connect_page,
+        webapi_dynamic: connect_page,
         max_players: 48,
         ..ServerConfig::default()
     })

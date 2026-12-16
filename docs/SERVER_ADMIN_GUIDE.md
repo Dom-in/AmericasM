@@ -122,6 +122,22 @@ Open `http://<your server>:30120` (your game port) in a browser and the server a
 - Anyone who can open the address sees the name and player count, also on a private server. Turn the page off with `connect_page = false` (`sv_connect_page false` in `server.cfg`). It is off too when `asset_http_bind` is off.
 - The page is plain HTTP. Behind a reverse proxy, keep the `Host` header: the link uses that host with the game port, so the name must also reach the server over UDP.
 
+### Public JSON for server lists
+
+The same two ports (game port over TCP, and the asset port) answer three `GET` requests with JSON, for server lists, status bots and dashboards:
+
+| Path | What it holds |
+| --- | --- |
+| `/info.json` | `server` (AmericasM version and OS), `version` (a number that changes whenever the rest changes), `resources` (running resources) and `vars` (public settings) |
+| `/players.json` | One entry per connected player: `endpoint`, `id`, `identifiers`, `name`, `ping` |
+| `/dynamic.json` | `hostname`, `clients`, `sv_maxclients`, `gametype`, `mapname`, `iv` |
+
+- `vars` holds your `sets` values (`[server_info_convars]` in `server.toml`, `SetConvarServerInfo` in scripts) plus `onesync`, `locale`, `tags` and `sv_enforceClientBuilds` (when `allowed_client_builds` is set). `set` and `setr` values are never listed. A name that looks private (it contains `password`, `token`, `key`, `secret`, `database`, `webhook`, `auth`, `license` and the like) is left out even when you set it with `sets`, and so is a URL with a user name or password in it. There is no `icon` field: the server icon is the `icon_url` link, not a local file.
+- `/players.json` shows only how many players are online: each entry has `id` 0, an empty name and no identifiers. Set `webapi_players_token` in `server.toml` (`sv_playersToken` or `set sv_playersToken` in `server.cfg`) to a random string of 16 characters or more, and a request that sends it in the `X-Players-Token` header also gets each player's id, name, ping and identifiers. A shorter token is ignored with a warning at startup. A token in the URL counts for nothing. After 5 wrong tokens in a minute, an address gets `429` for the rest of that minute.
+- `endpoint` is always `hidden`: no answer contains a player's IP address, also with `script_player_ips = true`.
+- Answers are reused for up to a second (sooner after a join, a leave or a resource start or stop), are not cached by browsers (`Cache-Control: no-store`), and fall under the same per-address rate limit as the asset port. Websites on other domains can read `/info.json`, `/dynamic.json` and the anonymous `/players.json`, but not the answer to a request with the token.
+- Turn each one off with `webapi_info = false`, `webapi_players = false` or `webapi_dynamic = false` (`sv_webapi_info false` and so on in `server.cfg`); the path then answers `404`. The game port keeps its TCP listener while the connect page or any of the three is on, and closes it when all four are off.
+
 ### Your server's look
 
 Every in-game UI follows four replicated ConVars. Set them in `server.cfg` or type them in the server console; players see the change within a second, without reconnecting. A missing or invalid value keeps the AmericasM default.
