@@ -20,3 +20,6 @@ netdumps/
 # .NET build output (dotnet/)
 /dotnet/**/bin/
 /dotnet/**/obj/
+
+# Server file cache (cache/files/hashes.tsv) when a server runs from the repo root
+/cache/

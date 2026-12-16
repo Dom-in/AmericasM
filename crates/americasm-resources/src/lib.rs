@@ -8,11 +8,13 @@
 pub mod bundle_tree;
 pub mod config_schema;
 pub mod conflict_detector;
+pub mod file_hash_cache;
 pub mod fxmanifest;
 pub mod graph;
 pub mod index;
 pub mod locale;
 pub mod manifest;
+pub mod private_cache;
 pub mod typed_events;
 
 use thiserror::Error;

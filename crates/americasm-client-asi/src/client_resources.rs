@@ -31,7 +31,7 @@ use americasm_proto::{
 use americasm_resources::{
     CapabilitiesManifest, ExportsManifest, FileKind, ImportsManifest, IndexedFile, NuiLayer,
     NuiManifest, ResourceBundle, ResourceManifest, ResourceMeta, ScriptsManifest, StreamManifest,
-    parse_resource_toml, validate_relative_path,
+    parse_resource_toml, private_cache, validate_relative_path,
 };
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::{DEFAULT_MEMORY_LIMIT_BYTES, LuaSandboxConfig};
@@ -1041,6 +1041,18 @@ impl ClientResourceManager {
             ResourceCacheStore::open(&cache_dir, resource_cache_budget(profile)).ok()
         };
         if !cache_dir.as_os_str().is_empty() {
+            // One key per install for the private cache, kept next to the caches in data-mp.
+            let key_path = cache_dir.with_file_name("resource-cache.key");
+            match crate::sp_isolation::guard_mp_write_path(&key_path)
+                .ok()
+                .and_then(|p| load_or_create_install_key(&p))
+            {
+                Some(key) => private_cache::set_install_key(key),
+                None => crate::diag_log::log(
+                    "resource_sync_arm",
+                    "no cache key: scripts and page files are cached plain",
+                ),
+            }
             let kvp_dir = cache_dir
                 .parent()
                 .map(|p| p.join("kvp"))
@@ -1909,8 +1921,8 @@ impl ClientResourceManager {
                 if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
                     return Err("symlink rejected".to_owned());
                 }
-                let bytes =
-                    std::fs::read(&file.disk_path).map_err(|e| format!("read failed: {e}"))?;
+                let bytes = private_cache::read(&file.disk_path)
+                    .map_err(|e| format!("read failed: {e}"))?;
                 let actual = blake3::hash(&bytes).to_hex().to_string();
                 if actual != file.blake3_hex || bytes.len() as u64 != file.size_bytes {
                     return Err("hash mismatch".to_owned());
@@ -2809,6 +2821,62 @@ fn bundle_file_hashes<'a>(bundles: impl IntoIterator<Item = &'a ResourceBundle>)
         .collect()
 }
 
+/// The private cache next to the shared one: `<data-mp>\resource-cache-priv` for
+/// `<data-mp>\resource-cache`. Scripts and page files live there, scrambled with the install key
+/// ([`private_cache`]); stream assets and audio stay in the shared cache, plain.
+pub fn private_cache_dir(cache_dir: &Path) -> PathBuf {
+    match cache_dir.file_name() {
+        Some(name) => cache_dir.with_file_name(format!("{}-priv", name.to_string_lossy())),
+        None => cache_dir.join("priv"),
+    }
+}
+
+/// Loads this install's cache key from `key_path`, or makes and saves a new one. Without a key
+/// (no randomness, or the file can't be written) private files are kept plain.
+pub fn load_or_create_install_key(key_path: &Path) -> Option<[u8; 32]> {
+    if let Ok(bytes) = std::fs::read(key_path)
+        && let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice())
+    {
+        return Some(key);
+    }
+    let mut key = [0u8; 32];
+    for chunk in key.chunks_mut(8) {
+        chunk.copy_from_slice(&americasm_proto::crypto::generate_random_8().ok()?);
+    }
+    // A key that can't be saved would leave files no later start can read.
+    std::fs::write(key_path, key).ok()?;
+    Some(key)
+}
+
+/// A verified cached copy of a file. Private files come from the private cache; one an older
+/// version left plain in the shared cache is moved over, scrambled, and the plain copy deleted.
+fn cached_asset(
+    cache: &mut ResourceCacheStore,
+    priv_cache: &mut ResourceCacheStore,
+    private: bool,
+    hex: &str,
+    verify: impl Fn(&[u8]) -> bool,
+) -> Option<(PathBuf, Vec<u8>)> {
+    let read = |store: &mut ResourceCacheStore| -> Option<(PathBuf, Vec<u8>)> {
+        if !store.contains(hex) {
+            return None;
+        }
+        let p = store.get_path(hex).ok()?;
+        let bytes = private_cache::read(&p).ok()?;
+        verify(&bytes).then_some((p, bytes))
+    };
+    if !private {
+        return read(cache);
+    }
+    if let Some(hit) = read(priv_cache) {
+        return Some(hit);
+    }
+    let (_, bytes) = read(cache)?;
+    let p = priv_cache.put_verified_as(hex, &bytes, true).ok()?;
+    cache.remove_unpinned(hex);
+    Some((p, bytes))
+}
+
 fn run_sync_job(
     asset_addr: SocketAddr,
     cache_dir: PathBuf,
@@ -2849,10 +2917,27 @@ fn run_sync_job(
             return result;
         }
     };
+    // Scripts and page files go to the private cache, scrambled with this install's key.
+    let mut priv_cache = match crate::sp_isolation::guard_mp_write_path(&private_cache_dir(
+        &safe_cache_dir,
+    ))
+    .map_err(|e| e.to_string())
+    .and_then(|dir| {
+        ResourceCacheStore::open(dir, resource_cache_budget(profile)).map_err(|e| e.to_string())
+    }) {
+        Ok(c) => c,
+        Err(e) => {
+            result
+                .errors
+                .push(format!("private cache open failed: {e}"));
+            return result;
+        }
+    };
     // Never evict files of resources that are running now: their stream files are mounted, and
     // the manager's own store instance does not see this instance's evictions (cache-pin-instances-01).
     for hash in &keep_hashes {
         cache.pin(hash);
+        priv_cache.pin(hash);
     }
     let mut cumulative_bytes: u64 = 0;
     let mut vram_budget = ResourceVramBudgetTracker::default();
@@ -2863,7 +2948,8 @@ fn run_sync_job(
             .flat_map(BTreeMap::values)
             .fold(0u64, |acc, &(_, size)| acc.saturating_add(size)),
     );
-    let prefetched = prefetch_missing_assets(asset_addr, &auth_manifests, &mut cache);
+    let prefetched =
+        prefetch_missing_assets(asset_addr, &auth_manifests, &mut cache, &mut priv_cache);
     // Files in a row whose download failed even after its retries.
     let mut failed_in_a_row = 0usize;
 
@@ -2918,17 +3004,12 @@ fn run_sync_job(
             let kind = infer_file_kind_from_path(&norm_path);
 
             let is_stream_asset = matches!(kind, FileKind::StreamAsset);
+            let private = private_cache::scramble_at_rest(&norm_path, is_stream_asset);
             // Stream assets live in the resource cache too, so `load_verified_bundle` can mount
             // and pin them against that cache's root (vfs-cache-roots-01).
-            let cached = if cache.contains(&expected_hex) {
-                cache.get_path(&expected_hex).ok().and_then(|p| {
-                    let bytes = std::fs::read(&p).ok()?;
-                    verify_authenticated_asset_bytes(&auth_manifests, res_name, raw_path, &bytes)
-                        .then_some((p, bytes))
-                })
-            } else {
-                None
-            };
+            let cached = cached_asset(&mut cache, &mut priv_cache, private, &expected_hex, |b| {
+                verify_authenticated_asset_bytes(&auth_manifests, res_name, raw_path, b)
+            });
 
             let (disk_path, verified_bytes) = if let Some((p, bytes)) = cached {
                 result.cached_hits += 1;
@@ -2966,8 +3047,9 @@ fn run_sync_job(
                             &bytes,
                         ) =>
                     {
-                        let stored = cache
-                            .put_verified(&expected_hex, &bytes)
+                        let store = if private { &mut priv_cache } else { &mut cache };
+                        let stored = store
+                            .put_verified_as(&expected_hex, &bytes, private)
                             .map_err(|e| e.to_string());
                         failed_in_a_row = 0;
                         match stored {
@@ -3024,7 +3106,11 @@ fn run_sync_job(
 
             // Keep this job's own files: a later file of the same job must not evict them before
             // `load_verified_bundle` reads or mounts them (cache-pin-instances-01).
-            cache.pin(&expected_hex);
+            if private {
+                priv_cache.pin(&expected_hex);
+            } else {
+                cache.pin(&expected_hex);
+            }
             if is_toml {
                 if let Ok(text) = std::str::from_utf8(&verified_bytes)
                     && let Ok(parsed) = parse_resource_toml(text)
@@ -3220,6 +3306,8 @@ struct MissingAsset {
     hash: [u8; 32],
     size: u64,
     stream: bool,
+    /// Kept scrambled in the private cache.
+    private: bool,
 }
 
 /// The files of `auth_manifests` the cache lacks, each hash once, within the limits the
@@ -3227,6 +3315,7 @@ struct MissingAsset {
 fn missing_assets(
     auth_manifests: &AuthenticatedManifestMap,
     cache: &ResourceCacheStore,
+    priv_cache: &ResourceCacheStore,
 ) -> Vec<MissingAsset> {
     let mut seen = HashSet::new();
     let mut total: u64 = 0;
@@ -3243,12 +3332,23 @@ fn missing_assets(
             if size as usize > MAX_ASSET_BYTES || !seen.insert(hash) {
                 continue;
             }
-            if cache.contains(blake3::Hash::from_bytes(hash).to_hex().as_str()) {
+            let Ok(norm) = validate_relative_path(raw_path) else {
+                continue;
+            };
+            let stream = matches!(infer_file_kind_from_path(&norm), FileKind::StreamAsset);
+            let private = private_cache::scramble_at_rest(&norm, stream);
+            let hex = blake3::Hash::from_bytes(hash).to_hex();
+            // A private file still in the shared cache (from an older version) moves over in
+            // the sequential pass instead of downloading again.
+            if cache.contains(hex.as_str()) || (private && priv_cache.contains(hex.as_str())) {
                 continue;
             }
-            let stream = validate_relative_path(raw_path)
-                .is_ok_and(|p| matches!(infer_file_kind_from_path(&p), FileKind::StreamAsset));
-            missing.push(MissingAsset { hash, size, stream });
+            missing.push(MissingAsset {
+                hash,
+                size,
+                stream,
+                private,
+            });
         }
     }
     missing
@@ -3264,8 +3364,9 @@ fn prefetch_missing_assets(
     asset_addr: SocketAddr,
     auth_manifests: &AuthenticatedManifestMap,
     cache: &mut ResourceCacheStore,
+    priv_cache: &mut ResourceCacheStore,
 ) -> usize {
-    let missing = missing_assets(auth_manifests, cache);
+    let missing = missing_assets(auth_manifests, cache, priv_cache);
     if missing.len() < 2 {
         return 0;
     }
@@ -3325,8 +3426,13 @@ fn prefetch_missing_assets(
                 continue;
             }
             let hex = blake3::Hash::from_bytes(m.hash).to_hex();
-            if cache.put_verified(hex.as_str(), &bytes).is_ok() {
-                cache.pin(hex.as_str());
+            let store = if m.private {
+                &mut *priv_cache
+            } else {
+                &mut *cache
+            };
+            if store.put_verified_as(hex.as_str(), &bytes, m.private).is_ok() {
+                store.pin(hex.as_str());
                 stored += 1;
             }
         }
@@ -5110,6 +5216,110 @@ mod prefetch_tests {
         assert_eq!(second.downloaded_files, 0);
     }
 
+    /// The same key in every test of this binary: tests run at once and share it.
+    const TEST_INSTALL_KEY: [u8; 32] = [0x5A; 32];
+
+    fn files_in(dir: &Path) -> Vec<Vec<u8>> {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().is_file())
+                    .filter_map(|e| std::fs::read(e.path()).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Scripts and page files land scrambled in the private cache, stream assets and audio plain
+    /// in the shared one, and a second join still downloads nothing.
+    #[test]
+    fn scripts_and_pages_are_cached_scrambled_and_assets_plain() {
+        private_cache::set_install_key(TEST_INSTALL_KEY);
+        let bodies: [(&str, &[u8]); 4] = [
+            ("client/secret.lua", b"local token = 'only-in-memory'\nprint(token)\n"),
+            ("html/index.html", b"<html><body>only-in-memory page</body></html>"),
+            ("ui/beep.mp3", b"ID3 plain page audio bytes"),
+            ("stream/car.yft", b"plain stream asset bytes"),
+        ];
+        let mut files = BTreeMap::new();
+        let mut served = HashMap::new();
+        for (path, body) in bodies {
+            let hash = blake3::hash(body);
+            files.insert(path.to_owned(), (*hash.as_bytes(), body.len() as u64));
+            served.insert(hash.to_hex().to_string(), body.to_vec());
+        }
+        let auth = BTreeMap::from([("res".to_owned(), files)]);
+        let (addr, hits) = serve_assets(served, Duration::ZERO);
+        let root = unique_dir("private");
+        let cache_dir = root.join("resource-cache");
+        let first = run_sync_job(
+            addr,
+            cache_dir.clone(),
+            ServerProfile::default(),
+            1,
+            auth.clone(),
+            Vec::new(),
+        );
+        let shared = files_in(&cache_dir);
+        let private = files_in(&private_cache_dir(&cache_dir));
+        let script_back = first
+            .bundles
+            .first()
+            .and_then(|bundle| bundle.files.get("client/secret.lua"))
+            .and_then(|f| private_cache::read(&f.disk_path).ok())
+            .unwrap_or_default();
+        let second = run_sync_job(addr, cache_dir, ServerProfile::default(), 2, auth, Vec::new());
+        let requests = hits.load(Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(private.len(), 2, "the script and the page");
+        for file in &private {
+            assert!(private_cache::is_scrambled(file));
+            assert!(
+                !file.windows(14).any(|w| w == b"only-in-memory"),
+                "a private file is readable on disk"
+            );
+        }
+        assert_eq!(shared.len(), 2, "the audio and the stream asset");
+        for file in &shared {
+            assert!(!private_cache::is_scrambled(file), "a file opened by path is scrambled");
+        }
+        // Loaded resources still see the original bytes.
+        assert_eq!(script_back, bodies[0].1, "the script reads back unchanged");
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert_eq!(second.downloaded_files, 0);
+        assert_eq!(second.cached_hits, 4);
+        assert_eq!(requests, 4, "the second join asked the server again");
+    }
+
+    /// A script an older version left plain in the shared cache moves to the private cache,
+    /// scrambled, without a download, and the plain copy is gone.
+    #[test]
+    fn a_plain_script_from_an_older_cache_moves_to_the_private_cache() {
+        private_cache::set_install_key(TEST_INSTALL_KEY);
+        let (auth, served) = manifest(3);
+        let (addr, hits) = serve_assets(served.clone(), Duration::ZERO);
+        let root = unique_dir("migrate");
+        let cache_dir = root.join("resource-cache");
+        {
+            let mut old = ResourceCacheStore::open(&cache_dir, RESOURCE_CACHE_DISK_BYTES).unwrap();
+            for (hex, body) in &served {
+                old.put_verified(hex, body).unwrap();
+            }
+        }
+        let res = run_sync_job(addr, cache_dir.clone(), ServerProfile::default(), 1, auth, Vec::new());
+        let shared = files_in(&cache_dir);
+        let private = files_in(&private_cache_dir(&cache_dir));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
+        assert_eq!(hits.load(Ordering::Relaxed), 0, "nothing is downloaded again");
+        assert_eq!(res.cached_hits, 3);
+        assert!(shared.is_empty(), "plain copies stay behind");
+        assert_eq!(private.len(), 3);
+        assert!(private.iter().all(|f| private_cache::is_scrambled(f)));
+    }
+
     fn unique_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "am_prefetch_{label}_{}_{}",
@@ -5187,15 +5397,18 @@ mod prefetch_tests {
         let mut cache =
             ResourceCacheStore::open(root.join("c"), vfs_budget_bytes(ServerProfile::default()))
                 .unwrap();
+        let mut priv_cache =
+            ResourceCacheStore::open(root.join("p"), vfs_budget_bytes(ServerProfile::default()))
+                .unwrap();
         let started = Instant::now();
-        let stored = prefetch_missing_assets(addr, &auth, &mut cache);
+        let stored = prefetch_missing_assets(addr, &auth, &mut cache, &mut priv_cache);
         let took = started.elapsed();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(stored, 16);
         assert_eq!(hits.load(Ordering::Relaxed), 16);
         // One file at a time would take 16 x 200 ms = 3.2 s.
         assert!(took < delay * 10, "prefetch took {took:?}");
-        assert!(missing_assets(&auth, &cache).is_empty());
+        assert!(missing_assets(&auth, &cache, &priv_cache).is_empty());
     }
 
     #[test]
@@ -5209,8 +5422,11 @@ mod prefetch_tests {
         let mut cache =
             ResourceCacheStore::open(root.join("c"), vfs_budget_bytes(ServerProfile::default()))
                 .unwrap();
-        let stored = prefetch_missing_assets(addr, &auth, &mut cache);
-        let left = missing_assets(&auth, &cache).len();
+        let mut priv_cache =
+            ResourceCacheStore::open(root.join("p"), vfs_budget_bytes(ServerProfile::default()))
+                .unwrap();
+        let stored = prefetch_missing_assets(addr, &auth, &mut cache, &mut priv_cache);
+        let left = missing_assets(&auth, &cache, &priv_cache).len();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(stored, 0);
         assert_eq!(left, 3);
@@ -5223,9 +5439,12 @@ mod prefetch_tests {
         let mut cache =
             ResourceCacheStore::open(root.join("c"), vfs_budget_bytes(ServerProfile::default()))
                 .unwrap();
+        let mut priv_cache =
+            ResourceCacheStore::open(root.join("p"), vfs_budget_bytes(ServerProfile::default()))
+                .unwrap();
         let (hex, body) = served.iter().next().unwrap();
         cache.put_verified(hex, body).unwrap();
-        assert_eq!(missing_assets(&auth, &cache).len(), 7);
+        assert_eq!(missing_assets(&auth, &cache, &priv_cache).len(), 7);
         // A server that hangs up on every connection: each worker's first file that fails all
         // its retries ends the prefetch, so the 7 missing files cost at most one file's
         // attempts per worker. Counting
@@ -5241,7 +5460,7 @@ mod prefetch_tests {
                 drop(stream);
             }
         });
-        let stored = prefetch_missing_assets(addr, &auth, &mut cache);
+        let stored = prefetch_missing_assets(addr, &auth, &mut cache, &mut priv_cache);
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(stored, 0);
         let attempts = attempts.load(Ordering::Relaxed);

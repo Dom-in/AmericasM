@@ -3,7 +3,6 @@
 //! from verified `FileKind::NuiFile` entries in [`ResourceCatalog`] or client [`ResourceBundle`] maps.
 
 use std::collections::BTreeMap;
-use std::fs;
 
 use americasm_resources::{FileKind, IndexedFile, ResourceBundle, ResourceCatalog};
 
@@ -673,7 +672,7 @@ fn resolve_indexed_file(
     if entry.kind != FileKind::NuiFile {
         return Err(NuiError::AssetNotFound(url.to_owned()));
     }
-    let body = fs::read(&entry.disk_path).map_err(|_| NuiError::AssetNotFound(url.to_owned()))?;
+    let body = americasm_resources::private_cache::read(&entry.disk_path).map_err(|_| NuiError::AssetNotFound(url.to_owned()))?;
     let actual = blake3::hash(&body).to_hex().to_string();
     if actual != entry.blake3_hex {
         return Err(NuiError::IntegrityMismatch {

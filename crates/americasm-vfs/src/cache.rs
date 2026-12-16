@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use americasm_proto::ServerProfile;
+use americasm_resources::private_cache;
 
 use crate::VfsError;
 
@@ -115,16 +116,29 @@ impl ResourceCacheStore {
 
     /// Writes `bytes` into `<cache_root>/<expected_blake3>` after strictly verifying its BLAKE3 hash
     /// and evicting least-recently-used unpinned entries if needed to stay within `max_bytes`.
+    /// The file is stored plain, for readers that open it by path (stream assets, audio).
     pub fn put_verified(
         &mut self,
         expected_blake3: &str,
         bytes: &[u8],
     ) -> Result<PathBuf, VfsError> {
+        self.put_verified_as(expected_blake3, bytes, false)
+    }
+
+    /// [`Self::put_verified`], storing the file scrambled with the install key when `scramble`
+    /// is set and a key is known (see [`americasm_resources::private_cache`]); plain otherwise.
+    /// An entry already on disk in the other form is rewritten, so a file needed plain is never
+    /// left scrambled.
+    pub fn put_verified_as(
+        &mut self,
+        expected_blake3: &str,
+        bytes: &[u8],
+        scramble: bool,
+    ) -> Result<PathBuf, VfsError> {
         validate_blake3_hex(expected_blake3)?;
-        let size = bytes.len() as u64;
-        if size > self.max_bytes {
+        if bytes.len() as u64 > self.max_bytes {
             return Err(VfsError::ExceedsBudget {
-                size,
+                size: bytes.len() as u64,
                 budget: self.max_bytes,
             });
         }
@@ -135,6 +149,14 @@ impl ResourceCacheStore {
                 actual,
             });
         }
+        let scrambled = if scramble {
+            private_cache::scramble(bytes)
+        } else {
+            None
+        };
+        let want_scrambled = scrambled.is_some();
+        let bytes: &[u8] = scrambled.as_deref().unwrap_or(bytes);
+        let size = bytes.len() as u64;
 
         let existing_pin_count = if let Some(existing) = self.entries.get(expected_blake3).cloned()
         {
@@ -145,7 +167,10 @@ impl ResourceCacheStore {
                 .is_some_and(|m| m.is_file() && !is_symlink_or_reparse_point(&m));
             let disk_intact = not_link
                 && fs::read(&existing.disk_path).ok().is_some_and(|on_disk| {
-                    blake3::hash(&on_disk).to_hex().as_str() == expected_blake3
+                    private_cache::is_scrambled(&on_disk) == want_scrambled
+                        && private_cache::unscramble(on_disk).is_ok_and(|plain| {
+                            blake3::hash(&plain).to_hex().as_str() == expected_blake3
+                        })
                 });
             if disk_intact {
                 self.touch_lru(expected_blake3);
@@ -251,8 +276,15 @@ impl ResourceCacheStore {
             return Err(VfsError::UnsafePath(blake3_hex.to_owned()));
         }
 
-        let bytes = fs::read(&canon)?;
-        let actual = blake3::hash(&bytes).to_hex().to_string();
+        // A scrambled file this install cannot read counts as damaged: it is dropped and fetched
+        // again.
+        let (bytes, actual) = match private_cache::unscramble(fs::read(&canon)?) {
+            Ok(plain) => {
+                let actual = blake3::hash(&plain).to_hex().to_string();
+                (plain, actual)
+            }
+            Err(_) => (Vec::new(), "unreadable scrambled file".to_owned()),
+        };
         if actual != blake3_hex {
             let _ = fs::remove_file(&canon);
             self.remove_entry_record(blake3_hex, entry.size_bytes);
@@ -263,6 +295,19 @@ impl ResourceCacheStore {
         }
         self.touch_lru(blake3_hex);
         Ok((canon, bytes))
+    }
+
+    /// Deletes the cached file for `blake3_hex` unless it is pinned. Returns whether it went.
+    pub fn remove_unpinned(&mut self, blake3_hex: &str) -> bool {
+        let Some(entry) = self.entries.get(blake3_hex).cloned() else {
+            return false;
+        };
+        if entry.is_pinned() {
+            return false;
+        }
+        let _ = fs::remove_file(&entry.disk_path);
+        self.remove_entry_record(blake3_hex, entry.size_bytes);
+        true
     }
 
     fn remove_entry_record(&mut self, blake3_hex: &str, size_bytes: u64) {

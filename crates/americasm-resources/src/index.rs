@@ -4,8 +4,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::ResourceError;
+use crate::file_hash_cache::FileHashCache;
 use crate::graph::resolve_start_order;
 use crate::manifest::{ResourceManifest, parse_import_spec, resolve_confined_path};
 
@@ -96,6 +98,14 @@ pub struct ResourceBundle {
 impl ResourceBundle {
     /// Loads `resource.toml` from `root_dir`, confines & hashes every declared file with BLAKE3.
     pub fn load_from_dir(root_dir: &Path) -> Result<Self, ResourceError> {
+        Self::load_from_dir_cached(root_dir, None)
+    }
+
+    /// [`Self::load_from_dir`], taking the hash of each unchanged file from `hash_cache`.
+    pub fn load_from_dir_cached(
+        root_dir: &Path,
+        hash_cache: Option<&FileHashCache>,
+    ) -> Result<Self, ResourceError> {
         let manifest_path = root_dir.join("resource.toml");
         let mut manifest = ResourceManifest::load(&manifest_path)?;
         expand_stream_dirs(root_dir, &mut manifest)?;
@@ -113,11 +123,14 @@ impl ResourceBundle {
                     )));
                 }
                 // Streamed: stream assets can be hundreds of MiB and must not be loaded whole.
-                let (blake3_hex, size_bytes) =
-                    hash_file_streaming(&disk_path).map_err(|source| ResourceError::Io {
-                        path: disk_path.display().to_string(),
-                        source,
-                    })?;
+                let hashed = match hash_cache {
+                    Some(cache) => cache.hash_file(&disk_path, hash_file_streaming),
+                    None => hash_file_streaming(&disk_path),
+                };
+                let (blake3_hex, size_bytes) = hashed.map_err(|source| ResourceError::Io {
+                    path: disk_path.display().to_string(),
+                    source,
+                })?;
                 files.insert(
                     norm.clone(),
                     IndexedFile {
@@ -235,7 +248,7 @@ impl ResourceBundle {
                 }
 
                 // Verify live on-disk BLAKE3 matches dependency's indexed hash.
-                let bytes = fs::read(&dep_file.disk_path).map_err(|source| ResourceError::Io {
+                let bytes = crate::private_cache::read(&dep_file.disk_path).map_err(|source| ResourceError::Io {
                     path: dep_file.disk_path.display().to_string(),
                     source,
                 })?;
@@ -273,7 +286,7 @@ impl ResourceBundle {
         entry: &IndexedFile,
         label: &str,
     ) -> Result<(String, String), ResourceError> {
-        let bytes = fs::read(&entry.disk_path).map_err(|source| ResourceError::Io {
+        let bytes = crate::private_cache::read(&entry.disk_path).map_err(|source| ResourceError::Io {
             path: entry.disk_path.display().to_string(),
             source,
         })?;
@@ -301,7 +314,7 @@ impl ResourceBundle {
             .files
             .get(&norm)
             .ok_or_else(|| ResourceError::UnsafePath(rel.to_owned()))?;
-        let bytes = fs::read(&entry.disk_path).map_err(|source| ResourceError::Io {
+        let bytes = crate::private_cache::read(&entry.disk_path).map_err(|source| ResourceError::Io {
             path: entry.disk_path.display().to_string(),
             source,
         })?;
@@ -543,6 +556,8 @@ pub struct ResourceCatalog {
     running: BTreeMap<String, ResourceBundle>,
     client_asset_by_hash: HashMap<String, IndexedFile>,
     import_fxmanifest: bool,
+    /// The server's file cache, when enabled ([`Self::set_file_hash_cache`]).
+    hash_cache: Option<Arc<FileHashCache>>,
 }
 
 /// File extensions never streamed from a `[stream].dirs` folder (shaders, executables, scripts);
@@ -670,6 +685,25 @@ impl ResourceCatalog {
             running: BTreeMap::new(),
             client_asset_by_hash: HashMap::new(),
             import_fxmanifest: true,
+            hash_cache: None,
+        }
+    }
+
+    /// Keeps file hashes in `cache` between runs, so unchanged files are not read and hashed
+    /// again on each start, `refresh` or reload (see [`crate::file_hash_cache`]).
+    pub fn set_file_hash_cache(&mut self, cache: FileHashCache) {
+        self.hash_cache = Some(Arc::new(cache));
+    }
+
+    /// The file cache, if enabled.
+    pub fn file_hash_cache(&self) -> Option<&FileHashCache> {
+        self.hash_cache.as_deref()
+    }
+
+    /// Saves the file cache. A failed save only means more hashing on the next start.
+    fn save_file_hash_cache(&self) {
+        if let Some(cache) = &self.hash_cache {
+            let _ = cache.save();
         }
     }
 
@@ -726,7 +760,7 @@ impl ResourceCatalog {
                     continue;
                 }
             }
-            match ResourceBundle::load_from_dir(&path) {
+            match ResourceBundle::load_from_dir_cached(&path, self.hash_cache.as_deref()) {
                 Ok(bundle) => {
                     // A second folder declaring an already discovered name must not silently
                     // replace it (it could impersonate e.g. a trusted dependency).
@@ -747,6 +781,7 @@ impl ResourceCatalog {
                 }
             }
         }
+        self.save_file_hash_cache();
         (self.discovered.len(), errors)
     }
 
@@ -851,7 +886,9 @@ impl ResourceCatalog {
             .map(|b| b.root_dir.clone())
             .ok_or_else(|| ResourceError::MissingResource(name.to_owned()))?;
 
-        let mut new_bundle = ResourceBundle::load_from_dir(&root_dir)?;
+        let new_bundle = ResourceBundle::load_from_dir_cached(&root_dir, self.hash_cache.as_deref());
+        self.save_file_hash_cache();
+        let mut new_bundle = new_bundle?;
         if new_bundle.name() != name {
             return Err(ResourceError::InvalidManifest(format!(
                 "hot-reload cannot rename resource '{name}' to '{}'; stop and start the renamed resource explicitly",
