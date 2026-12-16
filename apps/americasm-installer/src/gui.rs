@@ -201,7 +201,7 @@ fn pick_folder_modern(owner: HWND, initial_dir: Option<&Path>) -> Option<PathBuf
     pick_folder_titled(
         owner,
         initial_dir,
-        "Select your AmericasM host runtime folder",
+        "Select your launcher folder (VODKA, larp, Hyperport, OceanDrive or Ravana)",
     )
 }
 
@@ -587,10 +587,10 @@ pub fn spawn_game_silent_with_appdata(
         |host_name, file_path, recorded| {
             let current = recorded.unwrap_or("<empty or unreadable>");
             let prompt = format!(
-                "{host_name} cannot start because '{}' points to an unusable game folder:\n\n{current}\n\nChoose the folder that holds game_scarlett_master.exe to repair it? Your original file will be kept as a backup first.",
+                "{host_name} cannot start because '{}' points to an unusable game files folder:\n\n{current}\n\nChoose the folder that holds game_scarlett_master.exe to repair it? Your original file will be kept as a backup first.",
                 file_path.display()
             );
-            if ask_yes_no(owner, "Repair game folder setting", &prompt) {
+            if ask_yes_no(owner, "Repair game files folder setting", &prompt) {
                 ask_for_game_folder(owner)
             } else {
                 None
@@ -621,7 +621,7 @@ pub fn spawn_game_silent_with_appdata(
             file_path,
         } => {
             anyhow::bail!(
-                "{host_name} needs '{}' pointing to your game folder before launching",
+                "{host_name} needs '{}' pointing to your game files folder before launching",
                 file_path.display()
             );
         }
@@ -1623,7 +1623,7 @@ impl WizardWindowState {
             self.wizard.apply_folder_inspection(FolderInspection {
                 target_dir: PathBuf::new(),
                 validation: FolderValidation::Invalid {
-                    summary: "Choose the folder of your launcher (VODKA, larp, ...).".to_owned(),
+                    summary: americasm_installer::wizard::NO_FOLDER_SUMMARY.to_owned(),
                 },
                 mode: WizardMode::FreshInstall,
                 auto_update_on_launch: None,
@@ -2364,7 +2364,7 @@ impl WizardWindowState {
                 hdc,
                 self.fonts.micro,
                 COL_TEXT_MUTED,
-                "Launcher folder",
+                americasm_installer::wizard::LAUNCHER_FOLDER_LABEL,
                 mk_rect(inner_l, r.top + self.s(12), text_w, self.s(14)),
                 DT_LEFT | DT_SINGLELINE,
             );
@@ -2445,7 +2445,7 @@ impl WizardWindowState {
         let subtitle = if existing {
             "Update to the newest version, repair a broken install, or remove it."
         } else {
-            "Choose the launcher folder and options, then press Install."
+            "Choose your launcher folder and options, then press Install."
         };
 
         unsafe {
@@ -2625,7 +2625,7 @@ impl WizardWindowState {
                 top,
                 cw,
                 "Choose your launcher folder",
-                "Pick your host runtime folder (VODKA, larp, Hyperport, OceanDrive, or Ravana).",
+                americasm_installer::wizard::LAUNCHER_FOLDER_HINT,
             );
 
             let f = self.edit_frame_rect(w);
@@ -2708,7 +2708,7 @@ impl WizardWindowState {
                 let empty_msg = if self.detect_running {
                     "Scanning this PC for your launcher folder…"
                 } else {
-                    "Setup didn't find a launcher on this PC. Use Browse… to pick its folder."
+                    "Setup didn't find a launcher on this PC. Use Browse… to pick the folder."
                 };
                 draw_text(
                     hdc,
@@ -2988,7 +2988,7 @@ impl WizardWindowState {
                     let rows = [
                         ("Version", version, COL_TEXT_PRIMARY),
                         (
-                            "Launcher folder",
+                            americasm_installer::wizard::LAUNCHER_FOLDER_LABEL,
                             self.wizard.target_dir.to_string_lossy().into_owned(),
                             COL_TEXT_PRIMARY,
                         ),

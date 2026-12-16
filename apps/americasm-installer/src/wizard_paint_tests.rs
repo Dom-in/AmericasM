@@ -62,7 +62,7 @@ fn check_setup(dpi: u32) {
         has_larp_exe: true,
         has_game_dir_txt: true,
         existing_version: None,
-        summary: "Game folder found".into(),
+        summary: "Found your launcher (VODKA). Ready to install.".into(),
     };
     wizard.detected_candidates = vec![wizard.target_dir.clone()];
     wizard.status_headline = "Installing client files".into();
