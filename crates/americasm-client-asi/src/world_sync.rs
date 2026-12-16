@@ -628,6 +628,8 @@ pub struct ParsedAppearance {
     pub body_shoulder: Option<f32>,
     /// A game character's outfit hash (see `CharacterAppearance::outfit`), 0 = its default.
     pub outfit: u32,
+    /// 4.0 Creator settings (see `CharacterAppearance::settings`), from the bag's `"set"`.
+    pub settings: Vec<americasm_proto::AppearanceSetting>,
 }
 
 /// Converts a [`ParsedAppearance`] (from Character Creator preview or synced `character:appearance`
@@ -862,6 +864,9 @@ pub fn parse_appearance_state_bag_json(json: &str) -> Option<ParsedAppearance> {
     }
     if let Some(v) = extract_json_u64(trimmed, "outfit") {
         out.outfit = u32::try_from(v).unwrap_or(0);
+    }
+    if let Some(text) = extract_json_string(trimmed, "set") {
+        out.settings = americasm_proto::AppearanceSetting::list_from_text(&text).unwrap_or_default();
     }
 
     found_any.then_some(out)

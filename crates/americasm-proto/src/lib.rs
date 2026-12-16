@@ -203,7 +203,7 @@ pub use state_bag::{
     MAX_STATE_BAG_ENTRIES, StateBagDelta, StateBagError, StateBagStore,
 };
 pub use sync::{
-    AnimSync, CharacterAppearance, CharacterCreateRequest, CharacterResult, DamageAck, DoorState,
+    AnimSync, AppearanceSetting, CharacterAppearance, CharacterCreateRequest, CharacterResult, DamageAck, DoorState,
     MAX_VEHICLE_SEATS, MAX_VEHICLES_PER_SNAPSHOT_PACKET, MAX_VOICE_PAYLOAD_BYTES,
     OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, ShopKind, ShopZone,
     VehicleInputs, VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState,

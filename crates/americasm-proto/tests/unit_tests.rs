@@ -1099,6 +1099,7 @@ fn fas_c_sync_and_rp_character_codec_roundtrip_and_validation() {
         glasses: 0,
         undershirt: 0,
         outfit: 0,
+        settings: Vec::new(),
     };
 
     let mut cloth_req = ShopAppearanceRequest::clothing("midtown_clothing_1");
@@ -2524,6 +2525,85 @@ fn hat_and_glasses_slots_roundtrip_and_keep_old_bytes_when_unset() {
         roundtrip(ReliableMsg::ShopAppearance(shop_outfit.clone())),
         ReliableMsg::ShopAppearance(shop_outfit)
     );
+}
+
+#[test]
+fn creator_settings_roundtrip_in_create_but_never_in_result() {
+    use americasm_proto::AppearanceSetting;
+    let pkt = |msg: ReliableMsg| Packet {
+        header: PacketHeader {
+            version: PROTOCOL_VERSION,
+            flags: header_flags::RELIABLE,
+            seq: 1,
+            ack: 0,
+            ack_bits: 0,
+        },
+        payload: PacketPayload::Reliable(msg),
+    };
+    let roundtrip = |msg: ReliableMsg| -> ReliableMsg {
+        let bytes = encode_packet(&pkt(msg)).expect("encode");
+        match decode_packet(&bytes).expect("decode").payload {
+            PacketPayload::Reliable(m) => m,
+            other => panic!("unexpected payload {other:?}"),
+        }
+    };
+    let settings = vec![
+        AppearanceSetting { key: 1, value: 250 },
+        AppearanceSetting { key: 256, value: 3 },
+    ];
+    let mut app = CharacterAppearance {
+        first_name: "Alex".to_owned(),
+        last_name: "Rivera".to_owned(),
+        ped_model: 0x682F_7549_0EDA_43FB,
+        settings: settings.clone(),
+        ..CharacterAppearance::default()
+    };
+    let create = ReliableMsg::CharacterCreate(CharacterCreateRequest {
+        appearance: app.clone(),
+    });
+    assert_eq!(roundtrip(create.clone()), create);
+
+    // Old clients reject trailing bytes, so a result never carries settings.
+    let result = ReliableMsg::CharacterResult(CharacterResult {
+        accepted: true,
+        locked: true,
+        appearance: Some(app.clone()),
+        reason: String::new(),
+    });
+    let ReliableMsg::CharacterResult(back) = roundtrip(result) else {
+        panic!("not a result");
+    };
+    assert!(back.appearance.expect("appearance").settings.is_empty());
+
+    // Others get them through the state bag.
+    assert!(app.to_state_bag_json().ends_with(r#","set":"1:250,256:3"}"#));
+    assert_eq!(AppearanceSetting::list_to_text(&settings), "1:250,256:3");
+    assert_eq!(
+        AppearanceSetting::list_from_text("1:250,256:3"),
+        Some(settings)
+    );
+    assert_eq!(AppearanceSetting::list_from_text(""), Some(Vec::new()));
+    for bad in ["256:3,1:250", "1:1,1:2", "1:1501", "256:-1", "512:0", "x", "1:"] {
+        assert_eq!(AppearanceSetting::list_from_text(bad), None, "{bad}");
+    }
+    let too_many: Vec<_> = (0..=AppearanceSetting::MAX as u16)
+        .map(|key| AppearanceSetting { key, value: 0 })
+        .collect();
+    assert!(!AppearanceSetting::list_is_valid(&too_many));
+
+    // Without settings the bytes and the bag stay as before: the run adds the
+    // hat block (6), the outfit (4), a version (1), a length (2) and 6 per pair.
+    let len = |app: &CharacterAppearance| {
+        encode_packet(&pkt(ReliableMsg::CharacterCreate(CharacterCreateRequest {
+            appearance: app.clone(),
+        })))
+        .expect("encode")
+        .len()
+    };
+    let with = len(&app);
+    app.settings.clear();
+    assert_eq!(with, len(&app) + 6 + 4 + 1 + 2 + 12);
+    assert!(!app.to_state_bag_json().contains("\"set\""));
 }
 
 #[test]

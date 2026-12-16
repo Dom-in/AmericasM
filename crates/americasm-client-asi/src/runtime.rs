@@ -314,6 +314,7 @@ fn draft_to_parsed_appearance(d: CreatorAppearanceDraft) -> ParsedAppearance {
         body_hip: d.body_hip,
         body_shoulder: d.body_shoulder,
         outfit: d.outfit,
+        settings: Vec::new(),
     }
 }
 
@@ -5956,6 +5957,7 @@ fn drain_overlay_commands(in_script_tick: bool) {
                             glasses: appearance.glasses,
                             undershirt: appearance.undershirt,
                             outfit: appearance.outfit,
+                            settings: Vec::new(),
                         },
                     };
                     if let Err(err) = rt.transport.send_character_create(&req) {

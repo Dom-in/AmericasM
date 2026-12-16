@@ -11,7 +11,8 @@ use crate::state_bag::{
     BagTarget, BagValue, MAX_BAG_BYTES_LEN, MAX_BAG_KEY_LEN, MAX_BAG_STR_LEN, StateBagDelta,
 };
 use crate::sync::{
-    AnimSync, CharacterAppearance, CharacterCreateRequest, CharacterResult, DamageAck, DoorState,
+    AnimSync, AppearanceSetting, CharacterAppearance, CharacterCreateRequest, CharacterResult,
+    DamageAck, DoorState,
     MAX_VEHICLE_SEATS, MAX_VEHICLES_PER_SNAPSHOT_PACKET, MAX_VOICE_PAYLOAD_BYTES,
     OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, ShopKind, VehicleInputs,
     VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState,
@@ -1242,6 +1243,7 @@ fn encode_reliable(w: &mut Writer<'_>, msg: &ReliableMsg) -> Result<(), CodecErr
             w.u8(TAG_CHARACTER_CREATE);
             encode_character_appearance(w, &req.appearance)?;
             encode_appearance_extras(w, &req.appearance);
+            encode_appearance_settings(w, &req.appearance)?;
         }
         ReliableMsg::ShopAppearance(req) => {
             w.u8(TAG_SHOP_APPEARANCE);
@@ -1521,6 +1523,7 @@ fn decode_reliable(r: &mut Reader<'_>) -> Result<ReliableMsg, CodecError> {
         TAG_CHARACTER_CREATE => {
             let mut appearance = decode_character_appearance(r)?;
             decode_appearance_extras(r, &mut appearance)?;
+            decode_appearance_settings(r, &mut appearance)?;
             Ok(ReliableMsg::CharacterCreate(CharacterCreateRequest {
                 appearance,
             }))
@@ -2827,21 +2830,75 @@ fn decode_character_appearance(r: &mut Reader<'_>) -> Result<CharacterAppearance
         glasses: 0,
         undershirt: 0,
         outfit: 0,
+        settings: Vec::new(),
     })
 }
 
 /// Hat, glasses and undershirt (added after the first release): written after the message's
 /// older fields and only when one is set, so messages without them keep their old bytes.
 fn encode_appearance_extras(w: &mut Writer<'_>, a: &CharacterAppearance) {
-    if a.hat != 0 || a.glasses != 0 || a.undershirt != 0 || a.outfit != 0 {
+    // Creator settings (4.0) come after the outfit, so both blocks are written before them.
+    let settings = !a.settings.is_empty();
+    if a.hat != 0 || a.glasses != 0 || a.undershirt != 0 || a.outfit != 0 || settings {
         w.u16(a.hat);
         w.u16(a.glasses);
         w.u16(a.undershirt);
     }
     // A game character's outfit (added in 1.0.0), after the three above.
-    if a.outfit != 0 {
+    if a.outfit != 0 || settings {
         w.u32(a.outfit);
     }
+}
+
+/// Version of the settings block written by [`encode_appearance_settings`].
+const APPEARANCE_SETTINGS_V1: u8 = 1;
+
+/// Creator settings (4.0) after [`encode_appearance_extras`], only when there are some:
+/// a version byte, then a length-prefixed run of `key u16, value i32` pairs. A later version
+/// can change the run; readers skip a run whose version they do not know.
+fn encode_appearance_settings(
+    w: &mut Writer<'_>,
+    a: &CharacterAppearance,
+) -> Result<(), CodecError> {
+    if a.settings.is_empty() {
+        return Ok(());
+    }
+    let mut run = Vec::with_capacity(a.settings.len() * 6);
+    for s in &a.settings {
+        run.extend_from_slice(&s.key.to_le_bytes());
+        run.extend_from_slice(&s.value.to_le_bytes());
+    }
+    w.u8(APPEARANCE_SETTINGS_V1);
+    w.blob(&run, AppearanceSetting::MAX * 6)
+}
+
+/// Reads [`encode_appearance_settings`] when the sender wrote it; absent means none.
+fn decode_appearance_settings(
+    r: &mut Reader<'_>,
+    a: &mut CharacterAppearance,
+) -> Result<(), CodecError> {
+    if r.remaining() == 0 {
+        return Ok(());
+    }
+    let version = r.u8()?;
+    let run = r.blob(1024)?;
+    if version != APPEARANCE_SETTINGS_V1 {
+        return Ok(());
+    }
+    if run.len() % 6 != 0 || run.len() / 6 > AppearanceSetting::MAX {
+        return Err(CodecError::LengthLimitExceeded {
+            len: run.len(),
+            limit: AppearanceSetting::MAX * 6,
+        });
+    }
+    a.settings = run
+        .chunks_exact(6)
+        .map(|c| AppearanceSetting {
+            key: u16::from_le_bytes([c[0], c[1]]),
+            value: i32::from_le_bytes([c[2], c[3], c[4], c[5]]),
+        })
+        .collect();
+    Ok(())
 }
 
 /// Reads [`encode_appearance_extras`] when the sender wrote it; absent means none.
