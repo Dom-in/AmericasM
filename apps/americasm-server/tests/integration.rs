@@ -2358,6 +2358,7 @@ fn fas_c_rp_locked_character_persistence_and_shop_zone_gating() {
                 glasses: 0,
                 undershirt: 0,
                 outfit: 0,
+                settings: Vec::new(),
             },
         };
         alice.send_character_create(&create_req).unwrap();

@@ -2917,7 +2917,7 @@ fn v2_2_resolved_combat_vehicle_sync_group2_and_group3_aobs_present_and_graceful
         "veh_set_door_open",
         "veh_set_door_shut",
         "veh_door_set_open_ratio",
-        "veh_set_tyre_burst",
+        "veh_light_key_set",
         "veh_set_window_state",
         "veh_comp_lights_get",
         "veh_comp_siren_get",
@@ -3430,6 +3430,7 @@ fn v2_3_appearance_json_metaped_guard_prop_meta_and_control_edge_suppression() {
         glasses: 0,
         undershirt: 0,
         outfit: 0xF1A3_2C07,
+        settings: Vec::new(),
     };
     let parsed = parse_appearance_state_bag_json(&app.to_state_bag_json())
         .expect("appearance JSON must parse cleanly");
@@ -3442,6 +3443,13 @@ fn v2_3_appearance_json_metaped_guard_prop_meta_and_control_edge_suppression() {
     assert_eq!(parsed.pants_drawable, 9);
     assert_eq!(parsed.shoes_drawable, 6);
     assert_eq!(parsed.accessories_drawable, 5);
+    assert!(parsed.settings.is_empty());
+    let mut with_settings = app.clone();
+    with_settings.settings = vec![americasm_proto::AppearanceSetting { key: 4, value: -120 }];
+    let parsed = parse_appearance_state_bag_json(&with_settings.to_state_bag_json())
+        .expect("appearance JSON with Creator settings must parse");
+    assert_eq!(parsed.settings, with_settings.settings);
+    assert_eq!(parsed.outfit, 0xF1A3_2C07);
     assert!(parse_appearance_state_bag_json("not json").is_none());
 
     // 2. MetaPed bounds check rejects malformed / non-MetaPed variation structs cleanly.

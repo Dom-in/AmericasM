@@ -2204,9 +2204,17 @@ impl ClientTransport {
         if self.local_player_id.is_none() {
             return Err(TransportError::NotConnected);
         }
+        let mut req = req.clone();
+        // An older server rejects the 4.0 settings bytes; it gets the look without them.
+        if !self
+            .negotiated_lmp3_caps
+            .contains(crate::lmp3::Lmp3Capabilities::V4_APPEARANCE_EXT)
+        {
+            req.appearance.settings.clear();
+        }
         let pkt = self
             .reliable
-            .queue_reliable(ReliableMsg::CharacterCreate(req.clone()), Instant::now());
+            .queue_reliable(ReliableMsg::CharacterCreate(req), Instant::now());
         self.send_packet(&pkt)
     }
 

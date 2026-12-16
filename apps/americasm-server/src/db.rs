@@ -56,7 +56,7 @@ pub const LUA_KVP_TIMEOUT: Duration = Duration::from_millis(250);
 const FLUSH_DB_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Latest schema migration version applied by [`ServerDb`].
-pub const CURRENT_SCHEMA_VERSION: i64 = 11;
+pub const CURRENT_SCHEMA_VERSION: i64 = 12;
 
 /// Default SQLite WAL database filename used by fresh V2.4+ servers.
 pub const DEFAULT_DB_FILENAME: &str = "americasm.db";
@@ -1609,6 +1609,35 @@ fn run_migrations(conn: &mut Connection) -> Result<i64, String> {
             .map_err(|e| format!("migration v11 commit failed: {e}"))?;
     }
 
+    if current < 12 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("migration v12 begin failed: {e}"))?;
+        // 4.0 Creator settings (`AppearanceSetting::list_to_text`). Existing characters have none.
+        // Checked first, so a database whose marker was removed by hand upgrades again cleanly.
+        let has_column: bool = tx
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('characters') WHERE name = 'settings'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| format!("migration v12 column check failed: {e}"))?
+            > 0;
+        if !has_column {
+            tx.execute_batch(
+                "ALTER TABLE characters ADD COLUMN settings TEXT NOT NULL DEFAULT '';",
+            )
+            .map_err(|e| format!("migration v12 DDL failed: {e}"))?;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_unix_secs) VALUES (?1, ?2, ?3)",
+            params![12i64, "012_character_settings", now_unix_i64()],
+        )
+        .map_err(|e| format!("migration v12 record failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("migration v12 commit failed: {e}"))?;
+    }
+
     Ok(CURRENT_SCHEMA_VERSION)
 }
 
@@ -2335,8 +2364,8 @@ fn upsert_character_in_tx(
              hair_style, hair_color, beard_style,
              top_drawable, top_texture, pants_drawable, pants_texture,
              shoes_drawable, shoes_texture, accessories_drawable, accessories_texture,
-             updated_unix_secs, hat, glasses, undershirt, outfit
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+             updated_unix_secs, hat, glasses, undershirt, outfit, settings
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             rec.cta_id,
             i64::from(rec.locked),
@@ -2359,6 +2388,7 @@ fn upsert_character_in_tx(
             i64::from(a.glasses),
             i64::from(a.undershirt),
             i64::from(a.outfit),
+            americasm_proto::AppearanceSetting::list_to_text(&a.settings),
         ],
     )
     .map_err(|e| format!("upsert character '{}' failed: {e}", rec.cta_id))?;
@@ -2384,7 +2414,7 @@ fn load_characters(conn: &Connection) -> Result<Vec<CharacterRecord>, String> {
                     hair_style, hair_color, beard_style,
                     top_drawable, top_texture, pants_drawable, pants_texture,
                     shoes_drawable, shoes_texture, accessories_drawable, accessories_texture,
-                    hat, glasses, undershirt, outfit
+                    hat, glasses, undershirt, outfit, settings
              FROM characters",
         )
         .map_err(|e| format!("prepare load_characters failed: {e}"))?;
@@ -2415,6 +2445,11 @@ fn load_characters(conn: &Connection) -> Result<Vec<CharacterRecord>, String> {
                     glasses: row.get::<_, i64>(17)?.clamp(0, i64::from(u16::MAX)) as u16,
                     undershirt: row.get::<_, i64>(18)?.clamp(0, i64::from(u16::MAX)) as u16,
                     outfit: row.get::<_, i64>(19)?.clamp(0, i64::from(u32::MAX)) as u32,
+                    // A bad value (edited by hand) loads as no settings rather than no character.
+                    settings: americasm_proto::AppearanceSetting::list_from_text(
+                        &row.get::<_, String>(20)?,
+                    )
+                    .unwrap_or_default(),
                 },
             })
         })
@@ -3250,6 +3285,35 @@ mod tests {
     }
 
     #[test]
+    fn creator_settings_survive_a_restart() {
+        let path = temp_db("settings");
+        let settings = vec![
+            americasm_proto::AppearanceSetting { key: 3, value: 900 },
+            americasm_proto::AppearanceSetting { key: 257, value: 12 },
+        ];
+        let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
+        db.enqueue_upsert_character(CharacterRecord {
+            cta_id: "cta:s".to_owned(),
+            locked: true,
+            appearance: CharacterAppearance {
+                first_name: "A".to_owned(),
+                last_name: "B".to_owned(),
+                ped_model: 1,
+                settings: settings.clone(),
+                ..CharacterAppearance::default()
+            },
+        });
+        db.flush().unwrap();
+        db.shutdown().unwrap();
+        drop(db);
+        let (mut db, snap) = ServerDb::open(&path, None, None, None).unwrap();
+        assert_eq!(snap.characters[0].appearance.settings, settings);
+        db.shutdown().unwrap();
+        drop(db);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn queue_accounting_returns_to_zero_after_a_burst() {
         let path = temp_db("accounting");
         let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
@@ -3304,12 +3368,12 @@ mod tests {
         // A database from before the marker (schema v10) has had its import already.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE server_meta; DELETE FROM schema_migrations WHERE version = 11;",
+            "DROP TABLE server_meta; DELETE FROM schema_migrations WHERE version >= 11;",
         )
         .unwrap();
         drop(conn);
         let (mut db, snap) = ServerDb::open(&path, None, None, Some(&bans_json)).unwrap();
-        assert_eq!(snap.schema_version, 11);
+        assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(
             snap.imported_legacy_bans, 0,
             "upgraded v10 database does not re-import"
@@ -3715,7 +3779,7 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         let (mut db, snap) = ServerDb::open(&tmp, None, None, None).expect("open v5 db");
         assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 11);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 12);
 
         let handle = db.handle();
         assert!(

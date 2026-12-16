@@ -129,6 +129,37 @@ const WORLD_READY_MIN_PEDS: u32 = 4;
 /// `camGameplayDirector` u32: milliseconds since the last input (the idle zoom starts past a limit).
 const GAMEPLAY_DIR_IDLE_MS_OFF: usize = 0xA7C;
 const WORLD_READY_SETTLE: Duration = Duration::from_secs(5);
+/// How long after the world is ready (the `world_ready` log line) the story's boot intro may
+/// still run. A swap 48 s in left the story alone; one at 1 s made it play the player's death
+/// (#162, #189).
+const STORY_INTRO_HOLD: Duration = Duration::from_secs(50);
+
+/// Brake input (0-255) from which the driver's brake lights count as on.
+const BRAKE_LIGHT_MIN: u8 = 32;
+
+/// How long the question about a server's own game files waits before the join goes on without
+/// them (#189).
+const STREAM_CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn stream_consent_timed_out(asked_since: Option<Instant>, now: Instant) -> bool {
+    asked_since.is_some_and(|t| now.saturating_duration_since(t) >= STREAM_CONSENT_TIMEOUT)
+}
+
+/// Whether the player's first character swap waits, because the story's boot intro that started
+/// at `world_ready_at` may still be running. Only the first swap of the game's run waits: the
+/// Creator (its auto-swap and previews) and the death fixes recreate the ped at once.
+fn story_intro_holds_swap(
+    world_ready_at: Option<Instant>,
+    first_swap_done: bool,
+    creator_open: bool,
+    death_fix_pending: bool,
+    now: Instant,
+) -> bool {
+    !first_swap_done
+        && !creator_open
+        && !death_fix_pending
+        && world_ready_at.is_some_and(|t| now.saturating_duration_since(t) < STORY_INTRO_HOLD)
+}
 
 /// How often the ragdoll holding a downed player on the floor is renewed; shorter than
 /// [`DOWNED_RAGDOLL_MIN_MS`] so the ragdoll never settles into a get-up.
@@ -283,6 +314,7 @@ fn draft_to_parsed_appearance(d: CreatorAppearanceDraft) -> ParsedAppearance {
         body_hip: d.body_hip,
         body_shoulder: d.body_shoulder,
         outfit: d.outfit,
+        settings: Vec::new(),
     }
 }
 
@@ -2778,6 +2810,15 @@ pub struct AsiRuntime {
     last_loading_theme: Option<LoadingScreenTheme>,
     world_ready: bool,
     world_ready_since: Option<Instant>,
+    /// Since when the question about the server's own game files waits for an answer.
+    stream_prompt_since: Option<Instant>,
+    /// When the world became ready (the `world_ready` log line); `world_ready_since` starts at
+    /// the beginning of the settle before it.
+    world_ready_at: Option<Instant>,
+    /// A local character swap finished in this run of the game.
+    first_local_swap_done: bool,
+    /// The player was told their character waits for the story's boot intro.
+    intro_hold_told: bool,
     character_locked: bool,
     last_error: Option<String>,
     scratch_remote_peds: Vec<(PlayerId, PlayerState)>,
@@ -3799,6 +3840,10 @@ impl AsiRuntime {
             last_loading_theme: None,
             world_ready: false,
             world_ready_since: None,
+            stream_prompt_since: None,
+            world_ready_at: None,
+            first_local_swap_done: false,
+            intro_hold_told: false,
             character_locked: false,
             last_error: None,
             scratch_remote_peds: Vec::new(),
@@ -5486,6 +5531,9 @@ pub fn detach() {
         rt.waiting_for_scripts_logged = false;
         rt.world_ready = false;
         rt.world_ready_since = None;
+        rt.world_ready_at = None;
+        rt.first_local_swap_done = false;
+        rt.intro_hold_told = false;
         rt.pending_despawn_all = false;
         rt.pending_local_session_reset = false;
         rt.pending_respawn = None;
@@ -5916,6 +5964,7 @@ fn drain_overlay_commands(in_script_tick: bool) {
                             glasses: appearance.glasses,
                             undershirt: appearance.undershirt,
                             outfit: appearance.outfit,
+                            settings: Vec::new(),
                         },
                     };
                     if let Err(err) = rt.transport.send_character_create(&req) {
@@ -6901,6 +6950,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 rt.last_connected_server_name = server_info.name.clone();
                 rt.stream_answer = None;
                 rt.stream_prompt_shown = None;
+                rt.stream_prompt_since = None;
                 rt.stream_verified_checked = false;
                 rt.stream_restart_shown = None;
                 rt.entered_world_notified = false;
@@ -7897,12 +7947,31 @@ fn update_join_progress(rt: &mut AsiRuntime, world_cap: Duration) -> bool {
     }
 
     // A server that sends its own game files waits for the player's answer before the world.
-    let asking = if step == JoinStep::ResourceList || restart.is_some() {
+    let mut asking = if step == JoinStep::ResourceList || restart.is_some() {
         None
     } else {
         let prompt = rt.resources.stream_prompt();
         (prompt.files > 0 && rt.stream_answer_for_session().is_none()).then_some(prompt)
     };
+    // A player who never answers (missed the box, no cursor) would wait forever at 94% (#189):
+    // after a while the join goes on without the files, for this join only (nothing is saved).
+    rt.stream_prompt_since = asking.as_ref().map(|_| rt.stream_prompt_since.unwrap_or(now));
+    if stream_consent_timed_out(rt.stream_prompt_since, now) {
+        rt.stream_answer = Some(crate::stream_consent::Choice::Skip);
+        rt.stream_prompt_since = None;
+        asking = None;
+        crate::diag_log::log(
+            "stream_consent_timeout",
+            &format!(
+                "server={} no answer; joining without its game files",
+                rt.last_connected_endpoint
+            ),
+        );
+        crate::overlay_d3d12::push_toast(
+            "Joined without this server's own game files. You will be asked again next time."
+                .into(),
+        );
+    }
     if asking != rt.stream_prompt_shown {
         if let Some(p) = &asking {
             crate::diag_log::log(
@@ -8196,6 +8265,7 @@ fn run_script_tick_inner(paused: bool) {
                 crate::boot_guard::mark(crate::boot_guard::Stage::InWorld);
             }
             let _ = rt.world_ready_since.get_or_insert(now);
+            rt.world_ready_at = Some(now);
             crate::diag_log::log(
                 "world_ready",
                 &format!(
@@ -10052,11 +10122,29 @@ fn run_script_tick_inner(paused: bool) {
             } else {
                 lp.heading
             };
+            // The story's boot intro decides the player died ("WASTED", a fade, a hospital move)
+            // when the player's character is swapped while it runs (issues #162 and #189), so
+            // swaps wait until it is over. The player hears why once.
+            let intro_hold = story_intro_holds_swap(
+                rt.world_ready_at,
+                rt.first_local_swap_done,
+                creator_open,
+                rt.death_loop_fix.is_some(),
+                now,
+            );
+            if intro_hold && rt.world_sync.has_pending_local_model_swap() && !rt.intro_hold_told
+            {
+                rt.intro_hold_told = true;
+                crate::overlay_d3d12::push_toast("Loading your character...".into());
+                crate::diag_log::log("story_intro_hold", "first character swap waits");
+            }
+            rt.world_sync.hold_local_model_swaps(intro_hold);
             if unsafe {
                 rt.world_sync
                     .step_local_model_swap(title, lp.pos, swap_heading, in_veh, now)
             } {
                 // `LOCAL_PLAYER` was recreated this tick; re-freeze & re-apply preview next tick.
+                rt.first_local_swap_done = true;
                 rt.complete_local_model_swap(now);
                 rt.creator_frozen_ped = 0;
                 rt.creator_preview_dirty = true;
@@ -10822,7 +10910,7 @@ fn run_script_tick_inner(paused: bool) {
                             .get_state_bag(BagTarget::Entity(veh_net_id), "veh:locked"),
                         Some(BagValue::Bool(true))
                     );
-                let mut vflags = vehicle_flags::ENGINE_ON;
+                let mut vflags = 0;
                 if locked {
                     vflags |= vehicle_flags::LOCKED;
                 }
@@ -10839,11 +10927,14 @@ fn run_script_tick_inner(paused: bool) {
                             p,
                         )
                     };
-                    vflags |= DRIVER_LIGHTS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_or_insert_default()
-                        .step(p, guid.map(|g| g.0));
+                    let mut lights = DRIVER_LIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+                    let lights = lights.get_or_insert_default();
+                    vflags |= lights.step(p, guid.map(|g| g.0));
+                    if lights.engine_on() {
+                        vflags |= vehicle_flags::ENGINE_ON;
+                    }
+                } else {
+                    vflags |= vehicle_flags::ENGINE_ON;
                 }
                 // Full orientation (pitch and roll on slopes and in turns) and velocities measured
                 // from successive poses, so observers can dead-reckon and the server can relay
@@ -10888,6 +10979,25 @@ fn run_script_tick_inner(paused: bool) {
                         )
                     }
                 });
+                // Brake lights while the driver brakes; receivers light them with the light bits.
+                if inputs.is_some_and(|i| i.brake >= BRAKE_LIGHT_MIN) {
+                    vflags |= vehicle_flags::BRAKE_LIGHTS;
+                }
+                // What the car's own light keys show wins where the read is resolved: the
+                // player's indicator keys and hazards, AI and script lights, and the game's
+                // handbrake rule for brake lights.
+                if let Some(keys) = local_veh_ptr.and_then(|p| {
+                    // SAFETY: script tick thread; `p` is the live car the local player drives.
+                    unsafe {
+                        crate::world_sync::read_vehicle_light_keys(
+                            title.base,
+                            &title.combat_veh_sync,
+                            p,
+                        )
+                    }
+                }) {
+                    vflags = (vflags & !crate::world_sync::LIGHT_KEY_FLAGS) | keys;
+                }
                 let veh_state = VehicleState {
                     net_id: veh_net_id,
                     owner: local_pid,
@@ -12879,6 +12989,13 @@ fn read_local_player_state_with_vehicle(
         !in_vehicle && !(local_downed || engine_dead),
         Instant::now(),
     );
+    // Reloading and knocked over, for other players' copies.
+    // SAFETY: main script tick thread; the local ped's live pointer.
+    let ped_guid = unsafe { crate::world_sync::entity_ptr_to_native_guid(base, cv, ped) };
+    // SAFETY: main script tick thread; `ped_guid` is the local ped's live handle.
+    state.flags |= unsafe {
+        crate::ped_action_bits::local_bits(ped_guid, !in_vehicle && !(local_downed || engine_dead))
+    };
     (Some(state), veh_ptr_out)
 }
 
@@ -15296,6 +15413,29 @@ mod tests {
             assert!(!rt.active_speakers.contains_key(&pid));
             assert!(rt.active_speakers.contains_key(&other));
         }
+    }
+
+    #[test]
+    fn an_unanswered_stream_question_lets_the_join_go_on() {
+        let asked = Instant::now();
+        assert!(!stream_consent_timed_out(None, asked + STREAM_CONSENT_TIMEOUT));
+        assert!(!stream_consent_timed_out(Some(asked), asked + Duration::from_secs(59)));
+        assert!(stream_consent_timed_out(Some(asked), asked + STREAM_CONSENT_TIMEOUT));
+    }
+
+    #[test]
+    fn only_the_first_character_swap_waits_for_the_story_intro() {
+        let ready = Instant::now();
+        let later = ready + Duration::from_secs(49);
+        assert!(!story_intro_holds_swap(None, false, false, false, ready));
+        assert!(story_intro_holds_swap(Some(ready), false, false, false, ready));
+        assert!(story_intro_holds_swap(Some(ready), false, false, false, later));
+        let after = ready + STORY_INTRO_HOLD;
+        assert!(!story_intro_holds_swap(Some(ready), false, false, false, after));
+        // A later swap, the Creator and the death fixes never wait.
+        assert!(!story_intro_holds_swap(Some(ready), true, false, false, later));
+        assert!(!story_intro_holds_swap(Some(ready), false, true, false, later));
+        assert!(!story_intro_holds_swap(Some(ready), false, false, true, later));
     }
 
     #[test]

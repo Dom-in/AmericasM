@@ -26,8 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use americasm_proto::vehicle_flags;
 
 use crate::native_hashes::{
-    IS_VEHICLE_SIREN_ON, SET_EMERGENCY_VEHICLE_SIREN_STATE, SET_VEHICLE_FULLBEAM,
-    SET_VEHICLE_INDICATOR_LIGHTS, SET_VEHICLE_LIGHTS,
+    IS_VEHICLE_SIREN_ON, SET_EMERGENCY_VEHICLE_SIREN_STATE, SET_VEHICLE_ENGINE_ON,
+    SET_VEHICLE_FULLBEAM, SET_VEHICLE_INDICATOR_LIGHTS, SET_VEHICLE_LIGHTS,
 };
 
 /// `H`.
@@ -102,6 +102,7 @@ struct ScriptCall {
     siren: Option<bool>,
     /// Indicator bit and whether the call switched it on.
     indicator: Option<(u16, bool)>,
+    engine: Option<bool>,
 }
 
 static SCRIPT_CALLS: Mutex<Vec<ScriptCall>> = Mutex::new(Vec::new());
@@ -132,6 +133,9 @@ pub fn note_script_call(hash: u64, packed: &[u64]) {
             };
             ScriptCall { guid, indicator: Some((bit, packed[3] & 0xff != 0)), ..Default::default() }
         }
+        SET_VEHICLE_ENGINE_ON => {
+            ScriptCall { guid, engine: Some(packed[2] & 0xff != 0), ..Default::default() }
+        }
         _ => return,
     };
     let mut calls = SCRIPT_CALLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -149,9 +153,17 @@ pub struct DriverLights {
     /// Siren as the scripts last set it: the fallback when the game cannot be asked.
     siren: bool,
     indicators: u16,
+    /// A client script switched this car's engine off (`SetVehicleEngineOn(car, false)`).
+    engine_off: bool,
 }
 
 impl DriverLights {
+    /// Whether the engine runs as far as this client knows: on unless a script switched it off.
+    /// The game's own engine state has no getter on this build.
+    pub fn engine_on(&self) -> bool {
+        !self.engine_off
+    }
+
     /// Brings the setting up to date for this tick and returns the bits to send. `guid` is the
     /// car's script handle, to match script calls. A new car starts at normal.
     pub fn step(&mut self, veh_ptr: usize, guid: Option<[u64; 2]>) -> u16 {
@@ -163,6 +175,7 @@ impl DriverLights {
             self.mode = LightMode::Normal;
             self.siren = false;
             self.indicators = 0;
+            self.engine_off = false;
             presses = 0;
         }
         let before = self.mode;
@@ -176,6 +189,9 @@ impl DriverLights {
             }
             if let Some((bit, on)) = call.indicator {
                 self.indicators = if on { self.indicators | bit } else { self.indicators & !bit };
+            }
+            if let Some(on) = call.engine {
+                self.engine_off = !on;
             }
         }
         let siren = read_siren(guid).unwrap_or(self.siren);
@@ -199,6 +215,7 @@ impl DriverLights {
         self.mode = LightMode::Normal;
         self.siren = false;
         self.indicators = 0;
+        self.engine_off = false;
         PRESSES.store(0, Ordering::Relaxed);
     }
 }
@@ -377,7 +394,21 @@ mod tests {
         note_script_call(SET_VEHICLE_INDICATOR_LIGHTS, &[0x33, 0x44, 1, 0]);
         note_script_call(SET_EMERGENCY_VEHICLE_SIREN_STATE, &[0x33, 0x44, 0]);
         assert_eq!(d.step(0x2000, Some(car)), vehicle_flags::INDICATOR_RIGHT);
-        // A new car starts with both off.
+        // A script switching this car's engine off and on again; another car's call is ignored.
+        assert!(d.engine_on());
+        note_script_call(SET_VEHICLE_ENGINE_ON, &[0x99, 0x22, 0]);
+        d.step(0x2000, Some(car));
+        assert!(d.engine_on());
+        note_script_call(SET_VEHICLE_ENGINE_ON, &[0x33, 0x44, 0]);
+        d.step(0x2000, Some(car));
+        assert!(!d.engine_on());
+        note_script_call(SET_VEHICLE_ENGINE_ON, &[0x33, 0x44, 1]);
+        d.step(0x2000, Some(car));
+        assert!(d.engine_on());
+        note_script_call(SET_VEHICLE_ENGINE_ON, &[0x33, 0x44, 0]);
+        d.step(0x2000, Some(car));
+        // A new car starts with lights normal, indicators off and the engine on.
         assert_eq!(d.step(0x3000, Some([0x55, 0x66])), 0);
+        assert!(d.engine_on());
     }
 }
