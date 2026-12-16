@@ -771,6 +771,37 @@ pub fn notify_begin_loading(endpoint: &str, server_name: &str) {
     }
 }
 
+/// What the menu window shows of this game's join (`game_handoff`). `None` while the overlay is
+/// busy this instant or not up yet.
+pub fn handoff_view() -> Option<crate::game_handoff::HandoffView> {
+    let st = overlay_state_lock().try_lock().ok()?;
+    let ui = &st.ui;
+    let download = ui.loading_download.as_ref();
+    Some(crate::game_handoff::HandoffView {
+        screen: Some(ui.screen),
+        join_stage: ui.loading_stage.step_index(),
+        synced: ui.loading_resource_synced,
+        total: ui.loading_resource_total,
+        files_done: download.map_or(0, |d| d.files_done),
+        files_total: download.map_or(0, |d| d.files_total),
+        bytes_done: download.map_or(0, |d| d.bytes_done),
+        bytes_total: download.map_or(0, |d| d.bytes_total),
+        failures: ui.loading_failures.len(),
+        server_name: ui.loading_server_name.clone(),
+        theme: ui
+            .loading_theme
+            .as_ref()
+            .filter(|t| t.enabled)
+            .map(crate::overlay_ui::LoadingScreenTheme::to_json),
+        // Why the join ended: the disconnect card, or a cancelled join's line.
+        reason: ui
+            .disconnect_card
+            .as_ref()
+            .map(|c| c.reason.clone())
+            .or_else(|| ui.status_banner.clone()),
+    })
+}
+
 /// A start that joins a server on its own (a link, `AMERICASM_SERVER`) shows the join popup
 /// first, the same as a join from the browser. The game joins once the server answers.
 /// `false` when the overlay is not available: the caller joins directly.

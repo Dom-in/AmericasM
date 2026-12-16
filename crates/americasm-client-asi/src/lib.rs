@@ -65,6 +65,7 @@ pub mod police_quiet;
 pub mod presentation_playback;
 pub mod process_audio;
 pub mod game_volume;
+pub mod game_handoff;
 pub mod script_audio;
 pub mod process_mem;
 pub mod remote_actions;
@@ -302,6 +303,8 @@ unsafe extern "system" fn deferred_autostart_work_cb(
     _context: *mut core::ffi::c_void,
 ) {
     americasm_hook::ffi_guard("asi::deferred_autostart", (), || {
+        // A game the menu started for one join shows no window until the world loads.
+        game_handoff::hide_windows_early();
         // Before the game reads its storage: give multiplayer singleplayer's picture settings.
         settings_mirror::mirror_for_this_run(runtime::loaded_dll_dir().as_deref());
         // Yield briefly outside Loader Lock so cooperating hosts that immediately invoke

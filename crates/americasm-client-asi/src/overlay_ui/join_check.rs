@@ -19,6 +19,21 @@ const FONT: OverlayFont = OverlayFont::Outfit;
 /// The shortest time the join popup shows each step.
 const JOIN_STEP_MIN: Duration = Duration::from_millis(550);
 
+/// The game the AmericasM menu window starts for a join (the menu window only): it boots, and
+/// builds its shaders on a first start, before it joins.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GameBoot {
+    pub ready: bool,
+    /// Shaders built and to build, while the game builds them.
+    pub shaders: Option<(u64, u64)>,
+}
+
+impl GameBoot {
+    fn booting(boot: Option<&Self>) -> Option<&Self> {
+        boot.filter(|b| !b.ready)
+    }
+}
+
 /// A running or finished join check.
 pub struct JoinCheckPopup {
     pub endpoint: String,
@@ -174,11 +189,11 @@ impl StandaloneOverlayUi {
         }
     }
 
-    /// Resolve, Connect, Auth and Resources show in the join popup over the browser; the full
-    /// loading screen takes over once the world loads.
+    /// Resolve, Connect and Auth show in the join popup over the browser; the full loading
+    /// screen (the server's own, if it has one) takes over from the resources on.
     pub(super) fn joining_in_popup(&self) -> bool {
         self.screen == OverlayScreen::Loading
-            && self.shown_join_stage().step_index() < LoadingStage::LoadingWorld.step_index()
+            && self.shown_join_stage().step_index() < LoadingStage::SyncingResources.step_index()
     }
 
     /// The step the popup shows: never ahead of the join, at most one step a moment behind it.
@@ -225,6 +240,13 @@ impl StandaloneOverlayUi {
     /// How full the popup's bar is, in percent: the steps before the resources take the first
     /// 30, the resources the rest by the same count the popup shows.
     fn joining_bar_pct(&self) -> u32 {
+        if let Some(boot) = GameBoot::booting(self.game_boot.as_ref()) {
+            // The game's start fills the first quarter.
+            return match boot.shaders {
+                Some((done, total)) => (done * 25 / total.max(1)) as u32,
+                None => 2,
+            };
+        }
         match self.shown_join_stage() {
             LoadingStage::Resolving => 6,
             LoadingStage::Connecting => 16,
@@ -238,6 +260,12 @@ impl StandaloneOverlayUi {
 
     /// The line under the steps: what the join does now.
     fn joining_status(&self) -> String {
+        if let Some(boot) = GameBoot::booting(self.game_boot.as_ref()) {
+            return match boot.shaders {
+                Some((done, total)) => format!("Building shaders {done}/{total}"),
+                None => "Starting the game...".to_owned(),
+            };
+        }
         match self.shown_join_stage() {
             LoadingStage::Resolving => "Finding the server...".to_owned(),
             LoadingStage::Connecting => "Connecting to the server...".to_owned(),
@@ -267,7 +295,6 @@ impl StandaloneOverlayUi {
     }
 
     /// The join popup while the game joins: the steps up to the resources, a bar, and Cancel.
-    /// Resources that fail stay here with Retry and Join anyway.
     fn render_joining_modal(&mut self, canvas: &mut OverlayCanvas, w: i32, h: i32) {
         let name = server_title(
             &self.display_server_name(&self.loading_server_name, &self.loading_endpoint),
@@ -352,17 +379,25 @@ impl StandaloneOverlayUi {
                 (label, format!("{secs} s"), StepState::Working)
             }
         };
-        let mut steps = [
+        let mut steps = vec![
             step(LoadingStage::Resolving, "Resolve"),
             step(LoadingStage::Connecting, "Connect"),
             step(LoadingStage::Authenticating, "Auth"),
-            step(LoadingStage::SyncingResources, "Resources"),
         ];
-        if cur == LoadingStage::SyncingResources.step_index()
-            && !failing
-            && let Some((done, total)) = self.joining_counts()
-        {
-            steps[3].1 = format!("{done}/{total}");
+        // The menu window starts a fresh game first: its step comes before the join's.
+        if let Some(boot) = &self.game_boot {
+            let game = if boot.ready {
+                ("Game", "Ready".to_owned(), StepState::Done)
+            } else {
+                for s in &mut steps {
+                    *s = (s.0, String::new(), StepState::Waiting);
+                }
+                let line = boot
+                    .shaders
+                    .map_or_else(|| "Starting".to_owned(), |(d, t)| format!("{d}/{t}"));
+                ("Game", line, StepState::Working)
+            };
+            steps.insert(0, game);
         }
         draw_step_row(canvas, cx + 24, inner, cy + 76 + 8, &steps, accent, dot_tick);
 
@@ -434,6 +469,13 @@ impl StandaloneOverlayUi {
             // The waiting dots move every 400 ms; the rest is in the loading fingerprint.
             h.bool(true);
             h.u8(self.shown_join_stage().step_index());
+            if let Some(boot) = &self.game_boot {
+                h.bool(boot.ready);
+                if let Some((done, total)) = boot.shaders {
+                    h.u64(done);
+                    h.u64(total);
+                }
+            }
             if let Some((done, total)) = self.joining_counts() {
                 h.usize(done);
                 h.usize(total);
@@ -796,7 +838,6 @@ mod tests {
             LoadingStage::Resolving,
             LoadingStage::Connecting,
             LoadingStage::Authenticating,
-            LoadingStage::SyncingResources,
         ] {
             ui.set_loading_stage(stage);
             ui.join_pace = None;
@@ -835,9 +876,9 @@ mod tests {
         }
 
         ui.set_loading_failures(vec![]);
-        ui.set_loading_stage(LoadingStage::LoadingWorld);
+        ui.set_loading_stage(LoadingStage::SyncingResources);
         ui.join_pace = None;
-        assert!(!ui.joining_in_popup(), "the world loads on the full loading screen");
+        assert!(!ui.joining_in_popup(), "the resources load on the full loading screen");
         ui.render(&mut canvas, &hud);
         assert_eq!(ui.screen, OverlayScreen::Loading);
     }
@@ -846,14 +887,13 @@ mod tests {
     fn a_fast_join_still_shows_each_step_for_a_moment() {
         let mut ui = ui_checking("127.0.0.1:30120");
         let _ = ui.answer_join_check(Ok(ServerAnswer { rtt_ms: 5, status: None }));
-        ui.set_loading_resource_progress(150, 150);
         ui.set_loading_stage(LoadingStage::LoadingWorld);
         assert!(ui.joining_in_popup(), "the popup has not shown the steps yet");
         assert_eq!(ui.shown_join_stage(), LoadingStage::Resolving);
         ui.advance_join_pace();
         assert_eq!(ui.shown_join_stage(), LoadingStage::Resolving, "a step stays a moment");
         let mut shown = vec![ui.shown_join_stage()];
-        for _ in 0..4 {
+        for _ in 0..3 {
             let (stage, _) = ui.join_pace.unwrap();
             ui.join_pace = Some((stage, Instant::now() - JOIN_STEP_MIN));
             ui.advance_join_pace();
@@ -866,7 +906,6 @@ mod tests {
                 LoadingStage::Connecting,
                 LoadingStage::Authenticating,
                 LoadingStage::SyncingResources,
-                LoadingStage::LoadingWorld,
             ]
         );
         assert!(!ui.joining_in_popup());

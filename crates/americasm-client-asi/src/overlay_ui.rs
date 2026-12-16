@@ -16,6 +16,7 @@
 mod browser_home;
 mod browser_shell;
 mod join_check;
+pub use join_check::GameBoot;
 #[cfg(test)]
 mod browser_shots_tests;
 mod hero_art;
@@ -552,6 +553,39 @@ fn parse_theme_json_str_array(json: &str, key: &str) -> Option<Vec<String>> {
 }
 
 impl LoadingScreenTheme {
+    /// One-line JSON that [`Self::from_json`] reads back (the menu window gets the server's
+    /// loading screen from the game this way).
+    pub fn to_json(&self) -> String {
+        fn text(s: &str) -> String {
+            let mut out = String::from("\"");
+            for ch in s.chars().filter(|c| !c.is_control()) {
+                if ch == '"' || ch == '\\' {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push('"');
+            out
+        }
+        fn list(items: &[String]) -> String {
+            let parts: Vec<String> = items.iter().map(|s| text(s)).collect();
+            format!("[{}]", parts.join(","))
+        }
+        let hex = |c: [u8; 4]| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+        format!(
+            "{{\"enabled\":{},\"title\":{},\"subtitle\":{},\"accent_hex\":{},\"bg_hex\":{},\"discord_url\":{},\"website_url\":{},\"tips\":{},\"rules\":{}}}",
+            self.enabled,
+            text(&self.title),
+            text(&self.subtitle),
+            text(&hex(self.accent_rgba)),
+            text(&hex(self.bg_rgba)),
+            text(&self.discord_url),
+            text(&self.website_url),
+            list(&self.tips),
+            list(&self.rules)
+        )
+    }
+
     /// Parses a `GlobalState["americasm:loading_screen"]` JSON string into a [`LoadingScreenTheme`].
     pub fn from_json(json: &str) -> Option<Self> {
         let trimmed = json.trim();
@@ -3139,6 +3173,8 @@ pub struct StandaloneOverlayUi {
     pub disconnect_card: Option<DisconnectCard>,
     /// The join check over the browser, while one is open.
     pub join_check: Option<join_check::JoinCheckPopup>,
+    /// The fresh game the AmericasM menu window starts for a join, while it boots.
+    pub game_boot: Option<GameBoot>,
     pub chat_open: bool,
     pub chat_input: String,
     pub chat_select_all: bool,
@@ -3265,6 +3301,7 @@ impl StandaloneOverlayUi {
             loading_theme: None,
             disconnect_card: None,
             join_check: None,
+            game_boot: None,
             chat_open: false,
             chat_input: String::new(),
             chat_select_all: false,
@@ -11316,6 +11353,9 @@ mod browser_perf_tests {
         assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
         // Top-left corner pixel uses custom opaque bg `#12161E` (`alpha = 255`).
         assert_eq!(&canvas.pixels[0..4], &[0x12, 0x16, 0x1E, 0xFF]);
+        // The theme passes to the menu window and back unchanged.
+        let theme = ui.loading_theme.clone().unwrap();
+        assert_eq!(LoadingScreenTheme::from_json(&theme.to_json()), Some(theme));
     }
 
     /// Replays the GPU side of the overlay: the texture only ever receives the pending boxes.

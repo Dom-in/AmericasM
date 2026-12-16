@@ -1371,6 +1371,8 @@ pub fn start_discovery_thread() -> bool {
     }
     pin_self_module();
     crate::diag_log::init_session(dll_dir.as_deref(), is_host_ui_active(), &masterlist_url);
+    // A game the menu started for one join stays hidden until the world loads.
+    crate::game_handoff::start();
     if DISCOVERY_STARTED.swap(true, Ordering::AcqRel) {
         return true;
     }
@@ -4412,7 +4414,8 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
 /// The start's own join goes through the in-game join popup: it shows the server being asked and
 /// joins once it answers (the overlay's Connect command), or shows what went wrong.
 fn join_check_first(diag_log: &Path, server: &str) -> bool {
-    if !crate::overlay_d3d12::request_join_check(server) {
+    // The menu that started this game checked the server already.
+    if crate::game_handoff::active() || !crate::overlay_d3d12::request_join_check(server) {
         return false;
     }
     let detail = format!("endpoint={server}");

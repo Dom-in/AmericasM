@@ -21,6 +21,8 @@
 
 #[cfg(windows)]
 mod gui;
+#[cfg(windows)]
+mod menu_window;
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};

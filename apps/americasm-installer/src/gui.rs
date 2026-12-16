@@ -602,6 +602,9 @@ pub fn spawn_game_silent_with_appdata(
         appdata_layout,
     )
     .context("prepare isolated MP launch spec")?;
+    if let Ok(mut extra) = EXTRA_LAUNCH_ENV.lock() {
+        spec.env.extend(extra.drain(..));
+    }
     // A second copy of the game would fight the first over its files: switch to the running one.
     if let Some(window) = running_program_window(&spec.larp_exe) {
         bring_to_front(window);
@@ -716,6 +719,32 @@ fn lparam_point(lparam: LPARAM) -> (i32, i32) {
         ((lparam >> 16) & 0xFFFF) as i16 as i32,
     )
 }
+
+/// The app icon at `size` (the menu window).
+pub(crate) unsafe fn app_icon(hinstance: *mut core::ffi::c_void, size: i32) -> HICON {
+    unsafe { load_app_icon(hinstance, size) }
+}
+
+/// The dark title bar of AmericasM's windows (the menu window).
+pub(crate) unsafe fn dark_title_bar(hwnd: HWND) {
+    unsafe { apply_dark_titlebar(hwnd) }
+}
+
+/// Variables the next game start adds to the game's environment (the menu window's join).
+static EXTRA_LAUNCH_ENV: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Sets variables for the next game start only.
+pub(crate) fn set_extra_launch_env(vars: Vec<(String, String)>) {
+    if let Ok(mut slot) = EXTRA_LAUNCH_ENV.lock() {
+        *slot = vars;
+    }
+}
+
+/// The splash hands over to the menu window once AmericasM is up to date: the port folder and
+/// the server of a link.
+static MENU_AFTER_SPLASH: std::sync::Mutex<Option<(PathBuf, Option<String>)>> =
+    std::sync::Mutex::new(None);
 
 unsafe fn apply_dark_titlebar(hwnd: HWND) {
     let dark: u32 = 1;
@@ -4197,6 +4226,18 @@ impl SplashState {
                 }
             }
 
+            // AmericasM is up to date: the menu window takes over, and each join starts a
+            // fresh game under it.
+            if std::env::var_os("AMERICASM_DIRECT_GAME").is_none() {
+                if let Ok(mut slot) = MENU_AFTER_SPLASH.lock() {
+                    *slot = Some((
+                        target_dir.clone(),
+                        connect_target.as_ref().map(ConnectTarget::to_server_addr),
+                    ));
+                }
+                send(SplashWorkerEvent::Launched);
+                return;
+            }
             send(SplashWorkerEvent::Progress(
                 90,
                 "Starting the game...".to_owned(),
@@ -4854,7 +4895,14 @@ fn run_splash_window(
         run_window_loop(hwnd, null_mut());
 
         drop(Box::from_raw(state_ptr));
-        Ok(())
+    }
+    let menu = MENU_AFTER_SPLASH
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    match menu {
+        Some((target_dir, join)) => crate::menu_window::run_menu_window(target_dir, join),
+        None => Ok(()),
     }
 }
 

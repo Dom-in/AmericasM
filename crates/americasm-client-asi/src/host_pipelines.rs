@@ -154,6 +154,15 @@ static STATE: Mutex<State> = Mutex::new(State {
     asked_at: None,
 });
 static READER_RUNNING: AtomicBool = AtomicBool::new(false);
+/// The build as a game reported it to the AmericasM menu window, which has no host log to read.
+static REPORTED: Mutex<Option<Option<PipelineBuild>>> = Mutex::new(None);
+
+/// The menu window: the build its game reports stands in for the host log.
+pub fn set_reported(build: Option<PipelineBuild>) {
+    if let Ok(mut slot) = REPORTED.lock() {
+        *slot = Some(build);
+    }
+}
 
 fn reader_loop() {
     let mut logged_peak = 0u64;
@@ -204,6 +213,11 @@ fn reader_loop() {
 /// The newest known state of the host's pipeline build. Starts (or keeps) the reader going;
 /// it stops by itself once nobody has asked for a few seconds.
 pub fn snapshot() -> Option<PipelineBuild> {
+    if let Ok(slot) = REPORTED.lock()
+        && let Some(reported) = *slot
+    {
+        return reported;
+    }
     let build = {
         let Ok(mut st) = STATE.lock() else {
             return None;

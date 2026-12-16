@@ -296,6 +296,17 @@ pub fn write_state(path: &Path, state: &State) -> std::io::Result<()> {
 }
 
 /// Reads and parses `path`; `None` when missing or unreadable.
+/// Records that a game in `data_mp_dir` ended on purpose: the AmericasM menu closed it (Cancel,
+/// or the menu window closing), so its next start does not report a crash.
+pub fn record_closed_on_purpose(data_mp_dir: &Path) {
+    let path = data_mp_dir.join(BOOT_STATE_FILENAME);
+    if let Some(mut state) = read_state(&path) {
+        state.stage = Stage::CleanExit;
+        state.fail_streak = 0;
+        let _ = write_state(&path, &state);
+    }
+}
+
 pub fn read_state(path: &Path) -> Option<State> {
     std::fs::read_to_string(path)
         .ok()
