@@ -135,22 +135,30 @@ impl WorldPreset {
 /// Write only a stock starter plan. A hand-edited load order, custom scripts or explicit
 /// exclusions require the operator to edit the file directly. Live state is untouched.
 pub(crate) fn stage_starter(path: Option<&Path>, preset: WorldPreset) -> (u16, String) {
+    let is_cfg = path.is_some_and(crate::server_cfg::is_cfg_path);
     let Some(path) = path.filter(|p| {
-        p.extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+        is_cfg
+            || p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
     }) else {
         return (
             409,
-            r#"{"error":"Select a server.toml configuration first"}"#.into(),
+            r#"{"error":"Select a server.cfg or server.toml configuration first"}"#.into(),
         );
     };
     let Ok(existing) = fs::read_to_string(path) else {
         return (
             409,
-            r#"{"error":"Cannot read the existing server.toml"}"#.into(),
+            r#"{"error":"Cannot read the existing config file"}"#.into(),
         );
     };
-    let cfg = ServerConfig::parse_toml(&existing);
+    let cfg = parse_config_text(path, &existing);
+    // server.cfg lists its startup resources as `ensure` lines.
+    let current = if is_cfg {
+        &cfg.ensured_resources
+    } else {
+        &cfg.enabled_resources
+    };
     let stock = [
         WorldPreset::RpStarter,
         WorldPreset::Freeroam,
@@ -158,28 +166,32 @@ pub(crate) fn stage_starter(path: Option<&Path>, preset: WorldPreset) -> (u16, S
         WorldPreset::Custom,
     ]
     .iter()
-    .any(|mode| cfg.enabled_resources == mode.starter_resources());
+    .any(|mode| *current == mode.starter_resources());
     // Parsing the last value is fine on startup, but rewriting duplicates would erase
     // earlier choices. A replicated override could also keep Lua on the previous mode.
     let mut seen_list = false;
-    let ambiguous = collect_toml_kv_lines(&existing)
-        .iter()
-        .any(|(section, key, value)| {
-            if section == "replicated_convars" && unquote(key).eq_ignore_ascii_case("world_preset")
-            {
-                return true;
-            }
-            if !key.eq_ignore_ascii_case("enabled_resources")
-                || SETUP_PATCH_SKIP_SECTIONS.contains(&section.as_str())
-            {
-                return false;
-            }
-            let duplicate = std::mem::replace(&mut seen_list, true);
-            duplicate
-                || !value.starts_with('[')
-                || !value.ends_with(']')
-                || value[1..value.len() - 1].contains(['[', ']', '='])
-        });
+    let ambiguous = if is_cfg {
+        crate::server_cfg::cfg_resource_list_is_custom(&existing)
+    } else {
+        collect_toml_kv_lines(&existing)
+            .iter()
+            .any(|(section, key, value)| {
+                if section == "replicated_convars" && unquote(key).eq_ignore_ascii_case("world_preset")
+                {
+                    return true;
+                }
+                if !key.eq_ignore_ascii_case("enabled_resources")
+                    || SETUP_PATCH_SKIP_SECTIONS.contains(&section.as_str())
+                {
+                    return false;
+                }
+                let duplicate = std::mem::replace(&mut seen_list, true);
+                duplicate
+                    || !value.starts_with('[')
+                    || !value.ends_with(']')
+                    || value[1..value.len() - 1].contains(['[', ']', '='])
+            })
+    };
     if ambiguous
         || !stock
         || !cfg.disabled_resources.is_empty()
@@ -187,7 +199,7 @@ pub(crate) fn stage_starter(path: Option<&Path>, preset: WorldPreset) -> (u16, S
     {
         return (
             409,
-            r#"{"error":"Custom startup settings detected. Edit server.toml directly."}"#.into(),
+            r#"{"error":"Custom startup settings detected. Edit the config file directly."}"#.into(),
         );
     }
     let resources = preset
@@ -218,15 +230,9 @@ pub(crate) fn stage_starter(path: Option<&Path>, preset: WorldPreset) -> (u16, S
             format!(r#"["{preset}", "cross-play"]"#),
         ));
     }
-    let mut next = patch_server_toml_keys(&existing, &updates);
-    if existing.starts_with('\u{feff}') {
-        next.insert(0, '\u{feff}');
-    }
-    if existing.contains("\r\n") {
-        next = next.replace('\n', "\r\n");
-    }
-    let check = ServerConfig::parse_toml(&next);
-    if !check.enabled_resources_explicit
+    let next = patch_config_text(path, &existing, &updates);
+    let check = parse_config_text(path, &next);
+    if (!is_cfg && !check.enabled_resources_explicit)
         || check.ensured_resources != resources
         || check.preset != preset
         || check.enable_economy != economy
@@ -238,7 +244,7 @@ pub(crate) fn stage_starter(path: Option<&Path>, preset: WorldPreset) -> (u16, S
         );
     }
     if write_config_atomically(path, &next).is_err() {
-        return (500, r#"{"error":"Could not save server.toml"}"#.into());
+        return (500, r#"{"error":"Could not save the config file"}"#.into());
     }
     (
         200,
@@ -1094,6 +1100,48 @@ pub fn precreate_private_db_file(path: &Path) {
     let _ = path;
 }
 
+/// Saves `updates` (as for [`patch_server_toml_keys`]) into the config file at `path`, in place
+/// and atomically: a `server.cfg` keeps its comments, order and other lines
+/// ([`crate::server_cfg::patch_server_cfg_keys`]), a `server.toml` its other keys. A missing
+/// file is created.
+pub fn save_config_updates(path: &Path, updates: &[(&str, &[&str], String)]) -> io::Result<()> {
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err),
+    };
+    write_config_atomically(path, &patch_config_text(path, &existing, updates))
+}
+
+/// Reads config text the way the file at `path` is read: as server.cfg or as server.toml.
+pub(crate) fn parse_config_text(path: &Path, text: &str) -> ServerConfig {
+    if crate::server_cfg::is_cfg_path(path) {
+        ServerConfig::parse_cfg(text)
+    } else {
+        ServerConfig::parse_toml(text)
+    }
+}
+
+/// Applies `updates` to the text of the config file at `path` with the patcher for its kind,
+/// keeping a byte order mark and CRLF line endings.
+pub(crate) fn patch_config_text(
+    path: &Path,
+    existing: &str,
+    updates: &[(&str, &[&str], String)],
+) -> String {
+    if crate::server_cfg::is_cfg_path(path) {
+        return crate::server_cfg::patch_server_cfg_keys(existing, updates);
+    }
+    let mut next = patch_server_toml_keys(existing, updates);
+    if existing.starts_with('\u{feff}') {
+        next.insert(0, '\u{feff}');
+    }
+    if existing.contains("\r\n") {
+        next = next.replace('\n', "\r\n");
+    }
+    next
+}
+
 /// Writes `text` to a temporary file next to `path` and renames it into place, so an
 /// interrupted save never leaves a truncated config (audit setup-01).
 pub fn write_config_atomically(path: &Path, text: &str) -> io::Result<()> {
@@ -1379,11 +1427,11 @@ pub const MIN_WATCHDOG_HARD_US: u64 = americasm_script_lua::sandbox::DEFAULT_HAR
 /// Maximum allowed `[scripting] watchdog_hard_us` value in `server.toml` (20 ms).
 pub const MAX_WATCHDOG_HARD_US: u64 = 20_000;
 
-const KNOWN_CHARACTERS_KEYS: &[&str] = &["game_characters", "locked_groups"];
+pub(crate) const KNOWN_CHARACTERS_KEYS: &[&str] = &["game_characters", "locked_groups"];
 
-const KNOWN_SCRIPTING_KEYS: &[&str] = &["watchdog_hard_us"];
+pub(crate) const KNOWN_SCRIPTING_KEYS: &[&str] = &["watchdog_hard_us"];
 
-const KNOWN_LOADING_SCREEN_KEYS: &[&str] = &[
+pub(crate) const KNOWN_LOADING_SCREEN_KEYS: &[&str] = &[
     "enabled",
     "title",
     "subtitle",
@@ -1395,7 +1443,7 @@ const KNOWN_LOADING_SCREEN_KEYS: &[&str] = &[
     "rules",
 ];
 
-const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
+pub(crate) const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "name",
     "bind",
     "asset_http_bind",
@@ -1529,7 +1577,7 @@ const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "backup_dir",
 ];
 
-fn damerau_levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn damerau_levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let n = a.len();
@@ -1591,7 +1639,7 @@ fn find_unterminated_quote_col(s: &str) -> Option<(usize, char)> {
     open
 }
 
-fn validate_typed_toml_value(
+pub(crate) fn validate_typed_toml_value(
     file: &str,
     section: &str,
     key: &str,
@@ -2893,6 +2941,19 @@ impl Default for ServerConfig {
     }
 }
 
+/// Keys seen so far while reading a config, for the settings that depend on each other.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TomlKeyState {
+    pub(crate) saw_profile: bool,
+    pub(crate) saw_max_players: bool,
+    pub(crate) saw_visibility: bool,
+    pub(crate) saw_masterlist_url: bool,
+    pub(crate) saw_whitelist: bool,
+    pub(crate) saw_disable_sp_economy: bool,
+    pub(crate) saw_enable_economy: bool,
+    pub(crate) saw_enabled_resources: bool,
+}
+
 impl ServerConfig {
     /// Returns the sanitized optional masterlist showcase metadata (`icon_url`, `banner_url`,
     /// `description`, `website`, `discord`) configured under `[server]`.
@@ -2916,16 +2977,20 @@ impl ServerConfig {
 
     pub fn parse_toml(text: &str) -> Self {
         let mut cfg = Self::default();
-        let mut saw_profile = false;
-        let mut saw_max_players = false;
-        let mut saw_visibility = false;
-        let mut saw_masterlist_url = false;
-        let mut saw_whitelist = false;
-        let mut saw_disable_sp_economy = false;
-        let mut saw_enable_economy = false;
-        let mut saw_enabled_resources = false;
+        let mut st = TomlKeyState::default();
+        cfg.apply_toml_kv(&mut st, collect_toml_kv_lines(text));
+        cfg.finish_toml_keys(&st, true);
+        cfg
+    }
 
-        let logical_lines = collect_toml_kv_lines(text);
+    /// Applies `(section, key, raw value)` settings with the `server.toml` rules. `server.cfg`
+    /// setting lines come through here as well, so a key means the same in both formats.
+    pub(crate) fn apply_toml_kv(
+        &mut self,
+        st: &mut TomlKeyState,
+        logical_lines: Vec<(String, String, String)>,
+    ) {
+        let cfg = self;
         for (section, raw_key, raw_val) in logical_lines {
             let key = raw_key.trim().to_ascii_lowercase();
             let val = raw_val.trim();
@@ -3068,13 +3133,13 @@ impl ServerConfig {
                 "profile" | "server_profile" if !unquoted.is_empty() => {
                     if let Ok(p) = unquoted.parse::<ServerProfile>() {
                         cfg.profile = p;
-                        saw_profile = true;
+                        st.saw_profile = true;
                     }
                 }
                 "max_players" => {
                     if let Ok(v) = unquoted.parse::<u16>() {
                         cfg.max_players = v.clamp(1, MAX_ALLOWED_PLAYERS);
-                        saw_max_players = true;
+                        st.saw_max_players = true;
                     }
                 }
                 "tick_rate" | "tick_rate_hz" => {
@@ -3142,7 +3207,7 @@ impl ServerConfig {
                 "disable_sp_economy" => {
                     if let Some(b) = parse_bool(unquoted) {
                         cfg.disable_sp_economy = b;
-                        saw_disable_sp_economy = true;
+                        st.saw_disable_sp_economy = true;
                     }
                 }
                 "drop_weapon_on_death" => {
@@ -3202,13 +3267,13 @@ impl ServerConfig {
                 "visibility" if !unquoted.is_empty() => {
                     if let Ok(vis) = unquoted.parse::<ServerVisibility>() {
                         cfg.visibility = vis;
-                        saw_visibility = true;
+                        st.saw_visibility = true;
                     }
                 }
                 "whitelist_only" | "whitelisted" | "whitelist_enabled" => {
                     if let Some(b) = parse_bool(unquoted) {
                         cfg.whitelist_only = b;
-                        saw_whitelist = true;
+                        st.saw_whitelist = true;
                     }
                 }
                 "whitelist_ids" | "whitelist" => {
@@ -3284,7 +3349,7 @@ impl ServerConfig {
                     }
                 }
                 "masterlist_url" | "sv_masterlist" => {
-                    saw_masterlist_url = true;
+                    st.saw_masterlist_url = true;
                     if unquoted.is_empty() {
                         cfg.masterlist_url = None;
                     } else {
@@ -3431,7 +3496,7 @@ impl ServerConfig {
                 "enable_economy" => {
                     if let Some(b) = parse_bool(unquoted) {
                         cfg.enable_economy = b;
-                        saw_enable_economy = true;
+                        st.saw_enable_economy = true;
                         cfg.replicated_convars
                             .insert("world_enable_economy".to_owned(), b.to_string());
                     }
@@ -3445,7 +3510,7 @@ impl ServerConfig {
                 }
                 // Modular Lua 5.4 script toggles
                 "enabled_resources" => {
-                    saw_enabled_resources = true;
+                    st.saw_enabled_resources = true;
                     cfg.enabled_resources_explicit = true;
                     cfg.enabled_resources = parse_string_list(val);
                 }
@@ -3571,39 +3636,44 @@ impl ServerConfig {
                 _ => {}
             }
         }
+    }
 
-        if saw_profile && !saw_max_players {
+    /// Settles keys that depend on each other once every line is read. `bundled_default` starts
+    /// the bundled resources when nothing names any (the `server.toml` default).
+    pub(crate) fn finish_toml_keys(&mut self, st: &TomlKeyState, bundled_default: bool) {
+        let cfg = self;
+        if st.saw_profile && !st.saw_max_players {
             cfg.max_players = cfg.profile.default_max_players();
         }
-        if saw_visibility {
+        if st.saw_visibility {
             match cfg.visibility {
                 ServerVisibility::Private => {
-                    if !saw_masterlist_url {
+                    if !st.saw_masterlist_url {
                         cfg.masterlist_url = None;
                     }
                 }
                 ServerVisibility::Public => {
-                    if !saw_masterlist_url {
+                    if !st.saw_masterlist_url {
                         cfg.masterlist_url = Some(DEFAULT_PUBLIC_MASTERLIST_URL.to_owned());
                     }
-                    if !saw_whitelist {
+                    if !st.saw_whitelist {
                         cfg.whitelist_only = false;
                     }
                 }
                 ServerVisibility::PublicWhitelisted => {
-                    if !saw_masterlist_url {
+                    if !st.saw_masterlist_url {
                         cfg.masterlist_url = Some(DEFAULT_PUBLIC_MASTERLIST_URL.to_owned());
                     }
-                    if !saw_whitelist {
+                    if !st.saw_whitelist {
                         cfg.whitelist_only = true;
                     }
                 }
             }
         }
-        if saw_enable_economy && !saw_disable_sp_economy {
+        if st.saw_enable_economy && !st.saw_disable_sp_economy {
             cfg.disable_sp_economy = cfg.enable_economy;
         }
-        if !saw_enabled_resources && cfg.ensured_resources.is_empty() {
+        if bundled_default && !st.saw_enabled_resources && cfg.ensured_resources.is_empty() {
             for &res in ALL_BUNDLED_RESOURCES {
                 let owned = res.to_owned();
                 if !cfg.disabled_resources.contains(&owned) {
@@ -3618,299 +3688,20 @@ impl ServerConfig {
                 }
             }
         }
-        cfg
     }
 
-    /// Parses resource-based `server.cfg` directives (`sv_hostname`, `sv_maxclients`,
-    /// `sv_profile`, `rcon_password`, `rcon_bind`, `sv_masterlist`, `ensure`, `setr`, etc.).
+    /// Parses `server.cfg` text (see [`crate::server_cfg`]). `exec` lines need the file on disk
+    /// and are skipped here; [`Self::parse_cfg_file`] follows them.
     pub fn parse_cfg(text: &str) -> Self {
-        let mut cfg = Self::default();
-        let mut saw_profile = false;
-        let mut saw_max_players = false;
-        let mut saw_sv_tags = false;
-        for raw in text.trim_start_matches('\u{FEFF}').lines() {
-            let line = strip_cfg_comment(raw).trim();
-            if line.is_empty() {
-                continue;
-            }
-            let tokens = tokenize_cfg_line(line);
-            if tokens.is_empty() {
-                continue;
-            }
-            match tokens[0].to_ascii_lowercase().as_str() {
-                "sv_hostname" if tokens.len() >= 2 => {
-                    // FiveM-style hostnames carry `^1`..`^9` colour codes; the browser shows plain text.
-                    cfg.name = strip_cfg_color_codes(&tokens[1..].join(" "));
-                }
-                "sv_maxclients" if tokens.len() >= 2 => {
-                    if let Ok(v) = tokens[1].parse::<u16>() {
-                        cfg.max_players = v.clamp(1, MAX_ALLOWED_PLAYERS);
-                        saw_max_players = true;
-                    }
-                }
-                "sv_profile" if tokens.len() >= 2 => {
-                    if let Ok(p) = tokens[1].parse::<ServerProfile>() {
-                        cfg.profile = p;
-                        saw_profile = true;
-                    }
-                }
-                "sv_bind" | "endpoint_add_udp" if tokens.len() >= 2 => {
-                    cfg.bind = tokens[1].clone();
-                }
-                "rcon_password" if tokens.len() >= 2 && !tokens[1].is_empty() => {
-                    cfg.rcon_password = Some(tokens[1].clone());
-                }
-                "rcon_bind" if tokens.len() >= 2 => {
-                    cfg.rcon_bind = tokens[1].clone();
-                }
-                "rcon_allow_remote" if tokens.len() >= 2 => {
-                    if let Some(b) = parse_bool(&tokens[1]) {
-                        cfg.rcon_allow_remote = b;
-                    }
-                }
-                "sv_asset_http_bind" if tokens.len() >= 2 && !tokens[1].is_empty() => {
-                    cfg.asset_http_bind = Some(tokens[1].clone());
-                }
-                "sv_connect_page" if tokens.len() >= 2 => {
-                    if let Some(b) = parse_bool(&tokens[1]) {
-                        cfg.connect_page = b;
-                    }
-                }
-                "sv_asset_cdn_url" if tokens.len() >= 2 && !tokens[1].is_empty() => {
-                    if let Ok(valid) = validate_asset_cdn_url(&tokens[1]) {
-                        cfg.asset_cdn_url = Some(valid);
-                    }
-                }
-                // Kept even when invalid: startup reports it instead of falling back to SQLite.
-                "sv_database_url" if tokens.len() >= 2 && !tokens[1].is_empty() => {
-                    cfg.database_url = Some(tokens[1].clone());
-                }
-                "sv_masterlist" if tokens.len() >= 2 && !tokens[1].is_empty() => {
-                    cfg.masterlist_url = Some(tokens[1].clone());
-                }
-                "sv_endpoint" if tokens.len() >= 2 && !tokens[1].is_empty() => {
-                    cfg.public_endpoint = Some(tokens[1].clone());
-                }
-                "sv_tags" if tokens.len() >= 2 => {
-                    saw_sv_tags = true;
-                    cfg.tags = tokens[1..]
-                        .join(",")
-                        .split(',')
-                        .map(|t| t.trim().to_owned())
-                        .filter(|t| !t.is_empty())
-                        .collect();
-                }
-                "sv_blip_mode" | "blip_mode" if tokens.len() >= 2 => {
-                    if let Ok(mode) = tokens[1].parse::<BlipMode>() {
-                        cfg.blip_mode = mode;
-                        cfg.replicated_convars
-                            .insert("blip_mode".to_owned(), mode.to_string());
-                    }
-                }
-                "ensure" | "start" | "restart" if tokens.len() >= 2 => {
-                    let res = tokens[1].clone();
-                    if !cfg.ensured_resources.contains(&res) {
-                        cfg.ensured_resources.push(res);
-                    }
-                }
-                "stop" if tokens.len() >= 2 => {
-                    cfg.ensured_resources.retain(|r| r != &tokens[1]);
-                }
-                "set" if tokens.len() >= 3 => {
-                    cfg.convars.insert(tokens[1].clone(), tokens[2..].join(" "));
-                }
-                "setr" if tokens.len() >= 3 => {
-                    cfg.replicated_convars
-                        .insert(tokens[1].clone(), tokens[2..].join(" "));
-                }
-                "sets" if tokens.len() >= 3 => {
-                    let key = tokens[1].clone();
-                    let mut value = tokens[2..].join(" ");
-                    if key.eq_ignore_ascii_case("sv_projectName")
-                        || key.eq_ignore_ascii_case("sv_projectDesc")
-                    {
-                        value = strip_cfg_color_codes(&value);
-                    }
-                    if key.eq_ignore_ascii_case("locale") && !value.trim().is_empty() {
-                        cfg.masterlist_language = value.trim().to_owned();
-                    }
-                    cfg.server_info_convars.insert(key, value);
-                }
-                "add_admin" if tokens.len() >= 2 => {
-                    cfg.admin_identities.push(tokens[1].clone());
-                }
-                "add_principal" if tokens.len() >= 3 => {
-                    if let Some(pair) =
-                        parse_ace_principal_spec(&format!("{} {}", tokens[1], tokens[2]))
-                    {
-                        cfg.ace_principals.push(pair);
-                    }
-                }
-                "add_ace" if tokens.len() >= 4 => {
-                    if let Some(rule) =
-                        parse_ace_rule_spec(&format!("{} {} {}", tokens[1], tokens[2], tokens[3]))
-                    {
-                        cfg.ace_rules.push(rule);
-                    }
-                }
-                "remove_ace" if tokens.len() >= 4 => {
-                    if let Some(rule) =
-                        parse_ace_rule_spec(&format!("{} {} {}", tokens[1], tokens[2], tokens[3]))
-                    {
-                        cfg.ace_rules.retain(|r| r != &rule);
-                    }
-                }
-                "remove_principal" if tokens.len() >= 3 => {
-                    if let Some(pair) =
-                        parse_ace_principal_spec(&format!("{} {}", tokens[1], tokens[2]))
-                    {
-                        cfg.ace_principals.retain(|p| p != &pair);
-                    }
-                }
-                "sv_allow_loopback_admin" if tokens.len() >= 2 => {
-                    if let Some(b) = parse_bool(&tokens[1]) {
-                        cfg.allow_loopback_admin = b;
-                    }
-                }
-                "sv_enable_wan_discovery" if tokens.len() >= 2 => {
-                    if let Some(b) = parse_bool(&tokens[1]) {
-                        cfg.enable_wan_discovery = b;
-                    }
-                }
-                "sv_db_file" if tokens.len() >= 2 && !tokens[1].is_empty() => {
-                    cfg.db_path = Some(PathBuf::from(&tokens[1]));
-                }
-                "sv_allowed_client_builds" if tokens.len() >= 2 => {
-                    cfg.allowed_client_builds = tokens[1..]
-                        .join(",")
-                        .split(',')
-                        .map(|t| t.trim().to_owned())
-                        .filter(|t| !t.is_empty())
-                        .take(MAX_ALLOWED_CLIENT_BUILDS)
-                        .collect();
-                }
-                "sv_webhook_allowed_hosts" if tokens.len() >= 2 => {
-                    cfg.webhook_allowed_hosts = tokens[1..]
-                        .join(",")
-                        .split(',')
-                        .map(|t| t.trim().to_owned())
-                        .filter(|t| !t.is_empty())
-                        .take(64)
-                        .collect();
-                }
-                "sv_private_backend_hosts" if tokens.len() >= 2 => {
-                    cfg.private_backend_hosts = tokens[1..]
-                        .join(",")
-                        .split(',')
-                        .map(|t| t.trim().to_owned())
-                        .filter(|t| !t.is_empty())
-                        .take(64)
-                        .collect();
-                }
-                "sv_websocket_allowed_hosts" if tokens.len() >= 2 => {
-                    cfg.websocket_allowed_hosts = tokens[1..]
-                        .join(",")
-                        .split(',')
-                        .map(|t| t.trim().to_owned())
-                        .filter(|t| !t.is_empty())
-                        .take(64)
-                        .collect();
-                }
-                // server.cfg twin of `allow_http_resources`: resources allowed to call
-                // PerformHttpRequest (Discord logging scripts), still limited to the host allowlist.
-                "sv_allow_http_resources" if tokens.len() >= 2 => {
-                    cfg.allow_http_resources = tokens[1..]
-                        .join(",")
-                        .split(',')
-                        .map(|t| t.trim().to_owned())
-                        .filter(|t| !t.is_empty())
-                        .take(64)
-                        .collect();
-                }
-                "sv_max_connecting_queue" if tokens.len() >= 2 => {
-                    if let Ok(v) = tokens[1].parse::<usize>() {
-                        cfg.max_connecting_queue = v.clamp(1, 1024);
-                    }
-                }
-                "sv_connecting_timeout_ms" if tokens.len() >= 2 => {
-                    if let Ok(v) = tokens[1].parse::<u64>() {
-                        cfg.connecting_timeout_ms = v.clamp(1_000, 300_000);
-                    }
-                }
-                "sv_whitelist_only" if tokens.len() >= 2 => {
-                    if let Some(b) = parse_bool(&tokens[1]) {
-                        cfg.whitelist_only = b;
-                    }
-                }
-                "add_whitelist" if tokens.len() >= 2 => {
-                    let id = tokens[1].trim().to_ascii_lowercase();
-                    if !id.is_empty() && !cfg.whitelist_ids.contains(&id) {
-                        cfg.whitelist_ids.push(id);
-                    }
-                }
-                "sv_characters_file" if tokens.len() >= 2 && !tokens[1].is_empty() => {
-                    cfg.characters_path = Some(PathBuf::from(&tokens[1]));
-                }
-                "sv_economy_file" if tokens.len() >= 2 && !tokens[1].is_empty() => {
-                    cfg.economy_path = Some(PathBuf::from(&tokens[1]));
-                }
-                "sv_disable_sp_economy" if tokens.len() >= 2 => {
-                    if let Some(b) = parse_bool(&tokens[1]) {
-                        cfg.disable_sp_economy = b;
-                    }
-                }
-                "sv_isolate_character_creator_bucket" if tokens.len() >= 2 => {
-                    if let Some(b) = parse_bool(&tokens[1]) {
-                        cfg.isolate_character_creator_bucket = b;
-                    }
-                }
-                "sv_max_egress_bytes_per_sec" if tokens.len() >= 2 => {
-                    if let Ok(v) = tokens[1].parse::<u32>() {
-                        cfg.max_egress_bytes_per_sec = v;
-                    }
-                }
-                "admin_api_token" if tokens.len() >= 2 && !tokens[1].is_empty() => {
-                    cfg.admin_api_token = Some(tokens[1].clone());
-                }
-                "webpanel_delegation_token" if tokens.len() >= 2 && !tokens[1].is_empty() => {
-                    cfg.webpanel_delegation_token = Some(tokens[1].clone());
-                }
-                "admin_api_bind" if tokens.len() >= 2 && !tokens[1].is_empty() => {
-                    cfg.admin_api_bind = tokens[1].clone();
-                }
-                _ => {}
-            }
-        }
-        if saw_profile && !saw_max_players {
-            cfg.max_players = cfg.profile.default_max_players();
-        }
-        // FiveM servers list their tags as `sets tags "a, b"`; `sv_tags` wins when both exist.
-        if !saw_sv_tags
-            && let Some(raw) = cfg
-                .server_info_convars
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("tags"))
-                .map(|(_, v)| v.clone())
-        {
-            cfg.tags = raw
-                .split(',')
-                .map(|t| t.trim().to_owned())
-                .filter(|t| !t.is_empty())
-                .take(32)
-                .collect();
-        }
-        cfg
+        crate::server_cfg::load_cfg_text("server.cfg", text, None).config
     }
 
-    /// Reads a `server.cfg`, inlining `exec <file>` includes (resolved against the folder of the
-    /// top-level cfg, like a FiveM server resolves them against its data folder), then parses it.
+    /// Reads a `server.cfg` and the files its `exec` lines name (resolved against the folder of
+    /// the top-level cfg), then parses it. Problems are logged as warnings.
     pub fn parse_cfg_file(path: &Path) -> io::Result<Self> {
-        let text = fs::read_to_string(path)?;
-        let base = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut out = String::with_capacity(text.len());
-        let mut stack = vec![path.canonicalize().unwrap_or_else(|_| path.to_path_buf())];
-        expand_cfg_execs(&text, base, &mut stack, &mut out);
-        Ok(Self::parse_cfg(&out))
+        let load = crate::server_cfg::load_cfg_file(path)?;
+        load.log_warnings();
+        Ok(load.config)
     }
 
     /// Loads `server.toml` from `path`.
@@ -3943,14 +3734,19 @@ impl ServerConfig {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("cfg"))
         {
-            return Self::parse_cfg_file(path).map_err(|err| ConfigError {
+            let load = crate::server_cfg::load_cfg_file(path).map_err(|err| ConfigError {
                 file: label.clone(),
                 line: 0,
                 column: 0,
                 key: None,
                 message: format!("could not read '{label}': {err}"),
                 fix: format!("Check that '{label}' exists and is readable."),
-            });
+            })?;
+            load.log_warnings();
+            return match load.error {
+                Some(err) => Err(err),
+                None => Ok(load.config),
+            };
         }
         let text = fs::read_to_string(path).map_err(|err| ConfigError {
             file: label.clone(),
@@ -4097,7 +3893,7 @@ impl ServerConfig {
     }
 }
 
-fn collect_toml_kv_lines(text: &str) -> Vec<(String, String, String)> {
+pub(crate) fn collect_toml_kv_lines(text: &str) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     let mut current_section = String::new();
     let mut pending: Option<(String, String, String)> = None;
@@ -4166,7 +3962,7 @@ fn has_unquoted_close_bracket(s: &str) -> bool {
     false
 }
 
-fn parse_string_list(val: &str) -> Vec<String> {
+pub(crate) fn parse_string_list(val: &str) -> Vec<String> {
     let trimmed = val.trim();
     let inner = trimmed
         .strip_prefix('[')
@@ -4213,54 +4009,6 @@ fn strip_comment(s: &str) -> &str {
     s
 }
 
-/// Deepest `exec` nesting followed; deeper includes are skipped.
-const MAX_CFG_EXEC_DEPTH: usize = 8;
-/// Upper bound on the inlined cfg text.
-const MAX_CFG_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
-
-/// Inlines `exec <file>` lines. Resource-relative (`exec @res/file.cfg`), missing, cyclic, too
-/// deep or too large includes are skipped with a warning.
-fn expand_cfg_execs(text: &str, base: &Path, stack: &mut Vec<PathBuf>, out: &mut String) {
-    for raw in text.trim_start_matches('\u{FEFF}').lines() {
-        let tokens = tokenize_cfg_line(strip_cfg_comment(raw).trim());
-        let is_exec = tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("exec");
-        if !is_exec {
-            if out.len() + raw.len() < MAX_CFG_EXPANDED_BYTES {
-                out.push_str(raw);
-                out.push('\n');
-            }
-            continue;
-        }
-        let target = tokens[1].as_str();
-        if target.starts_with('@') {
-            tracing::warn!(
-                target,
-                "server.cfg: resource-relative exec is not supported; skipped"
-            );
-            continue;
-        }
-        if stack.len() > MAX_CFG_EXEC_DEPTH {
-            tracing::warn!(target, "server.cfg: exec nested too deep; skipped");
-            continue;
-        }
-        let path = base.join(target);
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if stack.contains(&canonical) {
-            tracing::warn!(target, "server.cfg: exec cycle; skipped");
-            continue;
-        }
-        match fs::read_to_string(&path) {
-            Ok(inner) if out.len() + inner.len() < MAX_CFG_EXPANDED_BYTES => {
-                stack.push(canonical);
-                expand_cfg_execs(&inner, base, stack, out);
-                stack.pop();
-            }
-            Ok(_) => tracing::warn!(target, "server.cfg: exec file too large; skipped"),
-            Err(err) => tracing::warn!(target, %err, "server.cfg: exec file unreadable; skipped"),
-        }
-    }
-}
-
 /// Removes FiveM colour codes (`^0`..`^9`) from a display string.
 pub fn strip_cfg_color_codes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -4275,7 +4023,7 @@ pub fn strip_cfg_color_codes(s: &str) -> String {
     out.trim().to_owned()
 }
 
-fn strip_cfg_comment(s: &str) -> &str {
+pub(crate) fn strip_cfg_comment(s: &str) -> &str {
     let mut in_quotes = false;
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -4283,7 +4031,14 @@ fn strip_cfg_comment(s: &str) -> &str {
         match bytes[i] {
             b'"' => in_quotes = !in_quotes,
             b'#' if !in_quotes => return &s[..i],
-            b'/' if !in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'/' => return &s[..i],
+            // `//` starts a comment at the start of a word only, so `https://...` stays a value.
+            b'/' if !in_quotes
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'/'
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace()) =>
+            {
+                return &s[..i];
+            }
             _ => {}
         }
         i += 1;
@@ -4291,30 +4046,34 @@ fn strip_cfg_comment(s: &str) -> &str {
     s
 }
 
-fn tokenize_cfg_line(line: &str) -> Vec<String> {
+pub(crate) fn tokenize_cfg_line(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
+    // `""` is an empty value, not a missing one.
+    let mut quoted = false;
     for ch in line.chars() {
         match ch {
             '"' => {
                 in_quotes = !in_quotes;
+                quoted = true;
             }
             c if c.is_whitespace() && !in_quotes => {
-                if !cur.is_empty() {
+                if !cur.is_empty() || quoted {
                     out.push(std::mem::take(&mut cur));
                 }
+                quoted = false;
             }
             c => cur.push(c),
         }
     }
-    if !cur.is_empty() {
+    if !cur.is_empty() || quoted {
         out.push(cur);
     }
     out
 }
 
-fn unquote(s: &str) -> &str {
+pub(crate) fn unquote(s: &str) -> &str {
     s.strip_prefix('"')
         .and_then(|inner| inner.strip_suffix('"'))
         .or_else(|| {
@@ -4324,7 +4083,7 @@ fn unquote(s: &str) -> &str {
         .unwrap_or(s)
 }
 
-fn parse_bool(s: &str) -> Option<bool> {
+pub(crate) fn parse_bool(s: &str) -> Option<bool> {
     match s.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
         "false" | "0" | "no" | "off" => Some(false),

@@ -9,8 +9,6 @@
 services:
   americasm-server:
     command:
-      - "--config"
-      - "/data/server.toml"
       - "--bind"
       - "0.0.0.0:30120"
       - "--name"

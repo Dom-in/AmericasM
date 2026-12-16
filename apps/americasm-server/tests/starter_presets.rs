@@ -85,7 +85,8 @@ fn init_preset_creates_a_new_config_and_refuses_to_replace_an_existing_one() {
         "{}",
         String::from_utf8_lossy(&rp.stderr)
     );
-    let path = dir.join("server.toml");
+    // A new install gets server.cfg.
+    let path = dir.join("server.cfg");
     let rendered = std::fs::read(&path).unwrap();
     assert_eq!(
         ServerConfig::load(&path).unwrap().preset,

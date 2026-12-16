@@ -17,9 +17,9 @@ services:
     container_name: americasm-server
     restart: unless-stopped
     user: "10001:10001"
+    # No --config: /data/server.toml is used when there is one, else /data/server.cfg, which the
+    # first start creates.
     command:
-      - "--config"
-      - "/data/server.toml"
       - "--bind"
       - "0.0.0.0:30120"
       - "--name"

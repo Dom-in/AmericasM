@@ -7,7 +7,16 @@ No addresses or secrets are in this file: put your own in the places marked `<â€
 ## Listing a server on another host
 
 New servers are listed by default (`visibility = "public"`). Set `visibility = "private"`
-to keep a server off the list. To be listed, provide your own public game address in `server.toml`. Replace the example IPv4 address with yours.
+to keep a server off the list. To be listed, provide your own public game address in the
+config file. Replace the example IPv4 address with yours. In `server.cfg` (what a first launch
+creates):
+
+```cfg
+visibility public
+sv_endpoint "203.0.113.10:30120"
+```
+
+The same in `server.toml`:
 
 ```toml
 [visibility]
@@ -27,7 +36,7 @@ directory on the same host.
 |---|---|
 | Binaries | `/opt/americasm/bin/{americasm-server,americasm-webpanel,americasm-masterlist}` |
 | Bundled resources | `/opt/americasm/resources` |
-| Server data (db, `server_identity.key`, `server.toml`, backups) | `/var/lib/americasm/server` |
+| Server data (db, `server_identity.key`, `server.toml` or `server.cfg`, backups) | `/var/lib/americasm/server` |
 | Masterlist state | `/var/lib/americasm/masterlist` |
 | Secrets (RCON password, admin token, masterlist owner token) | `/etc/americasm/{server,webpanel,masterlist}.env`, `root:americasm`, mode 640 |
 | Units | `americasm-server`, `americasm-webpanel`, `americasm-masterlist` |
@@ -67,7 +76,24 @@ believe and have the proxy pass the real client address:
   `@cf` matches Cloudflare's IP ranges. Put both lines and the `reverse_proxy` inside
   `route { }`: otherwise Caddy runs the plain line last and the panel only sees Cloudflare.
 
-## server.toml (the parts that matter)
+## The config file (the parts that matter)
+
+The test server predates `server.cfg` and keeps its `server.toml`, which still works. A new
+server folder gets a commented `server.cfg` on first launch; the same settings there are:
+
+```cfg
+sv_hostname "AmericasM Test"
+sv_maxclients 8
+tick_rate_hz 25
+visibility public-whitelisted
+sv_endpoint "<public-ip>:30120"
+sv_masterlist "http://127.0.0.1:30130"
+add_whitelist cta:<your identity>
+rcon_bind "127.0.0.1:30125"
+admin_api_bind "127.0.0.1:30123"
+```
+
+The test server's `server.toml`:
 
 ```toml
 name = "AmericasM Test"
@@ -82,7 +108,8 @@ admin_api_bind = "127.0.0.1:30123"
 ```
 
 Unit start line: `americasm-server --non-interactive --config /var/lib/americasm/server/server.toml
---resources-dir /opt/americasm/resources`, `EnvironmentFile=/etc/americasm/server.env`.
+--resources-dir /opt/americasm/resources`, `EnvironmentFile=/etc/americasm/server.env`. For a new
+server use `--config /var/lib/americasm/server/server.cfg`; the file is created on the first start.
 
 ## Moving an existing server here
 

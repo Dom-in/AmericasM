@@ -31,6 +31,7 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/americasm-server /usr/local/bin/americasm-server
 COPY --chown=10001:10001 resources/ /opt/americasm/resources/
 COPY --chown=10001:10001 server.example.toml /opt/americasm/server.example.toml
+COPY --chown=10001:10001 server.example.cfg /opt/americasm/server.example.cfg
 
 # Startup preflight validates /data ownership/writability and detects accidentally empty resource mounts.
 RUN cat <<'EOF' >/usr/local/bin/americasm-entrypoint.sh
@@ -76,8 +77,9 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD sh -c 'curl -fsS --max-time 3 "http://127.0.0.1:${WEBPANEL_PORT:-40120}/health" >/dev/null 2>&1' || exit 1
 
 ENTRYPOINT ["/usr/local/bin/americasm-entrypoint.sh"]
+# No --config: /data/server.toml is used when there is one, else /data/server.cfg (created on
+# the first start).
 CMD [ \
-    "--config", "/data/server.toml", \
     "--bind", "0.0.0.0:30120", \
     "--asset-http-bind", "0.0.0.0:30122", \
     "--web-panel-bind", "0.0.0.0:40120", \

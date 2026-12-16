@@ -631,7 +631,8 @@ fn expand_stream_dirs(
 /// Deepest `[category]` nesting followed while scanning (FiveM allows nested categories).
 const MAX_CATEGORY_DEPTH: usize = 4;
 
-fn is_category_dir_name(name: &str) -> bool {
+/// True for a `[category]` folder name, which groups resources rather than being one.
+pub fn is_category_dir_name(name: &str) -> bool {
     name.len() > 2 && name.starts_with('[') && name.ends_with(']')
 }
 
@@ -687,6 +688,22 @@ impl ResourceCatalog {
 
     pub fn is_running(&self, name: &str) -> bool {
         self.running.contains_key(name)
+    }
+
+    /// Discovered resources inside a `[category]` folder, at any depth below it, sorted by name.
+    pub fn category_members(&self, category: &str) -> Vec<String> {
+        self.discovered
+            .values()
+            .filter(|bundle| {
+                bundle
+                    .root_dir
+                    .strip_prefix(&self.resources_dir)
+                    .ok()
+                    .and_then(Path::parent)
+                    .is_some_and(|dirs| dirs.components().any(|c| c.as_os_str() == category))
+            })
+            .map(|bundle| bundle.name().to_owned())
+            .collect()
     }
 
     /// Turns automatic `fxmanifest.lua` -> `resource.toml` conversion during [`Self::refresh`]

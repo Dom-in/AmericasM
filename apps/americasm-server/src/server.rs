@@ -107,8 +107,7 @@ use crate::bans::{BanEntry, BanList, canonicalize_ip};
 use crate::character_store::{CHARACTER_BAG_KEY, CharacterStore};
 use crate::config::{
     BlipMode, OneSyncPopulationMode, ServerConfig, ServerVisibility, WorldPreset,
-    is_setup_toml_string_safe, patch_server_toml_keys, resolve_client_build_hash,
-    write_config_atomically,
+    is_setup_toml_string_safe, resolve_client_build_hash, save_config_updates,
 };
 use crate::db::{
     PersistedWorldProp, PersistedWorldVehicle, ServerDb, ServerDbHandle, backup_sqlite_database,
@@ -427,6 +426,8 @@ pub enum ServerCommand {
         reason: String,
     },
     Ensure(String),
+    /// Runs the commands of a cfg file inside the server folder.
+    Exec(String),
     Refresh,
     Resources,
     Mute(PlayerId),
@@ -505,6 +506,9 @@ impl ServerCommand {
         }
         let mut parts = trimmed.split_whitespace();
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+        // Commands shared with server.cfg read their words like it: quotes group, comments end.
+        let words = crate::config::tokenize_cfg_line(crate::config::strip_cfg_comment(trimmed).trim());
+        let arg = |i: usize| words.get(i).map(String::as_str);
         match cmd.as_str() {
             "status" => Ok(Some(Self::Status)),
             "players" | "list" => Ok(Some(Self::Players)),
@@ -621,17 +625,17 @@ impl ServerCommand {
             }
             "help" | "?" => Ok(Some(Self::Help)),
             "start" => {
-                let Some(name) = parts.next() else {
+                let Some(name) = arg(1) else {
                     return Err("usage: start <resource>".to_owned());
                 };
                 Ok(Some(Self::Start(name.to_owned())))
             }
-            "stop" => match parts.next() {
+            "stop" => match arg(1) {
                 Some(name) => Ok(Some(Self::Stop(name.to_owned()))),
                 None => Ok(Some(Self::Quit)),
             },
             "restart" => {
-                let Some(name) = parts.next() else {
+                let Some(name) = arg(1) else {
                     return Err("usage: restart <resource>".to_owned());
                 };
                 Ok(Some(Self::Restart(name.to_owned())))
@@ -651,10 +655,16 @@ impl ServerCommand {
                 Ok(Some(Self::GracefulRestart { seconds, reason }))
             }
             "ensure" => {
-                let Some(name) = parts.next() else {
+                let Some(name) = arg(1) else {
                     return Err("usage: ensure <resource>".to_owned());
                 };
                 Ok(Some(Self::Ensure(name.to_owned())))
+            }
+            "exec" => {
+                let Some(file) = arg(1) else {
+                    return Err("usage: exec <file.cfg>".to_owned());
+                };
+                Ok(Some(Self::Exec(file.to_owned())))
             }
             "refresh" => Ok(Some(Self::Refresh)),
             "resources" => Ok(Some(Self::Resources)),
@@ -869,8 +879,7 @@ impl ServerCommand {
                 }
             }
             "add_ace" => {
-                let (Some(p), Some(o), Some(mode)) = (parts.next(), parts.next(), parts.next())
-                else {
+                let (Some(p), Some(o), Some(mode)) = (arg(1), arg(2), arg(3)) else {
                     return Err("usage: add_ace <principal> <object> <allow|deny>".to_owned());
                 };
                 let allow = match mode.to_ascii_lowercase().as_str() {
@@ -885,7 +894,8 @@ impl ServerCommand {
                 }))
             }
             "remove_ace" => {
-                let (Some(p), Some(o)) = (parts.next(), parts.next()) else {
+                // A third word (the rule's mode) is accepted as in server.cfg and not needed.
+                let (Some(p), Some(o)) = (arg(1), arg(2)) else {
                     return Err("usage: remove_ace <principal> <object>".to_owned());
                 };
                 Ok(Some(Self::RemoveAce {
@@ -894,7 +904,7 @@ impl ServerCommand {
                 }))
             }
             "add_principal" => {
-                let (Some(c), Some(p)) = (parts.next(), parts.next()) else {
+                let (Some(c), Some(p)) = (arg(1), arg(2)) else {
                     return Err("usage: add_principal <child> <parent>".to_owned());
                 };
                 Ok(Some(Self::AddPrincipal {
@@ -903,7 +913,7 @@ impl ServerCommand {
                 }))
             }
             "remove_principal" => {
-                let (Some(c), Some(p)) = (parts.next(), parts.next()) else {
+                let (Some(c), Some(p)) = (arg(1), arg(2)) else {
                     return Err("usage: remove_principal <child> <parent>".to_owned());
                 };
                 Ok(Some(Self::RemovePrincipal {
@@ -939,27 +949,12 @@ impl ServerCommand {
                     "sets" => americasm_scripting::ConVarScope::ServerInfo,
                     _ => americasm_scripting::ConVarScope::ServerOnly,
                 };
-                let Some(key) = parts.next() else {
+                let (Some(key), true) = (arg(1), words.len() >= 3) else {
                     return Err(format!("usage: {cmd} <key> <value>"));
                 };
-                let rest: Vec<&str> = parts.collect();
-                if rest.is_empty() {
-                    return Err(format!("usage: {cmd} <key> <value>"));
-                }
-                let raw_val = rest.join(" ");
-                let val = raw_val
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .or_else(|| {
-                        raw_val
-                            .strip_prefix('\'')
-                            .and_then(|s| s.strip_suffix('\''))
-                    })
-                    .unwrap_or(&raw_val)
-                    .to_owned();
                 Ok(Some(Self::SetConvar {
                     key: key.to_owned(),
-                    value: val,
+                    value: words[2..].join(" "),
                     scope,
                 }))
             }
@@ -3409,6 +3404,9 @@ impl Server {
         let local_addr = socket.local_addr()?;
         let mut resources = config.discover_resources();
         for res in &config.ensured_resources {
+            if americasm_resources::is_category_dir_name(res) {
+                continue;
+            }
             if !resources.contains(res) && resources.len() < MAX_RESOURCES_IN_WELCOME {
                 resources.push(res.clone());
             }
@@ -3839,6 +3837,34 @@ impl Server {
         let (_discovered_count, discover_errs) = resource_mgr.refresh();
         for (dir, err) in discover_errs {
             tracing::warn!(resource_dir = %dir, %err, "skipped invalid resource manifest");
+        }
+        // `ensure [folder]` in server.cfg: every resource inside resources/[folder], in place.
+        if config
+            .ensured_resources
+            .iter()
+            .any(|r| americasm_resources::is_category_dir_name(r))
+        {
+            let mut expanded = Vec::with_capacity(config.ensured_resources.len());
+            for entry in std::mem::take(&mut config.ensured_resources) {
+                let members = if americasm_resources::is_category_dir_name(&entry) {
+                    let members = resource_mgr.catalog().category_members(&entry);
+                    if members.is_empty() {
+                        tracing::warn!(folder = %entry, "ensure [folder]: no resources found in it");
+                    }
+                    members
+                } else {
+                    vec![entry]
+                };
+                for name in members {
+                    if !expanded.contains(&name) && !config.disabled_resources.contains(&name) {
+                        if !resources.contains(&name) && resources.len() < MAX_RESOURCES_IN_WELCOME {
+                            resources.push(name.clone());
+                        }
+                        expanded.push(name);
+                    }
+                }
+            }
+            config.ensured_resources = expanded;
         }
 
         // F13: restart-safe persistent task scheduler (`scheduled_tasks.db`, :memory:-safe).
@@ -5721,7 +5747,7 @@ impl Server {
         }
     }
 
-    /// Turns hot reload on or off and saves the choice to `server.toml` when there is one.
+    /// Turns hot reload on or off and saves the choice to the config file when there is one.
     fn set_hot_reload(&mut self, on: bool) -> (u16, String) {
         self.hot_reload.set_enabled(on);
         self.config.hot_reload = on;
@@ -5729,14 +5755,10 @@ impl Server {
             .config
             .config_path
             .as_deref()
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("toml")))
-            .and_then(|p| std::fs::read_to_string(p).ok().map(|t| (p.to_path_buf(), t)))
-            .is_some_and(|(path, text)| {
-                let next = crate::config::patch_server_toml_keys(
-                    &text,
-                    &[("resources", &["hot_reload"], on.to_string())],
-                );
-                crate::config::write_config_atomically(&path, &next).is_ok()
+            .filter(|p| p.is_file())
+            .is_some_and(|path| {
+                save_config_updates(path, &[("resources", &["hot_reload"], on.to_string())])
+                    .is_ok()
             });
         self.audit_log.record(
             "admin_http",
@@ -6851,23 +6873,12 @@ impl Server {
                     ));
                     self.config.onesync_population_mode = mode;
                 }
-                let mut saved_file = false;
-                if let Some(cfg_path) = &self.config.config_path {
-                    // A server.cfg is never rewritten as TOML.
-                    let is_cfg = cfg_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("cfg"));
-                    let existing = match std::fs::read_to_string(cfg_path) {
-                        Ok(text) => Some(text),
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(String::new()),
-                        Err(_) => None,
-                    };
-                    if !is_cfg && let Some(existing) = existing {
-                        let toml_text = patch_server_toml_keys(&existing, &toml_updates);
-                        saved_file = write_config_atomically(cfg_path, &toml_text).is_ok();
-                    }
-                }
+                // server.toml or server.cfg, changed in place: other lines and comments stay.
+                let saved_file = self
+                    .config
+                    .config_path
+                    .as_deref()
+                    .is_some_and(|path| save_config_updates(path, &toml_updates).is_ok());
                 self.audit_log.record(
                     "admin_http",
                     "setup",
@@ -6933,23 +6944,12 @@ impl Server {
                 self.config.loading_screen = self.config.loading_screen.sanitized();
                 self.sync_loading_screen_state_bags(Instant::now());
 
-                let mut saved_file = false;
-                if let Some(cfg_path) = &self.config.config_path {
-                    let is_cfg = cfg_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("cfg"));
-                    let existing = match std::fs::read_to_string(cfg_path) {
-                        Ok(text) => Some(text),
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(String::new()),
-                        Err(_) => None,
-                    };
-                    if !is_cfg && let Some(existing) = existing {
-                        let toml_updates = self.config.loading_screen.to_toml_updates();
-                        let toml_text = patch_server_toml_keys(&existing, &toml_updates);
-                        saved_file = write_config_atomically(cfg_path, &toml_text).is_ok();
-                    }
-                }
+                let toml_updates = self.config.loading_screen.to_toml_updates();
+                let saved_file = self
+                    .config
+                    .config_path
+                    .as_deref()
+                    .is_some_and(|path| save_config_updates(path, &toml_updates).is_ok());
                 self.audit_log.record(
                     "admin_http",
                     "loading_screen",
@@ -9183,6 +9183,9 @@ impl Server {
 
     /// Executes an interactive console command and returns formatted output + `should_quit`.
     pub fn execute_command(&mut self, cmd: ServerCommand) -> (String, bool) {
+        if let Some(output) = self.run_category_command(&cmd) {
+            return (output, false);
+        }
         match cmd {
             ServerCommand::Status => {
                 let s = self.stats();
@@ -9380,6 +9383,7 @@ impl Server {
                 Ok(started) => (format!("Ensured resource(s): {}", started.join(", ")), false),
                 Err(err) => (format!("Failed to ensure '{name}': {err}"), false),
             },
+            ServerCommand::Exec(file) => (self.exec_cfg(&file), false),
             ServerCommand::Refresh => {
                 let (count, errs) = self.resource_mgr.refresh();
                 let mut msg = format!("Refreshed resources: {count} valid manifest(s) discovered.");
@@ -9833,10 +9837,19 @@ impl Server {
                             &key,
                             shown,
                         );
-                        (
-                            format!("{} {} = {}", scope.directive(), key.to_ascii_lowercase(), shown),
-                            false,
-                        )
+                        let mut out = format!(
+                            "{} {} = {}",
+                            scope.directive(),
+                            key.to_ascii_lowercase(),
+                            shown
+                        );
+                        if scope != americasm_scripting::ConVarScope::ServerOnly
+                            && let Some((warning, fix)) =
+                                crate::server_cfg::public_convar_warning(scope.directive(), &key)
+                        {
+                            out.push_str(&format!("\nWarning: {warning}. {fix}."));
+                        }
+                        (out, false)
                     }
                     Err(e) => (format!("Failed to set convar '{key}': {e}"), false),
                 }
@@ -9868,12 +9881,143 @@ impl Server {
                 }
             }
             ServerCommand::Help => (
-                "Commands: status | players | say <msg> | announce <msg> | kick <id> | ban <id> [reason] | tempban <id> <minutes> [reason] | unban <cta_id|ip> | bans | whitelist <on|off|add|remove|list> | add_ace/remove_ace/add_principal/remove_principal | set/setr/sets <k> <v> | get <k> | convars | mute/unmute <id> | bucket <id> <bucket> | tp <id> <x> <y> <z> | bring <id> [dest] | freeze <id> <on|off> | spectate <admin_id> <target|off> | givecash <id> <amt> | giveweapon <id> <hash> | start/stop/restart/ensure <res> | refresh | resources | pcap <start [player_id]|stop> | backup | bot add/stress/clear | quit"
+                "Commands: status | players | say <msg> | announce <msg> | kick <id> | ban <id> [reason] | tempban <id> <minutes> [reason] | unban <cta_id|ip> | bans | whitelist <on|off|add|remove|list> | add_ace/remove_ace/add_principal/remove_principal | set/setr/sets <k> <v> | get <k> | convars | mute/unmute <id> | bucket <id> <bucket> | tp <id> <x> <y> <z> | bring <id> [dest] | freeze <id> <on|off> | spectate <admin_id> <target|off> | givecash <id> <amt> | giveweapon <id> <hash> | start/stop/restart/ensure <res|[folder]> | exec <file.cfg> | refresh | resources | pcap <start [player_id]|stop> | backup | bot add/stress/clear | quit"
                     .to_owned(),
                 false,
             ),
             ServerCommand::Quit => ("Shutting down server...".to_owned(), true),
         }
+    }
+
+    /// `start`, `stop`, `restart` or `ensure [folder]`: the command for every resource inside
+    /// `resources/[folder]`. `None` for any other command.
+    fn run_category_command(&mut self, cmd: &ServerCommand) -> Option<String> {
+        let (name, make): (&str, fn(String) -> ServerCommand) = match cmd {
+            ServerCommand::Start(name) => (name, ServerCommand::Start),
+            ServerCommand::Ensure(name) => (name, ServerCommand::Ensure),
+            ServerCommand::Stop(name) => (name, ServerCommand::Stop),
+            ServerCommand::Restart(name) => (name, ServerCommand::Restart),
+            _ => return None,
+        };
+        if !americasm_resources::is_category_dir_name(name) {
+            return None;
+        }
+        if matches!(cmd, ServerCommand::Start(_) | ServerCommand::Ensure(_)) {
+            let _ = self.resource_mgr.refresh();
+        }
+        let members = self.resource_mgr.catalog().category_members(name);
+        if members.is_empty() {
+            return Some(format!("No resources found in '{name}'."));
+        }
+        let lines: Vec<String> = members
+            .into_iter()
+            .map(|member| self.execute_command(make(member)).0)
+            .collect();
+        Some(lines.join("\n"))
+    }
+
+    /// Console and RCON `exec`: runs the lines of a cfg file inside the server folder as console
+    /// commands, the way server.cfg reads them. A line that would stop the server is skipped;
+    /// a startup setting is reported, since it applies at the next start.
+    pub fn exec_cfg(&mut self, target: &str) -> String {
+        let base = self
+            .config
+            .config_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
+        let mut out = Vec::new();
+        self.exec_cfg_file(&base, target, &mut Vec::new(), &mut out);
+        out.join("\n")
+    }
+
+    fn exec_cfg_file(
+        &mut self,
+        base: &std::path::Path,
+        target: &str,
+        stack: &mut Vec<std::path::PathBuf>,
+        out: &mut Vec<String>,
+    ) {
+        let path = match crate::server_cfg::resolve_console_exec_path(base, target) {
+            Ok(path) => path,
+            Err(err) => return out.push(err),
+        };
+        if stack.contains(&path) {
+            return out.push(format!("exec {target}: skipped, the file is already being read"));
+        }
+        if stack.len() >= crate::server_cfg::MAX_CFG_EXEC_DEPTH {
+            return out.push(format!("exec {target}: skipped, exec is nested too deep"));
+        }
+        let text = match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > crate::server_cfg::MAX_CFG_TOTAL_BYTES as u64 => {
+                return out.push(format!("exec {target}: the file is larger than 4 MiB"));
+            }
+            _ => match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) => return out.push(format!("exec {target}: could not read ({err})")),
+            },
+        };
+        stack.push(path);
+        for (idx, raw) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
+            let line = crate::config::strip_cfg_comment(raw).trim();
+            let words = crate::config::tokenize_cfg_line(line);
+            let Some(first) = words.first().map(|w| w.to_ascii_lowercase()) else {
+                continue;
+            };
+            let at = format!("{target} line {}", idx + 1);
+            match first.as_str() {
+                "exec" => match words.get(1) {
+                    Some(inner) => self.exec_cfg_file(base, inner, stack, out),
+                    None => out.push(format!("{at}: usage: exec <file.cfg>")),
+                },
+                "add_whitelist" => match words.get(1) {
+                    Some(id) => {
+                        let cmd = ServerCommand::WhitelistAdd(id.trim().to_ascii_lowercase());
+                        out.push(self.execute_command(cmd).0);
+                    }
+                    None => out.push(format!("{at}: usage: add_whitelist <cta:id>")),
+                },
+                "add_admin" => out.push(format!(
+                    "{at}: add_admin applies when the server starts; add it to server.cfg"
+                )),
+                _ => match ServerCommand::parse(line) {
+                    Ok(Some(ServerCommand::Quit)) => {
+                        out.push(format!("{at}: '{line}' would stop the server; skipped"));
+                    }
+                    Ok(Some(cmd)) => {
+                        let (text, _) = self.execute_command(cmd);
+                        if !text.is_empty() {
+                            out.push(text);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => match self.dispatch_console_script_command(line) {
+                        Ok(true) => {}
+                        Ok(false) | Err(_)
+                            if crate::server_cfg::resolve_cfg_setting(&words[0]).is_some() =>
+                        {
+                            out.push(format!(
+                                "{at}: '{}' is a startup setting; it applies when the server restarts",
+                                words[0]
+                            ));
+                        }
+                        Ok(false) | Err(_) if words.len() >= 2 => {
+                            // As in server.cfg: `name value` stores the convar `name`.
+                            let cmd = ServerCommand::SetConvar {
+                                key: words[0].clone(),
+                                value: words[1..].join(" "),
+                                scope: americasm_scripting::ConVarScope::ServerOnly,
+                            };
+                            out.push(self.execute_command(cmd).0);
+                        }
+                        Ok(false) => out.push(format!("{at}: {err}")),
+                        Err(script_err) => out.push(format!("{at}: {script_err}")),
+                    },
+                },
+            }
+        }
+        stack.pop();
     }
 
     /// Logs a UDP receive error at most once per second, with the count suppressed since the last

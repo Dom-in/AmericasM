@@ -18,9 +18,9 @@ services:
     image: americasm-stack:latest
     user: "10001:10001"
     entrypoint: ["/usr/local/bin/americasm-server"]
+    # No --config: the server reads server.toml in its data folder when there is one, else
+    # server.cfg, which the first start creates.
     command:
-      - "--config"
-      - "/var/lib/americasm/data/server.toml"
       - "--bind"
       - "0.0.0.0:30120"
       - "--name"

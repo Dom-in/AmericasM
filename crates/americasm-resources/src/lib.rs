@@ -38,7 +38,9 @@ pub use fxmanifest::{
 pub use fxmanifest::MAX_MANIFEST_BYTES as MAX_FXMANIFEST_BYTES;
 pub use graph::resolve_start_order;
 pub use manifest::MAX_MANIFEST_BYTES as MAX_RESOURCE_TOML_BYTES;
-pub use index::{FileKind, IndexedFile, ManifestDiff, ResourceBundle, ResourceCatalog};
+pub use index::{
+    FileKind, IndexedFile, ManifestDiff, ResourceBundle, ResourceCatalog, is_category_dir_name,
+};
 pub use manifest::{
     CURRENT_API_VERSION, CapabilitiesManifest, DEFAULT_API_VERSION, DependencySpec,
     ExportSignatureDoc, ExportsManifest, ImportsManifest, NuiLayer, NuiManifest,

@@ -696,9 +696,9 @@ pub fn run_server_doctor(server_dir: &Path) -> Vec<DoctorCheck> {
         checks.push(DoctorCheck {
             status: CheckStatus::Warn,
             name: "config".to_owned(),
-            detail: format!("no server.toml found in '{}'", server_dir.display()),
+            detail: format!("no server.cfg or server.toml found in '{}'", server_dir.display()),
             fix: Some(
-                "Run americasm-server once or 'americasm-cli init --template freeroam' to generate server.toml."
+                "Run americasm-server once to create server.cfg, or 'americasm-cli init --template freeroam' for a server.toml."
                     .to_owned(),
             ),
         });
