@@ -9,11 +9,19 @@ Editor types for AmericasM resources, generated from the engine itself by
 | `americasm_natives.lua` | LuaLS stubs for the same functions, exports and events. |
 | `americasm_named_natives.lua` | LuaLS stubs for the 2,100+ named game natives that converted FiveM resources get on clients (from americasm-compat-fivem). |
 | `cta_natives.lua` | Old name of `americasm_natives.lua`, kept for existing setups. |
+| `typescript/` | Types for TypeScript scripts that the server compiles to Lua, one file per side. |
 
 ## TypeScript
 
-Inside this repository, reference the file directly (resources made with
-`americasm-cli new <name> --template ts` already do):
+`typescript/` holds the types for resource scripts written in TypeScript, which the server
+compiles to Lua (see [docs/MODDING_SDK.md](../docs/MODDING_SDK.md#6-typescript)): one file per
+side (`shared.d.ts`, `server.d.ts`, `client.d.ts`), the compatibility functions and named game
+natives (`*-compat.d.ts`), `lib.d.ts`, `mysql.d.ts`, and `lua.d.ts` for `LuaMultiReturn` and the
+other Lua language types. You do not reference them yourself: the server and
+`americasm-cli new <name> --template ts` copy them into the resource with a `tsconfig.json`.
+
+`americasm.d.ts` describes the same functions for JavaScript (the built-in JavaScript runtime and
+Node). Inside this repository, reference it directly:
 
 ```ts
 /// <reference path="../../sdk/americasm.d.ts" />
