@@ -690,6 +690,27 @@ impl StateBagStore {
         deltas
     }
 
+    /// Gives a replicated, non-null entry the next revision and returns it as a delta, value and
+    /// owner unchanged. A client that saw a delete at the old revision accepts it again.
+    pub fn restamp(&mut self, target: BagTarget, key: &str) -> Option<StateBagDelta> {
+        let revision = self.next_revision;
+        let entry = self.entries.get_mut(&target)?.get_mut(key)?;
+        if !entry.replicated || matches!(entry.value, BagValue::Null) {
+            return None;
+        }
+        entry.revision = revision;
+        let value = entry.value.clone();
+        self.next_revision = revision.wrapping_add(1).max(1);
+        self.touch();
+        Some(StateBagDelta {
+            target,
+            key: key.to_owned(),
+            value,
+            revision,
+            replicated: true,
+        })
+    }
+
     /// Client-side application of a server-stamped delta. Ignores stale revisions and
     /// prevents stale packets from resurrecting keys deleted at a newer revision.
     /// Returns `true` if the delta updated local state.
@@ -910,6 +931,40 @@ mod tests {
         let removal = bags.apply_authoritative(target, "veh:owner_identity", BagValue::Null, true);
         assert!(!removal.replicated);
         assert_eq!(bags.get(target, "veh:owner_identity"), None);
+    }
+
+    #[test]
+    fn restamp_outdates_a_delete_and_keeps_the_writer() {
+        let mut store = StateBagStore::new();
+        let p1 = PlayerId(1);
+        let target = BagTarget::Player(p1);
+        let written = store
+            .apply_client_write_with_quota(
+                p1,
+                target,
+                "player:custom:note".to_owned(),
+                BagValue::Int(1),
+                MAX_CLIENT_KEYS_PER_PLAYER,
+                MAX_CLIENT_BAG_VALUE_BYTES,
+            )
+            .unwrap()
+            .unwrap();
+        let restamped = store.restamp(target, "player:custom:note").unwrap();
+        assert!(restamped.revision > written.revision);
+        assert_eq!(restamped.value, BagValue::Int(1));
+        assert_eq!(store.client_key_count(p1), 1);
+        let mut viewer = StateBagStore::new();
+        viewer.apply_remote(&written);
+        viewer.apply_remote(&StateBagDelta {
+            value: BagValue::Null,
+            ..written
+        });
+        assert!(viewer.apply_remote(&restamped));
+        assert_eq!(viewer.get(target, "player:custom:note"), Some(&BagValue::Int(1)));
+
+        store.apply_authoritative(target, "hidden", BagValue::Int(2), false);
+        assert!(store.restamp(target, "hidden").is_none());
+        assert!(store.restamp(target, "missing").is_none());
     }
 
     #[test]

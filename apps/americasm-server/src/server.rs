@@ -3335,6 +3335,10 @@ pub struct Server {
     scratch_veh_candidates: Vec<VehicleSnapshotCandidate>,
     tx_buf_alt: Vec<u8>,
     pending_state_bag_deltas: BTreeMap<(BagTarget, String), StateBagDelta>,
+    /// State Bag keys only their player receives, as scripts set them (`SetPlayerStatePrivate`).
+    /// Kept after the player leaves, so a write still queued then stays private;
+    /// [`Server::forget_private_state`] clears it before the id is used again.
+    private_bag_keys: BTreeMap<PlayerId, BTreeSet<String>>,
 
     // V3 OneSync Infinity spatial hash grid, 4-tier LOD, scope deltas, and zone population owner.
     spatial_grid: SpatialHashGrid,
@@ -4321,6 +4325,7 @@ impl Server {
             scratch_veh_candidates: Vec::with_capacity(128),
             tx_buf_alt: Vec::with_capacity(MAX_PACKET_SIZE),
             pending_state_bag_deltas: BTreeMap::new(),
+            private_bag_keys: BTreeMap::new(),
             spatial_grid: SpatialHashGrid::new(),
             zone_pop_owner: ZonePopulationOwner::new(),
             onesync_scope_enters_total: 0,
@@ -6420,7 +6425,131 @@ impl Server {
         true
     }
 
-    /// Delivers an owner-private player State Bag delta (see [`owner_private_bag_owner`]) to
+    /// The only player `delta` may be sent to: account keys ([`owner_private_bag_owner`]) and
+    /// the keys scripts made private. `None` when every client may have it.
+    fn private_bag_owner(&self, delta: &StateBagDelta) -> Option<PlayerId> {
+        owner_private_bag_owner(delta).or_else(|| match delta.target {
+            BagTarget::Player(owner)
+                if self
+                    .private_bag_keys
+                    .get(&owner)
+                    .is_some_and(|keys| keys.contains(&delta.key)) =>
+            {
+                Some(owner)
+            }
+            _ => None,
+        })
+    }
+
+    /// Makes a key of a player's State Bag private to that player, or public again, as a
+    /// script's `SetPlayerStatePrivate` does. Other clients lose a value that turns private and
+    /// get one that turns public.
+    pub fn set_player_state_private(
+        &mut self,
+        player_id: PlayerId,
+        key: &str,
+        private: bool,
+        now: Instant,
+    ) {
+        let changed = if private {
+            self.private_bag_keys
+                .entry(player_id)
+                .or_default()
+                .insert(key.to_owned())
+        } else {
+            let keys = self.private_bag_keys.get_mut(&player_id);
+            let removed = keys.is_some_and(|keys| keys.remove(key));
+            if self.private_bag_keys.get(&player_id).is_some_and(BTreeSet::is_empty) {
+                self.private_bag_keys.remove(&player_id);
+            }
+            removed
+        };
+        if !changed {
+            return;
+        }
+        let target = BagTarget::Player(player_id);
+        let queued = (target, key.to_owned());
+        // A new revision for the same value: it replaces anything queued for the key, and the
+        // clients that get a removal at it still accept the value if it turns public later.
+        let removed_at = if let Some(delta) = self.state_bags.restamp(target, key) {
+            let revision = delta.revision;
+            self.pending_state_bag_deltas.insert(queued, delta);
+            Some(revision)
+        } else if private {
+            // Deleted this tick: the others still have to hear about it.
+            self.pending_state_bag_deltas
+                .get(&queued)
+                .filter(|d| matches!(d.value, BagValue::Null))
+                .map(|d| d.revision)
+        } else {
+            // Server-only by now: a private value still queued goes to its owner alone. A
+            // queued delete may go to everyone.
+            match self.pending_state_bag_deltas.remove(&queued) {
+                Some(delta) if matches!(delta.value, BagValue::Null) => {
+                    self.pending_state_bag_deltas.insert(queued, delta);
+                }
+                Some(delta) => self.send_owner_private_bag(player_id, delta, now),
+                None => {}
+            }
+            None
+        };
+        if !private {
+            return;
+        }
+        let mut viewers = Vec::new();
+        for c in self.clients.values_mut() {
+            if c.player_id == player_id {
+                continue;
+            }
+            let keep = |d: &StateBagDelta| d.target != target || d.key != key;
+            for queue in [&mut c.pending_join_msgs, &mut c.pending_legacy_remote_bags] {
+                queue.retain_mut(|msg| match msg {
+                    ReliableMsg::StateBagDelta(delta) => keep(delta),
+                    ReliableMsg::StateBagBatch(deltas) => {
+                        deltas.retain(keep);
+                        !deltas.is_empty()
+                    }
+                    _ => true,
+                });
+            }
+            if !c.uses_scoped_state_bags()
+                || c.is_bag_target_in_scope(target)
+                || c.sent_scoped_bag_targets.contains(&target)
+            {
+                viewers.push(c.player_id);
+            }
+        }
+        if let Some(revision) = removed_at {
+            let removal = ReliableMsg::StateBagDelta(StateBagDelta {
+                target,
+                key: key.to_owned(),
+                value: BagValue::Null,
+                revision,
+                replicated: true,
+            });
+            for viewer in viewers {
+                let _ =
+                    self.queue_client_reliable(viewer, ReliableLane::StateBags, removal.clone(), now);
+            }
+        }
+    }
+
+    /// Drops the private State Bag keys of an id about to go to a new player, with any value
+    /// written to them after the old one left.
+    fn forget_private_state(&mut self, player_id: PlayerId) {
+        let target = BagTarget::Player(player_id);
+        for key in self.private_bag_keys.remove(&player_id).unwrap_or_default() {
+            let _ = self.state_bags.apply_authoritative_if_changed(
+                target,
+                key.as_str(),
+                BagValue::Null,
+                false,
+            );
+            self.pending_state_bag_deltas.remove(&(target, key));
+        }
+    }
+
+    /// Delivers an owner-private player State Bag delta (see [`Self::private_bag_owner`]) to
     /// that player alone.
     fn send_owner_private_bag(&mut self, owner: PlayerId, delta: StateBagDelta, now: Instant) {
         let msg = ReliableMsg::StateBagDelta(delta);
@@ -7129,6 +7258,23 @@ impl Server {
         self.resource_mgr.sync_next_entity_id(self.next_vehicle_id);
     }
 
+    /// Applies what scripts did to State Bags since the last drain. Keys turn private before the
+    /// values written with them and public after, so no value is ever sent too widely.
+    fn apply_script_state_writes(
+        &mut self,
+        private_keys: Vec<(PlayerId, String, bool)>,
+        bags: Vec<(BagTarget, String, BagValue, bool)>,
+        now: Instant,
+    ) {
+        for (player_id, key, _) in private_keys.iter().filter(|(_, _, private)| *private) {
+            self.set_player_state_private(*player_id, key, true, now);
+        }
+        self.apply_script_state_bags(bags);
+        for (player_id, key, _) in private_keys.iter().filter(|(_, _, private)| !*private) {
+            self.set_player_state_private(*player_id, key, false, now);
+        }
+    }
+
     /// Applies the State Bag writes scripts made since the last drain (the one place they reach
     /// `state_bags`) and queues the replicated ones; radio channel changes retune voice routing.
     fn apply_script_state_bags(&mut self, bags: Vec<(BagTarget, String, BagValue, bool)>) {
@@ -7177,7 +7323,7 @@ impl Server {
         if !flush.deferral_actions.is_empty() {
             self.process_deferral_actions(flush.deferral_actions, now);
         }
-        self.apply_script_state_bags(flush.dirty_state_bags);
+        self.apply_script_state_writes(flush.private_state_keys, flush.dirty_state_bags, now);
         for (convar_key, convar_val) in flush.replicated_convars {
             for bag_key in [
                 format!(
@@ -10911,7 +11057,7 @@ impl Server {
                 self.log_buffer.push("INFO", &format!("lua:{res}"), &msg);
             }
         }
-        self.apply_script_state_bags(flush.dirty_state_bags);
+        self.apply_script_state_writes(flush.private_state_keys, flush.dirty_state_bags, now);
         self.recover_abandoned_respawns(now);
         for (convar_key, convar_val) in flush.replicated_convars {
             for bag_key in [
@@ -11348,7 +11494,7 @@ impl Server {
             let mut immediate_deltas: Vec<StateBagDelta> = Vec::new();
             let mut remote_deltas: Vec<StateBagDelta> = Vec::new();
             for delta in self.state_bags.replicated_snapshot() {
-                if owner_private_bag_owner(&delta).is_some_and(|owner| owner != player_id) {
+                if self.private_bag_owner(&delta).is_some_and(|owner| owner != player_id) {
                     continue;
                 }
                 if let BagTarget::Entity(nid) = delta.target
@@ -15737,7 +15883,7 @@ impl Server {
         let mut deltas: Vec<StateBagDelta> = Vec::new();
         for &target in targets {
             for delta in self.state_bags.replicated_for_target(target) {
-                if owner_private_bag_owner(&delta).is_some_and(|owner| owner != observer) {
+                if self.private_bag_owner(&delta).is_some_and(|owner| owner != observer) {
                     continue;
                 }
                 deltas.push(delta);
@@ -15922,7 +16068,7 @@ impl Server {
                     .entry(ped.routing_bucket)
                     .or_default()
                     .push(delta);
-            } else if let Some(owner) = owner_private_bag_owner(&delta) {
+            } else if let Some(owner) = self.private_bag_owner(&delta) {
                 private_pending.push((owner, delta));
             } else {
                 global_pending.push(delta);
@@ -18531,6 +18677,12 @@ impl Server {
         if self.clients.is_empty() {
             return;
         }
+        // Some engine writes to player bags are broadcast directly, not through the queue.
+        let only = match &msg {
+            ReliableMsg::StateBagDelta(delta) => self.private_bag_owner(delta),
+            _ => None,
+        };
+        let wants = |c: &ClientSlot| only.is_none_or(|owner| owner == c.player_id) && wants(c);
         let lane = ReliableLane::for_message(&msg);
         let placeholder = PacketHeader {
             version: PROTOCOL_VERSION,
@@ -18852,6 +19004,11 @@ impl Server {
             &mut self.pending_state_bag_deltas,
             client_id,
         );
+        if let Some(keys) = self.private_bag_keys.get(&client_id) {
+            let target = BagTarget::Player(client_id);
+            self.pending_state_bag_deltas
+                .retain(|(t, key), _| *t != target || !keys.contains(key));
+        }
         self.forget_peer(client_id, PeerDeparture::Disconnect);
         let _ = self.spatial_grid.remove_observer(client_id);
         self.anticheat_v2.remove_player(client_id);
@@ -19977,6 +20134,7 @@ impl Server {
                 && !self.clients.contains_key(&candidate)
                 && !self.bots.contains_key(&candidate)
             {
+                self.forget_private_state(candidate);
                 return Some(candidate);
             }
         }
@@ -26840,6 +26998,64 @@ mod tests {
             // Public player bags still reach everyone, live and on join.
             assert!(other.get_state_bag(target, "job:title").is_some());
         }
+    }
+
+    #[test]
+    fn private_state_keys_hold_for_direct_broadcasts_queued_joins_and_reused_ids() {
+        let mut server = review_server();
+        let (alice, mut ca) = review_connect(&mut server);
+        let (bob, mut cb) = review_connect(&mut server);
+        servernet_pump(&mut server, &mut [&mut ca, &mut cb]);
+        let target = BagTarget::Player(alice);
+        let public = server
+            .state_bags
+            .apply_authoritative(target, "job:rank", BagValue::Int(1), true);
+        let other = StateBagDelta {
+            key: "job:title".to_owned(),
+            ..public.clone()
+        };
+
+        // A value still waiting in someone's join queues is taken out of them.
+        let slot = server.clients.get_mut(&bob).unwrap();
+        slot.pending_join_msgs
+            .push_back(ReliableMsg::StateBagDelta(public.clone()));
+        slot.legacy_remote_bags_release_at = Instant::now() + Duration::from_secs(60);
+        slot.pending_legacy_remote_bags
+            .push_back(ReliableMsg::StateBagBatch(vec![public, other.clone()]));
+        server.set_player_state_private(alice, "job:rank", true, Instant::now());
+        let slot = server.clients.get(&bob).unwrap();
+        assert!(slot.pending_join_msgs.is_empty());
+        assert_eq!(
+            slot.pending_legacy_remote_bags,
+            [ReliableMsg::StateBagBatch(vec![other])]
+        );
+
+        // Engine code that broadcasts a player bag itself cannot get around it.
+        let direct = server
+            .state_bags
+            .apply_authoritative(target, "job:rank", BagValue::Int(2), true);
+        server.broadcast_reliable(ReliableMsg::StateBagDelta(direct), None, Instant::now());
+        servernet_pump(&mut server, &mut [&mut ca, &mut cb]);
+        assert_eq!(ca.get_state_bag(target, "job:rank"), Some(&BagValue::Int(2)));
+        assert_eq!(cb.get_state_bag(target, "job:rank"), None);
+
+        // Alice leaves. A late write goes to nobody, and the next player with her id gets
+        // neither the value nor the privacy.
+        ca.disconnect("bye");
+        servernet_pump(&mut server, &mut [&mut cb]);
+        assert!(!server.clients.contains_key(&alice));
+        server.set_player_state_bag(alice, "job:rank", BagValue::Int(3), true);
+        servernet_pump(&mut server, &mut [&mut cb]);
+        assert_eq!(cb.get_state_bag(target, "job:rank"), None);
+        server.next_player_id = alice.raw();
+        let (reused, mut cc) = review_connect(&mut server);
+        assert_eq!(reused, alice);
+        servernet_pump(&mut server, &mut [&mut cb, &mut cc]);
+        assert_eq!(server.state_bags.get(target, "job:rank"), None);
+        assert_eq!(cc.get_state_bag(target, "job:rank"), None);
+        server.set_player_state_bag(alice, "job:rank", BagValue::Int(4), true);
+        servernet_pump(&mut server, &mut [&mut cb, &mut cc]);
+        assert_eq!(cb.get_state_bag(target, "job:rank"), Some(&BagValue::Int(4)));
     }
 
     fn join_tail(server: &Server, pid: PlayerId) -> &VecDeque<ReliableMsg> {

@@ -248,6 +248,31 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "SetStateBag('global', 'motd', 'Welcome!', true)",
     },
     ApiDocEntry {
+        name: "SetPlayerStatePrivate",
+        category: "StateBags",
+        side: "server",
+        summary: "Makes a key of a player's State Bag private: replicated writes to it reach that player only, other clients lose the value they had, and server scripts still read it. Lasts until it is turned off or the player leaves. Call it before the first write of the key (the same tick is enough).",
+        params: &[
+            ApiParamDoc {
+                name: "playerId",
+                lua_type: "integer",
+                description: "The player who owns the State Bag.",
+            },
+            ApiParamDoc {
+                name: "key",
+                lua_type: "string",
+                description: "State Bag key name (1 to 128 bytes).",
+            },
+            ApiParamDoc {
+                name: "isPrivate",
+                lua_type: "boolean?",
+                description: "Defaults to true; false sends the key to every client again.",
+            },
+        ],
+        returns: "nil",
+        example: "SetPlayerStatePrivate(source, 'job:salary')\nSetStateBag('player:' .. source, 'job:salary', 1200, true)",
+    },
+    ApiDocEntry {
         name: "GetPlayersCount",
         category: "Players",
         side: "shared",

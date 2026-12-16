@@ -563,6 +563,12 @@ function GetStateBag(bagName, key) end
 ---@param replicated? boolean Defaults to true; replicate to interested peers.
 function SetStateBag(bagName, key, value, replicated) end
 
+--- [server] Makes a key of a player's State Bag private: replicated writes to it reach that player only, other clients lose the value they had, and server scripts still read it. Lasts until it is turned off or the player leaves. Call it before the first write of the key (the same tick is enough).
+---@param playerId integer The player who owns the State Bag.
+---@param key string State Bag key name (1 to 128 bytes).
+---@param isPrivate boolean? Defaults to true; false sends the key to every client again.
+function SetPlayerStatePrivate(playerId, key, isPrivate) end
+
 --- [shared] Returns the number of currently connected players in the session.
 ---@return integer
 function GetPlayersCount() end

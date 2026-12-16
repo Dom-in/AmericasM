@@ -946,6 +946,8 @@ struct HostState {
     /// [`InMemoryHostApi::sync_state_bags_from`]: while both still match, the copy is current.
     synced_bag_epochs: Option<(u64, u64)>,
     dirty_bags: CoalescedBagQueue,
+    /// `SetPlayerStatePrivate` calls since the last drain, the last one per key.
+    private_state_keys: BTreeMap<(PlayerId, String), bool>,
     player_flag_owners: BTreeMap<&'static str, BTreeMap<PlayerId, String>>,
     disposed_flag_writers: BTreeSet<String>,
     players: BTreeMap<PlayerId, [f32; 3]>,
@@ -1056,6 +1058,7 @@ impl InMemoryHostApi {
                 state_bags_synced_from_store: false,
                 synced_bag_epochs: None,
                 dirty_bags: CoalescedBagQueue::new(),
+                private_state_keys: BTreeMap::new(),
                 player_flag_owners: BTreeMap::new(),
                 disposed_flag_writers: BTreeSet::new(),
                 players: BTreeMap::new(),
@@ -1653,6 +1656,15 @@ impl InMemoryHostApi {
         self.inner.lock().expect("host lock").dirty_bags.drain()
     }
 
+    /// `(player, key, private)` from `SetPlayerStatePrivate`. Drain and apply it together with
+    /// [`Self::drain_dirty_state_bags`]: a value written in the same tick relies on it.
+    pub fn drain_private_state_keys(&self) -> Vec<(PlayerId, String, bool)> {
+        std::mem::take(&mut self.inner.lock().expect("host lock").private_state_keys)
+            .into_iter()
+            .map(|((player_id, key), private)| (player_id, key, private))
+            .collect()
+    }
+
     pub fn commands(&self) -> Vec<ScriptCommand> {
         self.inner
             .lock()
@@ -1835,6 +1847,21 @@ impl ScriptHostApi for InMemoryHostApi {
             dirty_bags.record_committed(target, key, &value, replicated);
             state_bags.apply_authoritative(target, key, value, replicated);
         }
+        Ok(())
+    }
+
+    fn set_player_state_private(
+        &self,
+        _resource: &str,
+        player_id: PlayerId,
+        key: &str,
+        private: bool,
+    ) -> Result<(), ScriptError> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .private_state_keys
+            .insert((player_id, key.to_owned()), private);
         Ok(())
     }
 

@@ -61,6 +61,8 @@ pub(crate) const RESPAWN_FLAGS: [&str; 2] = ["player:downed", "death:respawnPend
 pub struct ScriptFlush {
     pub outbound_events: Vec<OutboundEvent>,
     pub dirty_state_bags: Vec<(BagTarget, String, BagValue, bool)>,
+    /// `(player, key, private)` from `SetPlayerStatePrivate`, applied with `dirty_state_bags`.
+    pub private_state_keys: Vec<(PlayerId, String, bool)>,
     pub routing_bucket_ops: Vec<RoutingBucketOp>,
     pub world_ops: Vec<ServerWorldOp>,
     pub deferral_actions: Vec<DeferralAction>,
@@ -1503,6 +1505,7 @@ impl ResourceManager {
                 .filter(|e| !matches!(e, OutboundEvent::Local { .. })),
         );
         let dirty_state_bags = self.host.drain_dirty_state_bags();
+        let private_state_keys = self.host.drain_private_state_keys();
         let routing_bucket_ops = self.host.drain_routing_bucket_ops();
         let world_ops = self.host.drain_world_ops();
         let deferral_actions = self.host.drain_deferral_actions();
@@ -1558,6 +1561,7 @@ impl ResourceManager {
         ScriptFlush {
             outbound_events: validated_outbound,
             dirty_state_bags,
+            private_state_keys,
             routing_bucket_ops,
             world_ops,
             deferral_actions,

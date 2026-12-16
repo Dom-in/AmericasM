@@ -307,6 +307,12 @@ public static class ServerNatives
     /// <param name="bucket">Routing bucket / dimension ID (0 = default shared world).</param>
     public static void SetPlayerRoutingBucket(long playerId, long bucket) => Natives.Call("SetPlayerRoutingBucket", playerId, bucket);
 
+    /// <summary>Makes a key of a player's State Bag private: replicated writes to it reach that player only, other clients lose the value they had, and server scripts still read it. Lasts until it is turned off or the player leaves. Call it before the first write of the key (the same tick is enough).</summary>
+    /// <param name="playerId">The player who owns the State Bag.</param>
+    /// <param name="key">State Bag key name (1 to 128 bytes).</param>
+    /// <param name="isPrivate">Defaults to true; false sends the key to every client again.</param>
+    public static void SetPlayerStatePrivate(long playerId, string key, bool? isPrivate = null) => Natives.Call("SetPlayerStatePrivate", playerId, key, isPrivate);
+
     /// <summary>Stores a persistent string KVP entry strictly namespaced to the calling resource (max 128 B key, 64 KiB value; server SQLite WAL / client isolated &lt;data-mp&gt;\kvp\).</summary>
     /// <param name="key">KVP key (1..=128 bytes, no NUL).</param>
     /// <param name="value">String value (&lt;= 64 KiB, no NUL).</param>

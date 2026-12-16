@@ -2522,6 +2522,21 @@ Sets a State Bag key (coalesced 1x/tick with equality deduplication).
 SetStateBag('global', 'motd', 'Welcome!', true)
 ```
 
+### `SetPlayerStatePrivate(playerId: integer, key: string, isPrivate: boolean?) -> nil` (`server`)
+
+Makes a key of a player's State Bag private: replicated writes to it reach that player only, other clients lose the value they had, and server scripts still read it. Lasts until it is turned off or the player leaves. Call it before the first write of the key (the same tick is enough).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer` | The player who owns the State Bag. |
+| `key` | `string` | State Bag key name (1 to 128 bytes). |
+| `isPrivate` | `boolean?` | Defaults to true; false sends the key to every client again. |
+
+```lua
+SetPlayerStatePrivate(source, 'job:salary')
+SetStateBag('player:' .. source, 'job:salary', 1200, true)
+```
+
 ### `AddStateBagChangeHandler(keyFilter: string?, bagFilter: string?, handler: fun(bagName: string, key: string, value: any, reserved: integer, replicated: boolean)) -> integer` (`shared`)
 
 Registers a reactive listener fired whenever matching State Bag keys change (auto-disposed on resource stop/restart).
