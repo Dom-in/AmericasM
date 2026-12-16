@@ -14,6 +14,10 @@
 
 - Updated `getrandom` from 0.3.4 to 0.4.4.
 
+## Known issues
+
+- Restarting a TypeScript resource on a signed server pauses the server for about a second while it compiles.
+
 ## Thanks
 
 Thanks to @Dom-in for the F8 console updates and built-in TypeScript support.
