@@ -173,8 +173,30 @@ setTick(async () => { await Wait(1000); });
 - `on`/`AddEventHandler`, `onNet`/`RegisterNetEvent`, `emit`/`TriggerEvent`, `emitNet`/`TriggerClientEvent`, `exports`, `setTick`/`clearTick`, `Wait`/`Delay` and the global `source` work as in FiveM. Every other server function from the [Lua API](./AMERICASM_LUA_API.md) is a global with the same name (`GetPlayerName`, `DropPlayer`, `PerformHttpRequest`, ...). A Lua function with several results gives an array.
 - npm: put a `package.json` in the resource folder. On first start the server runs `npm ci` (or `npm install`) with `--omit=dev` if `node_modules` is missing. `require` resolves from the resource folder.
 - Each Node resource runs in its own `node` process, which stops when the resource stops. Files in one resource share one global scope, as in FiveM. `.mjs` files load as ES modules.
-- TypeScript: list `.ts`, `.mts` or `.cts` files as you would `.js`, `.mjs` and `.cjs`. Node strips the types when it loads them; nothing is compiled ahead and no type checking runs (run `tsc --noEmit` yourself for that). Only erasable syntax works: no `enum`, `namespace` or constructor parameter properties. `.ts` needs Node 22.13 or newer; `.mts`, `.cts` and `require`d `.ts` files need Node 22.18 or newer. `.d.ts` files in the list are skipped.
+- TypeScript: see [TypeScript](#typescript) below.
 - `console.log` writes to the server console with the resource name. Uncaught errors are logged and do not stop the server.
 - Calls into the server from a timer, an HTTP reply or a promise are answered on the resource's next tick, so a burst of calls costs one tick. Calls inside an event handler or export are answered at once.
 - To use `exports.oxmysql` from JavaScript, add `server = ["@americasm-mysql/lib/MySQL.lua"]` under `[imports]` and `db = true` under `[capabilities]`, then use the callback forms (`exports.oxmysql.query(sql, params, cb)`).
 - Only the resource's script files are checked against the manifest's hashes. Node loads the rest (npm packages, files it `require`s) from disk as they are.
+
+### TypeScript
+
+List `.ts`, `.mts` or `.cts` files as you would `.js`, `.mjs` and `.cjs`. There is no build step: Node strips the types when the resource loads, so you ship the `.ts` files themselves.
+
+```toml
+[scripts]
+server = ["server/main.ts"]
+```
+
+```ts
+// server/main.ts
+import { fee } from './bank';      // or './bank.js' or './bank.ts'
+on('shop:buy', (price: number) => console.log(`fee ${fee(price)}`));
+```
+
+- A listed `.ts` file without `import` or `export` runs in the resource's shared global scope like a `.js` file. One with `import` or `export` loads as an ES module; the globals (`on`, `emitNet`, `exports`, ...) work there too.
+- Imports between TypeScript files may leave out the extension (`./bank`), use the `.js` name `tsc` would emit (`./bank.js`), name the `.ts` file, or name a folder with an `index.ts`.
+- Types are replaced with blanks, so an error's file, line and column point into the `.ts` file; no source maps are involved. A syntax error stops the resource with the file and line, for example `server/main.ts:2`.
+- Nothing is type checked: run `tsc --noEmit` yourself. Only erasable syntax works: no `enum`, `namespace` or constructor parameter properties, and no `.tsx`.
+- A listed `.ts` file needs Node 22.13 or newer. `.mts`, `.cts`, `.ts` files with `import` or `export`, `.ts` files you `require` and the import forms above need Node 22.18 or newer. `.d.ts` files in the list are skipped.
+- Client scripts are Lua, so TypeScript is for server (and shared) scripts on Node only.
