@@ -15,6 +15,7 @@
 
 mod browser_home;
 mod browser_shell;
+mod join_check;
 #[cfg(test)]
 mod browser_shots_tests;
 mod hero_art;
@@ -1073,6 +1074,14 @@ pub enum HitAction {
     ClickJoinAnyway,
     ClickReconnectLast,
     ClickDismissDisconnectCard,
+    /// Join check popup: close it (also stops a running check).
+    JoinCheckClose,
+    /// Join check popup: ask the server again.
+    JoinCheckRetry,
+    /// Join check popup: join although the check found a problem.
+    JoinCheckJoinAnyway,
+    /// Join check popup: show or hide the error details.
+    JoinCheckToggleDetails,
     ClickExportDiagnostics,
     CreatorPrevModel,
     CreatorNextModel,
@@ -3124,6 +3133,8 @@ pub struct StandaloneOverlayUi {
     pub loading_stage_since: Option<Instant>,
     pub loading_theme: Option<LoadingScreenTheme>,
     pub disconnect_card: Option<DisconnectCard>,
+    /// The join check over the browser, while one is open.
+    pub join_check: Option<join_check::JoinCheckPopup>,
     pub chat_open: bool,
     pub chat_input: String,
     pub chat_select_all: bool,
@@ -3248,6 +3259,7 @@ impl StandaloneOverlayUi {
             loading_stage_since: None,
             loading_theme: None,
             disconnect_card: None,
+            join_check: None,
             chat_open: false,
             chat_input: String::new(),
             chat_select_all: false,
@@ -4518,6 +4530,10 @@ impl StandaloneOverlayUi {
         }
 
         match hit? {
+            a @ (HitAction::JoinCheckClose
+            | HitAction::JoinCheckRetry
+            | HitAction::JoinCheckJoinAnyway
+            | HitAction::JoinCheckToggleDetails) => self.join_check_action(a),
             HitAction::SelectHome => {
                 let prev = self.active_nav_index();
                 self.browser_view = BrowserView::Home;
@@ -4712,16 +4728,7 @@ impl StandaloneOverlayUi {
                 if is_key_mismatch {
                     self.clear_tofu_pin_for_endpoint(&card.endpoint);
                 }
-                self.record_recent_server(
-                    &card.endpoint,
-                    &card.server_name,
-                    ServerProfile::default(),
-                );
-                self.begin_loading(&card.endpoint, &card.server_name);
-                Some(OverlayCommand::Connect {
-                    endpoint: card.endpoint,
-                    server_name: card.server_name,
-                })
+                self.start_join_check(card.endpoint, card.server_name, ServerProfile::default())
             }
             HitAction::ClickDismissDisconnectCard => {
                 self.disconnect_card = None;
@@ -4767,12 +4774,7 @@ impl StandaloneOverlayUi {
                     let endpoint = normalize_server_endpoint(&srv.endpoint);
                     let name = srv.name.clone();
                     let profile = srv.profile;
-                    self.record_recent_server(&endpoint, &name, profile);
-                    self.begin_loading(&endpoint, &name);
-                    return Some(OverlayCommand::Connect {
-                        endpoint,
-                        server_name: name,
-                    });
+                    return self.start_join_check(endpoint, name, profile);
                 }
                 None
             }
@@ -4782,12 +4784,7 @@ impl StandaloneOverlayUi {
                 let endpoint = normalize_server_endpoint(&srv.endpoint);
                 let name = srv.name.clone();
                 let profile = srv.profile;
-                self.record_recent_server(&endpoint, &name, profile);
-                self.begin_loading(&endpoint, &name);
-                Some(OverlayCommand::Connect {
-                    endpoint,
-                    server_name: name,
-                })
+                self.start_join_check(endpoint, name, profile)
             }
             HitAction::ConnectLastRecent => {
                 let saved = self.browser_store.recent_history(1).into_iter().next()?;
@@ -4797,12 +4794,7 @@ impl StandaloneOverlayUi {
                 } else {
                     saved.name.clone()
                 };
-                self.record_recent_server(&endpoint, &name, saved.profile);
-                self.begin_loading(&endpoint, &name);
-                Some(OverlayCommand::Connect {
-                    endpoint,
-                    server_name: name,
-                })
+                self.start_join_check(endpoint, name, saved.profile)
             }
             HitAction::ToggleFavoriteLastRecent => {
                 if let Some(saved) = self.browser_store.recent_history(1).into_iter().next() {
@@ -5390,12 +5382,7 @@ impl StandaloneOverlayUi {
             return None;
         };
 
-        self.record_recent_server(&endpoint, &name, profile);
-        self.begin_loading(&endpoint, &name);
-        Some(OverlayCommand::Connect {
-            endpoint,
-            server_name: name,
-        })
+        self.start_join_check(endpoint, name, profile)
     }
 
     /// Inserts a printable character into the active text input (`F8 Console`, `Direct Connect`, or `Chat`).
@@ -5597,12 +5584,19 @@ impl StandaloneOverlayUi {
             return self.execute_console_command(&cmd);
         }
         if self.screen == OverlayScreen::StartupBrowser {
+            if let Some(popup) = &self.join_check {
+                // Enter reconnects once the check found a problem; while it runs it waits.
+                if popup.checking() {
+                    return None;
+                }
+                return self.join_check_action(HitAction::JoinCheckRetry);
+            }
             if let Some(card) = self.disconnect_card.take() {
-                self.begin_loading(&card.endpoint, &card.server_name);
-                return Some(OverlayCommand::Connect {
-                    endpoint: card.endpoint,
-                    server_name: card.server_name,
-                });
+                return self.start_join_check(
+                    card.endpoint,
+                    card.server_name,
+                    ServerProfile::default(),
+                );
             }
             return self.submit_connect();
         }
@@ -5635,6 +5629,10 @@ impl StandaloneOverlayUi {
         }
         if self.restart_hold.is_active() {
             let _ = self.restart_hold.cancel_auto_reconnect();
+            return None;
+        }
+        if self.screen == OverlayScreen::StartupBrowser && self.join_check.is_some() {
+            self.join_check = None;
             return None;
         }
         match self.screen {
@@ -5880,6 +5878,7 @@ impl StandaloneOverlayUi {
                 h.usize(self.scroll_offset);
                 h.opt_hit_action(self.hovered_hit_action());
                 h.opt_str(self.status_banner.as_deref());
+                self.join_check_fingerprint(&mut h);
                 if let Some(ref card) = self.disconnect_card {
                     h.bool(true);
                     h.str(&card.endpoint);
@@ -8775,6 +8774,10 @@ impl FnvHasher64 {
             Some(HitAction::ToggleA11yHighContrast) => self.u8(45),
             Some(HitAction::CycleA11yTextScale) => self.u8(46),
             Some(HitAction::ToggleStreamerQuick) => self.u8(47),
+            Some(HitAction::JoinCheckClose) => self.u8(48),
+            Some(HitAction::JoinCheckRetry) => self.u8(49),
+            Some(HitAction::JoinCheckJoinAnyway) => self.u8(50),
+            Some(HitAction::JoinCheckToggleDetails) => self.u8(51),
         }
     }
 
@@ -10842,9 +10845,10 @@ mod browser_perf_tests {
         assert_eq!(ui.on_left_click(home_rect.x + 6, home_rect.y + 6, t0), None);
         assert_eq!(ui.browser_view, BrowserView::Home);
 
-        // Re-render Home and verify 1-click Featured Server Connect emits Connect command.
+        // Re-render Home: 1-click Featured Server Connect checks the server, then connects.
         ui.render(&mut canvas, &hud);
-        let cmd = ui.on_left_click(feat_conn.x + 5, feat_conn.y + 5, t0);
+        assert_eq!(ui.on_left_click(feat_conn.x + 5, feat_conn.y + 5, t0), None);
+        let cmd = ui.answer_join_check(Ok(americasm_browser::ServerAnswer { rtt_ms: 5, status: None }));
         assert_eq!(
             cmd,
             Some(OverlayCommand::Connect {
@@ -10876,7 +10880,8 @@ mod browser_perf_tests {
 
         // Pasting a double-pasted address and pressing Enter sanitizes cleanly and connects.
         ui.on_paste("136.148.214.244connect 136.148.214.244");
-        let cmd = ui.on_enter();
+        assert_eq!(ui.on_enter(), None);
+        let cmd = ui.answer_join_check(Ok(americasm_browser::ServerAnswer { rtt_ms: 5, status: None }));
         assert_eq!(
             cmd,
             Some(OverlayCommand::Connect {
@@ -12289,7 +12294,8 @@ mod u20_accessibility_tests {
             "Connection timed out".to_owned(),
         );
         assert!(ui.disconnect_card.is_some());
-        let cmd = ui.on_enter();
+        assert_eq!(ui.on_enter(), None);
+        let cmd = ui.answer_join_check(Ok(americasm_browser::ServerAnswer { rtt_ms: 5, status: None }));
         assert!(matches!(
             cmd,
             Some(OverlayCommand::Connect { ref endpoint, .. }) if endpoint == "127.0.0.1:30120"

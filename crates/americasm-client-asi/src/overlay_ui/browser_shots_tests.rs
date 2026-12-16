@@ -329,7 +329,8 @@ fn server_inspector_drawer_sort_and_tag_filters_work_cleanly() {
     // Clicking Join emits Connect command.
     ui.server_drawer_open = true;
     ui.render(&mut canvas, &hud);
-    let cmd = ui.on_left_click(join_rect.x + 10, join_rect.y + 10, t0);
+    assert_eq!(ui.on_left_click(join_rect.x + 10, join_rect.y + 10, t0), None);
+    let cmd = ui.answer_join_check(Ok(americasm_browser::ServerAnswer { rtt_ms: 5, status: None }));
     assert!(matches!(cmd, Some(OverlayCommand::Connect { .. })));
 }
 

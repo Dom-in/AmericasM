@@ -611,7 +611,7 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
         && is_likely_host_runtime_dir(parent)
     {
         return FolderValidation::Invalid {
-            summary: "This is your singleplayer save folder. Choose the game folder one level up."
+            summary: "This is your singleplayer save folder. Choose the port folder one level up."
                 .to_owned(),
         };
     }
@@ -636,8 +636,8 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
     let host = crate::host::detect_host(dir);
     let host_label = host
         .as_ref()
-        .map(|h| format!("Found your game ({})", host_display_name(&h.name)))
-        .unwrap_or_else(|| "Found your game".to_owned());
+        .map(|h| format!("Found your port ({})", host_display_name(&h.name)))
+        .unwrap_or_else(|| "Found your port".to_owned());
     let has_larp_exe = host.is_some();
     let has_game_dir_txt = dir.join("game-dir.txt").is_file();
     let existing_status = inspect_install(dir, None).ok();
@@ -671,7 +671,7 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
         } else if has_larp_exe {
             format!("{host_label}. Ready to install.")
         } else {
-            "This looks like a game folder. Ready to install.".to_owned()
+            "This looks like a port folder. Ready to install.".to_owned()
         };
         return FolderValidation::Valid {
             has_larp_exe,
@@ -683,13 +683,13 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
 
     if crate::game_dir::is_game_dir(dir) {
         return FolderValidation::NeedsAttention {
-            summary: "This folder holds game_scarlett_master.exe (game files), not a host runtime. Pick your larp or VODKA folder instead."
+            summary: "These are the game files (game_scarlett_master.exe), not a port. Pick your port folder (Vodka, Larp, ...) instead."
                 .to_owned(),
         };
     }
 
     FolderValidation::NeedsAttention {
-        summary: "No game was found in this folder. You can still install here, but multiplayer may not start."
+        summary: "No port (Vodka, Larp, ...) was found in this folder. You can still install here, but multiplayer may not start."
             .to_owned(),
     }
 }

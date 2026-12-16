@@ -146,6 +146,8 @@ fn check_setup(dpi: u32) {
         pubkey_override: None,
         connect_target: None,
         check_updates: false,
+        choose: None,
+        first_install: false,
         target_pct: 65,
         display_pct: 65.0,
         status: "Starting the game".into(),

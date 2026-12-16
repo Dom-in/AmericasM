@@ -5,11 +5,12 @@
 //! - Compiled with `#![cfg_attr(windows, windows_subsystem = "windows")]`.
 //! - Double-clicking `AmericasM-Setup.exe` (zero args) opens the native Win32 Flat Industrial
 //!   5-page Setup Wizard with ZERO console window.
-//! - Double-clicking an installed `AmericasM.exe` opens the Quick Play server browser.
-//! - Running `AmericasM-Setup.exe --launch [--target <dir>]` opens the launcher like `--hub`; the
-//!   game starts only when the player joins a server. With `AMERICASM_SERVER` set it opens the
-//!   `420x180` splash, checks signed updates, and launches `larp.exe` with `LARP_MP=0`,
-//!   `AMERICASM_MP=1`, `CTA_MP=1`, and isolated `data-mp\` — ZERO console window.
+//! - The first start (no game folder recorded yet) opens one small window that asks for the game
+//!   folder and the AmericasM folder, installs, and starts the game.
+//! - Every later start of `AmericasM.exe` (and `--launch`) opens the small splash: it installs a
+//!   signed update when there is one, then launches `larp.exe` with `LARP_MP=0`,
+//!   `AMERICASM_MP=1`, `CTA_MP=1`, and isolated `data-mp\` — ZERO console window. Servers are
+//!   picked in the game's own menu.
 //! - Passing explicit CLI flags/subcommands (`--check-update`, `--update`, `install`, `uninstall`,
 //!   `check-update`, `update`, `status`, `interactive`, `--help`, `--version`) attaches to the
 //!   parent terminal console (unless stdout/stderr are already redirected pipes) so scripting works
@@ -47,8 +48,8 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     launch: bool,
 
-    /// Open Setup (install, update, repair or uninstall). `AmericasM-Setup.exe` does this without
-    /// arguments. The installed `AmericasM.exe` opens Quick Play by default.
+    /// Open Setup (install, update, repair or uninstall). Without arguments the first start asks
+    /// for the folders and later starts go straight to the game.
     #[arg(long, default_value_t = false)]
     setup: bool,
 
@@ -61,7 +62,7 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     remove_proxy: bool,
 
-    /// Open the ultra-lightweight native Win32 Quick-Play Server Hub (zero console window).
+    /// Same as `--launch` (shortcuts of earlier versions pass it).
     #[arg(long, default_value_t = false)]
     hub: bool,
 
@@ -263,8 +264,10 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
 #[cfg(any(windows, test))]
 #[derive(Debug, Eq, PartialEq)]
 enum DefaultWindow {
-    Setup,
-    Hub(Option<PathBuf>),
+    /// Nothing recorded yet: pick the folders, install, play.
+    FirstStart,
+    /// Update when needed, then start the game.
+    Start(Option<PathBuf>),
 }
 
 #[cfg(any(windows, test))]
@@ -297,23 +300,17 @@ fn default_window(
     install_folder: impl FnOnce(&Path) -> Option<PathBuf>,
 ) -> DefaultWindow {
     let Some(exe) = exe.filter(|p| !setup && program::is_program_exe_name(p)) else {
-        return DefaultWindow::Setup;
+        return DefaultWindow::FirstStart;
     };
     // AppData's version file can make the launcher directory look like a game.
     // Let Quick Play resolve its saved target before considering any game folder.
     if appdata.is_some_and(|layout| is_appdata_launcher_exe(exe, layout)) {
-        return DefaultWindow::Hub(None);
+        return DefaultWindow::Start(None);
     }
     match install_folder(exe) {
-        Some(folder) => DefaultWindow::Hub(Some(folder)),
-        None => DefaultWindow::Setup,
+        Some(folder) => DefaultWindow::Start(Some(folder)),
+        None => DefaultWindow::FirstStart,
     }
-}
-
-/// `--launch` starts the game at once only when a script named the server to join.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn launch_goes_straight_to_game(server_env: Option<&std::ffi::OsStr>) -> bool {
-    server_env.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
 
 fn main() -> Result<()> {
@@ -411,17 +408,6 @@ fn main() -> Result<()> {
         }
     }
 
-    if cli.hub && cli.command.is_none() {
-        #[cfg(windows)]
-        {
-            return gui::run_quick_play_hub(cli.target);
-        }
-        #[cfg(not(windows))]
-        {
-            anyhow::bail!("Quick-Play Server Hub (--hub) requires Windows");
-        }
-    }
-
     if (cli.install_proxy.is_some() || cli.remove_proxy) && cli.command.is_none() {
         let Some(target) = cli.target.as_deref() else {
             anyhow::bail!("--install-proxy / --remove-proxy need --target <folder>");
@@ -439,17 +425,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    if cli.launch && cli.command.is_none() {
+    if (cli.launch || cli.hub) && cli.command.is_none() {
         #[cfg(windows)]
         {
-            // Shortcuts of earlier versions pass `--launch`: open the launcher, and start the
-            // game only when the player joins a server. Scripted starts that name a server in
-            // `AMERICASM_SERVER` still go straight into the game.
-            if !launch_goes_straight_to_game(
-                std::env::var_os(americasm_installer::deeplink::AMERICASM_SERVER_ENV).as_deref(),
-            ) {
-                return gui::run_quick_play_hub(cli.target);
-            }
             return gui::run_silent_launcher_splash(cli.target, cli.pubkey);
         }
         #[cfg(not(windows))]
@@ -530,16 +508,19 @@ fn main() -> Result<()> {
         None => {
             #[cfg(windows)]
             {
+                if cli.setup {
+                    return gui::run_setup_wizard(cli.target, cli.pubkey, cli.force);
+                }
                 match default_window(
                     cli.setup,
                     std::env::current_exe().ok().as_deref(),
                     AppDataLayout::resolve().as_ref(),
                     program::own_install_folder,
                 ) {
-                    DefaultWindow::Hub(target) => gui::run_quick_play_hub(target),
-                    DefaultWindow::Setup => {
-                        gui::run_setup_wizard(cli.target, cli.pubkey, cli.force)
+                    DefaultWindow::Start(target) => {
+                        gui::run_silent_launcher_splash(target, cli.pubkey)
                     }
+                    DefaultWindow::FirstStart => gui::run_first_start(cli.target, cli.pubkey, None),
                 }
             }
             #[cfg(not(windows))]
@@ -1025,7 +1006,7 @@ fn prompt_required<R: BufRead, W: Write>(
 mod tests {
     use super::{
         AppDataLayout, Cli, DefaultWindow, Path, PathBuf, default_window,
-        is_explicit_cli_invocation, launch_goes_straight_to_game,
+        is_explicit_cli_invocation,
     };
     use clap::Parser;
 
@@ -1036,7 +1017,7 @@ mod tests {
             let exe = game.join(path);
             assert_eq!(
                 default_window(false, Some(&exe), None, |_| Some(game.to_owned())),
-                DefaultWindow::Hub(Some(game.to_owned()))
+                DefaultWindow::Start(Some(game.to_owned()))
             );
         }
     }
@@ -1052,7 +1033,7 @@ mod tests {
             for detected in [None, Some(layout.app_dir.clone())] {
                 assert_eq!(
                     default_window(false, Some(&exe), Some(&layout), |_| detected),
-                    DefaultWindow::Hub(None),
+                    DefaultWindow::Start(None),
                     "exe={}",
                     exe.display()
                 );
@@ -1068,26 +1049,18 @@ mod tests {
         let installed = |_: &Path| Some(game.to_owned());
         assert_eq!(
             default_window(true, Some(&exe), None, installed),
-            DefaultWindow::Setup
+            DefaultWindow::FirstStart
         );
         assert_eq!(
             default_window(false, Some(&setup), None, installed),
-            DefaultWindow::Setup
+            DefaultWindow::FirstStart
         );
         assert_eq!(
             default_window(false, Some(&exe), None, |_| None),
-            DefaultWindow::Setup
+            DefaultWindow::FirstStart
         );
     }
 
-    #[test]
-    fn launch_opens_launcher_unless_a_script_names_a_server() {
-        assert!(!launch_goes_straight_to_game(None));
-        assert!(!launch_goes_straight_to_game(Some(std::ffi::OsStr::new("  "))));
-        assert!(launch_goes_straight_to_game(Some(std::ffi::OsStr::new(
-            "127.0.0.1:30120"
-        ))));
-    }
 
     #[test]
     fn cli_console_attachment_classification() {

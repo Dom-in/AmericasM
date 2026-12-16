@@ -612,6 +612,9 @@ impl StandaloneOverlayUi {
 
         // 5. Unexpected Disconnect / TOFU Key-Changed Recovery Modal.
         self.render_disconnect_modal_shell(canvas, w, h);
+
+        // 6. Join check before the game joins a server.
+        self.render_join_check_modal(canvas, w, h);
     }
 
     fn render_left_nav_rail(

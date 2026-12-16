@@ -7,6 +7,7 @@
 #![deny(unsafe_code)]
 
 pub mod direct;
+pub mod join_check;
 pub mod lan;
 pub mod masterlist;
 pub mod masterlist_v2;
@@ -19,6 +20,9 @@ use americasm_proto::{ServerListing, ServerProfile};
 use thiserror::Error;
 
 pub use direct::{DirectConnectTarget, ServerPingResult, ping_server_udp, validate_direct_connect};
+pub use join_check::{
+    ProblemText, SERVER_ANSWER_TIMEOUT, ServerAnswer, ServerProblem, check_server, full_text,
+};
 pub use lan::{CTA_LAN_PING_PORT, LanDiscoveryEntry, LanScanner, MAX_LAN_SERVERS};
 pub use masterlist::{
     MAX_MASTERLIST_RESPONSE_BYTES, MasterlistEndpoint, MasterlistResult, fetch_masterlist_servers,

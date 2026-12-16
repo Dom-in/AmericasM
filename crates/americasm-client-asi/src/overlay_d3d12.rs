@@ -1249,7 +1249,13 @@ pub fn tick_restart_hold(now: Instant) -> crate::restart_hold::RestartHoldAction
 /// Drains queued [`OverlayCommand`]s produced by mouse/keyboard input for execution in `runtime`.
 pub fn drain_pending_commands() -> Vec<OverlayCommand> {
     let mut out = match overlay_state_lock().try_lock() {
-        Ok(mut st) => std::mem::take(&mut st.pending_commands),
+        Ok(mut st) => {
+            // A finished join check joins from here: nothing was clicked.
+            if let Some(cmd) = st.ui.poll_join_check() {
+                st.pending_commands.push(cmd);
+            }
+            std::mem::take(&mut st.pending_commands)
+        }
         Err(_) => Vec::new(),
     };
     if NUI_EMERGENCY_RELEASE_PENDING.swap(false, Ordering::AcqRel)

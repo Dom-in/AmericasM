@@ -117,8 +117,6 @@ const COL_STATUS_DANGER_HOVER: COLORREF = rgb(252, 158, 152);
 
 #[path = "cover.rs"]
 mod cover;
-#[path = "launcher/mod.rs"]
-mod launcher;
 
 const DWMWA_BORDER_COLOR_ATTR: u32 = 34;
 const DWMWA_CAPTION_COLOR_ATTR: u32 = 35;
@@ -260,35 +258,6 @@ fn ask_for_game_folder(owner: HWND) -> Option<PathBuf> {
             "game_scarlett_master.exe is not in\n{}\n\nChoose the folder that holds it.",
             chosen.display()
         );
-    }
-}
-
-/// Asks for one file with the Windows file dialog.
-fn pick_file_modern(owner: HWND, title: &str) -> Option<PathBuf> {
-    let _com = ComGuard::init();
-    unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let opts = dialog.GetOptions().ok()?;
-        dialog
-            .SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
-            .ok()?;
-        let title = HSTRING::from(title);
-        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
-        if let Some(desk) = known_desktop_dir() {
-            let dir_h = HSTRING::from(desk.as_os_str());
-            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&dir_h, None) {
-                let _ = dialog.SetFolder(&item);
-            }
-        }
-        if dialog.Show(Some(WinHwnd(owner))).is_err() {
-            return None;
-        }
-        let result = dialog.GetResult().ok()?;
-        let pwstr = result.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let text = pwstr.to_string().ok();
-        CoTaskMemFree(Some(pwstr.as_ptr().cast()));
-        text.map(PathBuf::from).filter(|p| p.is_file())
     }
 }
 
@@ -3381,7 +3350,8 @@ fn run_setup_wizard_with(
         auto_prefill_eligible,
     )?;
     if let Some(target_dir) = open_hub_target {
-        return run_quick_play_hub(Some(target_dir));
+        // Setup just installed or updated: start the game without a second update check.
+        return run_launch_splash(Some(target_dir), pubkey_override, None, false);
     }
     if let Some((target_dir, just_updated)) = launch_target {
         // Same path as the Play shortcut (visible progress and errors), without a second update
@@ -3895,6 +3865,62 @@ fn watch_game_start(
 
 const SPLASH_CLIENT_W: i32 = 500;
 const SPLASH_CLIENT_H: i32 = 204;
+/// Height of the first start, with the two folder rows.
+const SPLASH_CHOOSE_CLIENT_H: i32 = 318;
+
+/// First start: the game files and the port that runs them (Vodka, Larp, ...), picked before
+/// anything is installed. AmericasM goes into the port folder.
+struct ChooseFolders {
+    /// The folder with `game_scarlett_master.exe`.
+    game_dir: Option<PathBuf>,
+    port_dir: Option<PathBuf>,
+    port_check: Option<FolderValidation>,
+    /// Folder checks are numbered so a slow check of an older pick never wins.
+    check_gen: u64,
+}
+
+impl ChooseFolders {
+    fn game_ok(&self) -> bool {
+        self.game_dir
+            .as_deref()
+            .is_some_and(americasm_installer::game_dir::is_game_dir)
+    }
+
+    fn can_install(&self) -> bool {
+        self.game_ok()
+            && matches!(self.port_check, Some(FolderValidation::Valid { .. }))
+    }
+}
+
+/// The port and the game files among the folders this PC search found.
+fn split_detected(found: Vec<PathBuf>) -> (Option<PathBuf>, Option<PathBuf>) {
+    // The same check as the port row: a folder that only looks like a port (a source
+    // checkout, say) is not picked.
+    let port = found
+        .iter()
+        .find(|d| {
+            matches!(
+                americasm_installer::validate_install_folder(d),
+                FolderValidation::Valid { .. }
+            )
+        })
+        .cloned();
+    let game = found
+        .iter()
+        .find(|d| americasm_installer::game_dir::is_game_dir(d))
+        .cloned()
+        .or_else(|| port.as_deref().and_then(game_dir_of_port));
+    (port, game)
+}
+
+/// The game files a port already knows: its `game-dir.txt`, else its own settings.
+fn game_dir_of_port(port: &Path) -> Option<PathBuf> {
+    use americasm_installer::game_dir::{GameDirFile, discover_game_dir_in_system, inspect_game_dir_file};
+    match inspect_game_dir_file(port) {
+        GameDirFile::Valid(dir) => Some(dir),
+        _ => discover_game_dir_in_system(port),
+    }
+}
 
 enum SplashWorkerEvent {
     Progress(u8, String),
@@ -3912,6 +3938,9 @@ enum SplashWorkerEvent {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SplashControl {
+    PickGame,
+    PickPort,
+    Install,
     Retry,
     OpenSetup,
     Close,
@@ -3932,6 +3961,10 @@ struct SplashState {
     pubkey_override: Option<String>,
     connect_target: Option<ConnectTarget>,
     check_updates: bool,
+    /// First start: the folders are being picked; nothing runs yet.
+    choose: Option<ChooseFolders>,
+    /// The folders were just picked: install, keep the settings and make the shortcuts.
+    first_install: bool,
     target_pct: u8,
     display_pct: f32,
     status: String,
@@ -4003,6 +4036,7 @@ impl SplashState {
         let pubkey_override = self.pubkey_override.clone();
         let connect_target = self.connect_target.clone();
         let check_updates = self.check_updates;
+        let first_install = self.first_install;
         let (pending_game, pending_recent) = match self.pending_watch.take() {
             Some(mut pw) => {
                 let game = pw.game.take();
@@ -4038,6 +4072,21 @@ impl SplashState {
             {
                 send(SplashWorkerEvent::Failed(err.to_string()));
                 return;
+            }
+            if first_install {
+                // The next start finds the game folder, and updates itself before each start.
+                if let Some(sf) = default_saved_path_file() {
+                    let _ = save_install_path(&sf, &target_dir);
+                }
+                let _ = write_launcher_config(
+                    &target_dir,
+                    &LauncherConfig {
+                        auto_update_on_launch: true,
+                        series_s_mode: read_launcher_config(&target_dir)
+                            .map(|c| c.series_s_mode)
+                            .unwrap_or(false),
+                    },
+                );
             }
             let _ = cleanup_stale_old_files(&target_dir);
             let eff = resolve_effective_launch_settings(&target_dir, connect_target.is_some());
@@ -4133,6 +4182,20 @@ impl SplashState {
             if tidy.program_exe_created || updated {
                 let _ = refresh_own_shortcuts(&target_dir);
             }
+            if first_install {
+                send(SplashWorkerEvent::Progress(
+                    88,
+                    "Creating shortcuts...".to_owned(),
+                ));
+                for spec in build_shortcut_specs(
+                    &target_dir,
+                    &americasm_installer::InstallOptions::default(),
+                    known_desktop_dir().as_deref(),
+                    known_start_menu_programs_dir().as_deref(),
+                ) {
+                    let _ = create_windows_shortcut(&spec);
+                }
+            }
 
             send(SplashWorkerEvent::Progress(
                 90,
@@ -4154,8 +4217,117 @@ impl SplashState {
         });
     }
 
+    /// Checks the picked port folder off the window's thread, and finds the game files it knows.
+    fn check_port_folder(&mut self, dir: PathBuf) {
+        let Some(choose) = self.choose.as_mut() else {
+            return;
+        };
+        choose.check_gen += 1;
+        choose.port_dir = Some(dir.clone());
+        choose.port_check = None;
+        let generation = choose.check_gen;
+        let hwnd_raw = self.hwnd as usize;
+        thread::spawn(move || {
+            let check = inspect_folder_for_wizard(&dir).validation;
+            let game = game_dir_of_port(&dir);
+            let boxed = Box::into_raw(Box::new((generation, check, game)));
+            unsafe {
+                if PostMessageW(hwnd_raw as HWND, WM_APP_VALIDATION_DONE, 0, boxed as LPARAM) == 0 {
+                    drop(Box::from_raw(boxed));
+                }
+            }
+        });
+        self.invalidate();
+    }
+
+    /// Looks for the port and the game files on this PC when they are not known yet.
+    fn detect_folders(&self) {
+        let hwnd_raw = self.hwnd as usize;
+        thread::spawn(move || {
+            let found = split_detected(auto_detect_install_dirs());
+            let boxed = Box::into_raw(Box::new(found));
+            unsafe {
+                if PostMessageW(hwnd_raw as HWND, WM_APP_DETECT_DONE, 0, boxed as LPARAM) == 0 {
+                    drop(Box::from_raw(boxed));
+                }
+            }
+        });
+    }
+
+    /// Install and play: tells the port where the game files are, then installs and starts
+    /// like every later start does.
+    fn install_from_choice(&mut self) {
+        let Some(choose) = self.choose.as_ref().filter(|c| c.can_install()) else {
+            return;
+        };
+        let (Some(game_dir), Some(port_dir)) = (choose.game_dir.clone(), choose.port_dir.clone())
+        else {
+            return;
+        };
+        if let Err(err) = americasm_installer::game_dir::set_game_dir_file(&port_dir, &game_dir) {
+            self.choose = None;
+            self.error_message = Some(format!(
+                "Couldn't tell the port where the game files are ({}): {err}",
+                port_dir.display()
+            ));
+            self.resize_for_mode();
+            self.invalidate();
+            return;
+        }
+        self.target_dir = port_dir;
+        self.choose = None;
+        self.first_install = true;
+        self.resize_for_mode();
+        self.start_worker();
+    }
+
+    fn client_height(&self) -> i32 {
+        if self.choose.is_some() {
+            SPLASH_CHOOSE_CLIENT_H
+        } else {
+            SPLASH_CLIENT_H
+        }
+    }
+
+    fn resize_for_mode(&self) {
+        if !self.hwnd.is_null() {
+            unsafe {
+                fit_window_to_dpi(
+                    self.hwnd,
+                    SPLASH_CLIENT_W,
+                    self.client_height(),
+                    WS_POPUP,
+                    self.dpi,
+                );
+            }
+        }
+    }
+
     fn click(&mut self, id: SplashControl) {
         match id {
+            SplashControl::PickGame => {
+                let start = self.choose.as_ref().and_then(|c| c.game_dir.clone());
+                if let Some(dir) = pick_folder_titled(
+                    self.hwnd,
+                    start.as_deref(),
+                    "Pick the game folder (with game_scarlett_master.exe)",
+                ) && let Some(choose) = self.choose.as_mut()
+                {
+                    choose.game_dir = Some(dir);
+                    self.invalidate();
+                }
+            }
+            SplashControl::PickPort => {
+                let start = self.choose.as_ref().and_then(|c| c.port_dir.clone());
+                if let Some(dir) = pick_folder_titled(
+                    self.hwnd,
+                    start.as_deref(),
+                    "Pick your port folder (Vodka, Larp, ...)",
+                ) {
+                    self.check_port_folder(dir);
+                }
+            }
+            SplashControl::Install => self.install_from_choice(),
             SplashControl::Retry => self.start_worker(),
             SplashControl::OpenSetup => {
                 if open_setup_window(Some(&self.target_dir)) {
@@ -4215,8 +4387,148 @@ impl SplashState {
         self.hits.push((id, r));
     }
 
+    /// First start: two folder rows and Install and play.
+    unsafe fn paint_choose(&mut self, hdc: *mut core::ffi::c_void, w: i32, h: i32) {
+        let pad = self.s(24);
+        let Some(choose) = self.choose.as_ref() else {
+            return;
+        };
+        let shown = |d: &Option<PathBuf>| {
+            d.as_ref()
+                .map_or_else(|| "Not picked yet".to_owned(), |d| d.display().to_string())
+        };
+        let game_text = shown(&choose.game_dir);
+        let (game_note, game_col) = match &choose.game_dir {
+            None => (
+                "Pick the folder with game_scarlett_master.exe (the game files).".to_owned(),
+                COL_TEXT_MUTED,
+            ),
+            Some(_) if choose.game_ok() => ("Found the game files.".to_owned(), COL_STATUS_OK),
+            Some(_) => (
+                "This folder doesn't hold game_scarlett_master.exe. Pick the game files.".to_owned(),
+                COL_STATUS_DANGER,
+            ),
+        };
+        let port_text = shown(&choose.port_dir);
+        let (port_note, port_col) = match (&choose.port_dir, &choose.port_check) {
+            (None, _) => (
+                "Pick the port that runs the game: Vodka, Larp or another.".to_owned(),
+                COL_TEXT_MUTED,
+            ),
+            (Some(_), None) => ("Checking this folder...".to_owned(), COL_TEXT_MUTED),
+            (Some(_), Some(v)) => (v.summary().to_owned(), validation_color(v)),
+        };
+        let can_install = choose.can_install();
+        unsafe {
+            draw_flat_box(hdc, &mk_rect(0, 0, w, h), COL_BG_TOPBAR, COL_BORDER);
+            fill_solid(hdc, &mk_rect(1, 1, w - 2, self.s(3)), COL_BRAND_GREEN);
+            draw_brand_mark(hdc, self.icon, pad, self.s(24), self.s(32));
+            let text_x = pad + self.s(44);
+            draw_text(
+                hdc,
+                self.fonts.title,
+                COL_TEXT_PRIMARY,
+                "AmericasM",
+                mk_rect(text_x, self.s(18), w - text_x - pad, self.s(28)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            draw_text(
+                hdc,
+                self.fonts.small,
+                COL_TEXT_SECONDARY,
+                "First start: pick two folders",
+                mk_rect(text_x, self.s(44), w - text_x - pad, self.s(18)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            let rows = [
+                (
+                    "Game folder",
+                    game_text,
+                    game_note,
+                    game_col,
+                    SplashControl::PickGame,
+                    self.s(78),
+                ),
+                (
+                    "Port folder (Vodka, Larp, ...)",
+                    port_text,
+                    port_note,
+                    port_col,
+                    SplashControl::PickPort,
+                    self.s(176),
+                ),
+            ];
+            for (label, path, note, note_col, id, top) in rows {
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    COL_TEXT_SECONDARY,
+                    label,
+                    mk_rect(pad, top, w - pad * 2, self.s(18)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                let btn_h = self.s(32);
+                let bw = button_width(hdc, &self.fonts, "Change", BtnKind::Secondary, self.dpi);
+                let box_r = mk_rect(pad, top + self.s(20), w - pad * 2 - bw - self.s(8), btn_h);
+                draw_flat_box(hdc, &box_r, COL_BG_INSET, COL_BORDER);
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    COL_TEXT_PRIMARY,
+                    &path,
+                    inflate(&box_r, -self.s(10)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS,
+                );
+                self.button(
+                    hdc,
+                    id,
+                    mk_rect(w - pad - bw, top + self.s(20), bw, btn_h),
+                    "Change",
+                    BtnKind::Secondary,
+                );
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    note_col,
+                    &note,
+                    mk_rect(pad, top + self.s(57), w - pad * 2, self.s(34)),
+                    DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+                );
+            }
+
+            let btn_h = self.s(32);
+            let by = h - self.s(20) - btn_h;
+            let label = "Install and play";
+            let bw = button_width(hdc, &self.fonts, label, BtnKind::Primary, self.dpi);
+            let r = mk_rect(w - pad - bw, by, bw, btn_h);
+            let st = BtnState {
+                hovered: can_install && self.hovered == Some(SplashControl::Install),
+                pressed: can_install && self.pressed == Some(SplashControl::Install),
+                focused: self.focus_visible && self.focus == Some(SplashControl::Install),
+                disabled: !can_install,
+            };
+            paint_button(hdc, &self.fonts, self.dpi, &r, label, BtnKind::Primary, st);
+            if can_install {
+                self.hits.push((SplashControl::Install, r));
+            }
+            let cw = button_width(hdc, &self.fonts, "Close", BtnKind::Secondary, self.dpi);
+            self.button(
+                hdc,
+                SplashControl::Close,
+                mk_rect(r.left - self.s(10) - cw, by, cw, btn_h),
+                "Close",
+                BtnKind::Secondary,
+            );
+        }
+    }
+
     unsafe fn paint(&mut self, hdc: *mut core::ffi::c_void, w: i32, h: i32) {
         self.hits.clear();
+        if self.choose.is_some() {
+            unsafe { self.paint_choose(hdc, w, h) };
+            return;
+        }
         let pad = self.s(24);
         let failed = self.error_message.is_some();
         unsafe {
@@ -4388,20 +4700,25 @@ fn run_launch_splash(
         connect_target,
         check_updates,
         None,
+        false,
     )
 }
 
-/// Runs the unified launch preflight + watch splash for Quick Play (F06/F07).
-fn run_quick_play_launch_splash(
-    target_dir: PathBuf,
+/// First start: the same small window asks for the game folder and the AmericasM folder, then
+/// installs and starts the game. `connect_target` is joined once the game is in.
+pub fn run_first_start(
+    target_override: Option<PathBuf>,
+    pubkey_override: Option<String>,
     connect_target: Option<ConnectTarget>,
-    pending_recent: Option<launch_watch::PendingRecentConnection>,
 ) -> Result<()> {
-    let pending_watch = pending_recent.map(|pr| PendingSplashWatch {
-        game: None,
-        pending_recent: Some(pr),
-    });
-    run_splash_window(Some(target_dir), None, connect_target, true, pending_watch)
+    run_splash_window(
+        target_override,
+        pubkey_override,
+        connect_target,
+        true,
+        None,
+        true,
+    )
 }
 
 fn run_splash_window(
@@ -4410,6 +4727,7 @@ fn run_splash_window(
     connect_target: Option<ConnectTarget>,
     check_updates: bool,
     pending_watch: Option<PendingSplashWatch>,
+    first_start: bool,
 ) -> Result<()> {
     set_launch_pubkey_override(pubkey_override.as_deref());
     // A second Play (a double-click on the shortcut) shows the launcher that is already open
@@ -4421,16 +4739,30 @@ fn run_splash_window(
         bring_to_front(open);
         return Ok(());
     }
-    // No game folder to start: Setup finds the game or installs AmericasM, instead of a launcher
-    // that closes without a word.
-    let target_dir = match resolve_launch_target(target_override) {
-        Ok(dir) => dir,
-        Err(err) => {
-            if open_setup_window(None) {
-                return Ok(());
-            }
-            return Err(err);
+    // No game folder to start: the folders are picked first, in this same window.
+    let resolved = if first_start {
+        None
+    } else {
+        resolve_launch_target(target_override.clone()).ok()
+    };
+    let choose = resolved.is_none().then(|| {
+        let port_dir = target_override.clone().or_else(|| {
+            default_saved_path_file()
+                .as_deref()
+                .and_then(load_saved_install_path)
+        });
+        ChooseFolders {
+            game_dir: port_dir.as_deref().and_then(game_dir_of_port),
+            port_dir,
+            port_check: None,
+            check_gen: 0,
         }
+    });
+    let target_dir = resolved.clone().unwrap_or_default();
+    let client_h = if choose.is_some() {
+        SPLASH_CHOOSE_CLIENT_H
+    } else {
+        SPLASH_CLIENT_H
     };
 
     unsafe {
@@ -4457,7 +4789,7 @@ fn run_splash_window(
         RegisterClassExW(&wc);
 
         let sys_dpi = GetDpiForSystem().max(96);
-        let (win_w, win_h) = outer_window_size(SPLASH_CLIENT_W, SPLASH_CLIENT_H, WS_POPUP, sys_dpi);
+        let (win_w, win_h) = outer_window_size(SPLASH_CLIENT_W, client_h, WS_POPUP, sys_dpi);
         let (x, y) = centered_origin(win_w, win_h);
 
         let state = Box::new(SplashState {
@@ -4469,6 +4801,8 @@ fn run_splash_window(
             pubkey_override,
             connect_target,
             check_updates,
+            choose,
+            first_install: false,
             target_pct: 6,
             display_pct: 2.0,
             status: "Getting ready...".to_owned(),
@@ -4514,7 +4848,11 @@ fn run_splash_window(
         }
         ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, TIMER_SMOOTH_PROGRESS, 30, None);
-        (*state_ptr).start_worker();
+        match (*state_ptr).choose.as_ref().map(|c| c.port_dir.clone()) {
+            None => (*state_ptr).start_worker(),
+            Some(Some(dir)) => (*state_ptr).check_port_folder(dir),
+            Some(None) => (*state_ptr).detect_folders(),
+        }
 
         run_window_loop(hwnd, null_mut());
 
@@ -4578,7 +4916,7 @@ unsafe extern "system" fn splash_wndproc(
                 let dpi = GetDpiForWindow(hwnd).max(96);
                 if dpi != st.dpi {
                     st.set_dpi(dpi);
-                    fit_window_to_dpi(hwnd, SPLASH_CLIENT_W, SPLASH_CLIENT_H, WS_POPUP, dpi);
+                    fit_window_to_dpi(hwnd, SPLASH_CLIENT_W, st.client_height(), WS_POPUP, dpi);
                 }
                 0
             }
@@ -4678,7 +5016,26 @@ unsafe extern "system" fn splash_wndproc(
                 0
             }
             WM_KEYDOWN => {
-                if st.error_message.is_none() && st.watching && wparam as u16 == VK_ESCAPE {
+                if st.choose.is_some() {
+                    match wparam as u16 {
+                        VK_ESCAPE => {
+                            DestroyWindow(hwnd);
+                        }
+                        VK_RETURN => match st.focus {
+                            Some(id) if st.focus_visible => st.click(id),
+                            _ => st.click(SplashControl::Install),
+                        },
+                        VK_SPACE => {
+                            if let Some(id) = st.focus
+                                && st.focus_visible
+                            {
+                                st.click(id);
+                            }
+                        }
+                        VK_TAB => st.move_focus(GetKeyState(i32::from(VK_SHIFT)) < 0),
+                        _ => {}
+                    }
+                } else if st.error_message.is_none() && st.watching && wparam as u16 == VK_ESCAPE {
                     DestroyWindow(hwnd);
                 } else if st.error_message.is_some() {
                     match wparam as u16 {
@@ -4709,6 +5066,36 @@ unsafe extern "system" fn splash_wndproc(
                         st.display_pct += (target - st.display_pct) * 0.2;
                         st.invalidate();
                     }
+                }
+                0
+            }
+            WM_APP_VALIDATION_DONE => {
+                let (generation, check, game) =
+                    *Box::from_raw(lparam as *mut (u64, FolderValidation, Option<PathBuf>));
+                if let Some(choose) = st.choose.as_mut()
+                    && choose.check_gen == generation
+                {
+                    choose.port_check = Some(check);
+                    if !choose.game_ok() && game.is_some() {
+                        choose.game_dir = game;
+                    }
+                    st.invalidate();
+                }
+                0
+            }
+            WM_APP_DETECT_DONE => {
+                let (port, game) =
+                    *Box::from_raw(lparam as *mut (Option<PathBuf>, Option<PathBuf>));
+                if let Some(choose) = st.choose.as_mut()
+                    && choose.game_dir.is_none()
+                {
+                    choose.game_dir = game;
+                    st.invalidate();
+                }
+                if let Some(dir) = port
+                    && st.choose.as_ref().is_some_and(|c| c.port_dir.is_none())
+                {
+                    st.check_port_folder(dir);
                 }
                 0
             }
@@ -4777,11 +5164,6 @@ unsafe extern "system" fn splash_wndproc(
 #[path = "wizard_paint_tests.rs"]
 mod wizard_paint_tests;
 
-/// Opens the AmericasM launcher: Home, servers with live ping, favorites, recent servers,
-/// direct connect and settings.
-pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
-    launcher::run(target_override)
-}
 
 /// Builds the wizard completion outcome when the updater reports no newer version was needed.
 /// Uses the full signed installed-state check so a missing/damaged file is never shown as

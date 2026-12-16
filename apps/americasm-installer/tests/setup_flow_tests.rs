@@ -110,7 +110,7 @@ fn folder_check_speaks_plainly() {
 
     let v = validate_install_folder(&game);
     assert!(v.can_proceed());
-    assert_eq!(v.summary(), "Found your game (larp). Ready to install.");
+    assert_eq!(v.summary(), "Found your port (larp). Ready to install.");
 
     // Picking the singleplayer save folder points one level up.
     fs::create_dir_all(game.join("data")).unwrap();
