@@ -15,6 +15,8 @@
 
 mod browser_home;
 mod browser_shell;
+mod creator_looks;
+pub use creator_looks::LookAction;
 #[cfg(test)]
 mod browser_shots_tests;
 mod hero_art;
@@ -1106,6 +1108,7 @@ pub enum HitAction {
     CreatorRotate(i8),
     CreatorToggleZoom,
     CreatorRandomize,
+    CreatorLook(LookAction),
     /// Creator tab: 0 Look, 1 Hair, 2 Clothes, 3 Body.
     CreatorTab(u8),
     CreatorSubmit,
@@ -3219,6 +3222,7 @@ pub struct StandaloneOverlayUi {
     pub creator_name_select_all: bool,
     pub creator_preset_idx: usize,
     pub creator_appearance: CreatorAppearanceDraft,
+    look_book: creator_looks::LookBook,
     pub creator_face_zoom: bool,
     /// Open Creator tab (see [`HitAction::CreatorTab`]).
     pub creator_tab: u8,
@@ -3352,6 +3356,7 @@ impl StandaloneOverlayUi {
             creator_name: String::new(),
             creator_name_select_all: false,
             creator_preset_idx: 0,
+            look_book: Default::default(),
             creator_appearance: CreatorAppearanceDraft {
                 ped_model: DEFAULT_RP_PED_MODEL,
                 ..CreatorAppearanceDraft::default()
@@ -3425,6 +3430,7 @@ impl StandaloneOverlayUi {
     /// Configures `<data-mp>\` persistence for F04 HUD layouts (`hud_layouts.json`) and
     /// F01 Command Palette preferences (`command_palette.json`).
     pub fn configure_ui_storage_dir(&mut self, data_mp_dir: &Path) {
+        self.look_book.directory = Some(data_mp_dir.to_owned());
         self.hud_layout.configure_storage_dir(data_mp_dir);
         self.configure_palette_storage_dir(data_mp_dir);
         self.configure_console_storage(data_mp_dir);
@@ -3612,6 +3618,7 @@ impl StandaloneOverlayUi {
 
     pub fn open_character_creator(&mut self, default_name: &str) {
         if !self.creator_open {
+            self.look_book.reset_history();
             self.anim.creator_opened = Some(Instant::now());
         }
         self.creator_open = true;
@@ -4575,7 +4582,8 @@ impl StandaloneOverlayUi {
             self.console_menu = None;
         }
 
-        match hit? {
+        let before = self.creator_appearance;
+        let command = match hit? {
             HitAction::ConsoleMenu(menu) => {
                 self.click_console_menu(menu);
                 None
@@ -4917,6 +4925,7 @@ impl StandaloneOverlayUi {
                 None
             }
             HitAction::ClickConnectButton => self.submit_connect(),
+            HitAction::CreatorLook(action) => return self.handle_look(action),
             HitAction::CreatorPrevModel => self.step_creator_model(-1),
             HitAction::CreatorNextModel => self.step_creator_model(1),
             HitAction::CreatorBrowseToggle => {
@@ -4984,7 +4993,9 @@ impl StandaloneOverlayUi {
                         return None;
                     }
                     let key = list[((s >> 20) as usize) % list.len()].key;
-                    return self.set_creator_model(key);
+                    let preview = self.set_creator_model(key);
+                    self.record_look_change(before);
+                    return preview;
                 }
                 self.creator_preset_idx = ((s >> 32) as usize) % RP_PED_PRESETS.len();
                 let model = RP_PED_PRESETS[self.creator_preset_idx].1;
@@ -5039,7 +5050,9 @@ impl StandaloneOverlayUi {
                 self.handle_streamer_hit_action(act);
                 None
             }
-        }
+        };
+        self.record_look_change(before);
+        command
     }
 
     fn sync_creator_wardrobe_hashes(&mut self) {
@@ -5378,7 +5391,11 @@ impl StandaloneOverlayUi {
         if model != self.creator_appearance.ped_model || is_creator_body(model) || outfit == 0 {
             return;
         }
+        let before = self.creator_appearance;
         self.creator_appearance.outfit = outfit;
+        if before.outfit != 0 {
+            self.record_look_change(before);
+        }
         if ped_model_info(model).is_some_and(|i| i.outfits == 0) {
             match self.creator_looks.iter().position(|&h| h == outfit) {
                 Some(p) => self.creator_look_pos = p,
@@ -5422,6 +5439,10 @@ impl StandaloneOverlayUi {
                 break;
             }
         }
+    }
+
+    fn creator_name_active(&self) -> bool {
+        self.screen == OverlayScreen::InWorld && self.creator_open && !self.look_book.open
     }
 
     fn submit_character_creator(&mut self) -> Option<OverlayCommand> {
@@ -5533,7 +5554,7 @@ impl StandaloneOverlayUi {
                 self.creator_browse_query.push(ch);
                 self.creator_browse_scroll = 0;
             }
-        } else if self.screen == OverlayScreen::InWorld && self.creator_open {
+        } else if self.creator_name_active() {
             if self.creator_name_select_all {
                 self.creator_name.clear();
                 self.creator_name_select_all = false;
@@ -5596,7 +5617,7 @@ impl StandaloneOverlayUi {
                 self.creator_browse_query.push(ch);
             }
             self.creator_browse_scroll = 0;
-        } else if self.screen == OverlayScreen::InWorld && self.creator_open {
+        } else if self.creator_name_active() {
             if self.creator_name_select_all {
                 self.creator_name.clear();
                 self.creator_name_select_all = false;
@@ -5623,7 +5644,7 @@ impl StandaloneOverlayUi {
         {
             self.creator_browse_query.clear();
             self.creator_browse_scroll = 0;
-        } else if self.screen == OverlayScreen::InWorld && self.creator_open {
+        } else if self.creator_name_active() {
             self.creator_name_select_all = true;
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
             self.chat_select_all = true;
@@ -5662,7 +5683,7 @@ impl StandaloneOverlayUi {
         {
             self.creator_browse_query.pop();
             self.creator_browse_scroll = 0;
-        } else if self.screen == OverlayScreen::InWorld && self.creator_open {
+        } else if self.creator_name_active() {
             if self.creator_name_select_all {
                 self.creator_name.clear();
                 self.creator_name_select_all = false;
@@ -5701,7 +5722,7 @@ impl StandaloneOverlayUi {
             }
             return self.submit_connect();
         }
-        if self.screen == OverlayScreen::InWorld && self.creator_open {
+        if self.creator_name_active() {
             return self.submit_character_creator();
         }
         if self.screen == OverlayScreen::InWorld && self.chat_open {
@@ -5750,6 +5771,9 @@ impl StandaloneOverlayUi {
                 self.chat_input.clear();
                 self.chat_select_all = false;
                 None
+            }
+            OverlayScreen::InWorld if self.creator_open && self.look_book.open => {
+                self.handle_look(LookAction::Toggle)
             }
             OverlayScreen::InWorld if self.creator_open && self.creator_browse_open => {
                 self.creator_browse_open = false;
@@ -6146,6 +6170,8 @@ impl StandaloneOverlayUi {
                     h.str(&self.creator_name);
                     h.bool(self.creator_name_select_all);
                     h.usize(self.creator_preset_idx);
+                    h.bool(self.look_book.open);
+                    h.str(self.look_book.status);
                     h.u64(self.creator_appearance.ped_model);
                     h.bool(self.creator_face_zoom);
                     h.u32(u32::from(self.creator_appearance.hair_style));
@@ -7554,10 +7580,14 @@ impl StandaloneOverlayUi {
             );
 
             // Header: title, one line of help, Randomize.
+            if self.look_book.open {
+                self.draw_look_book(canvas, mx + pad, my + pad, inner);
+                return;
+            }
             canvas.draw_text_styled(
                 mx + pad,
                 my + 20,
-                "Create character",
+                "Character",
                 font,
                 20,
                 600,
@@ -7580,6 +7610,12 @@ impl StandaloneOverlayUi {
             let (rw, _) = OverlayCanvas::measure_text("Randomize", font, 13, 500);
             let rand_btn = HitRect::new(mx + mw - pad - rw - 24, my + 18, rw + 24, 28);
             self.ghost_button(canvas, rand_btn, "Randomize", HitAction::CreatorRandomize);
+            self.ghost_button(
+                canvas,
+                HitRect::new(rand_btn.x - 72, rand_btn.y, 64, 28),
+                "Looks",
+                HitAction::CreatorLook(LookAction::Toggle),
+            );
             let mut cy = my + if compact { 60 } else { 84 };
 
             // Name.
@@ -8779,6 +8815,10 @@ impl FnvHasher64 {
             }
             Some(HitAction::CreatorToggleZoom) => self.u8(25),
             Some(HitAction::CreatorRandomize) => self.u8(26),
+            Some(HitAction::CreatorLook(action)) => {
+                self.u8(100);
+                self.u8(action as u8);
+            }
             Some(HitAction::CreatorTab(t)) => {
                 self.u8(35);
                 self.u8(t);

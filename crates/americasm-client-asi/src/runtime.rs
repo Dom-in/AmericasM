@@ -5861,7 +5861,14 @@ fn drain_overlay_commands(in_script_tick: bool) {
                     let parsed = draft_to_parsed_appearance(draft);
                     rt.creator_preview_appearance = Some(parsed);
                     rt.creator_preview_dirty = true;
-                    if draft.ped_model != 0 && draft.ped_model != prev_model {
+                    if draft.outfit != 0
+                        && rt.world_sync.local_outfit() != (draft.ped_model, draft.outfit)
+                    {
+                        // Restoring a saved outfit can require a new ped even on the same model.
+                        rt.world_sync.queue_local_model_swap_outfit(
+                            draft.ped_model, draft.outfit, None, false,
+                        );
+                    } else if draft.ped_model != 0 && draft.ped_model != prev_model {
                         rt.world_sync.queue_local_model_swap(draft.ped_model);
                     }
                 } else {
