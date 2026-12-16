@@ -53,7 +53,10 @@ const BUSY = "The server is busy. Try again in a moment.";
   function slots() {
     const list = state.list || { maxSlots: 0, characters: [] };
     const bySlot = {};
-    (list.characters || []).forEach((c) => { bySlot[c.slot] = c; });
+    // An empty Lua table arrives as {} rather than [], so a new player's list is not an array.
+    const raw = list.characters;
+    const chars = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? Object.values(raw) : [];
+    chars.forEach((c) => { if (c && typeof c === "object") bySlot[c.slot] = c; });
     const out = [];
     for (let i = 1; i <= (list.maxSlots || 0); i++) out.push({ slot: i, character: bySlot[i] || null });
     return out;
