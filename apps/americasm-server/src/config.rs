@@ -379,6 +379,13 @@ webapi_players = true
 webapi_dynamic = true
 # webapi_players_token = "a-long-random-string"
 
+# Privacy on the server list and the public JSON. privacy = true keeps this server's IP address
+# and port off public server pages (the list still gets them, so players can join).
+# privacy_player = true shows every player as "Player" there and in /players.json. The running
+# resources are always public.
+privacy = false
+privacy_player = false
+
 # Hardware tier profile: "high" (64 default slots) or "standard" (32 default slots).
 profile = "high"
 
@@ -1375,6 +1382,10 @@ const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "webapi_dynamic",
     "sv_webapi_dynamic",
     "webapi_players_token",
+    "privacy",
+    "sv_privacy",
+    "privacy_player",
+    "sv_privacy_player",
     "asset_cdn_url",
     "sv_asset_cdn_url",
     "profile",
@@ -1738,6 +1749,10 @@ fn validate_typed_toml_value(
         | "sv_webapi_players"
         | "webapi_dynamic"
         | "sv_webapi_dynamic"
+        | "privacy"
+        | "sv_privacy"
+        | "privacy_player"
+        | "sv_privacy_player"
         | "masterlist_v2_enabled"
         | "masterlist_v2" => {
             if parse_bool(unq).is_none() {
@@ -2548,6 +2563,12 @@ pub struct ServerConfig {
     /// Secret a `/players.json` request sends in `X-Players-Token` to see names, ids, pings and
     /// identifiers (`webapi_players_token`, `sv_playersToken` in `server.cfg`).
     pub webapi_players_token: Option<String>,
+    /// Keep this server's IP address and port off public server pages (`privacy`,
+    /// `sv_privacy`). The masterlist still receives them so players can join.
+    pub privacy: bool,
+    /// Show every player as "Player" on public server pages and in `/players.json` without the
+    /// players token (`privacy_player`, `sv_privacy_player`).
+    pub privacy_player: bool,
     /// Optional external CDN base URL (`https://...` or `http://127.0.0.1[:port]` for local tests)
     /// advertised in `/manifest` and used for `302 Found` stream asset redirects while preserving
     /// authoritative BLAKE3 hashes on `/manifest`.
@@ -2821,6 +2842,8 @@ impl Default for ServerConfig {
             webapi_players: true,
             webapi_dynamic: true,
             webapi_players_token: None,
+            privacy: false,
+            privacy_player: false,
             asset_cdn_url: None,
             admin_api_token: None,
             webpanel_delegation_token: None,
@@ -3282,6 +3305,16 @@ impl ServerConfig {
                         cfg.webapi_dynamic = b;
                     }
                 }
+                "privacy" | "sv_privacy" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.privacy = b;
+                    }
+                }
+                "privacy_player" | "sv_privacy_player" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.privacy_player = b;
+                    }
+                }
                 "webapi_players_token" => {
                     cfg.webapi_players_token =
                         Some(unquoted.trim().to_owned()).filter(|t| !t.is_empty());
@@ -3699,6 +3732,17 @@ impl ServerConfig {
                             "webapi_info" => cfg.webapi_info = b,
                             "webapi_players" => cfg.webapi_players = b,
                             _ => cfg.webapi_dynamic = b,
+                        }
+                    }
+                }
+                "sv_privacy" | "privacy" | "sv_privacy_player" | "privacy_player"
+                    if tokens.len() >= 2 =>
+                {
+                    if let Some(b) = parse_bool(&tokens[1]) {
+                        if tokens[0].to_ascii_lowercase().ends_with("_player") {
+                            cfg.privacy_player = b;
+                        } else {
+                            cfg.privacy = b;
                         }
                     }
                 }
@@ -4509,6 +4553,19 @@ mod tests {
         assert!(
             validate_server_toml("server.toml", "webapi_info = maybe\n").is_err()
         );
+    }
+
+    #[test]
+    fn privacy_is_off_unless_turned_on_in_toml_or_cfg() {
+        let on = |c: &ServerConfig| [c.privacy, c.privacy_player];
+        assert_eq!(on(&ServerConfig::default()), [false; 2]);
+        assert_eq!(on(&ServerConfig::parse_toml(DEFAULT_SERVER_TOML)), [false; 2]);
+        let toml = "privacy = true\nsv_privacy_player = true\n";
+        assert_eq!(on(&ServerConfig::parse_toml(toml)), [true; 2]);
+        let cfg = "sv_privacy true\nsv_privacy_player 1\n";
+        assert_eq!(on(&ServerConfig::parse_cfg(cfg)), [true; 2]);
+        assert_eq!(on(&ServerConfig::parse_cfg("SV_PRIVACY_PLAYER true\n")), [false, true]);
+        assert!(validate_server_toml("server.toml", "privacy = maybe\n").is_err());
     }
 
     #[test]

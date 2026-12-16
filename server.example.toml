@@ -27,6 +27,13 @@ webapi_players = true
 webapi_dynamic = true
 # webapi_players_token = "a-long-random-string"
 
+# Privacy on the server list and the public JSON. privacy = true keeps this server's IP address
+# and port off public server pages (the list still gets them, so players can join).
+# privacy_player = true shows every player as "Player" there and in /players.json. The running
+# resources are always public.
+privacy = false
+privacy_player = false
+
 # Hardware tier profile: "high" (64 default slots) or "standard" (32 default slots).
 profile = "high"
 

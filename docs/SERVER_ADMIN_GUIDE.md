@@ -133,10 +133,25 @@ The same two ports (game port over TCP, and the asset port) answer three `GET` r
 | `/dynamic.json` | `hostname`, `clients`, `sv_maxclients`, `gametype`, `mapname`, `iv` |
 
 - `vars` holds your `sets` values (`[server_info_convars]` in `server.toml`, `SetConvarServerInfo` in scripts) plus `onesync`, `locale`, `tags` and `sv_enforceClientBuilds` (when `allowed_client_builds` is set). `set` and `setr` values are never listed. A name that looks private (it contains `password`, `token`, `key`, `secret`, `database`, `webhook`, `auth`, `license` and the like) is left out even when you set it with `sets`, and so is a URL with a user name or password in it. There is no `icon` field: the server icon is the `icon_url` link, not a local file.
-- `/players.json` shows only how many players are online: each entry has `id` 0, an empty name and no identifiers. Set `webapi_players_token` in `server.toml` (`sv_playersToken` or `set sv_playersToken` in `server.cfg`) to a random string of 16 characters or more, and a request that sends it in the `X-Players-Token` header also gets each player's id, name, ping and identifiers. A shorter token is ignored with a warning at startup. A token in the URL counts for nothing. After 5 wrong tokens in a minute, an address gets `429` for the rest of that minute.
+- Without the token, `/players.json` shows each player's `id`, name and ping, with empty `identifiers` (every name is `Player` with `privacy_player`, see below). Set `webapi_players_token` in `server.toml` (`sv_playersToken` or `set sv_playersToken` in `server.cfg`) to a random string of 16 characters or more, and a request that sends it in the `X-Players-Token` header also gets each player's id, name, ping and identifiers. A shorter token is ignored with a warning at startup. A token in the URL counts for nothing. After 5 wrong tokens in a minute, an address gets `429` for the rest of that minute.
 - `endpoint` is always `hidden`: no answer contains a player's IP address, also with `script_player_ips = true`.
 - Answers are reused for up to a second (sooner after a join, a leave or a resource start or stop), are not cached by browsers (`Cache-Control: no-store`), and fall under the same per-address rate limit as the asset port. Websites on other domains can read `/info.json`, `/dynamic.json` and the anonymous `/players.json`, but not the answer to a request with the token.
 - Turn each one off with `webapi_info = false`, `webapi_players = false` or `webapi_dynamic = false` (`sv_webapi_info false` and so on in `server.cfg`); the path then answers `404`. The game port keeps its TCP listener while the connect page or any of the three is on, and closes it when all four are off.
+
+### Privacy on the server list
+
+Two settings, both off by default:
+
+| `server.toml` | `server.cfg` | What it does |
+| --- | --- | --- |
+| `privacy = true` | `sv_privacy true` | The website shows a join link with your permanent server ID (`https://americasm.tech/join/<server id>`) instead of your IP address and port. |
+| `privacy_player = true` | `sv_privacy_player true` | Every player is shown as `Player` on the server list and in `/players.json` (without the token). The player count stays exact. |
+
+- Your resource list, with each resource started or stopped, is always public on the server list. There is no setting to hide it.
+- The server ID comes from `server_identity.key`. Keep that file (and back it up) so your ID and join link stay the same.
+- `privacy` keeps your address off the website. Players still connect straight to your server, so someone who joins can still find the address with their own network tools.
+- Requests with the players token still get real names and identifiers, for your own staff tools.
+- The details the server sends to the server list are described in [MASTERLIST_API.md](MASTERLIST_API.md).
 
 ### Your server's look
 

@@ -5,9 +5,10 @@
 //! - `vars` lists only ServerInfo ConVars (`sets`, `[server_info_convars]`, `SetConvarServerInfo`)
 //!   plus a few fixed settings; `set` and `setr` values never appear, and neither does any name
 //!   or value that looks like a secret.
-//! - `/players.json` without the players token shows one placeholder per player, so only the
-//!   count is visible. With the token it shows id, name, ping and identifiers. No answer ever
-//!   holds an IP address.
+//! - `/players.json` without the players token shows each player's id, name and ping, with every
+//!   name replaced by "Player" when the server sets `privacy_player`. With the token it shows the
+//!   real names and the identifiers too. No answer ever holds an IP address, and no ConVar whose
+//!   name mentions an endpoint.
 //!
 //! Answers are built on the game loop from data it already has, at most once per
 //! [`CACHE_TTL`] per kind, and rebuilt early when the player count or the running resources
@@ -64,7 +65,11 @@ const SECRET_NAME_PARTS: &[&str] = &[
     "rcon",
     "salt",
     "cert",
+    "endpoint",
 ];
+
+/// The name every player has in public answers when the server sets `privacy_player`.
+pub const PRIVATE_PLAYER_NAME: &str = "Player";
 
 /// What `/info.json` and `/dynamic.json` show, read from the running server.
 #[derive(Clone, Debug, Default)]
@@ -116,7 +121,7 @@ pub struct WebApiResponse {
 enum Kind {
     Info = 0,
     Dynamic = 1,
-    PlayersAnonymous = 2,
+    PlayersPublic = 2,
     PlayersFull = 3,
 }
 
@@ -132,6 +137,8 @@ pub struct WebApi {
     dynamic: bool,
     /// BLAKE3 of the players token; `blake3::Hash` compares in constant time.
     token: Option<blake3::Hash>,
+    /// `privacy_player`: public answers show every player as [`PRIVATE_PLAYER_NAME`].
+    hide_player_names: bool,
     cache: [Option<Cached>; 4],
     /// Player count and running resource count the cache was built for.
     key: (usize, usize),
@@ -172,10 +179,18 @@ impl WebApi {
             players,
             dynamic,
             token,
+            hide_player_names: false,
             cache: [None, None, None, None],
             key: (0, 0),
             bad_tokens: HashMap::new(),
         })
+    }
+
+    /// Shows every player as [`PRIVATE_PLAYER_NAME`] in `/players.json` without the players token
+    /// (the server's `privacy_player`).
+    pub fn with_private_player_names(mut self, hide: bool) -> Self {
+        self.hide_player_names = hide;
+        self
     }
 
     /// Drops the cached answers when the player count or the running resources change.
@@ -224,7 +239,7 @@ impl WebApi {
             "/dynamic.json" => Kind::Dynamic,
             _ => match self.check_token(token_header, limiter_ip, now) {
                 TokenCheck::Valid => Kind::PlayersFull,
-                TokenCheck::Anonymous => Kind::PlayersAnonymous,
+                TokenCheck::Anonymous => Kind::PlayersPublic,
                 TokenCheck::Throttled => {
                     return Some(plain(
                         "429 Too Many Requests",
@@ -241,8 +256,13 @@ impl WebApi {
             let body = match kind {
                 Kind::Info => info_json(&source.web_api_info()),
                 Kind::Dynamic => dynamic_json(&source.web_api_dynamic()),
-                Kind::PlayersAnonymous => players_json(&source.web_api_players(), false),
-                Kind::PlayersFull => players_json(&source.web_api_players(), true),
+                Kind::PlayersPublic => players_json(
+                    &source.web_api_players(),
+                    PlayersView::Public {
+                        hide_names: self.hide_player_names,
+                    },
+                ),
+                Kind::PlayersFull => players_json(&source.web_api_players(), PlayersView::Full),
             };
             *slot = Some(Cached { built: now, body });
         }
@@ -377,8 +397,17 @@ fn info_json(data: &InfoData) -> String {
     format!("{{{rest},\"version\":{version}}}")
 }
 
-/// `/players.json`: everything with the token, else one placeholder per player.
-fn players_json(players: &[PlayerRow], full: bool) -> String {
+/// What a `/players.json` answer shows.
+#[derive(Clone, Copy)]
+enum PlayersView {
+    /// Id, name (or [`PRIVATE_PLAYER_NAME`]) and ping; no identifiers.
+    Public { hide_names: bool },
+    /// Everything, for a request with the players token.
+    Full,
+}
+
+/// `/players.json`, sorted by id.
+fn players_json(players: &[PlayerRow], view: PlayersView) -> String {
     let mut sorted: Vec<&PlayerRow> = players.iter().collect();
     sorted.sort_by_key(|p| p.id);
     let mut out = String::with_capacity(32 + players.len() * 96);
@@ -389,8 +418,13 @@ fn players_json(players: &[PlayerRow], full: bool) -> String {
         }
         out.push_str("{\"endpoint\":");
         push_json_str(&mut out, ENDPOINT_PLACEHOLDER);
-        if !full {
-            out.push_str(",\"id\":0,\"identifiers\":[],\"name\":\"\",\"ping\":0}");
+        if let PlayersView::Public { hide_names } = view {
+            out.push_str(&format!(",\"id\":{},\"identifiers\":[],\"name\":", p.id));
+            push_json_str(
+                &mut out,
+                if hide_names { PRIVATE_PLAYER_NAME } else { &p.name },
+            );
+            out.push_str(&format!(",\"ping\":{}}}", p.ping));
             continue;
         }
         out.push_str(&format!(",\"id\":{},\"identifiers\":[", p.id));
@@ -427,7 +461,7 @@ fn dynamic_json(data: &DynamicData) -> String {
 
 /// Appends `s` as a JSON string. `<`, `>` and `&` are escaped too, so the JSON is safe to
 /// paste into HTML.
-fn push_json_str(out: &mut String, s: &str) {
+pub(crate) fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -528,16 +562,28 @@ mod tests {
     }
 
     #[test]
-    fn players_are_placeholders_without_the_token() {
+    fn players_show_names_without_the_token_unless_the_server_hides_them() {
         let now = Instant::now();
         let mut api = WebApi::new(true, true, true, Some(TOKEN)).unwrap();
-        let anon = get(&mut api, "/players.json", None, now);
+        let public = get(&mut api, "/players.json", None, now);
         assert_eq!(
-            anon.body,
-            "[{\"endpoint\":\"hidden\",\"id\":0,\"identifiers\":[],\"name\":\"\",\"ping\":0},\
-             {\"endpoint\":\"hidden\",\"id\":0,\"identifiers\":[],\"name\":\"\",\"ping\":0}]"
+            public.body,
+            "[{\"endpoint\":\"hidden\",\"id\":3,\"identifiers\":[],\"name\":\"Bob\",\"ping\":9},\
+             {\"endpoint\":\"hidden\",\"id\":7,\"identifiers\":[],\"name\":\"Ann \\\"A\\\"\\n\",\"ping\":42}]"
         );
-        assert!(anon.cors);
+        assert!(public.cors);
+        let mut private = WebApi::new(true, true, true, Some(TOKEN))
+            .unwrap()
+            .with_private_player_names(true);
+        let hidden = get(&mut private, "/players.json", None, now);
+        assert_eq!(
+            hidden.body,
+            "[{\"endpoint\":\"hidden\",\"id\":3,\"identifiers\":[],\"name\":\"Player\",\"ping\":9},\
+             {\"endpoint\":\"hidden\",\"id\":7,\"identifiers\":[],\"name\":\"Player\",\"ping\":42}]"
+        );
+        // The players token still shows the real names.
+        let full = get(&mut private, "/players.json", Some(TOKEN), now);
+        assert!(full.body.contains("\"name\":\"Bob\""), "{}", full.body);
         let full = get(&mut api, "/players.json", Some(TOKEN), now);
         assert_eq!(
             full.body,
@@ -555,23 +601,23 @@ mod tests {
         for _ in 0..MAX_BAD_TOKENS {
             let r = get(&mut api, "/players.json", Some("wrong-token-0123456789"), now);
             assert_eq!(r.status, "200 OK");
-            assert!(!r.body.contains("Bob"));
+            assert!(!r.body.contains("cta:abc"));
         }
         let r = get(&mut api, "/players.json", Some(TOKEN), now);
         assert_eq!(r.status, "429 Too Many Requests");
         assert_eq!(get(&mut api, "/players.json", None, now).status, "200 OK");
         let other = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8));
         let r = api.route("GET", "/players.json", Some(TOKEN), other, now, Some(&Fake));
-        assert!(r.unwrap().body.contains("Bob"));
+        assert!(r.unwrap().body.contains("cta:abc"));
         let later = now + BAD_TOKEN_WINDOW;
-        assert!(get(&mut api, "/players.json", Some(TOKEN), later).body.contains("Bob"));
+        assert!(get(&mut api, "/players.json", Some(TOKEN), later).body.contains("cta:abc"));
     }
 
     #[test]
     fn a_short_token_is_refused_and_toggles_answer_404() {
         let now = Instant::now();
         let mut api = WebApi::new(true, true, true, Some("short")).unwrap();
-        assert!(!get(&mut api, "/players.json", Some("short"), now).body.contains("Bob"));
+        assert!(!get(&mut api, "/players.json", Some("short"), now).body.contains("cta:abc"));
         assert!(WebApi::new(false, false, false, Some(TOKEN)).is_none());
         let mut api = WebApi::new(false, true, false, None).unwrap();
         assert_eq!(get(&mut api, "/info.json", None, now).status, "404 Not Found");

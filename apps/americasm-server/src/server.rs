@@ -393,6 +393,14 @@ fn parse_rules_accept_payload(payload: &[u8]) -> Option<(u64, String)> {
 }
 
 const MASTERLIST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+/// Unchanged server details are sent again this often.
+const SERVER_DETAILS_REFRESH: Duration = Duration::from_secs(120);
+
+/// One delivery for the masterlist worker: the heartbeat, then the server details if any.
+struct HeartbeatJob {
+    heartbeat: SignedHeartbeat,
+    details: Option<crate::server_details::SignedDetails>,
+}
 
 /// Console / admin commands handled by [`Server::execute_command`].
 #[derive(Clone, Debug, PartialEq)]
@@ -3217,7 +3225,9 @@ pub struct Server {
     admin_http: Option<AdminHttpServer>,
     web_panel: Option<AdminHttpServer>,
     rcon: Option<RconServer>,
-    heartbeat_tx: Option<SyncSender<SignedHeartbeat>>,
+    heartbeat_tx: Option<SyncSender<HeartbeatJob>>,
+    /// Hash of the last server details sent (without their timestamp) and when.
+    last_details_sent: Option<(blake3::Hash, Instant)>,
     /// Outcomes of masterlist deliveries reported by the heartbeat worker.
     heartbeat_result_rx: Option<mpsc::Receiver<Result<u16, String>>>,
     /// When the masterlist last answered a heartbeat with a 2xx status.
@@ -3651,7 +3661,8 @@ impl Server {
             config.webapi_players,
             config.webapi_dynamic,
             config.webapi_players_token.as_deref(),
-        );
+        )
+        .map(|api| api.with_private_player_names(config.privacy_player));
         if let Some(http) = asset_http
             .as_mut()
             .filter(|_| config.connect_page || web_api.is_some())
@@ -4270,6 +4281,7 @@ impl Server {
             web_panel,
             rcon,
             heartbeat_tx,
+            last_details_sent: None,
             heartbeat_result_rx,
             masterlist_last_accepted: None,
             masterlist_last_error,
@@ -8322,6 +8334,54 @@ impl Server {
         )
     }
 
+    /// What the server details report holds now (see [`crate::server_details`]).
+    pub fn build_server_details(&self) -> crate::server_details::ServerDetails {
+        let catalog = self.resource_mgr.catalog();
+        crate::server_details::ServerDetails {
+            server_id: self.server_identity.id().as_str().to_owned(),
+            ed25519_pub_hex: self
+                .server_identity
+                .verifying_key_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            timestamp_unix: BanList::now_unix_secs(),
+            hide_endpoint: self.config.privacy,
+            hide_player_names: self.config.privacy_player,
+            resources: catalog
+                .discovered()
+                .keys()
+                .map(|name| crate::server_details::ResourceState {
+                    name: name.clone(),
+                    started: catalog.is_running(name),
+                })
+                .collect(),
+            players: self
+                .clients
+                .values()
+                .map(|c| (u32::from(c.player_id.0), c.nickname.clone()))
+                .collect(),
+            max_players: self.config.max_players,
+        }
+    }
+
+    /// Signed server details to send with this heartbeat: when they changed, and at least every
+    /// [`SERVER_DETAILS_REFRESH`] so the masterlist knows they are still current.
+    fn server_details_due(&mut self, now: Instant) -> Option<crate::server_details::SignedDetails> {
+        let mut details = self.build_server_details();
+        let stamp = details.timestamp_unix;
+        details.timestamp_unix = 0;
+        let hash = blake3::hash(crate::server_details::details_json(&details).as_bytes());
+        if self.last_details_sent.is_some_and(|(last, at)| {
+            last == hash && now.saturating_duration_since(at) < SERVER_DETAILS_REFRESH
+        }) {
+            return None;
+        }
+        self.last_details_sent = Some((hash, now));
+        details.timestamp_unix = stamp;
+        Some(crate::server_details::sign(&self.server_identity, &details))
+    }
+
     /// Builds an Ed25519-signed Masterlist v2 [`SignedServerHeartbeat`] reflecting current server state
     /// (including `gametype` and `mapname` `ServerInfo` metadata when set).
     pub fn build_signed_heartbeat_v2(
@@ -9966,14 +10026,17 @@ impl Server {
                 }
             }
         }
-        if let Some(tx) = &self.heartbeat_tx {
+        if self.heartbeat_tx.is_some() {
             let due = self
                 .last_heartbeat_sent
                 .is_none_or(|t| now.saturating_duration_since(t) >= MASTERLIST_HEARTBEAT_INTERVAL);
             if due {
                 self.last_heartbeat_sent = Some(now);
-                let hb = self.build_signed_heartbeat();
-                let _ = tx.try_send(hb);
+                let heartbeat = self.build_signed_heartbeat();
+                let details = self.server_details_due(now);
+                if let Some(tx) = &self.heartbeat_tx {
+                    let _ = tx.try_send(HeartbeatJob { heartbeat, details });
+                }
                 if self.config.masterlist_v2_enabled
                     && let Err(err) = self.build_signed_heartbeat_v2()
                 {
@@ -21122,20 +21185,38 @@ fn escape_json_str(s: &str) -> String {
 fn spawn_heartbeat_worker(
     base_url: String,
 ) -> (
-    SyncSender<SignedHeartbeat>,
+    SyncSender<HeartbeatJob>,
     mpsc::Receiver<Result<u16, String>>,
 ) {
-    let (tx, rx) = mpsc::sync_channel::<SignedHeartbeat>(2);
+    let (tx, rx) = mpsc::sync_channel::<HeartbeatJob>(2);
     let (result_tx, result_rx) = mpsc::sync_channel::<Result<u16, String>>(8);
     let _ = thread::Builder::new()
         .name("americasm-server-masterlist".to_owned())
         .spawn(move || {
-            while let Ok(hb) = rx.recv() {
-                let outcome = post_signed_heartbeat_http(&base_url, &hb).map_err(|err| {
+            // One log line per kind of details failure, not one every 20 seconds.
+            let mut details_logged: Option<String> = None;
+            while let Ok(job) = rx.recv() {
+                let hb = &job.heartbeat;
+                let outcome = post_signed_heartbeat_http(&base_url, hb).map_err(|err| {
                     tracing::warn!(url = %base_url, %err, "masterlist heartbeat delivery failed");
                     err.to_string()
                 });
+                let listed = outcome.is_ok();
                 let _ = result_tx.try_send(outcome);
+                let Some(details) = job.details.filter(|_| listed) else {
+                    continue;
+                };
+                match post_server_details_http(&base_url, &hb.endpoint, &details) {
+                    Ok(_) => details_logged = None,
+                    Err(err) => {
+                        let text = err.to_string();
+                        if details_logged.as_deref() != Some(text.as_str()) {
+                            // An older masterlist has no details endpoint yet (404): not a fault.
+                            tracing::debug!(url = %base_url, %err, "masterlist did not take the server details");
+                            details_logged = Some(text);
+                        }
+                    }
+                }
             }
         });
     (tx, result_rx)
@@ -21183,10 +21264,39 @@ fn heartbeat_socket(host: &str, port: u16, endpoint: &str) -> io::Result<TcpStre
 
 /// Posts one heartbeat. Never replay a signed request over a redirect or downgrade TLS.
 fn post_signed_heartbeat_http(base_url: &str, hb: &SignedHeartbeat) -> io::Result<u16> {
+    post_masterlist_json(base_url, &hb.endpoint, "/v1/heartbeat", &hb.to_json(), None)
+}
+
+/// `POST /v1/server-details` with the signature header (see [`crate::server_details`]).
+fn post_server_details_http(
+    base_url: &str,
+    endpoint: &str,
+    details: &crate::server_details::SignedDetails,
+) -> io::Result<u16> {
+    post_masterlist_json(
+        base_url,
+        endpoint,
+        crate::server_details::DETAILS_PATH,
+        &details.body,
+        Some((
+            crate::server_details::SIGNATURE_HEADER,
+            &details.signature_hex,
+        )),
+    )
+}
+
+/// Posts `body` to `path` below the masterlist base URL, over TLS for `https://`.
+fn post_masterlist_json(
+    base_url: &str,
+    endpoint: &str,
+    path: &str,
+    body: &str,
+    header: Option<(&str, &str)>,
+) -> io::Result<u16> {
     let target = masterlist_http_target(base_url)?;
-    let socket = heartbeat_socket(&target.host, target.port, &hb.endpoint)?;
+    let socket = heartbeat_socket(&target.host, target.port, endpoint)?;
     if !target.https {
-        return send_heartbeat(socket, &target, hb);
+        return send_masterlist_json(socket, &target, path, body, header);
     }
     let name = rustls::pki_types::ServerName::try_from(target.host.clone())
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
@@ -21202,21 +21312,32 @@ fn post_signed_heartbeat_http(base_url: &str, hb: &SignedHeartbeat) -> io::Resul
     .with_root_certificates(roots)
     .with_no_client_auth();
     let tls = rustls::ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
-    send_heartbeat(rustls::StreamOwned::new(tls, socket), &target, hb)
+    send_masterlist_json(
+        rustls::StreamOwned::new(tls, socket),
+        &target,
+        path,
+        body,
+        header,
+    )
 }
 
-fn send_heartbeat(
+fn send_masterlist_json(
     mut stream: impl Read + Write,
     target: &americasm_browser::MasterlistEndpoint,
-    hb: &SignedHeartbeat,
+    path: &str,
+    body: &str,
+    header: Option<(&str, &str)>,
 ) -> io::Result<u16> {
     let host_port = target.host_port();
-    let path = format!("{}/v1/heartbeat", target.base_path.trim_end_matches('/'));
-    let body = hb.to_json();
+    let path = format!("{}{path}", target.base_path.trim_end_matches('/'));
+    let extra = header
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .unwrap_or_default();
     let req = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {host_port}\r\n\
          Content-Type: application/json\r\n\
+         {extra}\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n\
          {body}",
@@ -27236,6 +27357,101 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    /// A masterlist that answers 200 and hands every request (head and body) to the test.
+    fn servernet_recording_masterlist() -> (String, mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                    let text = String::from_utf8_lossy(&req);
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: "))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if body.len() >= len {
+                            break;
+                        }
+                    }
+                }
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                if tx.send(String::from_utf8_lossy(&req).into_owned()).is_err() {
+                    break;
+                }
+            }
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[test]
+    fn servernet_masterlist_gets_signed_details_with_resources_and_private_names() {
+        let (url, requests) = servernet_recording_masterlist();
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            masterlist_url: Some(url),
+            privacy: true,
+            privacy_player: true,
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let (_player, _client) = review_connect(&mut server);
+        // Force a heartbeat now that the player is in; drop anything sent before.
+        thread::sleep(Duration::from_millis(200));
+        while requests.try_recv().is_ok() {}
+        server.last_heartbeat_sent = None;
+        server.last_details_sent = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while Instant::now() < deadline
+            && !seen.iter().any(|r: &String| r.starts_with("POST /v1/server-details"))
+        {
+            server.step(Instant::now());
+            while let Ok(r) = requests.try_recv() {
+                seen.push(r);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let heartbeat = seen.iter().position(|r| r.starts_with("POST /v1/heartbeat"));
+        let details = seen
+            .iter()
+            .position(|r| r.starts_with("POST /v1/server-details"))
+            .expect("server details were sent");
+        assert!(heartbeat.is_some_and(|h| h < details), "heartbeat first: {seen:?}");
+        let (head, body) = seen[details].split_once("\r\n\r\n").unwrap();
+        let signature = head
+            .lines()
+            .find_map(|l| l.strip_prefix("X-AmericasM-Signature: "))
+            .expect("signature header");
+        let key = server.server_identity.verifying_key_bytes();
+        assert!(crate::server_details::verify(&key, body.as_bytes(), signature));
+        assert!(body.contains("\"privacy\":{\"hide_endpoint\":true,\"hide_player_names\":true}"));
+        assert!(body.contains("\"player_count\":1"), "{body}");
+        assert!(body.contains("\"name\":\"Player\""), "{body}");
+        assert!(!body.contains("Tester"), "{body}");
+        assert!(body.contains(&format!(
+            "\"server_id\":\"{}\"",
+            server.server_identity.id().as_str()
+        )));
+
+        // Unchanged details are not sent again with the next heartbeat.
+        let now = Instant::now();
+        assert!(server.server_details_due(now).is_none());
+        assert!(server.server_details_due(now + SERVER_DETAILS_REFRESH).is_some());
     }
 
     #[test]

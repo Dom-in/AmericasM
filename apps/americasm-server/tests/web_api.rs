@@ -161,10 +161,10 @@ fn json_endpoints_answer_on_both_ports_and_hide_players_without_the_token() {
 
         let anonymous = get("/players.json", "");
         assert!(anonymous.contains("Access-Control-Allow-Origin: *\r\n"));
-        assert_eq!(
-            body(&anonymous),
-            "[{\"endpoint\":\"hidden\",\"id\":0,\"identifiers\":[],\"name\":\"\",\"ping\":0}]"
-        );
+        // Without the token: names and pings, but no identifiers.
+        let anonymous_body = body(&anonymous);
+        assert!(anonymous_body.contains("\"identifiers\":[],\"name\":\"Ann \\\"A\\\"\""), "{anonymous_body}");
+        assert!(!anonymous_body.contains("cta:"), "{anonymous_body}");
 
         let full = get("/players.json", &token);
         assert!(full.starts_with("HTTP/1.1 200 OK\r\n"), "{full}");
@@ -201,12 +201,33 @@ fn wrong_players_tokens_get_nothing_and_then_429() {
     for _ in 0..5 {
         let resp = get(&mut server, Some(&mut client), game, "/players.json", wrong);
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
-        assert!(body(&resp).contains("\"id\":0,") && !resp.contains("Ann"), "{resp}");
+        assert!(body(&resp).contains("\"identifiers\":[]") && !resp.contains("cta:"), "{resp}");
     }
     let right = format!("X-Players-Token: {TOKEN}\r\n");
     let resp = get(&mut server, Some(&mut client), game, "/players.json", &right);
     assert!(resp.starts_with("HTTP/1.1 429"), "{resp}");
     assert!(!resp.contains("Ann"));
+}
+
+#[test]
+fn private_player_names_show_as_player_without_the_token() {
+    let port = free_port();
+    let mut server = Server::bind(ServerConfig {
+        privacy_player: true,
+        ..config(port, "privnames")
+    })
+    .expect("bind server");
+    let mut client = join(&mut server);
+    let game = SocketAddr::from(([127, 0, 0, 1], port));
+    let public = get(&mut server, Some(&mut client), game, "/players.json", "");
+    let public_body = body(&public);
+    assert!(public_body.contains("\"name\":\"Player\""), "{public_body}");
+    assert!(!public_body.contains("Ann"), "{public_body}");
+    assert!(public_body.contains("\"id\":1,"), "{public_body}");
+    // Staff with the token still see who is on.
+    let right = format!("X-Players-Token: {TOKEN}\r\n");
+    let full = get(&mut server, Some(&mut client), game, "/players.json", &right);
+    assert!(body(&full).contains("Ann"), "{full}");
 }
 
 #[test]
