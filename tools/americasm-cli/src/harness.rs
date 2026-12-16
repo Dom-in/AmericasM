@@ -88,7 +88,7 @@ impl DbBridge for MemorySqliteBridge {
         validate_resource_sql(resource, sql, params.len(), true)?;
         let conn = self.conn.lock().expect("sqlite lock");
         let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-        let col_names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+        let col_names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
         let sql_params: Vec<rusqlite::types::Value> = params.iter().map(db_to_sql_value).collect();
         let mut rows_iter = stmt
             .query(rusqlite::params_from_iter(sql_params))
