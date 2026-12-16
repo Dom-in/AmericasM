@@ -2035,6 +2035,12 @@ impl State {
             return;
         };
         let raw = raw.trim().to_owned();
+        if americasm_installer::hub::catalog::is_directory_join_link(&raw) {
+            if !self.shell_open("open", &raw) {
+                self.toast("Couldn't open the server join page.", ToastKind::Error);
+            }
+            return;
+        }
         if raw.is_empty() {
             self.toast(
                 "Enter a server address first, or pick a server.",
