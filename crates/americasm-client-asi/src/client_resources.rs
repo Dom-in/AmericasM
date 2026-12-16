@@ -1666,7 +1666,8 @@ impl ClientResourceManager {
             return self.drain_flush();
         }
         let proximity = sender_id == PlayerId::SERVER && name == "cta:chat:proximity";
-        if self.active_bundles.is_empty() && !proximity {
+        let chat = sender_id == PlayerId::SERVER && name.starts_with("chat:");
+        if self.active_bundles.is_empty() && !proximity && !chat {
             return ClientScriptFlush::default();
         }
         let mut args = match decode_script_args(payload) {
@@ -1681,6 +1682,9 @@ impl ClientResourceManager {
                 }
             }
         };
+        if chat {
+            handle_chat_event("server", name, &args);
+        }
         if name == EVENT_RPC_RESPONSE && sender_id == PlayerId::SERVER {
             if args.len() >= 2
                 && let (ScriptValue::Int(req_i64), ScriptValue::Bool(ok)) = (&args[0], &args[1])
@@ -2232,6 +2236,7 @@ impl ClientResourceManager {
                     {
                         continue;
                     }
+                    handle_chat_event(&resource, &name, &args);
                     if handle_core_ui_local_bridge_event(&resource, &name, &args) {
                         continue;
                     }
@@ -2635,6 +2640,38 @@ fn parse_hud_widget_spec_from_lua(
         priority: sv_i32(map, "priority", 50).clamp(0, 200) as u8,
         avoid_collisions: true,
     })
+}
+
+fn handle_chat_event(resource: &str, name: &str, args: &[ScriptValue]) {
+    use crate::overlay_d3d12::{push_incoming_chat, update_chat_suggestion};
+    match (name, args) {
+        ("chat:addMessage", [ScriptValue::Str(text), ..]) => {
+            push_incoming_chat(text.chars().take(512).collect());
+        }
+        ("chat:addMessage", [ScriptValue::Map(message), ..]) => {
+            let Some(ScriptValue::Array(parts)) = message.get("args") else {
+                return;
+            };
+            let mut fields = parts.iter().filter_map(|value| match value {
+                ScriptValue::Str(text) => Some(text.as_str()),
+                _ => None,
+            });
+            let Some(first) = fields.next() else { return };
+            let mut line = first.to_owned();
+            for (index, field) in fields.enumerate() {
+                line.push_str(if index == 0 { ": " } else { " " });
+                line.push_str(field);
+            }
+            push_incoming_chat(line.chars().take(512).collect());
+        }
+        ("chat:addSuggestion", [ScriptValue::Str(command), ScriptValue::Str(help), ..]) => {
+            update_chat_suggestion(resource, command, Some(help));
+        }
+        ("chat:removeSuggestion", [ScriptValue::Str(command), ..]) => {
+            update_chat_suggestion(resource, command, None);
+        }
+        _ => {}
+    }
 }
 
 /// Routes `americasm-core-ui` local Lua bridge events (F01 Palette, F03 Notifications,
