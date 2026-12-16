@@ -71,10 +71,9 @@
     $("subtitle").textContent = d.impound ? "Pay the fee to get your vehicle back" : "Your vehicles";
     $("park").classList.toggle("hidden", !d.parkable);
     $("park-plate").textContent = d.parkable || "";
-    const service = asList(d.service);
-    if (service.length) {
+    if (d.service) {
       $("subtitle").textContent = d.out ? "Service vehicle out: " + d.out : "Service vehicles";
-      $("list").replaceChildren(...service.map((m) => {
+      $("list").replaceChildren(...asList(d.service).map((m) => {
         const card = el("article", "bill");
         const left = el("div");
         left.appendChild(el("div", "bill-title", m.label));
