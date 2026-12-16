@@ -771,6 +771,21 @@ pub fn notify_begin_loading(endpoint: &str, server_name: &str) {
     }
 }
 
+/// A start that joins a server on its own (a link, `AMERICASM_SERVER`) shows the join popup
+/// first, the same as a join from the browser. The game joins once the server answers.
+/// `false` when the overlay is not available: the caller joins directly.
+pub fn request_join_check(endpoint: &str) -> bool {
+    let Ok(mut st) = overlay_state_lock().lock() else {
+        return false;
+    };
+    st.drain_messages();
+    if let Some(cmd) = st.ui.start_join_check_for_address(endpoint) {
+        st.pending_commands.push(cmd);
+    }
+    sync_overlay_ui_flags(&st.ui);
+    true
+}
+
 /// Transitions the standalone overlay into Loading state with a specific stage.
 pub fn notify_loading_stage(stage: LoadingStage) {
     if let Ok(mut st) = overlay_state_lock().lock() {

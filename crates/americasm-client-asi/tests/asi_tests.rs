@@ -20,6 +20,12 @@ use americasm::runtime::{STORY_DENY_HASHES, sweep_story_blips_at, untag_ptr};
 use americasm::{cta_mp_attach, cta_mp_connect, cta_mp_disconnect, cta_mp_status_json};
 use americasm_proto::{ClientTransport, SpDisableSwitches};
 
+/// The join check's answer from a server that takes joins.
+const ANSWERED: americasm_browser::ServerAnswer = americasm_browser::ServerAnswer {
+    rtt_ms: 5,
+    status: None,
+};
+
 fn build_synthetic_pe64_header(
     size_of_image: u32,
     opt_magic: u16,
@@ -1437,8 +1443,9 @@ fn milestone_b_phase2_design2_opacity_hit_testing_clipboard_and_sp_host_dormancy
         || None,
     );
     assert!(conn_res.consumed);
+    assert_eq!(conn_res.command, None, "the join check runs first");
     assert_eq!(
-        conn_res.command,
+        ui.answer_join_check(Ok(ANSWERED)),
         Some(OverlayCommand::Connect {
             endpoint: "play.americasm.tech:30120".to_owned(),
             server_name: "play.americasm.tech:30120".to_owned(),
@@ -1511,8 +1518,9 @@ fn milestone_b_phase2_design2_opacity_hit_testing_clipboard_and_sp_host_dormancy
         t0 + Duration::from_millis(120),
         || None,
     );
+    assert_eq!(click2.command, None, "the join check runs first");
     assert_eq!(
-        click2.command,
+        ui.answer_join_check(Ok(ANSWERED)),
         Some(OverlayCommand::Connect {
             endpoint: "136.148.214.244:30120".to_owned(),
             server_name: "Harbor City RP".to_owned(),
@@ -4366,7 +4374,10 @@ fn v2_polish_step3_sanitize_connect_address_and_focus_input_guards() {
     // Both F8 console and overlay Direct Connect use `sanitize_connect_address`.
     let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
     ui.direct_connect = "136.148.214.244connect 136.148.214.244".to_owned();
-    let cmd = ui.submit_connect().expect("sanitized connect command");
+    assert_eq!(ui.submit_connect(), None, "the join check runs first");
+    let cmd = ui
+        .answer_join_check(Ok(ANSWERED))
+        .expect("sanitized connect command");
     assert_eq!(
         cmd,
         OverlayCommand::Connect {
@@ -4501,8 +4512,9 @@ fn v2_polish_steps_2_4_5_6_loading_reconnect_netgraph_browser_and_redacted_diag(
             .any(|(_, a)| *a == HitAction::ClickDismissDisconnectCard)
     );
     let cmd = ui.on_left_click(recon_rect.x + 5, recon_rect.y + 5, Instant::now());
+    assert_eq!(cmd, None, "the join check runs first");
     assert_eq!(
-        cmd,
+        ui.answer_join_check(Ok(ANSWERED)),
         Some(OverlayCommand::Connect {
             endpoint: "136.148.214.244:30120".to_owned(),
             server_name: "Leonida RP".to_owned(),

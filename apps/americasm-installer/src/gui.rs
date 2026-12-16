@@ -4563,15 +4563,12 @@ impl SplashState {
                 mk_rect(text_x, self.s(18), w - text_x - pad, self.s(28)),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
-            let subtitle = match &self.connect_target {
-                Some(t) => format!("Joining {}", t.to_server_addr()),
-                None => "Starting multiplayer".to_owned(),
-            };
+            // The join itself shows in the game (its join popup), not here.
             draw_text(
                 hdc,
                 self.fonts.small,
                 COL_TEXT_SECONDARY,
-                &subtitle,
+                "Starting multiplayer",
                 mk_rect(text_x, self.s(44), w - text_x - pad, self.s(18)),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );

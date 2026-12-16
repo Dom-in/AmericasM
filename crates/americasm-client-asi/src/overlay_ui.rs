@@ -363,7 +363,7 @@ const RETRY_EXPLANATION: &str = "Some features may not work if you join anyway."
 fn world_loading_hint(secs: u64) -> Option<(String, [u8; 4])> {
     if secs >= 90 {
         Some((
-            "First start only: building the graphics cache. Keep the game open.".to_owned(),
+            "Building shaders. Only the first start does this. Keep the game open.".to_owned(),
             COL_STATUS_WARN,
         ))
     } else if secs >= 12 {
@@ -388,10 +388,11 @@ fn world_build_pct(b: crate::host_pipelines::PipelineBuild) -> u8 {
 fn pipeline_build_lines(
     b: crate::host_pipelines::PipelineBuild,
 ) -> (Option<(String, [u8; 4])>, Option<(String, [u8; 4])>) {
+    let total = b.peak.max(b.remaining);
     let first = format!(
-        "First start: building the graphics cache, {}% ({} left)",
-        b.done_pct(),
-        b.remaining
+        "Building shaders {}/{}",
+        total.saturating_sub(b.remaining),
+        total
     );
     let second = if b.low_memory() {
         "Your PC is low on free memory, which slows this a lot. Close other programs."
@@ -5911,6 +5912,7 @@ impl StandaloneOverlayUi {
                 }
             }
             OverlayScreen::Loading => {
+                self.join_check_fingerprint(&mut h);
                 h.str(&self.loading_server_name);
                 h.str(&self.loading_endpoint);
                 h.u8(self.loading_stage.step_index());
@@ -6268,6 +6270,10 @@ impl StandaloneOverlayUi {
         );
         match self.screen {
             OverlayScreen::StartupBrowser => self.render_startup_browser_shell(canvas),
+            // Up to the resources the join shows as a popup over the browser.
+            OverlayScreen::Loading if self.joining_in_popup() => {
+                self.render_startup_browser_shell(canvas);
+            }
             OverlayScreen::Loading => self.render_loading_screen_shell(canvas),
             OverlayScreen::InWorld => self.render_in_world_hud(canvas, hud),
         }
@@ -11291,6 +11297,8 @@ mod browser_perf_tests {
         let mut canvas = OverlayCanvas::new(1280, 720);
         let hud = InWorldHudSnapshot::default();
         ui.begin_loading("127.0.0.1:30120", "Fallback Server");
+        // The full loading screen (and its theme) shows once the world loads.
+        ui.set_loading_stage(LoadingStage::LoadingWorld);
         assert!(ui.render_if_dirty(&mut canvas, &hud, false));
         assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
 
@@ -12653,7 +12661,8 @@ mod world_loading_hint_tests {
         let early = world_loading_hint(30).unwrap().0;
         assert!(early.contains("few minutes"), "{early}");
         let long = world_loading_hint(600).unwrap().0;
-        assert!(long.contains("First start only"), "{long}");
+        assert!(long.contains("Building shaders"), "{long}");
+        assert!(long.contains("first start"), "{long}");
         assert!(long.contains("Keep the game open"), "{long}");
     }
 
@@ -12678,7 +12687,7 @@ mod world_loading_hint_tests {
         assert_eq!(world_build_pct(nearly), 97);
         let (first, second) = pipeline_build_lines(half);
         let first = first.unwrap().0;
-        assert!(first.contains("50%") && first.contains("40000 left"), "{first}");
+        assert_eq!(first, "Building shaders 40000/80000");
         assert!(second.unwrap().0.contains("Keep the game open"));
         let starved = PipelineBuild {
             free_ram_mb: Some(400),

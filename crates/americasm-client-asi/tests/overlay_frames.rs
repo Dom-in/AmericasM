@@ -127,6 +127,8 @@ fn overlay_screens() {
         ui.set_loading_failures(vec![("city_map".into(), "Download timed out".into())]);
         capture("retry", &mut ui, &mut canvas, &hud);
         ui.set_loading_failures(vec![]);
+        // Up to the resources the join is a popup; the full (themed) screen loads the world.
+        ui.loading_stage = LoadingStage::LoadingWorld;
         ui.set_loading_theme(Some(americasm::overlay_ui::LoadingScreenTheme {
             title: "Harbor City".into(),
             subtitle: "Community roleplay".into(),

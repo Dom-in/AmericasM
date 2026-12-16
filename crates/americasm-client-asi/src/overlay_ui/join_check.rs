@@ -79,6 +79,21 @@ impl StandaloneOverlayUi {
         None
     }
 
+    /// The popup for an address only (a start that joins on its own): the name and profile come
+    /// from the server list when it has the server.
+    pub fn start_join_check_for_address(&mut self, address: &str) -> Option<OverlayCommand> {
+        let endpoint = normalize_server_endpoint(address);
+        let (name, profile) = self
+            .servers
+            .iter()
+            .find(|s| normalize_server_endpoint(&s.endpoint).eq_ignore_ascii_case(&endpoint))
+            .map_or_else(
+                || (endpoint.clone(), ServerProfile::default()),
+                |s| (s.name.clone(), s.profile),
+            );
+        self.start_join_check(endpoint, name, profile)
+    }
+
     /// Starts the game's join: the loading screen and the connect command.
     fn join_checked_server(
         &mut self,
@@ -157,8 +172,214 @@ impl StandaloneOverlayUi {
         }
     }
 
+    /// Resolve, Connect, Auth and Resources show in the join popup over the browser; the full
+    /// loading screen takes over once the world loads.
+    pub(super) fn joining_in_popup(&self) -> bool {
+        self.screen == OverlayScreen::Loading
+            && self.loading_stage.step_index() < LoadingStage::LoadingWorld.step_index()
+    }
+
+    /// The line under the steps: what the join does now.
+    fn joining_status(&self) -> String {
+        match self.loading_stage {
+            LoadingStage::Resolving => "Finding the server...".to_owned(),
+            LoadingStage::Connecting => "Connecting to the server...".to_owned(),
+            LoadingStage::Authenticating => "Signing in...".to_owned(),
+            _ => match &self.loading_download {
+                Some(d) if d.files_total > 0 => {
+                    let mut line = format!("Downloading resources {}/{}", d.files_done, d.files_total);
+                    if d.bytes_total > 0 {
+                        line.push_str(&format!(
+                            ", {:.1}/{:.1} MB",
+                            d.bytes_done as f64 / 1_048_576.0,
+                            d.bytes_total as f64 / 1_048_576.0
+                        ));
+                    }
+                    line
+                }
+                _ if self.loading_resource_total > 0 => format!(
+                    "Checking resources {}/{}",
+                    self.loading_resource_synced.min(self.loading_resource_total),
+                    self.loading_resource_total
+                ),
+                _ => "Checking resources...".to_owned(),
+            },
+        }
+    }
+
+    /// The join popup while the game joins: the steps up to the resources, a bar, and Cancel.
+    /// Resources that fail stay here with Retry and Join anyway.
+    fn render_joining_modal(&mut self, canvas: &mut OverlayCanvas, w: i32, h: i32) {
+        let name = server_title(
+            &self.display_server_name(&self.loading_server_name, &self.loading_endpoint),
+        )
+        .to_owned();
+        let endpoint = self.display_server_endpoint(&self.loading_endpoint).into_owned();
+        let stage_ms = self
+            .loading_stage_since
+            .or(self.loading_started_at)
+            .map_or(0, |t| t.elapsed().as_millis());
+        let dot_tick = stage_ms / 400;
+        let failing = !self.loading_failures.is_empty();
+        let accent = if failing { COL_DANGER } else { COL_ACCENT_BRAND };
+
+        canvas.blend_rect_phys(
+            0,
+            0,
+            canvas.phys_width as i32,
+            canvas.phys_height as i32,
+            [0x0B, 0x0F, 0x15, 0xC4],
+        );
+        let cw = 600.min(w - 40).max(360);
+        let inner = cw - 48;
+        let shown = self.loading_failures.len().min(3) as i32;
+        let body_h = if failing { 16 + 26 + shown * 20 + 22 } else { 16 + 22 + 8 + 18 + 16 };
+        let ch = 76 + 112 + body_h + 70;
+        let cx = (w - cw) / 2;
+        let cy = ((h - ch) / 2).max(10);
+
+        canvas.round_rect_sheen(
+            cx,
+            cy,
+            cw,
+            ch,
+            3,
+            COL_BG_SURFACE,
+            COL_BG_SIDEBAR,
+            Some(COL_BORDER),
+            Some(COL_TOP_HIGHLIGHT),
+        );
+        canvas.fill_rect(cx + 20, cy + 1, cw - 40, 3, accent);
+        let badge = 40;
+        canvas.round_rect(
+            cx + 24,
+            cy + 20,
+            badge,
+            badge,
+            8,
+            Some(COL_PILL_ACTIVE_BG),
+            Some(COL_ACCENT_BRAND),
+        );
+        draw_icon(canvas, NavIcon::Servers, cx + 24 + 9, cy + 20 + 9, 22, COL_BRAND_BRIGHT);
+        let text_x = cx + 24 + badge + 14;
+        draw_text_box(
+            canvas,
+            text_x,
+            cy + 20,
+            cx + cw - 24 - text_x,
+            22,
+            &name,
+            FONT,
+            17,
+            700,
+            COL_TEXT_CRISP,
+        );
+        canvas.draw_text_styled(text_x, cy + 44, &endpoint, FONT, 12, 500, COL_TEXT_SECONDARY);
+
+        // Steps: Resolve > Connect > Auth > Resources.
+        let cur = self.loading_stage.step_index();
+        let secs = (stage_ms / 1000) as u64;
+        let step = |s: LoadingStage, label: &'static str| -> (&'static str, String, StepState) {
+            let idx = s.step_index();
+            if idx < cur {
+                (label, "Done".to_owned(), StepState::Done)
+            } else if idx > cur {
+                (label, String::new(), StepState::Waiting)
+            } else if failing {
+                (label, "Failed".to_owned(), StepState::Failed)
+            } else {
+                (label, format!("{secs} s"), StepState::Working)
+            }
+        };
+        let mut steps = [
+            step(LoadingStage::Resolving, "Resolve"),
+            step(LoadingStage::Connecting, "Connect"),
+            step(LoadingStage::Authenticating, "Auth"),
+            step(LoadingStage::SyncingResources, "Resources"),
+        ];
+        if cur == LoadingStage::SyncingResources.step_index()
+            && !failing
+            && self.loading_resource_total > 0
+        {
+            steps[3].1 = format!(
+                "{}/{}",
+                self.loading_resource_synced.min(self.loading_resource_total),
+                self.loading_resource_total
+            );
+        }
+        draw_step_row(canvas, cx + 24, inner, cy + 76 + 8, &steps, accent, dot_tick);
+
+        self.hit_rects.clear();
+        let mut y = cy + 76 + 112;
+        canvas.fill_rect(cx + 24, y, inner, 1, COL_BORDER);
+        y += 16;
+        if failing {
+            let n = self.loading_failures.len();
+            let title = if n == 1 {
+                "1 resource did not load".to_owned()
+            } else {
+                format!("{n} resources did not load")
+            };
+            canvas.draw_text_styled(cx + 24, y, &title, FONT, 17, 700, accent);
+            y += 26;
+            for (res, why) in self.loading_failures.iter().take(3) {
+                canvas.fill_circle((cx + 28) as f32, (y + 9) as f32, 2.2, COL_TEXT_SECONDARY);
+                canvas.draw_text_clipped(
+                    cx + 42,
+                    y,
+                    inner - 18,
+                    &format!("{res}: {why}"),
+                    FONT,
+                    13,
+                    400,
+                    COL_TEXT_SECONDARY,
+                );
+                y += 20;
+            }
+            canvas.draw_text_clipped(cx + 24, y + 2, inner, RETRY_EXPLANATION, FONT, 12, 400, COL_TEXT_MUTED);
+        } else {
+            let status = self.joining_status();
+            canvas.draw_text_clipped(cx + 24, y, inner, &status, FONT, 14, 600, COL_TEXT_CRISP);
+            y += 22 + 8;
+            // The bar fills up to the resources (80% of the whole join).
+            let pct = u32::from(self.loading_progress_pct()).min(80) * 100 / 80;
+            canvas.round_rect(cx + 24, y, inner, 6, 3, Some(COL_BG_INSET), None);
+            let fill = (inner as u32 * pct / 100) as i32;
+            if fill > 0 {
+                canvas.round_rect(cx + 24, y, fill.max(6), 6, 3, Some(COL_ACCENT_BRAND), None);
+            }
+            y += 6 + 8;
+            if let Some(d) = &self.loading_download
+                && !d.current.is_empty()
+            {
+                canvas.draw_text_clipped(cx + 24, y, inner, &d.current, FONT, 12, 400, COL_TEXT_MUTED);
+            }
+        }
+
+        let by = cy + ch - 56;
+        let right = cx + cw - 24;
+        if failing {
+            let retry = HitRect::new(right - 130, by, 130, 38);
+            let anyway = HitRect::new(right - 130 - 10 - 140, by, 140, 38);
+            let cancel = HitRect::new(right - 130 - 10 - 140 - 10 - 110, by, 110, 38);
+            self.action_button(canvas, retry, "Retry", true, HitAction::ClickRetryResources);
+            self.ghost_button(canvas, anyway, "Join anyway", HitAction::ClickJoinAnyway);
+            self.ghost_button(canvas, cancel, "Cancel", HitAction::ClickCancelLoading);
+        } else {
+            let cancel = HitRect::new(right - 120, by, 120, 38);
+            self.ghost_button(canvas, cancel, "Cancel", HitAction::ClickCancelLoading);
+        }
+    }
+
     /// Hashes what the popup shows, for the frame cache.
     pub(super) fn join_check_fingerprint(&self, h: &mut FnvHasher64) {
+        if self.joining_in_popup() {
+            // The waiting dots move every 400 ms; the rest is in the loading fingerprint.
+            h.bool(true);
+            let since = self.loading_stage_since.or(self.loading_started_at);
+            h.u64(since.map_or(0, |t| (t.elapsed().as_millis() / 400) as u64));
+            return;
+        }
         let Some(p) = &self.join_check else {
             h.bool(false);
             return;
@@ -183,6 +404,10 @@ impl StandaloneOverlayUi {
 
     /// The popup over the darkened browser. Takes every click while it is open.
     pub(super) fn render_join_check_modal(&mut self, canvas: &mut OverlayCanvas, w: i32, h: i32) {
+        if self.joining_in_popup() {
+            self.render_joining_modal(canvas, w, h);
+            return;
+        }
         let Some(popup) = self.join_check.as_ref() else {
             return;
         };
@@ -275,7 +500,6 @@ impl StandaloneOverlayUi {
 
         // Steps: You > AmericasM > Server.
         let steps_y = cy + 76 + 8;
-        let col_w = inner / 3;
         let server_state = match &problem {
             None => StepState::Working,
             Some(_) => StepState::Failed,
@@ -291,50 +515,7 @@ impl StandaloneOverlayUi {
             ("AmericasM", version, StepState::Done),
             ("Server", server_line, server_state),
         ];
-        let r = 20.0f32;
-        let centers: Vec<i32> = (0..3).map(|i| cx + 24 + col_w * i + col_w / 2).collect();
-        let cyc = steps_y + 22;
-        for i in 0..2 {
-            let done = steps[i + 1].2 != StepState::Working || i == 0;
-            canvas.fill_rect(
-                centers[i] + r as i32 + 6,
-                cyc - 1,
-                centers[i + 1] - centers[i] - 2 * (r as i32 + 6),
-                2,
-                if done { COL_ACCENT_BRAND } else { COL_BORDER },
-            );
-        }
-        for (i, (label, line, state)) in steps.iter().enumerate() {
-            let x = centers[i];
-            let (ring, fill) = match state {
-                StepState::Done => (COL_ACCENT_BRAND, COL_PILL_ACTIVE_BG),
-                StepState::Working => (COL_ACCENT_BRAND, COL_BG_INSET),
-                StepState::Failed => (accent, COL_BG_INSET),
-            };
-            canvas.fill_circle(x as f32, cyc as f32, r, fill);
-            canvas.stroke_circle(x as f32, cyc as f32, r, 2.0, ring);
-            match state {
-                StepState::Done => draw_icon(canvas, NavIcon::Check, x - 10, cyc - 10, 20, COL_BRAND_BRIGHT),
-                StepState::Failed => draw_icon(canvas, NavIcon::Close, x - 9, cyc - 9, 18, accent),
-                StepState::Working => {
-                    // Three dots that fill one by one while waiting.
-                    let lit = (dot_tick % 3) as i32;
-                    for d in 0..3 {
-                        let col = if d <= lit { COL_BRAND_BRIGHT } else { COL_BORDER };
-                        canvas.fill_circle((x - 8 + d * 8) as f32, cyc as f32, 2.6, col);
-                    }
-                }
-            }
-            let (lw, _) = OverlayCanvas::measure_text(label, FONT, 14, 700);
-            canvas.draw_text_styled(x - lw / 2, cyc + 28, label, FONT, 14, 700, COL_TEXT_CRISP);
-            let line_col = match state {
-                StepState::Failed => accent,
-                _ => COL_TEXT_SECONDARY,
-            };
-            let (tw, _) = OverlayCanvas::measure_text(line, FONT, 12, 400);
-            let tw = tw.min(col_w - 8);
-            draw_text_box(canvas, x - tw / 2, cyc + 48, col_w - 8, 18, line, FONT, 12, 400, line_col);
-        }
+        draw_step_row(canvas, cx + 24, inner, steps_y, &steps, accent, dot_tick);
 
         // Only the popup's own buttons take clicks.
         self.hit_rects.clear();
@@ -415,14 +596,14 @@ impl StandaloneOverlayUi {
     }
 }
 
-#[cfg(test)]
 impl StandaloneOverlayUi {
-    /// Hands the open check an answer, as its worker thread would, and polls it.
-    pub(super) fn answer_join_check(
+    /// Hands the open check an answer, as its worker thread would, and polls it. For tests.
+    #[doc(hidden)]
+    pub fn answer_join_check(
         &mut self,
         answer: Result<ServerAnswer, ServerProblem>,
     ) -> Option<OverlayCommand> {
-        let popup = self.join_check.as_mut().expect("a join check is open");
+        let popup = self.join_check.as_mut()?;
         popup.cancel.store(true, Ordering::Release);
         let (tx, rx) = mpsc::channel();
         tx.send(answer).expect("send the answer");
@@ -542,6 +723,47 @@ mod tests {
         assert_ne!(fp_closed, ui.compute_ui_fingerprint(1920, 1080, &hud));
         ui.render(&mut canvas, &hud);
     }
+
+    #[test]
+    fn the_join_stays_in_the_popup_until_the_world_loads() {
+        let mut ui = ui_checking("127.0.0.1:30120");
+        let _ = ui.answer_join_check(Ok(ServerAnswer { rtt_ms: 5, status: None }));
+        let mut canvas = OverlayCanvas::new(1920, 1080);
+        let hud = InWorldHudSnapshot::default();
+        for stage in [
+            LoadingStage::Resolving,
+            LoadingStage::Connecting,
+            LoadingStage::Authenticating,
+            LoadingStage::SyncingResources,
+        ] {
+            ui.set_loading_stage(stage);
+            assert!(ui.joining_in_popup(), "{stage:?}");
+            ui.render(&mut canvas, &hud);
+            let actions: Vec<HitAction> = ui.hit_rects.iter().map(|&(_, a)| a).collect();
+            assert_eq!(actions, vec![HitAction::ClickCancelLoading], "{stage:?}");
+        }
+        ui.set_loading_resource_progress(3, 29);
+        assert_eq!(ui.joining_status(), "Checking resources 3/29");
+        let before = ui.compute_ui_fingerprint(1920, 1080, &hud);
+        ui.set_loading_resource_progress(4, 29);
+        assert_ne!(before, ui.compute_ui_fingerprint(1920, 1080, &hud));
+
+        ui.set_loading_failures(vec![("cars".to_owned(), "timed out".to_owned())]);
+        ui.render(&mut canvas, &hud);
+        let actions: Vec<HitAction> = ui.hit_rects.iter().map(|&(_, a)| a).collect();
+        for a in [
+            HitAction::ClickRetryResources,
+            HitAction::ClickJoinAnyway,
+            HitAction::ClickCancelLoading,
+        ] {
+            assert!(actions.contains(&a), "{a:?} missing from {actions:?}");
+        }
+
+        ui.set_loading_stage(LoadingStage::LoadingWorld);
+        assert!(!ui.joining_in_popup(), "the world loads on the full loading screen");
+        ui.render(&mut canvas, &hud);
+        assert_eq!(ui.screen, OverlayScreen::Loading);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -549,4 +771,72 @@ enum StepState {
     Done,
     Working,
     Failed,
+    /// Not reached yet.
+    Waiting,
 }
+
+/// A row of step circles joined by lines, each with its name and a line under it.
+fn draw_step_row(
+    canvas: &mut OverlayCanvas,
+    x0: i32,
+    inner: i32,
+    steps_y: i32,
+    steps: &[(&str, String, StepState)],
+    accent: [u8; 4],
+    dot_tick: u128,
+) {
+    let n = steps.len().max(1) as i32;
+    let col_w = inner / n;
+    let r = 20.0f32;
+    let centers: Vec<i32> = (0..n).map(|i| x0 + col_w * i + col_w / 2).collect();
+    let cyc = steps_y + 22;
+    for i in 0..steps.len().saturating_sub(1) {
+        let lit = steps[i + 1].2 != StepState::Waiting;
+        canvas.fill_rect(
+            centers[i] + r as i32 + 6,
+            cyc - 1,
+            centers[i + 1] - centers[i] - 2 * (r as i32 + 6),
+            2,
+            if lit { COL_ACCENT_BRAND } else { COL_BORDER },
+        );
+    }
+    for (i, (label, line, state)) in steps.iter().enumerate() {
+        let x = centers[i];
+        let (ring, fill) = match state {
+            StepState::Done => (COL_ACCENT_BRAND, COL_PILL_ACTIVE_BG),
+            StepState::Working => (COL_ACCENT_BRAND, COL_BG_INSET),
+            StepState::Failed => (accent, COL_BG_INSET),
+            StepState::Waiting => (COL_BORDER, COL_BG_INSET),
+        };
+        canvas.fill_circle(x as f32, cyc as f32, r, fill);
+        canvas.stroke_circle(x as f32, cyc as f32, r, 2.0, ring);
+        match state {
+            StepState::Done => draw_icon(canvas, NavIcon::Check, x - 10, cyc - 10, 20, COL_BRAND_BRIGHT),
+            StepState::Failed => draw_icon(canvas, NavIcon::Close, x - 9, cyc - 9, 18, accent),
+            StepState::Working => {
+                // Three dots that fill one by one while waiting.
+                let lit = (dot_tick % 3) as i32;
+                for d in 0..3 {
+                    let col = if d <= lit { COL_BRAND_BRIGHT } else { COL_BORDER };
+                    canvas.fill_circle((x - 8 + d * 8) as f32, cyc as f32, 2.6, col);
+                }
+            }
+            StepState::Waiting => {}
+        }
+        let label_col = if *state == StepState::Waiting {
+            COL_TEXT_SECONDARY
+        } else {
+            COL_TEXT_CRISP
+        };
+        let (lw, _) = OverlayCanvas::measure_text(label, FONT, 14, 700);
+        canvas.draw_text_styled(x - lw / 2, cyc + 28, label, FONT, 14, 700, label_col);
+        let line_col = match state {
+            StepState::Failed => accent,
+            _ => COL_TEXT_SECONDARY,
+        };
+        let (tw, _) = OverlayCanvas::measure_text(line, FONT, 12, 400);
+        let tw = tw.min(col_w - 8);
+        draw_text_box(canvas, x - tw / 2, cyc + 48, col_w - 8, 18, line, FONT, 12, 400, line_col);
+    }
+}
+

@@ -4382,6 +4382,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
     // Perform DNS resolution & UDP bind OUTSIDE `runtime_lock()` so the game main thread never stalls!
     if let Some((attempt, key_path, server, nick, model)) = auto_connect_params
         && CONNECT_REQUEST.load(Ordering::SeqCst) == attempt
+        && !(overlay_ok && join_check_first(&diag_log, &server))
     {
         let detail = format!("endpoint={server} nick={nick}");
         append_diag_log(&diag_log, "connect_started", &detail);
@@ -4405,6 +4406,18 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             }
         }
     }
+    true
+}
+
+/// The start's own join goes through the in-game join popup: it shows the server being asked and
+/// joins once it answers (the overlay's Connect command), or shows what went wrong.
+fn join_check_first(diag_log: &Path, server: &str) -> bool {
+    if !crate::overlay_d3d12::request_join_check(server) {
+        return false;
+    }
+    let detail = format!("endpoint={server}");
+    append_diag_log(diag_log, "connect_checking", &detail);
+    crate::diag_log::log("connect_checking", &detail);
     true
 }
 
