@@ -4491,6 +4491,14 @@ impl Server {
     }
 
     /// Returns a connected client's current observed UDP `SocketAddr` (reflects live NAT rebinds).
+    /// Flags of the player's latest accepted state, as the server relays them.
+    pub fn client_state_flags(&self, id: PlayerId) -> Option<u32> {
+        self.clients
+            .get(&id)
+            .filter(|c| c.has_state)
+            .map(|c| c.latest_state.flags)
+    }
+
     pub fn client_addr(&self, id: PlayerId) -> Option<SocketAddr> {
         self.clients.get(&id).map(|c| c.addr)
     }
@@ -11848,7 +11856,15 @@ impl Server {
         // bags decide that, never the client's bit.
         state.flags &= !player_flags::STAFF_HIDDEN;
         let staff_cam = self.staff_camera_active(client_id);
-        if staff_cam {
+        // A dead or downed admin is not hovering any more: the client drops the staff camera
+        // then, so everyone sees them again even before a script clears the bag.
+        let down = state.flags & player_flags::DEAD != 0
+            || matches!(
+                self.state_bags
+                    .get(BagTarget::Player(client_id), "player:downed"),
+                Some(BagValue::Bool(true))
+            );
+        if staff_cam && !down {
             state.flags |= player_flags::STAFF_HIDDEN;
         }
         // Reordered/duplicate UDP state must not roll back seat/vehicle/lag-comp.

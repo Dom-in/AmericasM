@@ -1815,6 +1815,18 @@ fn players_still_loading_in_cannot_be_hit() {
     place(&mut server, &mut alice, &mut bob, 0);
     assert_eq!(shoot(&mut server, &mut alice, &mut bob, 3), Some(false));
     assert_eq!(server.lag_comp().health(bob_id), health_hit);
+    assert_ne!(
+        server.client_state_flags(bob_id).unwrap_or(0) & player_flags::STAFF_HIDDEN,
+        0
+    );
+    // A dead admin is visible again even while the bag still says noclip.
+    place(&mut server, &mut alice, &mut bob, player_flags::DEAD);
+    assert_eq!(
+        server
+            .client_state_flags(bob_id)
+            .map(|f| f & player_flags::STAFF_HIDDEN),
+        Some(0)
+    );
     server.set_player_state_bag(bob_id, "admin:noclip", BagValue::Bool(false), true);
     place(&mut server, &mut alice, &mut bob, 0);
     assert_eq!(shoot(&mut server, &mut alice, &mut bob, 4), Some(true));
