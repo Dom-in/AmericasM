@@ -6767,6 +6767,22 @@ fn send_chat_line(rt: &mut AsiRuntime, text: &str, may_queue: bool) {
     let (cmd, rest) = trimmed
         .split_once(char::is_whitespace)
         .unwrap_or((trimmed, ""));
+    if cmd.eq_ignore_ascii_case("/streamreset") {
+        let endpoint = rt.last_connected_endpoint.clone();
+        let result = if !rest.trim().is_empty() {
+            "Usage: /streamreset".to_owned()
+        } else if endpoint.is_empty() {
+            "Connect to a server first.".to_owned()
+        } else {
+            match rt.stream_consent_store().forget(&endpoint) {
+                Ok(true) => "Stream choice cleared for the next join. Restart the game to unload mounted files.".to_owned(),
+                Ok(false) => "No saved stream choice for this server.".to_owned(),
+                Err(error) => format!("Could not clear the stream choice: {error}"),
+            }
+        };
+        crate::overlay_d3d12::push_console_log(result);
+        return;
+    }
     if cmd.eq_ignore_ascii_case("/gadget") {
         match crate::overlay_ui::parse_gadget_arg(rest) {
             Some(item) => {
@@ -15713,6 +15729,29 @@ mod tests {
         assert_eq!(rt.join_last_step, Some(JoinStep::LoadingWorld));
         log_join_without_overlay(&mut rt, true);
         assert_eq!(rt.join_last_step, Some(JoinStep::Enter));
+    }
+
+    #[test]
+    fn streamreset_forgets_only_the_current_server_for_the_next_join() {
+        use crate::stream_consent::{Choice, ConsentStore};
+        let dir = std::env::temp_dir().join(format!("am-reset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rt = AsiRuntime::new();
+        rt.last_connected_endpoint = "Play.Example.com:30120".into();
+        rt.stream_consent = Some(ConsentStore::load(&dir));
+        rt.stream_consent_store().set("other.example:30120", Choice::Allow);
+        for choice in [Choice::Skip, Choice::Allow] {
+            rt.stream_consent_store().set("play.example.com:30120", choice);
+            rt.stream_answer = Some(choice);
+            send_chat_line(&mut rt, "/StreamReset", true);
+            assert_eq!(rt.stream_answer, Some(choice));
+            assert!(rt.pending_console_commands.is_empty());
+            assert_eq!(rt.stream_consent_store().get("play.example.com:30120"), None);
+            let saved = ConsentStore::load(&dir);
+            assert_eq!(saved.get("play.example.com:30120"), None);
+            assert_eq!(saved.get("other.example:30120"), Some(Choice::Allow));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
