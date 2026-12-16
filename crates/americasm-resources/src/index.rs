@@ -826,6 +826,16 @@ impl ResourceCatalog {
         self.prepare = Some(prepare);
     }
 
+    /// Copies the resources needed to stage a reload on a worker without sharing live state.
+    pub fn reload_snapshot(&self, prepare: PrepareBundle) -> Self {
+        Self {
+            discovered: self.discovered.clone(),
+            running: self.running.clone(),
+            prepare: Some(prepare),
+            ..Self::new(&self.resources_dir)
+        }
+    }
+
     fn prepare(&self, bundle: &mut ResourceBundle) -> Result<(), ResourceError> {
         match &self.prepare {
             Some(prepare) => prepare(bundle, &self.discovered),
