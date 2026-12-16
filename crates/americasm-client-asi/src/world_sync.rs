@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod deform;
 pub(crate) mod local_state;
 pub(crate) mod remote_ped;
 pub(crate) mod server_ped_bodies;
@@ -3490,6 +3491,10 @@ pub struct StandaloneWorldSync {
     condition_owned_synced: HashSet<NetEntityId>,
     /// Condition put on each copy of another player's car.
     condition_copies: HashMap<NetEntityId, crate::vehicle_condition::CopyCondition>,
+    /// Dents the local driver last sent (see [`Self::sync_vehicle_deform`]).
+    deform_sent: HashMap<NetEntityId, deform::DeformSent>,
+    /// Dents written into each copy of another player's car.
+    deform_copies: HashMap<NetEntityId, deform::DeformCopy>,
     condition_epoch: Option<Instant>,
     /// Car look sync: when each car's look is next checked, and the copy it was planned for.
     look_next_check: HashMap<NetEntityId, (u64, u32)>,
@@ -4040,6 +4045,96 @@ impl StandaloneWorldSync {
                 }
             }
             copy.applied(want, &ops);
+        }
+        unsafe { self.sync_vehicle_deform(base, cv, reading, remote_vehicles, transport, now_ms) };
+    }
+
+    /// Dent sync (`V4_VEHICLE_DEFORM`): the car we drive sends the dent cage points that moved;
+    /// every copy of another player's car gets the server's dents, and again whenever the engine
+    /// changes them under us.
+    ///
+    /// # Safety
+    /// Main script thread only, while `base`/`cv` describe the running game.
+    unsafe fn sync_vehicle_deform(
+        &mut self,
+        base: usize,
+        cv: &ResolvedCombatVehicleSync,
+        driven: Option<(NetEntityId, usize)>,
+        remote_vehicles: &[(NetEntityId, VehicleState)],
+        transport: &mut americasm_proto::ClientTransport,
+        now_ms: u64,
+    ) {
+        if !transport
+            .negotiated_lmp3_caps()
+            .contains(americasm_proto::lmp3::Lmp3Capabilities::V4_VEHICLE_DEFORM)
+        {
+            return;
+        }
+        self.deform_sent
+            .retain(|id, _| driven.is_some_and(|(d, _)| d == *id));
+        if let Some((id, ptr)) = driven {
+            let st = self.deform_sent.entry(id).or_insert_with(|| {
+                deform::DeformSent::seeded(transport.vehicle_deform(id).map(|(s, _)| s))
+            });
+            if now_ms >= st.next_ms {
+                st.next_ms = now_ms + deform::SEND_EVERY_MS;
+                let key = unsafe { deform::cage_key(base, cv, ptr) };
+                let wires = match key {
+                    Some((0, _)) => {
+                        st.key = key;
+                        st.pending = false;
+                        deform::plan_clear(id, &mut st.sent).into_iter().collect()
+                    }
+                    Some(k) if key != st.key || st.pending => {
+                        match unsafe { deform::read_offsets(base, cv, ptr) } {
+                            Some(now) => {
+                                st.key = Some(k);
+                                let (wires, more) = deform::plan_send(
+                                    id,
+                                    &mut st.sent,
+                                    &now,
+                                    deform::EVENTS_PER_SEND,
+                                );
+                                st.pending = more;
+                                wires
+                            }
+                            None => Vec::new(),
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                for wire in &wires {
+                    if transport.send_vehicle_deform(wire).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.deform_copies
+            .retain(|id, _| self.vehicles.contains_key(id));
+        for (id, _) in remote_vehicles {
+            if driven.is_some_and(|(d, _)| d == *id) {
+                continue;
+            }
+            let (Some(rv), Some((want, rev))) =
+                (self.vehicles.get(id), transport.vehicle_deform(*id))
+            else {
+                continue;
+            };
+            let copy = self.deform_copies.entry(*id).or_default();
+            let mut due = copy.veh_ptr != rv.veh_ptr || copy.rev != rev;
+            if !due && now_ms >= copy.next_ms {
+                copy.next_ms = now_ms + deform::RECHECK_MS;
+                let key = unsafe { deform::cage_key(base, cv, rv.veh_ptr) };
+                due = key.is_some() && key != copy.key;
+            }
+            if due {
+                copy.key = unsafe { deform::write_offsets(base, cv, rv.veh_ptr, want) };
+                copy.veh_ptr = rv.veh_ptr;
+                copy.rev = rev;
+                copy.next_ms = now_ms + deform::RECHECK_MS;
+            }
         }
     }
 

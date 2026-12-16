@@ -2706,6 +2706,13 @@ impl ClientSlot {
             .contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED)
     }
 
+    /// Returns `true` when this peer negotiated `V4_VEHICLE_DEFORM` dent relay.
+    #[inline]
+    fn uses_vehicle_deform(&self) -> bool {
+        self.negotiated_lmp3_caps
+            .contains(Lmp3Capabilities::V4_VEHICLE_DEFORM)
+    }
+
     /// Returns `true` when this peer negotiated `V3_VEHICLE_TIMESTAMP` sender capture stamps.
     #[inline]
     fn uses_vehicle_timestamp(&self) -> bool {
@@ -3305,6 +3312,8 @@ pub struct Server {
     pending_vehicle_removals: Vec<NetEntityId>,
     /// Authoritative change-only extended vehicle damage/appearance state (`V3_VEHICLE_EXTENDED`).
     vehicle_extended: HashMap<NetEntityId, VehicleExtendedState>,
+    /// Latest dents per car (`V4_VEHICLE_DEFORM`), for players who see the car later.
+    vehicle_deform: HashMap<NetEntityId, americasm_proto::vehicle_deform::VehicleDeformState>,
     /// Per-shooter rate of hits on cars (`EVENT_LMP3_VEHICLE_SHOT`).
     vehicle_shot_rates: HashMap<PlayerId, americasm_proto::vehicle_shot::ShotRate>,
     /// Checks explosion reports before they are passed on (`explosion_sync`).
@@ -4416,6 +4425,7 @@ impl Server {
             vehicle_relay_stamps: HashMap::new(),
             pending_vehicle_removals: Vec::new(),
             vehicle_extended: HashMap::new(),
+            vehicle_deform: HashMap::new(),
             vehicle_shot_rates: HashMap::new(),
             explosion_guard: Default::default(),
             allowed_livery_hashes: BTreeSet::new(),
@@ -7862,6 +7872,7 @@ impl Server {
         self.vehicle_relay_stamps.remove(&net_id);
         self.last_broadcast_vehicles.remove(&net_id);
         self.vehicle_extended.remove(&net_id);
+        self.vehicle_deform.remove(&net_id);
         for client in self.clients.values_mut() {
             client.spawned_entities.remove(&net_id);
             if client.latest_state.veh_net_id == net_id {
@@ -15567,6 +15578,14 @@ impl Server {
             return;
         }
 
+        // 4.0 `V4_VEHICLE_DEFORM`: dents from the car's driver (or owner) to everyone who sees it.
+        if target == EventTarget::Server
+            && name == americasm_proto::vehicle_deform::EVENT_LMP3_VEHICLE_DEFORM
+        {
+            self.handle_vehicle_deform(sender_id, &payload, now);
+            return;
+        }
+
         // LMP3.1 `V3_VEHICLE_EXTENDED`: change-only extended vehicle damage/appearance relay.
         if target == EventTarget::Server && name == EVENT_LMP3_VEHICLE_EXT {
             if let Ok(mut incoming) = VehicleExtendedDelta::decode(&payload)
@@ -17595,6 +17614,35 @@ impl Server {
                     }
                 }
 
+                // Dents of cars that just came into view (`V4_VEHICLE_DEFORM`).
+                if lmp3_caps.contains(Lmp3Capabilities::V4_VEHICLE_DEFORM) {
+                    for &ent_id in &delta.entered {
+                        if (ent_id & PLAYER_SCOPE_TAG) != 0 {
+                            continue;
+                        }
+                        let nid = NetEntityId(ent_id);
+                        let wires = self
+                            .vehicle_deform
+                            .get(&nid)
+                            .map(|s| s.to_wires(nid))
+                            .unwrap_or_default();
+                        for wire in wires {
+                            let _ = self.queue_client_reliable(
+                                observer,
+                                ReliableLane::Events,
+                                ReliableMsg::NetEvent {
+                                    sender_id: PlayerId::SERVER,
+                                    target: EventTarget::Player(observer),
+                                    name: americasm_proto::vehicle_deform::EVENT_LMP3_VEHICLE_DEFORM
+                                        .to_owned(),
+                                    payload: wire.encode(),
+                                },
+                                now,
+                            );
+                        }
+                    }
+                }
+
                 // V3 peers negotiating `V3_VEHICLE_EXTENDED`: lazily send non-default extended
                 // vehicle state on `entityEnteredScope` (zero packets for untouched stock cars).
                 if lmp3_caps.contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED) {
@@ -19358,6 +19406,64 @@ impl Server {
             },
             now,
         );
+    }
+
+    /// A dent report: only from the car's seated driver or its owner, in the same routing
+    /// bucket. Kept for late viewers and forwarded to everyone who sees the car.
+    fn handle_vehicle_deform(&mut self, sender_id: PlayerId, payload: &[u8], now: Instant) {
+        use americasm_proto::vehicle_deform::{EVENT_LMP3_VEHICLE_DEFORM, VehicleDeformWire};
+        let Some(wire) = VehicleDeformWire::decode(payload) else {
+            return;
+        };
+        let net_id = wire.net_id;
+        let Some((sender_bucket, is_seated_driver)) = self.clients.get(&sender_id).map(|c| {
+            (
+                c.routing_bucket,
+                (c.latest_state.flags & player_flags::IN_VEHICLE) != 0
+                    && c.latest_state.veh_net_id == net_id
+                    && c.latest_state.seat_idx == 0,
+            )
+        }) else {
+            return;
+        };
+        let veh_exists = self.entity_authority.vehicle(net_id).is_some();
+        let is_owner = self.entity_authority.owner_of(net_id) == Some(sender_id);
+        if !veh_exists
+            || self.entity_authority.bucket_of(net_id) != sender_bucket
+            || (!is_owner && !is_seated_driver)
+        {
+            return;
+        }
+        if !self.vehicle_deform.entry(net_id).or_default().apply(&wire) {
+            return;
+        }
+        let encoded = wire.encode();
+        let recipients: Vec<PlayerId> = self
+            .clients
+            .values()
+            .filter(|c| {
+                c.player_id != sender_id
+                    && c.routing_bucket == sender_bucket
+                    && c.uses_vehicle_deform()
+                    && c.scoped_vehicles
+                        .binary_search_by_key(&net_id.raw(), |&(eid, _)| eid)
+                        .is_ok()
+            })
+            .map(|c| c.player_id)
+            .collect();
+        for peer_id in recipients {
+            let _ = self.queue_client_reliable(
+                peer_id,
+                ReliableLane::Events,
+                ReliableMsg::NetEvent {
+                    sender_id: PlayerId::SERVER,
+                    target: EventTarget::Player(peer_id),
+                    name: EVENT_LMP3_VEHICLE_DEFORM.to_owned(),
+                    payload: encoded.clone(),
+                },
+                now,
+            );
+        }
     }
 
     fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
