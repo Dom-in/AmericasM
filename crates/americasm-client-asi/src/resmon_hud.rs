@@ -1,17 +1,11 @@
-//! Native Rust `F8 resmon 1` real-time per-resource performance HUD (`L5a`).
+//! The resource monitor window (`resmon`): one row per client resource with its script time,
+//! memory and streamed files. Samples are collected in Rust, without polling Lua.
 //!
-//! Collects per-resource CPU (`µs/tick`, rolling `p99 µs`, peak, and fixed-capacity 48-sample
-//! sparkline ring) and memory (`KiB`) metrics directly inside Rust with **zero Lua polling** and
-//! renders a crisp industrial HUD panel onto [`OverlayCanvas`].
-//!
-//! Color thresholds match AmericasM's release tick watchdog budget (`480 µs`):
-//! - Green (`#68A829`): `< 250 µs/tick`
-//! - Amber (`#E8A838`): `250..480 µs/tick`
-//! - Red (`#E04848`): `>= 480 µs/tick`
+//! Script times turn amber at 250 us a frame and red at the script watchdog's budget (480 us).
 
 use std::collections::BTreeMap;
 
-use crate::overlay_ui::{OverlayCanvas, OverlayFont, PixelRect};
+use crate::overlay_ui::{HitRect, OverlayCanvas, OverlayFont, PixelRect};
 
 /// Warning threshold in microseconds per tick (amber band starts at `250 µs`).
 pub const RESMON_WARN_US: u32 = 250;
@@ -22,21 +16,20 @@ pub const RESMON_CRIT_US: u32 = 480;
 /// Fixed sparkline history depth per resource (zero per-tick heap growth).
 pub const SPARKLINE_SAMPLES: usize = 48;
 
-/// Maximum resource rows rendered inside the HUD before showing a `+N more` footer.
-pub const MAX_VISIBLE_ROWS: usize = 16;
+/// Most rows the window shows at once; the rest scroll.
+pub const MAX_VISIBLE_ROWS: usize = 10;
 
-// Industrial AmericasM HUD palette (RGBA8, opaque Flat Industrial panel).
-pub const COL_RESMON_BG: [u8; 4] = [16, 24, 33, 255];
-pub const COL_RESMON_HEADER: [u8; 4] = [22, 34, 48, 255];
-pub const COL_RESMON_ROW_ALT: [u8; 4] = [26, 39, 54, 255];
-pub const COL_RESMON_BORDER: [u8; 4] = [56, 74, 94, 255];
-pub const COL_RESMON_TEXT: [u8; 4] = [232, 238, 245, 255];
-pub const COL_RESMON_MUTED: [u8; 4] = [148, 166, 186, 255];
-pub const COL_RESMON_GREEN: [u8; 4] = [104, 168, 41, 255];
+pub const COL_RESMON_TITLE: [u8; 4] = [0x4F, 0xB3, 0xEE, 0xFF];
+const COL_RESMON_BG: [u8; 4] = [0x16, 0x18, 0x1D, 0xD2];
+const COL_RESMON_HEADER: [u8; 4] = [0x2A, 0x2E, 0x36, 0xEE];
+const COL_RESMON_ROW_ALT: [u8; 4] = [0x24, 0x27, 0x2D, 0xD2];
+const COL_RESMON_GRID: [u8; 4] = [0x3A, 0x3E, 0x47, 0xFF];
+const COL_RESMON_TEXT: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
+const COL_RESMON_GRAPH: [u8; 4] = [0xC8, 0xCC, 0xD2, 0xFF];
+const COL_RESMON_THUMB: [u8; 4] = [0x5A, 0x62, 0x70, 0xFF];
+pub const COL_RESMON_GREEN: [u8; 4] = [0x12, 0xE0, 0x12, 0xFF];
 pub const COL_RESMON_AMBER: [u8; 4] = [232, 168, 56, 255];
-pub const COL_RESMON_RED: [u8; 4] = [224, 72, 72, 255];
-pub const COL_RESMON_TRACK: [u8; 4] = [34, 48, 64, 255];
-pub const COL_RESMON_BUDGET_LINE: [u8; 4] = [224, 72, 72, 128];
+pub const COL_RESMON_RED: [u8; 4] = [0xFF, 0x50, 0x50, 0xFF];
 
 /// Color severity bucket for per-resource CPU timing.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -76,10 +69,11 @@ impl ResmonSeverity {
 /// Active sort column for the `F8 resmon` HUD.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum ResmonSort {
-    #[default]
     Cpu,
     P99,
     Mem,
+    Stream,
+    #[default]
     Name,
 }
 
@@ -88,19 +82,21 @@ impl ResmonSort {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "cpu" | "us" | "time" => Some(Self::Cpu),
-            "p99" => Some(Self::P99),
+            "p99" | "peak" => Some(Self::P99),
             "mem" | "memory" | "ram" | "kib" => Some(Self::Mem),
+            "stream" | "streaming" => Some(Self::Stream),
             "name" | "alpha" => Some(Self::Name),
             _ => None,
         }
     }
 
-    /// Short uppercase badge label rendered in the HUD header.
+    /// The sort's name in upper case (`resmon sort` echoes it).
     pub const fn label(self) -> &'static str {
         match self {
             Self::Cpu => "CPU",
             Self::P99 => "P99",
             Self::Mem => "MEM",
+            Self::Stream => "STREAM",
             Self::Name => "NAME",
         }
     }
@@ -124,7 +120,7 @@ pub struct ResmonState {
 
 impl ResmonState {
     /// Parses and applies an `F8` console command line (`resmon 1`, `resmon 0`,
-    /// `resmon sort cpu|mem|p99|name`, `resmon reset`, or bare `resmon` toggle).
+    /// `resmon sort cpu|peak|mem|stream|name`, `resmon reset`, or bare `resmon` toggle).
     ///
     /// Returns `None` if `raw` is not a `resmon` command.
     pub fn apply_command(&mut self, raw: &str) -> Option<ResmonCommandOutcome> {
@@ -176,7 +172,7 @@ impl ResmonState {
                     })
                 } else {
                     Some(ResmonCommandOutcome {
-                        message: "usage: resmon sort cpu|p99|mem|name".to_owned(),
+                        message: "usage: resmon sort cpu|peak|mem|stream|name".to_owned(),
                         reset_collector: false,
                     })
                 }
@@ -186,7 +182,7 @@ impl ResmonState {
                 reset_collector: true,
             }),
             Some(_) => Some(ResmonCommandOutcome {
-                message: "usage: resmon [1|0|sort cpu|p99|mem|name|reset]".to_owned(),
+                message: "usage: resmon [1|0|sort cpu|peak|mem|stream|name|reset]".to_owned(),
                 reset_collector: false,
             }),
         }
@@ -199,6 +195,9 @@ struct ResourceMetricsEntry {
     last_us: u32,
     ema_us: f32,
     peak_us: u32,
+    /// Slowest recent frame and streamed bytes, when the caller knows them.
+    recent_peak_us: Option<u32>,
+    stream_bytes: u64,
     mem_kib: u64,
     ring: [u32; SPARKLINE_SAMPLES],
     write_idx: usize,
@@ -211,6 +210,8 @@ impl Default for ResourceMetricsEntry {
             last_us: 0,
             ema_us: 0.0,
             peak_us: 0,
+            recent_peak_us: None,
+            stream_bytes: 0,
             mem_kib: 0,
             ring: [0; SPARKLINE_SAMPLES],
             write_idx: 0,
@@ -271,6 +272,7 @@ pub struct ResourcePerfRow {
     pub p99_us: u32,
     pub peak_us: u32,
     pub mem_kib: u64,
+    pub stream_bytes: u64,
     pub severity: ResmonSeverity,
     pub sparkline_us: Vec<u32>,
 }
@@ -306,6 +308,14 @@ impl ResmonCollector {
         entry.record(cpu_us, mem_kib);
     }
 
+    /// Sets the slowest recent frame and the streamed bytes of a recorded resource.
+    pub fn set_details(&mut self, resource: &str, recent_peak_us: u32, stream_bytes: u64) {
+        if let Some(entry) = self.resources.get_mut(resource) {
+            entry.recent_peak_us = Some(recent_peak_us);
+            entry.stream_bytes = stream_bytes;
+        }
+    }
+
     /// Removes a stopped resource from the monitor.
     pub fn remove_resource(&mut self, resource: &str) {
         self.resources.remove(resource);
@@ -337,7 +347,7 @@ impl ResmonCollector {
         let mut total_mem_kib: u64 = 0;
         let mut rows = Vec::with_capacity(self.resources.len());
         for (name, entry) in &self.resources {
-            let p99 = entry.p99_us();
+            let p99 = entry.recent_peak_us.unwrap_or_else(|| entry.p99_us());
             let avg = entry.ema_us.round().max(0.0) as u32;
             total_cpu_us = total_cpu_us.saturating_add(entry.last_us);
             total_mem_kib = total_mem_kib.saturating_add(entry.mem_kib);
@@ -348,6 +358,7 @@ impl ResmonCollector {
                 p99_us: p99,
                 peak_us: entry.peak_us,
                 mem_kib: entry.mem_kib,
+                stream_bytes: entry.stream_bytes,
                 severity: ResmonSeverity::from_cpu_us(entry.last_us.max(p99)),
                 sparkline_us: entry.ordered_samples(),
             });
@@ -368,6 +379,10 @@ impl ResmonCollector {
                 .cmp(&a.mem_kib)
                 .then_with(|| b.last_us.cmp(&a.last_us))
                 .then_with(|| a.name.cmp(&b.name)),
+            ResmonSort::Stream => b
+                .stream_bytes
+                .cmp(&a.stream_bytes)
+                .then_with(|| a.name.cmp(&b.name)),
             ResmonSort::Name => a.name.cmp(&b.name),
         });
         ResmonSnapshot {
@@ -378,306 +393,240 @@ impl ResmonCollector {
     }
 }
 
-/// Formats a memory footprint in KiB cleanly (`"512 KiB"` or `"2.4 MiB"`).
+/// Formats a size as `12.00 KiB` or `2.40 MiB`.
 pub fn format_mem_kib(mem_kib: u64) -> String {
     if mem_kib >= 1024 {
-        format!("{:.1} MiB", (mem_kib as f64) / 1024.0)
+        format!("{:.2} MiB", (mem_kib as f64) / 1024.0)
     } else {
-        format!("{mem_kib} KiB")
+        format!("{:.2} KiB", mem_kib as f64)
     }
 }
 
-/// Renders the native `F8 resmon 1` performance HUD onto `canvas`.
-///
-/// Returns `None` immediately (0 pixels touched) when `!state.visible` or the canvas is too small.
-pub fn draw_resmon_hud(
+fn format_stream(bytes: u64) -> String {
+    if bytes == 0 {
+        "-".to_owned()
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} KiB", bytes as f64 / 1024.0)
+    }
+}
+
+/// The columns: title, share of the width, and what a click on the title sorts by.
+const COLUMNS: [(&str, i32, ResmonSort); 6] = [
+    ("Resource", 230, ResmonSort::Name),
+    ("CPU msec", 160, ResmonSort::Cpu),
+    ("Time %", 90, ResmonSort::Cpu),
+    ("Peak msec", 100, ResmonSort::P99),
+    ("Memory", 110, ResmonSort::Mem),
+    ("Streaming", 110, ResmonSort::Stream),
+];
+const WINDOW_W: i32 = 820;
+const TITLE_H: i32 = 26;
+const HEADER_H: i32 = 22;
+const ROW_H: i32 = 22;
+const SCROLLBAR_W: i32 = 8;
+const FONT_PX: u16 = 14;
+
+/// Where the window is and what of it shows.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResmonWindow {
+    /// Top left corner once the player moved it.
+    pub pos: Option<(i32, i32)>,
+    /// Only the title bar shows.
+    pub collapsed: bool,
+    /// Rows scrolled past.
+    pub scroll: usize,
+    /// While the title bar is dragged: the cursor's offset from the window's corner.
+    pub grab: Option<(i32, i32)>,
+}
+
+/// What [`draw_resmon_window`] drew, in logical pixels.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResmonLayout {
+    pub window: HitRect,
+    pub title: HitRect,
+    pub collapse: HitRect,
+    pub close: HitRect,
+    /// The column titles and what they sort by.
+    pub headers: Vec<(HitRect, ResmonSort)>,
+    /// Most rows the window can be scrolled by.
+    pub max_scroll: usize,
+}
+
+impl ResmonLayout {
+    pub fn rect(&self) -> Option<PixelRect> {
+        let r = self.window;
+        PixelRect::new(r.x as u32, r.y as u32, (r.x + r.w) as u32, (r.y + r.h) as u32)
+    }
+}
+
+fn cell(canvas: &mut OverlayCanvas, x: i32, y: i32, w: i32, text: &str, color: [u8; 4]) {
+    canvas.draw_text_clipped(
+        x + 6,
+        y + 3,
+        (w - 8).max(0),
+        text,
+        OverlayFont::Consolas,
+        FONT_PX,
+        500,
+        color,
+    );
+}
+
+/// The recent script times as a thin line; flat at the bottom for an idle resource.
+fn graph(canvas: &mut OverlayCanvas, x: i32, y: i32, w: i32, h: i32, samples: &[u32]) {
+    if w < 2 {
+        return;
+    }
+    let top = samples.iter().copied().max().unwrap_or(0).max(RESMON_CRIT_US);
+    let level = |us: u32| y + h - 1 - (i64::from(us) * i64::from(h - 1) / i64::from(top)) as i32;
+    let mut before = None;
+    for px in 0..w {
+        let us = match samples.len() {
+            0 => 0,
+            n => samples[(px as usize * (n - 1)) / (w as usize - 1)],
+        };
+        let at = level(us);
+        let from: i32 = before.unwrap_or(at);
+        canvas.fill_rect(x + px, at.min(from), 1, (at - from).abs() + 1, COL_RESMON_GRAPH);
+        before = Some(at);
+    }
+}
+
+/// Draws the window. `frame_us` is the length of one game frame, for the time share.
+/// `None` when it is off or the canvas is too small.
+pub fn draw_resmon_window(
     canvas: &mut OverlayCanvas,
     state: &ResmonState,
+    window: &ResmonWindow,
     snapshot: &ResmonSnapshot,
-) -> Option<PixelRect> {
+    frame_us: f32,
+) -> Option<ResmonLayout> {
     if !state.visible || canvas.width < 320 || canvas.height < 200 {
         return None;
     }
-
-    let cw = canvas.width as i32;
-    let ch = canvas.height as i32;
-    let margin = 16i32;
-    let panel_w = 540i32.min(cw - margin * 2);
-    let visible_rows = snapshot.rows.len().min(MAX_VISIBLE_ROWS);
-    let overflow = snapshot.rows.len().saturating_sub(visible_rows);
-
-    let header_h = 34i32;
-    let col_header_h = 22i32;
-    let row_h = 24i32;
-    let body_rows = visible_rows.max(1) as i32;
-    let footer_h = if overflow > 0 { 22 } else { 8 };
-    let panel_h = (header_h + col_header_h + body_rows * row_h + footer_h).min(ch - margin * 2);
-
-    // Top-left anchor (`x0 = 16, y0 = 16`) avoids colliding with the top-right Economy CASH/BANK
-    // HUD while keeping the opaque Flat Industrial panel anchored cleanly in the safe corner.
-    let x0 = margin;
-    let y0 = margin;
-    let panel_right = x0 + panel_w;
-
-    // Panel backdrop + border + brand top accent bar.
-    canvas.fill_rect(x0, y0, panel_w, panel_h, COL_RESMON_BG);
-    canvas.fill_rect(x0, y0, panel_w, header_h, COL_RESMON_HEADER);
-    canvas.fill_rect(x0, y0, panel_w, 3, COL_RESMON_GREEN);
-    canvas.stroke_rect(x0, y0, panel_w, panel_h, 1, COL_RESMON_BORDER);
-
-    // Header title & totals (clamped strictly inside `[x0 + 10, panel_right - 10]`).
-    let total_sev = ResmonSeverity::from_cpu_us(snapshot.total_cpu_us);
-    let header_left = format!("RESMON  [SORT: {}]", state.sort.label());
-    let right_w = (panel_w / 2 - 12).clamp(110, 225);
-    let right_x = (panel_right - right_w - 8).max(x0 + 10);
-    let left_w = (right_x - (x0 + 10) - 6).max(60);
-    canvas.draw_text_clipped(
-        x0 + 10,
-        y0 + 9,
-        left_w,
-        &header_left,
-        OverlayFont::Consolas,
-        13,
-        700,
-        COL_RESMON_TEXT,
-    );
-    let header_right = format!(
-        "TOTAL {} us/t  |  {}",
-        snapshot.total_cpu_us,
-        format_mem_kib(snapshot.total_mem_kib)
-    );
-    canvas.draw_text_clipped(
-        right_x,
-        y0 + 9,
-        (panel_right - right_x - 8).max(0),
-        &header_right,
-        OverlayFont::Consolas,
-        12,
-        600,
-        total_sev.color(),
-    );
-
-    // Responsive column layout: keep every column clipped within `[x0, panel_right - 10]`.
-    // On narrow viewports (`panel_w < 430`), omit the sparkline column rather than overflowing.
-    let col_y = y0 + header_h + 4;
-    let show_spark = panel_w >= 430;
-    let (
-        col_name_x,
-        name_w,
-        col_cpu_x,
-        cpu_w,
-        col_p99_x,
-        p99_w,
-        col_mem_x,
-        mem_w,
-        col_spark_x,
-        spark_w,
-    ) = if show_spark {
-        let name_x = x0 + 20;
-        let spark_w = (panel_w - 428).clamp(48, 120);
-        let spark_x = panel_right - 10 - spark_w;
-        let mem_w = 76;
-        let mem_x = spark_x - mem_w - 6;
-        let p99_w = 64;
-        let p99_x = mem_x - p99_w - 6;
-        let cpu_w = 64;
-        let cpu_x = p99_x - cpu_w - 6;
-        let name_w = (cpu_x - name_x - 6).max(56);
-        (name_x, name_w, cpu_x, cpu_w, p99_x, p99_w, mem_x, mem_w, spark_x, spark_w)
+    let (cw, ch) = (canvas.width as i32, canvas.height as i32);
+    let w = WINDOW_W.min(cw - 32);
+    let fit = ((ch - 32 - TITLE_H - HEADER_H) / ROW_H).max(1) as usize;
+    let visible = snapshot.rows.len().min(MAX_VISIBLE_ROWS).min(fit);
+    let max_scroll = snapshot.rows.len() - visible;
+    let h = if window.collapsed {
+        TITLE_H
     } else {
-        let name_x = x0 + 20;
-        let mem_w = 64;
-        let mem_x = (panel_right - 10 - mem_w).max(name_x + 120);
-        let p99_w = 56;
-        let p99_x = (mem_x - p99_w - 4).max(name_x + 64);
-        let cpu_w = 56;
-        let cpu_x = (p99_x - cpu_w - 4).max(name_x + 48);
-        let name_w = (cpu_x - name_x - 4).max(40);
-        (name_x, name_w, cpu_x, cpu_w, p99_x, p99_w, mem_x, mem_w, panel_right, 0)
+        TITLE_H + HEADER_H + visible.max(1) as i32 * ROW_H + 2
     };
+    // Starts below the console, so both can be used together.
+    let (x, y) = window.pos.unwrap_or((24, (ch / 2).clamp(220, 480) + 12));
+    let x = x.clamp(0, (cw - w).max(0));
+    let y = y.clamp(0, (ch - h).max(0));
 
-    canvas.draw_text_clipped(
-        col_name_x,
-        col_y,
-        name_w,
-        "RESOURCE",
-        OverlayFont::Consolas,
-        11,
-        600,
-        COL_RESMON_MUTED,
-    );
-    canvas.draw_text_clipped(
-        col_cpu_x,
-        col_y,
-        cpu_w,
-        "CPU us",
-        OverlayFont::Consolas,
-        11,
-        600,
-        COL_RESMON_MUTED,
-    );
-    canvas.draw_text_clipped(
-        col_p99_x,
-        col_y,
-        p99_w,
-        "P99 us",
-        OverlayFont::Consolas,
-        11,
-        600,
-        COL_RESMON_MUTED,
-    );
-    canvas.draw_text_clipped(
-        col_mem_x,
-        col_y,
-        (panel_right - 10 - col_mem_x).min(mem_w).max(0),
-        "MEM",
-        OverlayFont::Consolas,
-        11,
-        600,
-        COL_RESMON_MUTED,
-    );
-    if show_spark && spark_w > 0 {
-        canvas.draw_text_clipped(
-            col_spark_x,
-            col_y,
-            spark_w,
-            "SPARKLINE",
-            OverlayFont::Consolas,
-            11,
-            600,
-            COL_RESMON_MUTED,
-        );
-    }
-    canvas.fill_rect(x0 + 1, y0 + header_h + col_header_h - 1, panel_w - 2, 1, COL_RESMON_BORDER);
-
-    let list_y = y0 + header_h + col_header_h;
-    if snapshot.rows.is_empty() {
-        canvas.draw_text_clipped(
-            col_name_x,
-            list_y + 5,
-            (panel_w - 30).max(0),
-            "No active client resources reporting tick timings.",
-            OverlayFont::Consolas,
-            12,
-            400,
-            COL_RESMON_MUTED,
-        );
-    } else {
-        for (idx, row) in snapshot.rows.iter().take(visible_rows).enumerate() {
-            let ry = list_y + (idx as i32) * row_h;
-            if ry + row_h > y0 + panel_h {
-                break;
-            }
-            if idx % 2 == 1 {
-                canvas.fill_rect(x0 + 1, ry, panel_w - 2, row_h, COL_RESMON_ROW_ALT);
-            }
-
-            // Status pip.
-            canvas.fill_rect(x0 + 8, ry + 7, 6, 10, row.severity.color());
-
-            // Resource name, CPU us, P99 us, Mem.
-            canvas.draw_text_clipped(
-                col_name_x,
-                ry + 5,
-                name_w,
-                &row.name,
-                OverlayFont::Consolas,
-                12,
-                500,
-                COL_RESMON_TEXT,
-            );
-            let cpu_col = ResmonSeverity::from_cpu_us(row.last_us).color();
-            let p99_col = ResmonSeverity::from_cpu_us(row.p99_us).color();
-            canvas.draw_text_clipped(
-                col_cpu_x,
-                ry + 5,
-                cpu_w,
-                &format!("{:>4} us", row.last_us),
-                OverlayFont::Consolas,
-                12,
-                600,
-                cpu_col,
-            );
-            canvas.draw_text_clipped(
-                col_p99_x,
-                ry + 5,
-                p99_w,
-                &format!("{:>4} us", row.p99_us),
-                OverlayFont::Consolas,
-                12,
-                500,
-                p99_col,
-            );
-            canvas.draw_text_clipped(
-                col_mem_x,
-                ry + 5,
-                (panel_right - 10 - col_mem_x).min(mem_w).max(0),
-                &format_mem_kib(row.mem_kib),
-                OverlayFont::Consolas,
-                12,
-                400,
-                COL_RESMON_TEXT,
-            );
-
-            // Sparkline bar track + 480 us budget guideline + per-sample bars (wide viewports only).
-            if show_spark && spark_w > 0 {
-                let spark_y = ry + 4;
-                let spark_h = row_h - 8;
-                canvas.fill_rect(col_spark_x, spark_y, spark_w, spark_h, COL_RESMON_TRACK);
-                let max_scale_us = (RESMON_CRIT_US + 160).max(row.peak_us.min(1200));
-                let budget_frac = (RESMON_CRIT_US as f32 / max_scale_us as f32).clamp(0.0, 1.0);
-                let budget_y = spark_y + spark_h - ((spark_h as f32) * budget_frac).round() as i32;
-                canvas.fill_rect(
-                    col_spark_x,
-                    budget_y.clamp(spark_y, spark_y + spark_h - 1),
-                    spark_w,
-                    1,
-                    COL_RESMON_BUDGET_LINE,
-                );
-
-                if !row.sparkline_us.is_empty() {
-                    let n = row.sparkline_us.len();
-                    let bar_step = (spark_w / SPARKLINE_SAMPLES as i32).max(2);
-                    let max_bars = (spark_w / bar_step).max(1) as usize;
-                    let slice = if n > max_bars {
-                        &row.sparkline_us[n - max_bars..]
-                    } else {
-                        &row.sparkline_us[..]
-                    };
-                    let start_x = col_spark_x + spark_w - (slice.len() as i32) * bar_step;
-                    for (i, &sample_us) in slice.iter().enumerate() {
-                        let frac = (sample_us as f32 / max_scale_us as f32).clamp(0.0, 1.0);
-                        let bh = ((spark_h as f32) * frac).round().max(1.0) as i32;
-                        let bx = start_x + (i as i32) * bar_step;
-                        let by = spark_y + spark_h - bh;
-                        let col = ResmonSeverity::from_cpu_us(sample_us).color();
-                        canvas.fill_rect(bx, by, (bar_step - 1).max(1), bh, col);
-                    }
-                }
-            }
+    canvas.fill_rect(x, y, w, TITLE_H, COL_RESMON_TITLE);
+    let cy = y + TITLE_H / 2;
+    let arrow = x + 14;
+    for i in 0..6 {
+        if window.collapsed {
+            canvas.fill_rect(arrow - 3 + i, cy - 5 + i, 1, (11 - 2 * i).max(1), COL_RESMON_TEXT);
+        } else {
+            canvas.fill_rect(arrow - 5 + i, cy - 3 + i, (11 - 2 * i).max(1), 1, COL_RESMON_TEXT);
         }
     }
-
-    if overflow > 0 {
-        let fy = y0 + panel_h - 18;
-        canvas.draw_text_clipped(
-            col_name_x,
-            fy,
-            panel_w - 24,
-            &format!("+{overflow} more resources (use `resmon sort cpu|mem|p99`)"),
-            OverlayFont::Consolas,
-            11,
-            400,
-            COL_RESMON_MUTED,
-        );
+    canvas.draw_text_clipped(
+        x + 28,
+        y + 4,
+        w - 60,
+        "Resource Monitor",
+        OverlayFont::Consolas,
+        15,
+        600,
+        COL_RESMON_TEXT,
+    );
+    let cross = x + w - 15;
+    for i in -5..=5 {
+        canvas.fill_rect(cross + i, cy + i, 2, 1, COL_RESMON_TEXT);
+        canvas.fill_rect(cross + i, cy - i, 2, 1, COL_RESMON_TEXT);
+    }
+    let mut layout = ResmonLayout {
+        window: HitRect::new(x, y, w, h),
+        title: HitRect::new(x, y, w, TITLE_H),
+        collapse: HitRect::new(x, y, 28, TITLE_H),
+        close: HitRect::new(x + w - 28, y, 28, TITLE_H),
+        headers: Vec::new(),
+        max_scroll,
+    };
+    if window.collapsed {
+        return Some(layout);
     }
 
-    PixelRect::new(
-        x0 as u32,
-        y0 as u32,
-        (x0 + panel_w) as u32,
-        (y0 + panel_h) as u32,
-    )
+    let body_y = y + TITLE_H;
+    canvas.fill_rect(x, body_y, w, h - TITLE_H, COL_RESMON_BG);
+    canvas.fill_rect(x, body_y, w, HEADER_H, COL_RESMON_HEADER);
+
+    let inner = w - SCROLLBAR_W - 2;
+    let total: i32 = COLUMNS.iter().map(|c| c.1).sum();
+    let mut cols = [(0i32, 0i32); COLUMNS.len()];
+    let mut left = 0;
+    for (slot, column) in cols.iter_mut().zip(COLUMNS) {
+        let next = left + column.1;
+        let (from, to) = (inner * left / total, inner * next / total);
+        *slot = (x + from, to - from);
+        left = next;
+    }
+    for (i, (&(cx, cwid), (title, _, sort))) in cols.iter().zip(COLUMNS).enumerate() {
+        // Two columns sort by script time; only the first is marked.
+        let marked = sort == state.sort && i != 2;
+        let color = if marked { COL_RESMON_TITLE } else { COL_RESMON_TEXT };
+        cell(canvas, cx, body_y, cwid, title, color);
+        layout.headers.push((HitRect::new(cx, body_y, cwid, HEADER_H), sort));
+    }
+
+    let rows_y = body_y + HEADER_H;
+    let scroll = window.scroll.min(max_scroll);
+    for (i, row) in snapshot.rows.iter().skip(scroll).take(visible).enumerate() {
+        let ry = rows_y + i as i32 * ROW_H;
+        if i % 2 == 1 {
+            canvas.fill_rect(x, ry, inner, ROW_H, COL_RESMON_ROW_ALT);
+        }
+        let ms = |us: u32| format!("{:.2} ms", us as f32 / 1000.0);
+        let tint = |us: u32| ResmonSeverity::from_cpu_us(us).color();
+        let share = if frame_us > 0.0 {
+            row.avg_us as f32 * 100.0 / frame_us
+        } else {
+            0.0
+        };
+        cell(canvas, cols[0].0, ry, cols[0].1, &row.name, COL_RESMON_TEXT);
+        cell(canvas, cols[1].0, ry, cols[1].1, &ms(row.avg_us), tint(row.avg_us));
+        let graph_x = cols[1].0 + 74;
+        graph(
+            canvas,
+            graph_x,
+            ry + 4,
+            cols[1].0 + cols[1].1 - graph_x - 6,
+            ROW_H - 7,
+            &row.sparkline_us,
+        );
+        cell(canvas, cols[2].0, ry, cols[2].1, &format!("{share:.2}%"), COL_RESMON_TEXT);
+        cell(canvas, cols[3].0, ry, cols[3].1, &ms(row.p99_us), tint(row.p99_us));
+        cell(canvas, cols[4].0, ry, cols[4].1, &format_mem_kib(row.mem_kib), COL_RESMON_TEXT);
+        cell(canvas, cols[5].0, ry, cols[5].1, &format_stream(row.stream_bytes), COL_RESMON_TEXT);
+        canvas.fill_rect(x, ry + ROW_H - 1, inner, 1, COL_RESMON_GRID);
+    }
+    if snapshot.rows.is_empty() {
+        cell(canvas, x, rows_y, inner, "No client scripts are running", COL_RESMON_TEXT);
+    } else {
+        for &(cx, _) in &cols[1..] {
+            canvas.fill_rect(cx, rows_y, 1, visible as i32 * ROW_H, COL_RESMON_GRID);
+        }
+    }
+    if max_scroll > 0 {
+        let track = visible as i32 * ROW_H;
+        let thumb = (track * visible as i32 / snapshot.rows.len() as i32).max(16);
+        let at = (track - thumb) * scroll as i32 / max_scroll as i32;
+        let bar_x = x + w - SCROLLBAR_W - 1;
+        canvas.fill_rect(bar_x, rows_y + at, SCROLLBAR_W, thumb, COL_RESMON_THUMB);
+    }
+    canvas.stroke_rect(x, y, w, h, 1, COL_RESMON_TITLE);
+    Some(layout)
 }
 
 #[cfg(test)]
@@ -688,7 +637,7 @@ mod tests {
     fn resmon_commands_toggle_visibility_sort_and_reset_cleanly() {
         let mut st = ResmonState::default();
         assert!(!st.visible);
-        assert_eq!(st.sort, ResmonSort::Cpu);
+        assert_eq!(st.sort, ResmonSort::Name);
 
         assert!(st.apply_command("help").is_none());
 
@@ -757,81 +706,92 @@ mod tests {
         assert_eq!(by_name.rows[2].name, "map_blips");
     }
 
+    fn visible(sort: ResmonSort) -> ResmonState {
+        ResmonState {
+            visible: true,
+            sort,
+        }
+    }
+
+    fn many(n: u32) -> ResmonCollector {
+        let mut col = ResmonCollector::new();
+        for i in 0..n {
+            let name = format!("res_{i:02}");
+            col.record_tick(&name, 10 + i * 30, 100 + u64::from(i));
+            col.set_details(&name, 20 + i * 40, u64::from(i) * 2048);
+        }
+        col
+    }
+
+    fn painted_outside(canvas: &OverlayCanvas, r: PixelRect) -> bool {
+        canvas.pixels.chunks_exact(4).enumerate().any(|(i, px)| {
+            let (x, y) = (i as u32 % canvas.width, i as u32 / canvas.width);
+            px[3] != 0 && !(x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1)
+        })
+    }
+
     #[test]
-    fn draw_resmon_hud_skips_when_hidden_and_renders_across_1080p_1440p_4k() {
+    fn the_window_is_off_until_shown_and_stays_in_its_frame_at_every_size() {
         let mut col = ResmonCollector::new();
         col.record_tick("core_ok", 90, 256);
         col.record_tick("warn_mod", 320, 1536);
-        col.record_tick("crit_mod", 610, 4096);
+        col.record_tick("a_very_long_resource_name_that_does_not_fit_its_column", 610, 4096);
         let snap = col.snapshot(ResmonSort::Cpu);
+        let window = ResmonWindow::default();
 
-        // Hidden HUD touches zero pixels.
-        let mut hidden_canvas = OverlayCanvas::new(1920, 1080);
-        let hidden_state = ResmonState::default();
-        assert_eq!(draw_resmon_hud(&mut hidden_canvas, &hidden_state, &snap), None);
-        assert!(hidden_canvas.pixels.iter().all(|&b| b == 0));
+        let mut canvas = OverlayCanvas::new(1920, 1080);
+        let off = ResmonState::default();
+        assert_eq!(draw_resmon_window(&mut canvas, &off, &window, &snap, 16_667.0), None);
+        assert!(canvas.pixels.iter().all(|&b| b == 0));
 
-        // Visible HUD renders cleanly inside bounds across 1080p, 1440p, and 4K with all 3
-        // severity color bands (green, amber, red) present in the rasterized buffer.
-        let visible_state = ResmonState {
-            visible: true,
-            sort: ResmonSort::Cpu,
-        };
-        for (w, h) in [(1920u32, 1080u32), (2560, 1440), (3840, 2160)] {
+        let on = visible(ResmonSort::Cpu);
+        for (w, h) in [(360u32, 240u32), (1280, 720), (1920, 1080), (2560, 1440)] {
             let mut canvas = OverlayCanvas::new(w, h);
-            let rect = draw_resmon_hud(&mut canvas, &visible_state, &snap)
-                .expect("visible resmon hud must return panel rect");
-            assert!(rect.x1 <= w && rect.y1 <= h, "rect out of bounds for {w}x{h}");
-            assert!(rect.width() >= 400 && rect.height() >= 100);
-
-            let mut saw_green = false;
-            let mut saw_amber = false;
-            let mut saw_red = false;
-            for px in canvas.pixels.chunks_exact(4) {
-                if px == COL_RESMON_GREEN {
-                    saw_green = true;
-                } else if px == COL_RESMON_AMBER {
-                    saw_amber = true;
-                } else if px == COL_RESMON_RED {
-                    saw_red = true;
-                }
+            let layout = draw_resmon_window(&mut canvas, &on, &window, &snap, 16_667.0).unwrap();
+            let rect = layout.rect().unwrap();
+            assert!(rect.x1 <= w && rect.y1 <= h, "{rect:?} at {w}x{h}");
+            assert!(!painted_outside(&canvas, rect), "painted outside at {w}x{h}");
+            for color in [COL_RESMON_GREEN, COL_RESMON_AMBER, COL_RESMON_RED] {
+                assert!(
+                    w < 1280 || canvas.pixels.chunks_exact(4).any(|px| px == color),
+                    "{color:?} missing at {w}x{h}"
+                );
             }
-            assert!(saw_green, "missing green healthy swatch at {w}x{h}");
-            assert!(saw_amber, "missing amber warning swatch at {w}x{h}");
-            assert!(saw_red, "missing red critical swatch at {w}x{h}");
-            assert_eq!(rect.x0, 16, "resmon must anchor top-left to avoid top-right HUD overlap");
-            assert_eq!(rect.y0, 16);
         }
     }
 
     #[test]
-    fn draw_resmon_hud_narrow_viewport_never_writes_outside_panel_rect() {
-        let mut col = ResmonCollector::new();
-        col.record_tick("very_long_resource_name_that_clips", 520, 4096);
-        let snap = col.snapshot(ResmonSort::Cpu);
-        let state = ResmonState {
-            visible: true,
-            sort: ResmonSort::Cpu,
+    fn long_lists_scroll_and_the_folded_window_is_only_its_title() {
+        let snap = many(25).snapshot(ResmonSort::Name);
+        let on = visible(ResmonSort::Name);
+        let draw = |window: ResmonWindow| {
+            let mut canvas = OverlayCanvas::new(1920, 1080);
+            let layout = draw_resmon_window(&mut canvas, &on, &window, &snap, 16_667.0).unwrap();
+            (canvas.pixels, layout)
         };
-        for (w, h) in [(360u32, 240u32), (480, 360)] {
-            let mut canvas = OverlayCanvas::new(w, h);
-            let rect = draw_resmon_hud(&mut canvas, &state, &snap).expect("rect");
-            assert_eq!(rect.x0, 16);
-            assert_eq!(rect.y0, 16);
-            assert!(rect.x1 <= w && rect.y1 <= h);
-            for y in 0..h {
-                for x in 0..w {
-                    let inside = x >= rect.x0 && x < rect.x1 && y >= rect.y0 && y < rect.y1;
-                    if !inside {
-                        let idx = ((y * w + x) * 4) as usize;
-                        assert_eq!(
-                            canvas.pixels[idx + 3],
-                            0,
-                            "pixel ({x},{y}) painted outside panel rect {rect:?} at {w}x{h}"
-                        );
-                    }
-                }
-            }
-        }
+        let (top, layout) = draw(ResmonWindow::default());
+        assert_eq!(layout.max_scroll, 25 - MAX_VISIBLE_ROWS);
+        assert_eq!(layout.headers.len(), COLUMNS.len());
+        let (end, _) = draw(ResmonWindow { scroll: 15, ..Default::default() });
+        let (past, _) = draw(ResmonWindow { scroll: 900, ..Default::default() });
+        assert!(top != end);
+        assert!(end == past, "scrolling stops at the last row");
+
+        let (_, folded) = draw(ResmonWindow { collapsed: true, ..Default::default() });
+        assert_eq!(folded.window, folded.title);
+        assert!(folded.headers.is_empty());
+
+        let (_, moved) = draw(ResmonWindow { pos: Some((5000, -40)), ..Default::default() });
+        assert_eq!((moved.window.x + moved.window.w, moved.window.y), (1920, 0));
+    }
+
+    #[test]
+    fn peak_and_streaming_come_from_the_runtime() {
+        let snap = many(4).snapshot(ResmonSort::Stream);
+        assert_eq!(snap.rows[0].name, "res_03");
+        assert_eq!((snap.rows[0].p99_us, snap.rows[0].stream_bytes), (140, 6144));
+        assert_eq!(format_stream(0), "-");
+        assert_eq!(format_stream(6144), "6.00 KiB");
+        assert_eq!(format_mem_kib(2560), "2.50 MiB");
     }
 }

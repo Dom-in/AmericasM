@@ -5935,6 +5935,13 @@ fn drain_overlay_commands(in_script_tick: bool) {
             OverlayCommand::ExportDiagnostics => {
                 export_diagnostics_from_runtime();
             }
+            OverlayCommand::OpenLog => {
+                let line = match crate::diag_log::open_in_editor() {
+                    Ok(path) => format!("OPENED {}", path.display()),
+                    Err(e) => format!("ERROR: could not open the log: {e}"),
+                };
+                crate::overlay_d3d12::push_console_log(line);
+            }
             OverlayCommand::EmergencyReleaseNuiFocus => {
                 crate::overlay_d3d12::set_nui_focus_state(false, false, false);
                 if let Ok(mut rt) = runtime_lock().try_lock() {
@@ -11251,6 +11258,7 @@ fn run_script_tick_inner(paused: bool) {
                     .is_none_or(|t| now.saturating_duration_since(t) >= RESMON_SAMPLE_EVERY)
                 {
                     rt_ref.resmon_sampled_at = Some(now);
+                    let streamed = rt_ref.resources.stream_bytes_by_resource();
                     rt_ref.resmon_entries = rt_ref
                         .resources
                         .resource_metrics_snapshot()
@@ -11262,6 +11270,7 @@ fn run_script_tick_inner(paused: bool) {
                                 m.last_tick_us
                             };
                             ResmonEntryRender {
+                                stream_bytes: streamed.get(&name).copied().unwrap_or(0),
                                 name,
                                 avg_us,
                                 peak_us: m.tick_p99_us.max(m.last_tick_us),

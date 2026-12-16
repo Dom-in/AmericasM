@@ -703,6 +703,11 @@ impl ClientResourceManager {
         self.vfs.streaming_manifest()
     }
 
+    /// The size of the `stream/` files each resource has mounted.
+    pub fn stream_bytes_by_resource(&self) -> BTreeMap<String, u64> {
+        self.vfs.stream_bytes_by_resource()
+    }
+
     /// Returns live per-resource client Lua metrics `(name, metrics, owned_handles)` for `F8 resmon`.
     pub fn resource_metrics_snapshot(&self) -> Vec<(String, ResourceMetrics, usize)> {
         let mut names: Vec<String> = self.active_bundles.keys().cloned().collect();

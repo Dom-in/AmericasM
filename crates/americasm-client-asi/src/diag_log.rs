@@ -547,6 +547,21 @@ pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url
     }
 }
 
+/// Opens this session's log in Notepad and returns its path. The path goes over as one argument,
+/// so nothing in it is run.
+pub fn open_in_editor() -> std::io::Result<PathBuf> {
+    let path = state_lock()
+        .lock()
+        .ok()
+        .and_then(|st| st.sinks.iter().find(|p| p.is_file()).cloned())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no log file yet"))?;
+    let windows = std::env::var_os("SystemRoot").map_or_else(|| r"C:\Windows".into(), PathBuf::from);
+    std::process::Command::new(windows.join("System32").join("notepad.exe"))
+        .arg(&path)
+        .spawn()?;
+    Ok(path)
+}
+
 /// What the writer thread is sent.
 pub enum WriterMsg {
     /// A formatted line for these files.

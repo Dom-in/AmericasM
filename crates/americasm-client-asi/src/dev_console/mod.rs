@@ -169,6 +169,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         false,
     ),
     cmd("clear", "clear", "Empty the console", false),
+    cmd("openlog", "openlog", "Open the client log in the text editor", false),
     cmd(
         "connect",
         "connect <host>",

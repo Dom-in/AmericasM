@@ -1,6 +1,6 @@
 //! Fast pre-indexed VFS hash mount table (`MountTable`) and PSO-safe `CStreaming` manifest.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -691,5 +691,20 @@ impl MountTable {
             .collect();
         entries.sort_by(|a, b| a.virtual_path.cmp(&b.virtual_path));
         StreamingManifest { entries }
+    }
+
+    /// The total size of each resource's mounted assets.
+    pub fn stream_bytes_by_resource(&self) -> BTreeMap<String, u64> {
+        let snap = Arc::clone(&self.snapshot.read().expect("vfs lock"));
+        let mut out = BTreeMap::new();
+        for e in &snap.entries {
+            match out.get_mut(&e.resource) {
+                Some(bytes) => *bytes += e.size_bytes,
+                None => {
+                    out.insert(e.resource.clone(), e.size_bytes);
+                }
+            }
+        }
+        out
     }
 }
