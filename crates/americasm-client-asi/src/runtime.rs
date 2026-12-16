@@ -2518,6 +2518,10 @@ pub struct AsiRuntime {
     creator_anchor: Option<([f32; 3], f32)>,
     /// Where the player stood when the Creator moved them to [`americasm_proto::CREATOR_STAGE`].
     creator_return: Option<([f32; 3], f32)>,
+    /// The last spot the server moved the player to this session (`SetPlayerCoords`). With a
+    /// deferred creator (asx-identity) that is the spawn the player picked, and the new
+    /// character lands there after the Creator.
+    last_server_placement: Option<([f32; 3], f32)>,
     /// The join spawn the server sent this session (`cta:spawn:ServerRespawn` with reason
     /// `join`). A new character lands there after the Creator rather than at
     /// [`americasm_proto::NEW_CHARACTER_SPAWN`].
@@ -3389,6 +3393,7 @@ impl AsiRuntime {
         PENDING_LOCAL_SHOTS.store(0, Ordering::Relaxed);
         self.pending_console_commands.clear();
         self.server_join_spawn = None;
+        self.last_server_placement = None;
         self.last_respawn_exec = None;
         self.landing_guard = None;
         self.death_loop_fix = None;
@@ -3592,6 +3597,7 @@ impl AsiRuntime {
             creator_auto_swapped: false,
             creator_anchor: None,
             creator_return: None,
+            last_server_placement: None,
             server_join_spawn: None,
             session_placement: None,
             move_keeper: crate::story_moves::MoveKeeper::default(),
@@ -9276,6 +9282,7 @@ fn run_script_tick_inner(paused: bool) {
             );
             if ok && driven.is_none() {
                 start_landing_guard(&mut rt, title, tp.pos, tp.heading, now);
+                rt.last_server_placement = Some((tp.pos, tp.heading));
             }
             // The server placed the player itself: that spot wins over the clean spawn.
             rt.session_placement = None;
@@ -9886,9 +9893,14 @@ fn run_script_tick_inner(paused: bool) {
                     if let Some(back) = rt.creator_return.take() {
                         // The Creator only opens for a new character: land it at the server's
                         // join spawn, else outside the airport terminal, else back where it was.
+                        // With a deferred creator the gamemode placed the player before the
+                        // Creator opened (the spawn they picked): that spot wins.
                         let slot = rt.transport.local_player_id().map_or(0, PlayerId::raw);
-                        let (pos, heading) = rt
-                            .server_join_spawn
+                        let picked = rt
+                            .last_server_placement
+                            .filter(|_| creator_deferred_by_server(&rt));
+                        let (pos, heading) = picked
+                            .or(rt.server_join_spawn)
                             .or(americasm_proto::new_character_landing(slot))
                             .unwrap_or(back);
                         let ok = unsafe {
@@ -9902,7 +9914,7 @@ fn run_script_tick_inner(paused: bool) {
                             // A spot next to the base can push the player up onto a roof: then
                             // they go to the base spot, which is proven clear.
                             let fallback = americasm_proto::NEW_CHARACTER_SPAWN
-                                .filter(|b| rt.server_join_spawn.is_none() && b.0 != pos);
+                                .filter(|b| picked.is_none() && rt.server_join_spawn.is_none() && b.0 != pos);
                             if let Some(guard) = rt.landing_guard.as_mut() {
                                 guard.fallback = fallback;
                             }
@@ -12870,6 +12882,13 @@ fn creator_waits_for_server(rt: &AsiRuntime) -> bool {
         .local_player_id()
         .and_then(|me| bags.get(BagTarget::Player(me), CREATOR_ACTIVE_BAG));
     creator_waits(bags.get(BagTarget::Global, CREATOR_DEFERRED_BAG), active)
+}
+
+fn creator_deferred_by_server(rt: &AsiRuntime) -> bool {
+    matches!(
+        rt.transport.state_bags().get(BagTarget::Global, CREATOR_DEFERRED_BAG),
+        Some(BagValue::Bool(true))
+    )
 }
 
 fn creator_waits(deferred: Option<&BagValue>, active: Option<&BagValue>) -> bool {
