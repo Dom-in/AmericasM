@@ -168,7 +168,7 @@ impl TypeScriptStep {
         &self,
         bundle: &mut ResourceBundle,
         others: &BTreeMap<String, ResourceBundle>,
-        write_editor_files: bool,
+        starting: bool,
     ) -> Result<Option<americasm_typescript::Report>, americasm_resources::ResourceError> {
         let node = self.node.read().unwrap_or_else(|e| e.into_inner()).clone();
         if bundle.typescript_scripts().is_empty()
@@ -179,10 +179,12 @@ impl TypeScriptStep {
         {
             return Ok(None);
         }
-        if write_editor_files
-            && let Err(err) = americasm_typescript::write_editor_files(bundle, others)
-        {
-            tracing::warn!(resource = %bundle.name(), %err, "could not write the TypeScript editor files");
+        if starting {
+            // A failed start still needs the same export types when the watcher retries.
+            *self.others.lock().unwrap_or_else(|e| e.into_inner()) = others.clone();
+            if let Err(err) = americasm_typescript::write_editor_files(bundle, others) {
+                tracing::warn!(resource = %bundle.name(), %err, "could not write the TypeScript editor files");
+            }
         }
         let server_runs_node = node.contains(bundle.name());
         self.compiler
@@ -193,7 +195,6 @@ impl TypeScriptStep {
     fn catalog_step(self) -> americasm_resources::PrepareBundle {
         Box::new(move |bundle, others| {
             if let Some(report) = self.compile(bundle, others, true)? {
-                *self.others.lock().unwrap_or_else(|e| e.into_inner()) = others.clone();
                 let name = bundle.name();
                 for d in &report.warnings {
                     tracing::warn!("{name}/{d}");
@@ -1805,6 +1806,25 @@ mod tests {
         let step = TypeScriptStep::new(root.join("cache"), true, Arc::default());
         step.clone().catalog_step()(&mut bundle, &others).unwrap();
         assert!(step.others.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn typescript_prewarm_keeps_the_catalog_after_a_failed_start() {
+        let root = make_temp_bundle_root("failed_ts_snapshot");
+        let dir = root.join("signed_demo");
+        std::fs::write(
+            dir.join("resource.toml"),
+            "[resource]\nname = \"signed_demo\"\n[scripts]\nserver = [\"server/main.ts\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("server/main.ts"), "const value = ;").unwrap();
+        let mut bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+        let others = BTreeMap::from([(bundle.name().to_owned(), bundle.clone())]);
+        let step = TypeScriptStep::new(root.join("cache"), true, Arc::default());
+        let err = step.clone().catalog_step()(&mut bundle, &others).unwrap_err();
+        assert!(err.to_string().contains("server/main.ts"), "{err}");
+        assert!(step.others.lock().unwrap().contains_key("signed_demo"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
