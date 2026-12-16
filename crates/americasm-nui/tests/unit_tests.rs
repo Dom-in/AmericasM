@@ -1289,20 +1289,30 @@ fn nui_frames_stay_in_process_on_a_fresh_webview2_profile() {
     use americasm_nui::webview2::browser_args_keeping_frames_in_process as args;
     assert_eq!(
         args("").as_deref(),
-        Some("--disable-features=IsolateSandboxedIframes")
+        Some("--disable-features=IsolateSandboxedIframes,CalculateNativeWinOcclusion")
     );
     // Keeps what the user or a debug launch already set.
     assert_eq!(
         args("--remote-debugging-port=9333").as_deref(),
-        Some("--remote-debugging-port=9333 --disable-features=IsolateSandboxedIframes")
+        Some(
+            "--remote-debugging-port=9333 --disable-features=IsolateSandboxedIframes,CalculateNativeWinOcclusion"
+        )
     );
     // Merges into an existing list instead of adding a second switch.
     assert_eq!(
         args("--disable-features=Foo --x").as_deref(),
-        Some("--disable-features=Foo,IsolateSandboxedIframes --x")
+        Some("--disable-features=Foo,IsolateSandboxedIframes,CalculateNativeWinOcclusion --x")
+    );
+    // Only the missing one is added.
+    assert_eq!(
+        args("--disable-features=Foo,IsolateSandboxedIframes").as_deref(),
+        Some("--disable-features=Foo,IsolateSandboxedIframes,CalculateNativeWinOcclusion")
     );
     // Already off: nothing to change.
-    assert_eq!(args("--disable-features=Foo,IsolateSandboxedIframes"), None);
+    assert_eq!(
+        args("--disable-features=CalculateNativeWinOcclusion,IsolateSandboxedIframes"),
+        None
+    );
 }
 
 #[test]

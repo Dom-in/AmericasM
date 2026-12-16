@@ -93,6 +93,12 @@ pub enum RawInputQueryResult {
 /// (no variations seed yet) the first join showed raw unstyled HTML over the game.
 pub const ISOLATE_SANDBOXED_IFRAMES_FEATURE: &str = "IsolateSandboxedIframes";
 
+/// Chromium feature that marks a browser window hidden when Windows reports it covered. Over a
+/// fullscreen game the NUI host counts as covered, so the page stopped drawing and the last
+/// picture stayed on screen (the loading card over the character selector) until an alt-tab
+/// made Chromium look again.
+pub const NATIVE_WINDOW_OCCLUSION_FEATURE: &str = "CalculateNativeWinOcclusion";
+
 /// Mandatory Chromium WebRTC privacy switch forced onto WebView2 to block non-proxied UDP /
 /// local-IP ICE leaks (`SEC-MED-09`).
 pub const WEBRTC_IP_POLICY_FLAG: &str = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
@@ -121,15 +127,27 @@ pub fn browser_args_for_nui_security(current: &str) -> String {
     args.join(" ")
 }
 
-/// `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` value that keeps NUI frames in-process: `current`
-/// with [`ISOLATE_SANDBOXED_IFRAMES_FEATURE`] added to its `--disable-features` list (or a new
-/// switch). Returns `None` when `current` already disables it.
+/// `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` value that keeps NUI frames in-process and drawing:
+/// `current` with [`ISOLATE_SANDBOXED_IFRAMES_FEATURE`] and [`NATIVE_WINDOW_OCCLUSION_FEATURE`]
+/// added to its `--disable-features` list (or a new switch). Returns `None` when `current`
+/// already disables both.
 pub fn browser_args_keeping_frames_in_process(current: &str) -> Option<String> {
+    let first = with_feature_disabled(current, ISOLATE_SANDBOXED_IFRAMES_FEATURE);
+    let base = first.as_deref().unwrap_or(current);
+    match with_feature_disabled(base, NATIVE_WINDOW_OCCLUSION_FEATURE) {
+        Some(next) => Some(next),
+        None => first,
+    }
+}
+
+/// `current` with `feature` added to its `--disable-features` list (or a new switch), or `None`
+/// when it is already there.
+fn with_feature_disabled(current: &str, feature: &str) -> Option<String> {
     const SWITCH: &str = "--disable-features=";
     if current
         .split_whitespace()
         .filter_map(|arg| arg.strip_prefix(SWITCH))
-        .any(|list| list.split(',').any(|f| f == ISOLATE_SANDBOXED_IFRAMES_FEATURE))
+        .any(|list| list.split(',').any(|f| f == feature))
     {
         return None;
     }
@@ -140,16 +158,16 @@ pub fn browser_args_keeping_frames_in_process(current: &str) -> Option<String> {
             Some(list) if !merged => {
                 merged = true;
                 if list.is_empty() {
-                    format!("{SWITCH}{ISOLATE_SANDBOXED_IFRAMES_FEATURE}")
+                    format!("{SWITCH}{feature}")
                 } else {
-                    format!("{SWITCH}{list},{ISOLATE_SANDBOXED_IFRAMES_FEATURE}")
+                    format!("{SWITCH}{list},{feature}")
                 }
             }
             _ => arg.to_owned(),
         })
         .collect();
     if !merged {
-        args.push(format!("{SWITCH}{ISOLATE_SANDBOXED_IFRAMES_FEATURE}"));
+        args.push(format!("{SWITCH}{feature}"));
     }
     Some(args.join(" "))
 }
@@ -2066,6 +2084,22 @@ mod win_impl {
                 let _ = ShowWindow(host, SW_SHOWNOACTIVATE);
             }
             self.apply_resize(0, 0);
+            self.wake_renderer();
+        }
+
+        /// Tells the browser it is visible again, so it draws the page as it is now. After the
+        /// host is re-parented or shown, Chromium could keep the last picture until the next
+        /// window activation (an alt-tab).
+        fn wake_renderer(&self) {
+            if self.controller.is_null() {
+                return;
+            }
+            unsafe {
+                let vtbl = *(self.controller as *const *const ICoreWebView2ControllerVtbl);
+                let _ = ((*vtbl).put_is_visible)(self.controller, 0);
+                let _ = ((*vtbl).put_is_visible)(self.controller, 1);
+                let _ = ((*vtbl).notify_parent_window_position_changed)(self.controller);
+            }
         }
 
         /// Timer tick for the undocked host: follow the game window's client area, stay above
@@ -2099,6 +2133,7 @@ mod win_impl {
                             0,
                             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
                         );
+                        self.wake_renderer();
                     }
                 }
                 if !show {

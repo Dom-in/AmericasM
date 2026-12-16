@@ -91,3 +91,19 @@ end)
 AddEventHandler("playerDropped", function(playerId)
     pending[tonumber(playerId) or tonumber(source) or 0] = nil
 end)
+
+-- While this resource runs, the platform creator waits for the identity form: the client opens
+-- it only once BeginCreator starts the session above, not straight on join over the selection.
+local DEFERRED_BAG = "americasm:creator_deferred"
+
+AddEventHandler("onResourceStart", function(name)
+    if name == GetCurrentResourceName() then
+        GlobalState[DEFERRED_BAG] = true
+    end
+end)
+
+AddEventHandler("onResourceStop", function(name)
+    if name == GetCurrentResourceName() then
+        GlobalState[DEFERRED_BAG] = false
+    end
+end)

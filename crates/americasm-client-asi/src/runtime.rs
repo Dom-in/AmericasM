@@ -9423,7 +9423,7 @@ fn run_script_tick_inner(paused: bool) {
                         .set_local_outfit_pref(saved_model, saved_outfit);
                     rt.world_sync.queue_local_model_swap(saved_model);
                 }
-            } else if rt.pending_open_creator {
+            } else if rt.pending_open_creator && !creator_waits_for_server(&rt) {
                 // M3-35-01: Never open/freeze Character Creator unless the D3D12 overlay has
                 // actually presented a frame or captured the game HWND; otherwise bypass the
                 // studio freeze after 5 s of live ticks so AMD/multi-queue users are never
@@ -12618,6 +12618,27 @@ pub unsafe fn dll_dir_from_hmodule(hmodule: *mut core::ffi::c_void) -> Option<Pa
     path.parent().map(Path::to_path_buf)
 }
 
+/// Global state bag a gamemode sets while it runs its own character flow first (asx-identity:
+/// selection and the identity form). The platform creator then waits for the server to begin
+/// it (`BeginCreator` sets the player's `creator:active` bag) instead of opening on join.
+pub(crate) const CREATOR_DEFERRED_BAG: &str = "americasm:creator_deferred";
+/// Player state bag `BeginCreator` sets when the server opens the creator session.
+const CREATOR_ACTIVE_BAG: &str = "creator:active";
+
+/// `true` while the creator must not open yet: deferred by the gamemode and not begun.
+fn creator_waits_for_server(rt: &AsiRuntime) -> bool {
+    let bags = rt.transport.state_bags();
+    let active = rt
+        .transport
+        .local_player_id()
+        .and_then(|me| bags.get(BagTarget::Player(me), CREATOR_ACTIVE_BAG));
+    creator_waits(bags.get(BagTarget::Global, CREATOR_DEFERRED_BAG), active)
+}
+
+fn creator_waits(deferred: Option<&BagValue>, active: Option<&BagValue>) -> bool {
+    matches!(deferred, Some(BagValue::Bool(true))) && !matches!(active, Some(BagValue::Bool(true)))
+}
+
 /// Returns `true` when a returning `character_locked` player needs a local model swap:
 /// either their current ped model differs from `saved_model`, OR Save-Free Boot created the
 /// initial ped before live Story Lucia/Jason `+0x1C0/+0x1D8` protagonist metadata pointers were
@@ -12634,6 +12655,16 @@ fn needs_returning_player_model_swap(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn platform_creator_waits_for_the_gamemode_when_deferred() {
+        use americasm_proto::BagValue as V;
+        assert!(!super::creator_waits(None, None));
+        assert!(!super::creator_waits(Some(&V::Bool(false)), None));
+        assert!(super::creator_waits(Some(&V::Bool(true)), None));
+        assert!(super::creator_waits(Some(&V::Bool(true)), Some(&V::Bool(false))));
+        assert!(!super::creator_waits(Some(&V::Bool(true)), Some(&V::Bool(true))));
+    }
+
     use super::*;
     use std::net::UdpSocket;
 
