@@ -128,12 +128,88 @@ function first(results) {
 
 // ---- the bridge ----
 const stash = new Map();
+// Holds the name of a function registered as an export: the caller gets what its promise settles to.
+const EXPORT_NAME = Symbol('export name');
+// The server's simulation thread stands still while an export's promise is awaited, and nothing
+// that needs a later server tick can settle it. So the wait is this short, then the caller gets nil.
+const PROMISE_WAIT_MS = 5;
+// Exports whose promise the server waits for: call id -> { due, name, stuck }. One that was
+// called while this process was itself blocked on the server is `stuck`: nothing in it can run
+// until that wait ends.
+const unsettled = new Map();
+// How many calls into the server are blocking this process right now.
+let blocked = 0;
+const slowExports = new Set();
+
+function errorText(e) {
+  return (e && e.stack) || String(e);
+}
+
+function answer(id, value) {
+  try {
+    return { t: 'ret', id, ok: true, v: value() };
+  } catch (e) {
+    return { t: 'ret', id, ok: false, e: errorText(e) };
+  }
+}
+
+function asExport(name, fn) {
+  if (typeof fn !== 'function') return fn;
+  const wrapped = function (...args) { return fn.apply(this, args); };
+  wrapped[EXPORT_NAME] = String(name);
+  return wrapped;
+}
+
+// Answers the export call `id` once its promise settles, or with nil when the wait runs out.
+function answerWhenSettled(id, name, promise) {
+  unsettled.set(id, { due: performance.now() + PROMISE_WAIT_MS, name, stuck: blocked > 0 });
+  const settle = (reply) => {
+    if (unsettled.delete(id)) send(reply());
+  };
+  promise.then(
+    (v) => settle(() => answer(id, () => enc(v))),
+    (e) => {
+      if (unsettled.has(id)) settle(() => ({ t: 'ret', id, ok: false, e: errorText(e) }));
+      else console.error(errorText(e));
+    },
+  );
+  // Checked on each turn of the event loop: a 5 ms timer takes about 15 ms on Windows.
+  const check = () => {
+    if (!unsettled.has(id)) return;
+    giveUpWaiting(false);
+    setImmediate(check);
+  };
+  setImmediate(check);
+}
+
+function giveUpWaiting(stuckOnly) {
+  const now = performance.now();
+  for (const [id, { due, name, stuck }] of unsettled) {
+    if (now < due || (stuckOnly && !stuck)) continue;
+    unsettled.delete(id);
+    send({ t: 'ret', id, ok: true, v: null });
+    if (slowExports.has(name)) continue;
+    slowExports.add(name);
+    console.warn(`export '${name}' returned a Promise that did not settle within ${PROMISE_WAIT_MS} ms, so its caller got nil. The export keeps running; send a late result with an event. (shown once)`);
+  }
+}
+
+// How long a blocked read may sleep: no longer than a stuck export may take.
+function sleepLimit() {
+  let limit = 1000;
+  for (const { due, stuck } of unsettled.values()) {
+    if (stuck) limit = Math.min(limit, due - performance.now());
+  }
+  return Math.max(limit, 0);
+}
 
 function readOne() {
   const seen = Atomics.load(sig, 0);
   const r = receiveMessageOnPort(inbox);
   if (r) return r.message;
-  Atomics.wait(sig, 0, seen, 1000);
+  Atomics.wait(sig, 0, seen, sleepLimit());
+  // Timers stand still while this blocks, so the limit is kept here for stuck exports.
+  if (unsettled.size > 0) giveUpWaiting(true);
   return undefined;
 }
 
@@ -154,7 +230,13 @@ function request(msg) {
   const id = nextCall++;
   msg.id = id;
   send(msg);
-  const got = stash.has(id) ? stash.get(id) : waitFor((m) => m.t === 'res' && m.id === id);
+  blocked++;
+  let got;
+  try {
+    got = stash.has(id) ? stash.get(id) : waitFor((m) => m.t === 'res' && m.id === id);
+  } finally {
+    blocked--;
+  }
   stash.delete(id);
   if (!got.ok) throw new Error(got.e);
   return dec(got.v);
@@ -178,6 +260,10 @@ function runCall(msg) {
     if (!f) throw new Error('that JavaScript function is gone');
     let r = f(...dec(msg.args || []));
     if (r && typeof r.then === 'function') {
+      if (f[EXPORT_NAME] !== undefined) {
+        answerWhenSettled(msg.id, f[EXPORT_NAME], r);
+        return;
+      }
       r.catch((e) => console.error(e));
       r = undefined;
     }
@@ -260,7 +346,7 @@ function resourceExports(resource) {
       : undefined),
   });
 }
-g.exports = new Proxy((name, fn) => invoke('exports', [name, fn]), {
+g.exports = new Proxy((name, fn) => invoke('exports', [name, asExport(name, fn)]), {
   get: (target, resource) => (typeof resource === 'string' ? resourceExports(resource) : target[resource]),
 });
 
