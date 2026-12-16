@@ -233,7 +233,7 @@ impl RadioSync {
         let local_change = self.last_heard.is_some_and(|h| h != heard) && self.applying.is_none();
         self.last_heard = Some(heard);
 
-        if Some(heard) == shared {
+        if shared.is_some_and(|s| plays(heard, s)) {
             self.applying = None;
             self.gave_up = None;
             if self.overridden && seat.drives && !settling {
@@ -273,7 +273,7 @@ impl RadioSync {
         heard: RadioState,
         now_ms: u64,
     ) -> Option<RadioAction> {
-        if heard == shared {
+        if plays(heard, shared) {
             self.applying = None;
             self.gave_up = None;
             return None;
@@ -306,6 +306,23 @@ impl RadioSync {
             attempt: tries,
         })
     }
+}
+
+/// The server's own station (`SetCustomRadioStation`).
+pub const CUSTOM_STATION: u32 = americasm_scripting::CUSTOM_RADIO_STATION_HASH;
+
+/// Whether a copy playing `heard` carries the car's shared state `want`. The server's own
+/// station is on the wheel of this client only once picked there, and the game cannot tune a
+/// copy to it by name; a copy with its game radio off carries it, played from the car by the
+/// client ([`plays_station_from_car`]).
+pub fn plays(heard: RadioState, want: RadioState) -> bool {
+    heard == want || (want == RadioState::Station(CUSTOM_STATION) && heard == RadioState::Off)
+}
+
+/// Whether the client plays the server's station from a car whose shared state is `want` and
+/// whose copy plays `heard` (`None`: not readable).
+pub fn plays_station_from_car(want: RadioState, heard: Option<RadioState>) -> bool {
+    want == RadioState::Station(CUSTOM_STATION) && heard != Some(want)
 }
 
 /// How often the radio of a car near the player, which they do not sit in, is checked (ms).
@@ -343,7 +360,7 @@ pub fn plan_copy(
         Some(p) if p.handle == handle && p.state == want => p,
         _ => fresh,
     };
-    if now_ms < rec.next_ms || heard == Some(want) || rec.tries >= MAX_COPY_TRIES {
+    if now_ms < rec.next_ms || heard.is_some_and(|h| plays(h, want)) || rec.tries >= MAX_COPY_TRIES {
         return (rec, None);
     }
     let attempt = rec.tries;
@@ -376,6 +393,9 @@ pub fn apply_calls(veh: NativeGuid, state: RadioState, attempt: u8) -> Vec<(u64,
             }
             calls
         }
+        // The server's own station cannot be tuned by name: the copy's game radio goes quiet
+        // and the client plays the station from the car instead (see `plays`).
+        RadioState::Station(CUSTOM_STATION) => vec![entity_bool(TURN_ENTITY_RADIO_OFF)],
         RadioState::Station(hash) => vec![entity_bool(TURN_ENTITY_RADIO_ON), tune(hash)],
     }
 }
@@ -476,6 +496,37 @@ mod tests {
         assert_eq!(plan_copy(Some(rec), HANDLE + 1, JAZZ, None, 11 * APPLY_SETTLE_MS).1, Some(0));
         // Already playing it: nothing to do.
         assert_eq!(plan_copy(None, HANDLE, JAZZ, Some(JAZZ), 0).1, None);
+    }
+
+    #[test]
+    fn the_servers_station_is_played_from_the_car_where_the_game_cannot_tune_it() {
+        let ours = RadioState::Station(CUSTOM_STATION);
+        let veh = NativeGuid::new(7, 9);
+        let hashes: Vec<u64> = apply_calls(veh, ours, 0).iter().map(|(h, _)| *h).collect();
+        assert_eq!(hashes, vec![TURN_ENTITY_RADIO_OFF], "the copy's game radio goes quiet");
+        assert!(plays(RadioState::Off, ours), "a quiet copy carries the station");
+        assert!(plays(ours, ours), "picked on the wheel here");
+        assert!(!plays(ROCK, ours));
+        assert!(!plays(RadioState::Off, ROCK));
+        assert!(plays_station_from_car(ours, Some(RadioState::Off)));
+        assert!(plays_station_from_car(ours, None));
+        assert!(!plays_station_from_car(ours, Some(ours)), "the game plays it already");
+        assert!(!plays_station_from_car(ROCK, Some(RadioState::Off)));
+
+        // A passenger follows a driver who picked it: the passenger's game radio goes off, and
+        // that counts as landed.
+        let mut sync = RadioSync::new();
+        assert_eq!(
+            sync.step(tick(0, false, Some(ours), Some(ROCK))),
+            Some(RadioAction::Apply { state: ours, attempt: 0 })
+        );
+        assert_eq!(sync.step(tick(APPLY_SETTLE_MS, false, Some(ours), Some(RadioState::Off))), None);
+        assert_eq!(sync.step(tick(5_000, false, Some(ours), Some(RadioState::Off))), None);
+        // Turning the radio on to a station of the game is the passenger's change to share.
+        assert_eq!(
+            sync.step(tick(5_500, false, Some(ours), Some(JAZZ))),
+            Some(RadioAction::Publish(JAZZ))
+        );
     }
 
     #[test]

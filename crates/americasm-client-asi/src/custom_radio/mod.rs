@@ -85,6 +85,9 @@ struct State {
     last_heard: Option<Instant>,
     retry_at: Option<Instant>,
     last_stats: Option<Instant>,
+    /// Cars the station is played from (network ids), and the address and volume they play.
+    from_cars: Vec<u32>,
+    from_cars_as: Option<(String, u32)>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -99,6 +102,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     last_heard: None,
     retry_at: None,
     last_stats: None,
+    from_cars: Vec::new(),
+    from_cars_as: None,
 });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -162,6 +167,66 @@ pub fn reset() {
     let mut st = state();
     st.config = None;
     st.stream = None;
+    // The script streams end with the session too.
+    st.from_cars.clear();
+    st.from_cars_as = None;
+}
+
+/// Owner of the streams played from cars: no resource can have this name.
+const FROM_CARS_OWNER: &str = "*radio";
+/// How far from a car its station is heard outside it (metres); inside it is heard fully.
+const FROM_CAR_RANGE: f32 = 25.0;
+
+/// The car radio sync: the cars whose shared radio is the station but whose game radio cannot
+/// play it here (another player picked it on their wheel). The client plays the station from
+/// each of them, placed on the car, until it is no longer listed.
+pub fn play_from_cars(cars: &[u32]) {
+    for op in plan_from_cars(cars) {
+        crate::script_audio::stream_op(FROM_CARS_OWNER, op, |_, _| None);
+    }
+}
+
+/// The stream changes [`play_from_cars`] makes, recorded as made.
+fn plan_from_cars(cars: &[u32]) -> Vec<americasm_scripting::AudioStreamOp> {
+    let mut ops = Vec::new();
+    {
+        let mut st = state();
+        let want_as = st
+            .config
+            .as_ref()
+            .map(|c| (c.url.clone(), c.volume.to_bits()));
+        let keep = if st.from_cars_as == want_as && want_as.is_some() {
+            cars
+        } else {
+            &[][..]
+        };
+        for id in std::mem::take(&mut st.from_cars) {
+            if keep.contains(&id) {
+                st.from_cars.push(id);
+            } else {
+                ops.push(americasm_scripting::AudioStreamOp::Stop { id });
+            }
+        }
+        st.from_cars_as = want_as.clone();
+        if let Some((url, volume)) = want_as {
+            for &id in cars {
+                if !st.from_cars.contains(&id) {
+                    st.from_cars.push(id);
+                    ops.push(americasm_scripting::AudioStreamOp::Play {
+                        id,
+                        source: americasm_scripting::AudioStreamSource::Url(url.clone()),
+                        volume: f32::from_bits(volume),
+                        fade_in: 1.0,
+                        place: americasm_scripting::AudioPlace::Vehicle {
+                            net_id: id,
+                            range: FROM_CAR_RANGE,
+                        },
+                    });
+                }
+            }
+        }
+    }
+    ops
 }
 
 /// The station's name, the title and the artist the wheel shows.
@@ -357,7 +422,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cars_play_the_station_only_while_listed_and_while_it_is_on_air() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        assert!(plan_from_cars(&[7]).is_empty(), "off air: nothing to play");
+        configure("a", Some(("A FM".into(), "https://example.com/a.mp3".into(), 0.8)));
+        assert_eq!(plan_from_cars(&[7, 9]).len(), 2);
+        assert_eq!(state().from_cars, vec![7, 9]);
+        assert!(plan_from_cars(&[7, 9]).is_empty(), "already playing");
+        assert!(matches!(
+            plan_from_cars(&[9])[..],
+            [americasm_scripting::AudioStreamOp::Stop { id: 7 }]
+        ));
+        assert_eq!(state().from_cars, vec![9]);
+        // Another address: every car starts again on it.
+        configure("a", Some(("A FM".into(), "https://example.com/b.mp3".into(), 0.8)));
+        assert_eq!(plan_from_cars(&[9]).len(), 2, "stopped, then played on the new address");
+        assert_eq!(state().from_cars, vec![9]);
+        assert_eq!(state().from_cars_as.as_ref().map(|a| a.0.as_str()), Some("https://example.com/b.mp3"));
+        resource_stopped("a");
+        assert_eq!(plan_from_cars(&[9]).len(), 1, "off air: stopped");
+        assert!(state().from_cars.is_empty());
+        reset();
+    }
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
     fn only_the_resource_that_set_the_station_clears_it() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         configure("a", Some(("A FM".into(), "https://example.com/a.mp3".into(), 0.8)));
         configure("b", None);
         assert!(state().config.is_some());

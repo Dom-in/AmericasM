@@ -3481,6 +3481,8 @@ pub struct StandaloneWorldSync {
     /// Car radio sync for the cars near the player: the radio put on each copy.
     radio_copies: HashMap<NetEntityId, crate::vehicle_radio::CopyRadio>,
     radio_copies_next_ms: u64,
+    /// The player's own car, while the client plays the server's station from it.
+    radio_own_from_car: Option<NetEntityId>,
     /// Explosions seen here lately (ours reported, others' shown).
     explosions_seen: americasm_proto::explosion_sync::SeenExplosions,
     /// Explosions other players saw, to show next frame.
@@ -4225,6 +4227,8 @@ impl StandaloneWorldSync {
             let mine = car.map(|_| local_veh_net_id);
             self.radio_copies.retain(|id, _| self.vehicles.contains_key(id) && Some(*id) != mine);
             let ids: Vec<NetEntityId> = self.vehicles.keys().copied().collect();
+            // Cars the client plays the server's own station from.
+            let mut from_car: Vec<u32> = self.radio_own_from_car.iter().map(|id| id.raw()).collect();
             for id in ids {
                 if Some(id) == mine {
                     continue;
@@ -4235,6 +4239,10 @@ impl StandaloneWorldSync {
                 else {
                     continue;
                 };
+                // Our applies keep a nearby copy's game radio off for that station.
+                if radio::plays_station_from_car(want, None) {
+                    from_car.push(id.raw());
+                }
                 let Some(rv) = self.vehicles.get(&id) else {
                     continue;
                 };
@@ -4266,6 +4274,10 @@ impl StandaloneWorldSync {
                     );
                 }
             }
+            crate::custom_radio::play_from_cars(&from_car);
+        }
+        if car.is_none() {
+            self.radio_own_from_car = None;
         }
         if !self.radio.due(
             now_ms,
@@ -4282,6 +4294,10 @@ impl StandaloneWorldSync {
             _ => None,
         };
         let heard = guid.and_then(|g| unsafe { radio::read(g) });
+        // Our car's game radio cannot play the server's station unless picked on our wheel.
+        self.radio_own_from_car = shared
+            .filter(|&s| guid.is_some() && radio::plays_station_from_car(s, heard))
+            .map(|_| local_veh_net_id);
         let action = self.radio.step(RadioTick {
             now_ms,
             car: car
