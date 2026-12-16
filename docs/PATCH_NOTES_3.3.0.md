@@ -3,6 +3,7 @@
 ## Players
 
 - **F8 console.** Press F8 to toggle overlays, run common commands or leave the server from the menu bar. You can scroll back through the log while keeping the game in view. Choose **Open log** or type `openlog` to open the client log in Notepad.
+- **Players stuck on the ground (attempted fix).** Other players no longer stay lying on the ground on your screen after a local knock-down while the server still has them alive (they get up after 1.5 s). Not yet confirmed in a two-player test; please report if it still happens.
 
 ## Resource developers
 
