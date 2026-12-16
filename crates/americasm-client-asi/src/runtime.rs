@@ -10960,6 +10960,21 @@ fn run_script_tick_inner(paused: bool) {
                 if inputs.is_some_and(|i| i.brake >= BRAKE_LIGHT_MIN) {
                     vflags |= vehicle_flags::BRAKE_LIGHTS;
                 }
+                // What the car's own light keys show wins where the read is resolved: the
+                // player's indicator keys and hazards, AI and script lights, and the game's
+                // handbrake rule for brake lights.
+                if let Some(keys) = local_veh_ptr.and_then(|p| {
+                    // SAFETY: script tick thread; `p` is the live car the local player drives.
+                    unsafe {
+                        crate::world_sync::read_vehicle_light_keys(
+                            title.base,
+                            &title.combat_veh_sync,
+                            p,
+                        )
+                    }
+                }) {
+                    vflags = (vflags & !crate::world_sync::LIGHT_KEY_FLAGS) | keys;
+                }
                 let veh_state = VehicleState {
                     net_id: veh_net_id,
                     owner: local_pid,

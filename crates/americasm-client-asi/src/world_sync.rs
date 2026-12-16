@@ -3254,6 +3254,11 @@ struct RemoteVehicle {
     last_flags: u16,
     /// The driver's engine bit went off and this copy's engine was switched off.
     engine_off: bool,
+    /// This copy's indicator and brake-light keys are locked to the driver's (released when the
+    /// local player drives it).
+    light_keys_locked: bool,
+    /// When the wheels were last rolled.
+    wheels_at: Option<Instant>,
     /// Front wheels seen turned once (logged once per car).
     steer_seen: bool,
     inputs: crate::vehicle_inputs::RemoteInputs,
@@ -9124,6 +9129,8 @@ impl StandaloneWorldSync {
                             interp,
                             last_flags: 0,
                             engine_off: false,
+                            light_keys_locked: false,
+                            wheels_at: None,
                             steer_seen: false,
                             inputs: crate::vehicle_inputs::RemoteInputs::default(),
                             last_plate: String::new(),
@@ -9201,6 +9208,13 @@ impl StandaloneWorldSync {
                 // The driver's own game owns this car's lights: the server's echo of them must
                 // never switch them (it lags, and "none" would turn them off).
                 visuals.flags = keep_own_light_flags(visuals.flags, rv.last_flags);
+                // The local player's indicators and brake lights are the game's again.
+                // SAFETY: live tracked car on the script thread.
+                if rv.light_keys_locked
+                    && unsafe { apply_vehicle_light_keys(base, cv, rv.veh_ptr, None) }
+                {
+                    rv.light_keys_locked = false;
+                }
                 unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
                 let live_pos = read_entity_pos(rv.veh_ptr).unwrap_or(st.pos);
                 rv.last_pos = live_pos;
@@ -9240,6 +9254,8 @@ impl StandaloneWorldSync {
                 rv.driver_exit_grace_until =
                     Some(now + driver_exit_grace_duration(self.last_rtt_ms));
                 self.last_local_veh_ptr = Some((rv.veh_ptr, now));
+                // The keys were the local player's: write the server's state into them again.
+                rv.last_flags = (rv.last_flags & !LIGHT_KEY_FLAGS) | (!st.flags & LIGHT_KEY_FLAGS);
                 let visuals = vehicle_visuals_at(st, st.steer_angle);
                 unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
                 continue;
@@ -9299,6 +9315,24 @@ impl StandaloneWorldSync {
                 .max(rv.interp.take_max_correction());
             let visuals = vehicle_visuals_at(st, sampled.steer_angle);
             unsafe { engine_apply_vehicle_visuals(base, cv, rv, visuals, state_bags) };
+            // Rolling and steered wheels from the network speed and wheel angle.
+            let forward = quat_rotate_vec3(sampled.rot_quat, [0.0, 1.0, 0.0]);
+            let speed: f32 = (0..3).map(|i| sampled.vel[i] * forward[i]).sum();
+            let dt = rv
+                .wheels_at
+                .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32());
+            rv.wheels_at = Some(now);
+            // SAFETY: live tracked car on the script thread.
+            unsafe {
+                spin_remote_wheels(
+                    base,
+                    cv,
+                    rv.veh_ptr,
+                    speed,
+                    steer_to_apply(sampled.steer_angle),
+                    dt,
+                )
+            };
             // The driver's own inputs, on every tick, so the engine can work the wheels and brakes.
             let tick = stamp.map(|frame| frame.stamp.tick);
             if let Some(inputs) = rv.inputs.step(st.inputs, tick, moving, now)
@@ -9549,6 +9583,8 @@ impl StandaloneWorldSync {
                 interp,
                 last_flags: bound_car_first_flags(st.flags),
                 engine_off: false,
+                light_keys_locked: false,
+                wheels_at: None,
                 steer_seen: false,
                 inputs: crate::vehicle_inputs::RemoteInputs::default(),
                 last_plate: String::new(),
@@ -15121,7 +15157,14 @@ unsafe fn engine_apply_vehicle_visuals(
         }
         let ind_mask = vehicle_flags::INDICATOR_LEFT | vehicle_flags::INDICATOR_RIGHT;
         let mut ind_pending = false;
-        if (flags_diff & ind_mask) != 0 {
+        // Indicators, hazards and brake lights through the car's light keys, locked so the
+        // game's own "no driver, lights off" pass on a copy cannot clear them.
+        // SAFETY: live tracked car on the main script thread.
+        if (flags_diff & LIGHT_KEY_FLAGS) != 0
+            && unsafe { apply_vehicle_light_keys(base, cv, rv.veh_ptr, Some(eff_flags)) }
+        {
+            rv.light_keys_locked = true;
+        } else if (flags_diff & ind_mask) != 0 {
             // SAFETY: live tracked car on the main script thread. A car with no script handle yet
             // is retried on the next tick.
             ind_pending =
@@ -16671,25 +16714,49 @@ pub unsafe fn read_vehicle_appearance_comp(
             return Some(comp);
         }
     }
-    // Fallback: direct read-only ECS slot lookup (`veh_comp_stride` / `veh_comp_map` / `veh_comp_pools`).
+    unsafe { vehicle_comp_in_slot(base, cv, veh_ptr, VEH_COMP_APPEARANCE_SLOT) }
+}
+
+/// A vehicle's ECS component in `slot`, by direct read-only lookup (`veh_comp_stride` /
+/// `veh_comp_map` / `veh_comp_pools`). `None` when `veh_ptr` is not a live vehicle or the car has
+/// no such component.
+///
+/// # Safety
+/// Main script thread only with validated live `veh_ptr`.
+unsafe fn vehicle_comp_in_slot(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    slot_index: usize,
+) -> Option<usize> {
+    if !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) != Some(ENTITY_TYPE_VEHICLE)
+    {
+        return None;
+    }
+    let handle = read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF)?;
+    if (handle & 0x003e_0000) != 0x0004_0000 {
+        return None;
+    }
     let stride = read_u32_safe(base + cv.veh_comp_stride?)? as usize;
     let map = read_usize_safe(base + cv.veh_comp_map?)?;
     let pools = read_usize_safe(base + cv.veh_comp_pools?)?;
     let ent_idx = (handle & HANDLE_INDEX_MASK) as usize;
     if ent_idx == HANDLE_INDEX_MASK as usize
         || !(1..=512).contains(&stride)
-        || VEH_COMP_APPEARANCE_SLOT >= stride
+        || slot_index >= stride
         || !is_plausible_user_ptr(map)
         || !is_plausible_user_ptr(pools)
     {
         return None;
     }
-    let slot = read_u16_safe(map + 2 * (ent_idx * stride + VEH_COMP_APPEARANCE_SLOT))?;
+    let slot = read_u16_safe(map + 2 * (ent_idx * stride + slot_index))?;
     if slot == 0xFFFF {
         return None;
     }
-    let pool_base = read_usize_safe(pools + VEH_COMP_APPEARANCE_SLOT * 16)?;
-    let elem_size = read_usize_safe(pools + VEH_COMP_APPEARANCE_SLOT * 16 + 8)?;
+    let pool_base = read_usize_safe(pools + slot_index * 16)?;
+    let elem_size = read_usize_safe(pools + slot_index * 16 + 8)?;
     if !is_plausible_user_ptr(pool_base) || !(1..=0x4_0000).contains(&elem_size) {
         return None;
     }
@@ -17683,41 +17750,185 @@ pub unsafe fn apply_vehicle_door_state(
     }
 }
 
-/// Bursts a vehicle tire (`wheel_id` in `0..=7`) via PE-verified `veh_set_tyre_burst` with full
-/// pointer/bounds/alignment guards and graceful fallback when absent.
+/// ECS slot of a vehicle's keyed light state: turn indicators, brake and reverse lights.
+const VEH_COMP_LIGHT_KEYS_SLOT: usize = 28;
+/// ECS slot of a vehicle's wheels.
+const VEH_COMP_WHEELS_SLOT: usize = 50;
+/// Light-state keys (`veh_light_key_set` / `veh_light_key_get`).
+const LIGHT_KEY_LEFT: u32 = 0xE91D_4563;
+const LIGHT_KEY_RIGHT: u32 = 0xF9C8_D7FC;
+const LIGHT_KEY_HAZARD: u32 = 0x4549_7C0D;
+const LIGHT_KEY_BRAKE: u32 = 0x6D5B_C0DC;
+/// The flags a copy shows through the light keys.
+pub(crate) const LIGHT_KEY_FLAGS: u16 =
+    vehicle_flags::INDICATOR_LEFT | vehicle_flags::INDICATOR_RIGHT | vehicle_flags::BRAKE_LIGHTS;
+
+/// The light-key writes that show `flags` on a copy, every "off" first: a locked key blocks the
+/// engine's own unlocked "turn the other side off" writes, so the order matters. Both indicators
+/// mean hazards.
+fn light_key_writes(flags: u16) -> [(u32, bool); 4] {
+    let left = flags & vehicle_flags::INDICATOR_LEFT != 0;
+    let right = flags & vehicle_flags::INDICATOR_RIGHT != 0;
+    let hazard = left && right;
+    let mut keys = [
+        (LIGHT_KEY_HAZARD, hazard),
+        (LIGHT_KEY_LEFT, left && !hazard),
+        (LIGHT_KEY_RIGHT, right && !hazard),
+        (LIGHT_KEY_BRAKE, flags & vehicle_flags::BRAKE_LIGHTS != 0),
+    ];
+    keys.sort_by_key(|&(_, on)| on);
+    keys
+}
+
+/// The indicator and brake-light bits a car shows, read from its light keys.
+fn light_key_flags(left: bool, right: bool, hazard: bool, brake: bool) -> u16 {
+    let mut flags = 0;
+    if left || hazard {
+        flags |= vehicle_flags::INDICATOR_LEFT;
+    }
+    if right || hazard {
+        flags |= vehicle_flags::INDICATOR_RIGHT;
+    }
+    if brake {
+        flags |= vehicle_flags::BRAKE_LIGHTS;
+    }
+    flags
+}
+
+/// Sets (`Some`) or releases (`None`) a copy's turn indicators and brake lights through its light
+/// keys (`veh_light_key_set`), locked so the engine's own "no driver, lights off" pass cannot
+/// clear them. Released keys go back to the game and the player's own controls. `false` when the
+/// call is not resolved on this build or the car is not a vehicle.
 ///
 /// # Safety
 /// Must run on the main script tick thread with a valid live `veh_ptr`.
-pub unsafe fn apply_vehicle_tyre_burst(
+unsafe fn apply_vehicle_light_keys(
     base: usize,
     cv: &ResolvedCombatVehicleSync,
     veh_ptr: usize,
-    wheel_id: u8,
-    on_rim: bool,
-    burst: bool,
+    flags: Option<u16>,
 ) -> bool {
-    let Some(rva) = cv.veh_set_tyre_burst else {
+    let Some(rva) = cv.veh_light_key_set else {
         return false;
     };
-    if wheel_id > 7
-        || !is_plausible_user_ptr(base)
-        || !is_plausible_user_ptr(veh_ptr)
-        || (veh_ptr & 0x07) != 0
-        || !crate::discovery::is_readable_range(veh_ptr + VEH_ECS_ENTITY_ID_OFF, 4)
-    {
+    if unsafe { vehicle_comp_in_slot(base, cv, veh_ptr, VEH_COMP_LIGHT_KEYS_SLOT) }.is_none() {
         return false;
     }
-    type SetTyreBurstFn = unsafe extern "C" fn(*mut u8, i32, u8, u8, u32, u32);
-    let f: SetTyreBurstFn = unsafe { std::mem::transmute(base + rva) };
-    unsafe {
-        f(
-            veh_ptr as *mut u8,
-            i32::from(wheel_id),
-            u8::from(on_rim),
-            u8::from(burst),
-            0,
-            0,
-        );
+    type SetKeyFn = unsafe extern "C" fn(*mut u8, u32, u8, u8, i32, u32);
+    let f: SetKeyFn = unsafe { std::mem::transmute(base + rva) };
+    match flags {
+        Some(flags) => {
+            for (key, on) in light_key_writes(flags) {
+                unsafe { f(veh_ptr as *mut u8, key, 1, u8::from(on), 0, 0) };
+            }
+        }
+        None => {
+            for (key, _) in light_key_writes(0) {
+                unsafe { f(veh_ptr as *mut u8, key, 0, 0, 0, 0) };
+            }
+        }
+    }
+    true
+}
+
+/// The turn indicators and brake lights the game shows on `veh_ptr` (the local player's car), read
+/// from its light keys: the player's indicator keys, AI and script lights and the handbrake rule
+/// for brake lights. `None` when the read is not resolved on this build.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn read_vehicle_light_keys(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+) -> Option<u16> {
+    let rva = cv.veh_light_key_get?;
+    let comp = unsafe { vehicle_comp_in_slot(base, cv, veh_ptr, VEH_COMP_LIGHT_KEYS_SLOT) }?;
+    type GetKeyFn = unsafe extern "C" fn(*mut u8, u32) -> u8;
+    let f: GetKeyFn = unsafe { std::mem::transmute(base + rva) };
+    let on = |key| unsafe { f(comp as *mut u8, key) } != 0;
+    Some(light_key_flags(
+        on(LIGHT_KEY_LEFT),
+        on(LIGHT_KEY_RIGHT),
+        on(LIGHT_KEY_HAZARD),
+        on(LIGHT_KEY_BRAKE),
+    ))
+}
+
+/// Wheels component (`VEH_COMP_WHEELS_SLOT`): wheel count and the array of wheel objects.
+const WHEELS_COUNT_OFF: usize = 0x94;
+const WHEELS_ARRAY_OFF: usize = 0x98;
+/// Wheel object: owning vehicle, "steer changed" byte, wheel flags, spin angle (radians, ±π),
+/// tyre radius (m), steer angle (radians) and the previous steer the engine compares against.
+const WHEEL_VEHICLE_OFF: usize = 0x1160;
+const WHEEL_DIRTY_OFF: usize = 0x1194;
+const WHEEL_FLAGS_OFF: usize = 0x1198;
+const WHEEL_SPIN_OFF: usize = 0x1280;
+const WHEEL_RADIUS_OFF: usize = 0x1290;
+const WHEEL_STEER_OFF: usize = 0x12BC;
+const WHEEL_PREV_STEER_OFF: usize = 0x12C0;
+const WHEEL_FLAG_STEERED: usize = 0x08;
+const WHEEL_STEER_CHANGED: u8 = 0x04;
+const MAX_WHEELS: usize = 16;
+/// Longest frame a wheel is rolled for (a hitch must not spin it a whole turn).
+const WHEEL_MAX_DT: f32 = 0.1;
+
+/// A wheel's spin angle after rolling at `speed` m/s for `dt` s, wrapped to ±π as the engine
+/// keeps it (the engine subtracts, so forward speed lowers the angle).
+fn rolled_wheel_angle(angle: f32, speed: f32, radius: f32, dt: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    if !angle.is_finite() || !speed.is_finite() || !radius.is_finite() || radius <= 0.05 {
+        return if angle.is_finite() { angle } else { 0.0 };
+    }
+    (angle - speed / radius * dt.clamp(0.0, WHEEL_MAX_DT) + PI).rem_euclid(TAU) - PI
+}
+
+/// Rolls a copy's wheels at `speed` m/s and turns its steered wheels to `steer` radians. The game
+/// poses wheel bones from these two values every frame without physics, so the copy's body stays
+/// asleep.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+unsafe fn spin_remote_wheels(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    speed: f32,
+    steer: f32,
+    dt: f32,
+) -> bool {
+    let Some(comp) = (unsafe { vehicle_comp_in_slot(base, cv, veh_ptr, VEH_COMP_WHEELS_SLOT) })
+    else {
+        return false;
+    };
+    let count = read_u32_safe(comp + WHEELS_COUNT_OFF).map_or(0, |n| (n as i32).clamp(0, MAX_WHEELS as i32) as usize);
+    let Some(arr) = read_usize_safe(comp + WHEELS_ARRAY_OFF).filter(|&a| is_plausible_user_ptr(a))
+    else {
+        return false;
+    };
+    for i in 0..count {
+        let Some(w) = read_usize_safe(arr + 8 * i).filter(|&w| is_plausible_user_ptr(w)) else {
+            continue;
+        };
+        if read_usize_safe(w + WHEEL_VEHICLE_OFF) != Some(veh_ptr)
+            || !crate::discovery::is_writable_range(w + WHEEL_DIRTY_OFF, WHEEL_PREV_STEER_OFF + 4 - WHEEL_DIRTY_OFF)
+        {
+            continue;
+        }
+        let f = |off: usize| f32::from_bits(read_u32_safe(w + off).unwrap_or(0));
+        let spin = rolled_wheel_angle(f(WHEEL_SPIN_OFF), speed, f(WHEEL_RADIUS_OFF), dt);
+        // SAFETY: checked writable above; aligned f32 stores the pose job reads at worst a frame late.
+        unsafe { ((w + WHEEL_SPIN_OFF) as *mut f32).write_unaligned(spin) };
+        let steered = read_usize_safe(w + WHEEL_FLAGS_OFF).is_some_and(|fl| fl & WHEEL_FLAG_STEERED != 0);
+        let old = f(WHEEL_STEER_OFF);
+        if steered && old != steer {
+            unsafe {
+                ((w + WHEEL_PREV_STEER_OFF) as *mut f32).write_unaligned(old);
+                ((w + WHEEL_STEER_OFF) as *mut f32).write_unaligned(steer);
+                let dirty = (w + WHEEL_DIRTY_OFF) as *mut u8;
+                dirty.write(dirty.read() | WHEEL_STEER_CHANGED);
+            }
+        }
     }
     true
 }
@@ -19316,6 +19527,8 @@ mod layout_tests {
                 interp: VehicleInterpBuffer::new(rot),
                 last_flags: 0,
                 engine_off: false,
+                light_keys_locked: false,
+                wheels_at: None,
                 steer_seen: false,
                 inputs: crate::vehicle_inputs::RemoteInputs::default(),
                 last_plate: String::new(),
@@ -19735,6 +19948,8 @@ mod layout_tests {
             interp: VehicleInterpBuffer::default(),
             last_flags: 0,
             engine_off: false,
+            light_keys_locked: false,
+            wheels_at: None,
             steer_seen: false,
             inputs: crate::vehicle_inputs::RemoteInputs::default(),
             last_plate: String::new(),
@@ -21852,6 +22067,47 @@ mod layout_tests {
     }
 
     #[test]
+    fn light_keys_write_every_off_before_any_on() {
+        use vehicle_flags::{BRAKE_LIGHTS, INDICATOR_LEFT, INDICATOR_RIGHT};
+        let on = |flags| -> Vec<u32> {
+            let w = light_key_writes(flags);
+            // Offs first: a locked "on" must never be followed by an "off" of another key.
+            assert!(w.windows(2).all(|p| p[0].1 <= p[1].1));
+            w.iter().filter(|k| k.1).map(|k| k.0).collect()
+        };
+        assert_eq!(on(0), Vec::<u32>::new());
+        assert_eq!(on(INDICATOR_LEFT), [LIGHT_KEY_LEFT]);
+        assert_eq!(on(INDICATOR_RIGHT | BRAKE_LIGHTS), [LIGHT_KEY_RIGHT, LIGHT_KEY_BRAKE]);
+        assert_eq!(on(INDICATOR_LEFT | INDICATOR_RIGHT), [LIGHT_KEY_HAZARD]);
+        // Reading back gives the same bits; hazards travel as both indicators.
+        assert_eq!(
+            light_key_flags(false, false, true, true),
+            INDICATOR_LEFT | INDICATOR_RIGHT | BRAKE_LIGHTS
+        );
+        assert_eq!(light_key_flags(true, false, false, false), INDICATOR_LEFT);
+        assert_eq!(LIGHT_KEY_FLAGS, INDICATOR_LEFT | INDICATOR_RIGHT | BRAKE_LIGHTS);
+    }
+
+    #[test]
+    fn wheels_roll_with_speed_and_stay_within_half_a_turn() {
+        use std::f32::consts::PI;
+        // 10 m/s on a 0.35 m wheel for a 60 fps frame: the engine's sign, forward lowers the angle.
+        let a = rolled_wheel_angle(0.0, 10.0, 0.35, 1.0 / 60.0);
+        assert!((a + 10.0 / 0.35 / 60.0).abs() < 1e-5);
+        assert!(rolled_wheel_angle(0.0, -10.0, 0.35, 1.0 / 60.0) > 0.0);
+        let wrapped = rolled_wheel_angle(-3.0, 10.0, 0.35, 0.05);
+        assert!((-PI..=PI).contains(&wrapped));
+        // A hitch is capped; a missing radius or a bad value leaves the wheel alone.
+        assert_eq!(
+            rolled_wheel_angle(0.5, 10.0, 0.35, 5.0),
+            rolled_wheel_angle(0.5, 10.0, 0.35, 0.1)
+        );
+        assert_eq!(rolled_wheel_angle(0.5, 10.0, 0.0, 0.016), 0.5);
+        assert_eq!(rolled_wheel_angle(0.5, f32::NAN, 0.35, 0.016), 0.5);
+        assert_eq!(rolled_wheel_angle(f32::NAN, 1.0, 0.35, 0.016), 0.0);
+    }
+
+    #[test]
     fn a_bound_street_car_gets_the_servers_lock_written_once() {
         let lights = vehicle_flags::HEADLIGHTS;
         // Unlocked on the server: the first pass sees a lock change and writes "unlocked".
@@ -22139,7 +22395,8 @@ mod layout_tests {
         map.insert("veh_set_siren_active".to_owned(), 0x04aa_56d0);
         let cv = ResolvedCombatVehicleSync::from_symbol_map(&map);
         assert_eq!(cv.veh_set_door_shut, Some(0x04a9_da10));
-        assert_eq!(cv.veh_set_tyre_burst, Some(0x04aa_1570));
+        // The old name of the light-key setter still resolves it.
+        assert_eq!(cv.veh_light_key_set, Some(0x04aa_1570));
         assert_eq!(cv.veh_set_window_state, Some(0x05aa_c780));
         assert_eq!(cv.veh_comp_lights_get, Some(0x04da_0df0));
         assert_eq!(cv.veh_comp_siren_get, Some(0x04ec_2d10));
@@ -22178,14 +22435,10 @@ mod layout_tests {
                 false,
                 true
             ));
-            assert!(!apply_vehicle_tyre_burst(
-                0x1000_0000,
-                &cv,
-                0x2000_0000,
-                9,
-                true,
-                true
-            ));
+            assert!(!apply_vehicle_light_keys(0x1000_0000, &cv, 0x2000_0000, Some(0xFF)));
+            assert!(!apply_vehicle_light_keys(0x1000_0000, &empty, 0x2000_0000, None));
+            assert!(read_vehicle_light_keys(0x1000_0000, &cv, 0x2000_0000).is_none());
+            assert!(!spin_remote_wheels(0x1000_0000, &cv, 0x2000_0000, 5.0, 0.2, 0.016));
             assert!(!apply_vehicle_window_state(
                 0x1000_0000,
                 &cv,

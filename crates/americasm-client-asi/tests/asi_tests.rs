@@ -2917,7 +2917,7 @@ fn v2_2_resolved_combat_vehicle_sync_group2_and_group3_aobs_present_and_graceful
         "veh_set_door_open",
         "veh_set_door_shut",
         "veh_door_set_open_ratio",
-        "veh_set_tyre_burst",
+        "veh_light_key_set",
         "veh_set_window_state",
         "veh_comp_lights_get",
         "veh_comp_siren_get",

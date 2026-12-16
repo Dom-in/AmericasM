@@ -2428,12 +2428,23 @@ resolve = "direct"
 offset = 0
 tier = "sync"
 
+# fn(veh, key, set_lock, value, timer_mode, ms): sets (set_lock 1) or releases (0) one key of a
+# vehicle's light state: turn indicators, hazards, brake and reverse lights. Was named
+# veh_set_tyre_burst before the 4.0 RE.
 [[signatures]]
-name = "veh_set_tyre_burst"
+name = "veh_light_key_set"
 pattern = "41 56 56 57 55 53 48 81 EC 10 01 00 00 89 54 24 3C 44 89 CB 44 89 C7 89 D6 8B 89 9C 00 00 00 E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ??"
 resolve = "direct"
 offset = 0
 tier = "sync"
+
+# fn(light_state_comp, key) -> bool: whether one light-state key is on.
+[[signatures]]
+name = "veh_light_key_get"
+pattern = "56 48 83 EC 20 48 89 CE 89 D1 E8 ?? ?? ?? ?? 83 F8 3F"
+resolve = "direct"
+offset = 0
+tier = "cosmetic"
 
 [[signatures]]
 name = "veh_set_window_state"

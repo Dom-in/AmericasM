@@ -516,7 +516,12 @@ pub struct ResolvedCombatVehicleSync {
     pub veh_set_door_open: Option<usize>,
     pub veh_set_door_shut: Option<usize>,
     pub veh_door_set_open_ratio: Option<usize>,
-    pub veh_set_tyre_burst: Option<usize>,
+    /// `fn(veh, key: u32, set_lock: u8, value: u8, timer_mode: i32, ms: u32)`: one key of a
+    /// vehicle's light state (indicators, hazards, brake lights). The signatures file named it
+    /// `veh_set_tyre_burst` before the 4.0 RE.
+    pub veh_light_key_set: Option<usize>,
+    /// `fn(light_state_comp, key: u32) -> bool` (optional, not in [`Self::resolved_count`]).
+    pub veh_light_key_get: Option<usize>,
     pub veh_set_window_state: Option<usize>,
     pub veh_comp_lights_get: Option<usize>,
     pub veh_comp_siren_get: Option<usize>,
@@ -654,7 +659,8 @@ impl ResolvedCombatVehicleSync {
             veh_set_door_open: get(&["veh_set_door_open"]),
             veh_set_door_shut: get(&["veh_set_door_shut"]),
             veh_door_set_open_ratio: get(&["veh_door_set_open_ratio"]),
-            veh_set_tyre_burst: get(&["veh_set_tyre_burst"]),
+            veh_light_key_set: get(&["veh_light_key_set", "veh_set_tyre_burst"]),
+            veh_light_key_get: get(&["veh_light_key_get"]),
             veh_set_window_state: get(&["veh_set_window_state"]),
             veh_comp_lights_get: get(&["veh_comp_lights_get"]),
             veh_comp_siren_get: get(&["veh_comp_siren_get"]),
@@ -717,7 +723,7 @@ impl ResolvedCombatVehicleSync {
             self.veh_set_door_open,
             self.veh_set_door_shut,
             self.veh_door_set_open_ratio,
-            self.veh_set_tyre_burst,
+            self.veh_light_key_set,
             self.veh_set_window_state,
             self.veh_comp_lights_get,
             self.veh_comp_siren_get,
