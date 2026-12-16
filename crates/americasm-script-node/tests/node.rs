@@ -55,6 +55,8 @@ onNet('js:net', (a) => {
 on('js:lua', () => {
   const times = MakeTimes(6);
   console.log(`lua says ${times(7)} ${typeof os.cpus}`);
+  SetPlayerStatePrivate(7, 'js:salary');
+  SetStateBag('player:7', 'js:salary', 5, true);
   console.log(`bank ${exports.bank.balance(4)} ${greet('node')} ${dep()}`);
 });
 on('js:throw', () => { throw new Error('boom'); });
@@ -172,6 +174,11 @@ fn node_scripts_run_over_the_lua_api() {
             .unwrap()
     );
     logs(&host, &mut out);
+
+    assert_eq!(
+        host.drain_private_state_keys(),
+        [(PlayerId(7), "js:salary".to_owned(), true)]
+    );
 
     // A Lua resource calls the JavaScript export, and its state is kept between calls.
     assert_eq!(

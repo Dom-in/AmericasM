@@ -367,6 +367,22 @@ pub trait ScriptHostApi: Send + Sync {
         replicated: bool,
     ) -> Result<(), ScriptError>;
 
+    /// `SetPlayerStatePrivate`: while `private`, replicated writes to `key` in `player_id`'s
+    /// State Bag reach that player only. Server side.
+    fn set_player_state_private(
+        &self,
+        resource: &str,
+        _player_id: PlayerId,
+        _key: &str,
+        _private: bool,
+    ) -> Result<(), ScriptError> {
+        // Never accept the call and then publish the value.
+        Err(ScriptError::Runtime {
+            resource: resource.to_owned(),
+            message: "this host has no private state bag keys".to_owned(),
+        })
+    }
+
     /// Returns the number of currently active players.
     fn player_count(&self) -> usize;
 

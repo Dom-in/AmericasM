@@ -435,6 +435,8 @@ struct BridgeState {
     dropped_events: usize,
     first_dropped_event: Option<(String, String)>,
     bag_writes: Vec<(Arc<str>, BagTarget, String, BagValue, bool)>,
+    /// `SetPlayerStatePrivate` calls: `(resource, player, key, private)`.
+    private_state_ops: Vec<(Arc<str>, PlayerId, String, bool)>,
     pending_bag_changes: Vec<(BagTarget, String, BagValue, bool)>,
     convar_writes: Vec<(Arc<str>, String, String, ConVarScope)>,
     commands: Vec<(Arc<str>, String, bool)>,
@@ -529,6 +531,7 @@ impl Default for BridgeState {
             dropped_events: 0,
             first_dropped_event: None,
             bag_writes: Vec::new(),
+            private_state_ops: Vec::new(),
             pending_bag_changes: Vec::new(),
             convar_writes: Vec::new(),
             commands: Vec::new(),
@@ -845,6 +848,7 @@ impl BridgeState {
             && self.key_mappings.is_empty()
             && self.settings_tab_ops.is_empty()
             && self.bag_writes.is_empty()
+            && self.private_state_ops.is_empty()
             && self.convar_writes.is_empty()
             && self.blip_ops.is_empty()
             && self.marker_ops.is_empty()
@@ -880,6 +884,9 @@ impl BridgeState {
         }
         for (res, op) in self.settings_tab_ops.drain(..) {
             host.settings_tab_op(&res, op)?;
+        }
+        for (res, player_id, key, private) in self.private_state_ops.drain(..) {
+            host.set_player_state_private(&res, player_id, &key, private)?;
         }
         for (res, target, key, val, rep) in self.bag_writes.drain(..) {
             host.set_state_bag(&res, target, &key, val, rep)?;
@@ -1244,6 +1251,8 @@ impl BridgeState {
         self.settings_tab_ops.retain(|(res, _)| res.as_ref() != name);
         self.bag_writes
             .retain(|(res, _, _, _, _)| res.as_ref() != name);
+        self.private_state_ops
+            .retain(|(res, _, _, _)| res.as_ref() != name);
         self.convar_writes
             .retain(|(res, _, _, _)| res.as_ref() != name);
         self.blip_ops.retain(|op| match op {
@@ -4105,6 +4114,41 @@ impl LuaScriptRuntime {
                         bridge
                             .lock_recover()
                             .write_bag(&res, target, &key_s, bv, rep);
+                        Ok(())
+                    },
+                )?,
+            )?;
+        }
+        // `SetPlayerStatePrivate(playerId, key[, private])` (server-only; nil on client). A bad
+        // argument raises, so the script stops before it writes a value everyone would get.
+        if self.side == ScriptSide::Server {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "SetPlayerStatePrivate",
+                lua.create_function(
+                    move |_, (raw_player, key, private): (Value, String, Option<bool>)| {
+                        let player_id =
+                            parse_lua_player_id(raw_player).map_err(mlua::Error::RuntimeError)?;
+                        if key.is_empty() || key.len() > americasm_proto::MAX_BAG_KEY_LEN {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "state bag key must be 1 to {} bytes",
+                                americasm_proto::MAX_BAG_KEY_LEN
+                            )));
+                        }
+                        let private = private.unwrap_or(true);
+                        let mut br = bridge.lock_recover();
+                        if let Some(op) = br
+                            .private_state_ops
+                            .iter_mut()
+                            .find(|(_, p, k, _)| *p == player_id && *k == key)
+                        {
+                            op.0 = Arc::clone(&res);
+                            op.3 = private;
+                        } else {
+                            br.private_state_ops
+                                .push((Arc::clone(&res), player_id, key, private));
+                        }
                         Ok(())
                     },
                 )?,
