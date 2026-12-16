@@ -6851,7 +6851,7 @@ impl Server {
                     // the whitelist on, everything else keeps it as it was. The current value is
                     // still written so a restart reads back the same access rule.
                     if v == ServerVisibility::PublicWhitelisted {
-                        self.config.whitelist_only = true;
+                        self.set_whitelist_only(true);
                     }
                     toml_updates.push(("visibility", &["visibility"][..], format!("\"{v}\"")));
                     toml_updates.push((
@@ -21763,6 +21763,7 @@ mod tests {
         }
         // Turning the whitelist off is its own, deliberate action.
         server.set_whitelist_only(false);
+        server.heartbeat_early = false;
         let _ = server.handle_admin_api_request(AdminApiRequest::SaveSetup {
             patch: SetupWizardPatch {
                 visibility: Some("public-whitelisted".to_owned()),
@@ -21770,6 +21771,8 @@ mod tests {
             },
         });
         assert!(server.is_whitelist_only());
+        // The wizard turned the whitelist on, so the listing is told early like `sv_whitelist`.
+        assert!(server.heartbeat_early);
         server.shutdown();
     }
 
