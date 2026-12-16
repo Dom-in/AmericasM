@@ -459,6 +459,7 @@ where
             }
         }
         WM_LBUTTONUP => {
+            ui.on_left_release();
             if ui.hud_editor.is_open() && !ui.console_open {
                 let _ = ui.hud_editor.on_mouse_up(&mut ui.hud_layout);
                 return InputDispatchResult {

@@ -132,7 +132,7 @@ pub const COL_PAUSE_BRAND_SILVER_DARK: [u8; 4] = [0xB5, 0xC0, 0xCC, 0xFF];
 pub const COL_TAG_BG: [u8; 4] = [0x17, 0x1E, 0x27, 0xFF];
 pub const COL_TAG_TEXT: [u8; 4] = [0xDC, 0xE2, 0xE8, 0xFF];
 pub const COL_PILL_ACTIVE_BG: [u8; 4] = [0x22, 0x33, 0x18, 0xFF];
-pub const COL_CONSOLE_BG: [u8; 4] = [0x0E, 0x13, 0x19, 0xFF];
+pub const COL_CONSOLE_BG: [u8; 4] = [0x12, 0x14, 0x18, 0xC4];
 pub const COL_CONSOLE_PROMPT_BG: [u8; 4] = [0x17, 0x1A, 0x21, 0xFF];
 pub const COL_CONSOLE_BORDER: [u8; 4] = [0x2E, 0x3A, 0x4B, 0xFF];
 pub const COL_TRANSPARENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
@@ -141,6 +141,7 @@ pub const COL_TRANSPARENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 pub const MAX_DIRECT_CONNECT_LEN: usize = 128;
 mod chat;
 mod console_cmds;
+mod console_view;
 pub mod hud_editor;
 pub mod notifications;
 pub mod palette;
@@ -1079,6 +1080,26 @@ pub enum HitAction {
     ClickReconnectLast,
     ClickDismissDisconnectCard,
     ClickExportDiagnostics,
+    /// F8 console: opens the client log in the text editor.
+    ClickOpenLog,
+    /// F8 console: a title on the menu bar.
+    ConsoleMenu(u8),
+    /// F8 console: an entry of a menu (menu, entry).
+    ConsoleMenuItem(u8, u8),
+    /// F8 console: inside an open menu, beside its entries.
+    ConsoleMenuGap,
+    /// F8 console: the scroll bar above or below its handle.
+    ConsolePage {
+        older: bool,
+    },
+    /// F8 console: the rest of the panel, so nothing under it is clicked.
+    ConsoleBackdrop,
+    /// Resource monitor: close, fold, grab the title bar, sort by a column, anything else.
+    ResmonClose,
+    ResmonFold,
+    ResmonTitle,
+    ResmonSort(crate::resmon_hud::ResmonSort),
+    ResmonBackdrop,
     CreatorPrevModel,
     CreatorNextModel,
     CreatorAdjust(CreatorField, i8),
@@ -1149,6 +1170,8 @@ pub enum OverlayCommand {
     },
     /// Exports a redacted `americasm-diag-<timestamp>.txt` into `<data-mp>\` and copies its path.
     ExportDiagnostics,
+    /// Opens the client log in the text editor.
+    OpenLog,
     /// Unblockable `Shift+Esc` emergency escape hatch releasing WebView2 NUI focus & cursor.
     EmergencyReleaseNuiFocus,
     /// Game client window moved or resized (`WM_SIZE` / `WM_MOVE`) -> resize WebView2 child HWND.
@@ -1250,13 +1273,15 @@ pub struct RadarBlipRender {
     pub color: [u8; 4],
 }
 
-/// Per-resource live client telemetry entry rendered in `F8 resmon` and the Flat Industrial HUD strip.
+/// Per-resource live client telemetry entry shown in the resource monitor window.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResmonEntryRender {
     pub name: String,
     pub avg_us: u64,
     pub peak_us: u64,
     pub memory_kb: u32,
+    /// Size of the files the resource streams to the game.
+    pub stream_bytes: u64,
     pub handles: u32,
     pub warnings: u32,
 }
@@ -1887,6 +1912,17 @@ impl OverlayCanvas {
                 px[3] = ((u32::from(px[3]) * k) >> 8) as u8;
             }
         }
+    }
+
+    /// [`Self::fill_rect`] that blends a see-through `color` over what is already there.
+    pub fn blend_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: [u8; 4]) {
+        self.blend_rect_phys(
+            self.to_phys(x),
+            self.to_phys(y),
+            self.to_phys(x.saturating_add(w)),
+            self.to_phys(y.saturating_add(h)),
+            color,
+        );
     }
 
     /// Like [`Self::fill_rect`] in physical pixels `[x0, x1) x [y0, y1)`, but blends a
@@ -3158,11 +3194,18 @@ pub struct StandaloneOverlayUi {
     pub console_history: Vec<String>,
     pub console_history_idx: Option<usize>,
     pub console_scroll: usize,
+    /// Log lines the console showed when it was last drawn.
+    console_visible_lines: usize,
+    /// The open menu of the console's menu bar.
+    console_menu: Option<u8>,
     /// The console's commands, variables, binds and developer mode (`crate::dev_console`).
     pub dev: crate::dev_console::DevConsole,
     pub cached_status_summary: String,
     pub resmon_hud_open: bool,
     pub resmon_state: crate::resmon_hud::ResmonState,
+    pub resmon_window: crate::resmon_hud::ResmonWindow,
+    /// What the last drawn resource monitor covers.
+    resmon_layout: Option<crate::resmon_hud::ResmonLayout>,
     pub resmon_collector: crate::resmon_hud::ResmonCollector,
     resmon_last_sample: Option<Instant>,
     resmon_last_entries_hash: u64,
@@ -3288,11 +3331,15 @@ impl StandaloneOverlayUi {
             console_history: Vec::new(),
             console_history_idx: None,
             console_scroll: 0,
+            console_visible_lines: 1,
+            console_menu: None,
             dev: crate::dev_console::DevConsole::new(crate::dev_console::local_dev_flag_from_env()),
             cached_status_summary: "STATUS: DISCONNECTED | PING: 0 MS | ID: 0 | VOICE: OFF"
                 .to_owned(),
             resmon_hud_open: false,
             resmon_state: crate::resmon_hud::ResmonState::default(),
+            resmon_window: crate::resmon_hud::ResmonWindow::default(),
+            resmon_layout: None,
             resmon_collector: crate::resmon_hud::ResmonCollector::new(),
             resmon_last_sample: None,
             resmon_last_entries_hash: 0,
@@ -3642,6 +3689,7 @@ impl StandaloneOverlayUi {
     pub fn toggle_console(&mut self) {
         self.console_open = !self.console_open;
         self.console_select_all = false;
+        self.console_menu = None;
         self.console_history_idx = None;
         if self.console_open {
             self.console_scroll = 0;
@@ -4416,11 +4464,35 @@ impl StandaloneOverlayUi {
     pub fn on_mouse_move(&mut self, x: i32, y: i32) {
         self.cursor_x = x;
         self.cursor_y = y;
+        if let Some((dx, dy)) = self.resmon_window.grab {
+            self.resmon_window.pos = Some((x - dx, y - dy));
+        }
+    }
+
+    /// The left button went up: lets go of a dragged window.
+    pub fn on_left_release(&mut self) {
+        self.resmon_window.grab = None;
     }
 
     /// Handles mouse wheel scrolling inside the `F8` console or Startup Server Browser.
     pub fn on_mouse_wheel(&mut self, delta: i32) {
         if self.on_notification_inbox_wheel(delta) {
+            return;
+        }
+        if let Some(layout) = &self.resmon_layout
+            && matches!(
+                self.hovered_hit_action(),
+                Some(
+                    HitAction::ResmonBackdrop | HitAction::ResmonSort(_) | HitAction::ResmonTitle
+                )
+            )
+        {
+            let scroll = &mut self.resmon_window.scroll;
+            if delta > 0 {
+                *scroll = scroll.saturating_sub(2);
+            } else if delta < 0 {
+                *scroll = (*scroll + 2).min(layout.max_scroll);
+            }
             return;
         }
         if self.screen == OverlayScreen::InWorld && self.chat_open && !self.console_open {
@@ -4492,7 +4564,47 @@ impl StandaloneOverlayUi {
             self.search_select_all = false;
         }
 
+        if !matches!(
+            hit,
+            Some(
+                HitAction::ConsoleMenu(_)
+                    | HitAction::ConsoleMenuItem(..)
+                    | HitAction::ConsoleMenuGap
+            )
+        ) {
+            self.console_menu = None;
+        }
+
         match hit? {
+            HitAction::ConsoleMenu(menu) => {
+                self.click_console_menu(menu);
+                None
+            }
+            HitAction::ConsoleMenuItem(menu, item) => self.click_console_menu_item(menu, item),
+            HitAction::ConsolePage { older } => {
+                self.page_console(older);
+                None
+            }
+            HitAction::ConsoleMenuGap | HitAction::ConsoleBackdrop | HitAction::ResmonBackdrop => {
+                None
+            }
+            HitAction::ResmonClose => self.execute_console_command("resmon false"),
+            HitAction::ResmonFold => {
+                self.resmon_window.collapsed = !self.resmon_window.collapsed;
+                None
+            }
+            HitAction::ResmonTitle => {
+                if let Some(layout) = &self.resmon_layout {
+                    self.resmon_window.grab = Some((x - layout.window.x, y - layout.window.y));
+                }
+                None
+            }
+            HitAction::ResmonSort(sort) => {
+                self.resmon_state.sort = sort;
+                self.resmon_window.scroll = 0;
+                None
+            }
+            HitAction::ClickOpenLog => Some(OverlayCommand::OpenLog),
             HitAction::SelectHome => {
                 let prev = self.active_nav_index();
                 self.browser_view = BrowserView::Home;
@@ -5608,6 +5720,9 @@ impl StandaloneOverlayUi {
     /// Handles `Esc` to close `F8` console, cancel Loading, close Chat, or blur Direct Connect.
     pub fn on_escape(&mut self) -> Option<OverlayCommand> {
         if self.console_open {
+            if self.console_menu.take().is_some() {
+                return None;
+            }
             self.console_open = false;
             self.console_select_all = false;
             return None;
@@ -5797,6 +5912,7 @@ impl StandaloneOverlayUi {
             h.str(&self.console_input);
             h.bool(self.console_select_all);
             h.usize(self.console_scroll);
+            h.u8(self.console_menu.unwrap_or(255));
             h.usize(self.console_logs.len());
             if let Some(last) = self.console_logs.last() {
                 h.str(last);
@@ -6100,12 +6216,18 @@ impl StandaloneOverlayUi {
                 }
                 if self.resmon_hud_open {
                     h.str(self.resmon_state.sort.label());
+                    let (wx, wy) = self.resmon_window.pos.unwrap_or((i32::MIN, 0));
+                    h.u32(wx as u32);
+                    h.u32(wy as u32);
+                    h.bool(self.resmon_window.collapsed);
+                    h.usize(self.resmon_window.scroll);
                     h.usize(hud.resmon_entries.len());
                     for e in &hud.resmon_entries {
                         h.str(&e.name);
                         h.u64(e.avg_us);
                         h.u64(e.peak_us);
                         h.u32(e.memory_kb);
+                        h.u64(e.stream_bytes);
                         h.u32(e.handles);
                         h.u32(e.warnings);
                     }
@@ -6284,132 +6406,16 @@ impl StandaloneOverlayUi {
         }
         if self.console_open {
             self.render_console_overlay(canvas);
+            if self.screen == OverlayScreen::InWorld
+                && self.resmon_hud_open
+                && self.resmon_over_console()
+            {
+                self.render_resmon_window(canvas, hud);
+            }
         }
         if is_opaque_screen {
             canvas.finish_opaque_diff();
         }
-    }
-
-    fn render_console_overlay(&mut self, canvas: &mut OverlayCanvas) {
-        let w = canvas.width as i32;
-        let h = canvas.height as i32;
-        let panel_h = (h / 2).clamp(220, 480).min(h);
-        let prompt_h = 34;
-        let header_h = 28;
-
-        // Top-half Design #2 flat `#11161E` terminal with `#2E3A4B` bottom border.
-        canvas.fill_rect(0, 0, w, panel_h, COL_CONSOLE_BG);
-        canvas.fill_rect(0, 0, w, header_h, COL_CONSOLE_PROMPT_BG);
-        canvas.fill_rect(0, header_h - 1, w, 1, COL_CONSOLE_BORDER);
-        canvas.draw_text_clipped(
-            14,
-            6,
-            (w - 28).max(0),
-            "AmericasM Console [F8]  -  cmdlist: all commands  |  Up/Down History  |  Wheel Scroll  |  Ctrl+V Paste",
-            OverlayFont::Consolas,
-            14,
-            700,
-            COL_ACCENT_BLUE,
-        );
-
-        let log_area_y = header_h + 6;
-        let log_area_h = (panel_h - header_h - prompt_h - 12).max(20);
-        let line_h = 18;
-        let max_lines = (log_area_h / line_h).max(1) as usize;
-
-        let total = self.console_logs.len();
-        let end = total.saturating_sub(self.console_scroll);
-        let start = end.saturating_sub(max_lines);
-        // Each line: a level tag (INFO / WARN / ERROR), the source resource in brackets, the text.
-        let tag_w = 54;
-        for (i, line) in self.console_logs[start..end].iter().enumerate() {
-            let style = crate::dev_console::classify_line(line);
-            let y = log_area_y + (i as i32) * line_h;
-            let (tag_color, color) = match style.level {
-                _ if style.is_input => (COL_ACCENT_BLUE, COL_ACCENT_BLUE),
-                crate::dev_console::LogLevel::Info => (COL_TEXT_MUTED, COL_TEXT_PRIMARY),
-                crate::dev_console::LogLevel::Warning => (COL_STATUS_WARN, COL_STATUS_WARN),
-                crate::dev_console::LogLevel::Error => (COL_DANGER, COL_DANGER),
-            };
-            let tag = if style.is_input { ">" } else { style.level.tag() };
-            canvas.draw_text_clipped(14, y, tag_w - 6, tag, OverlayFont::Consolas, 12, 700, tag_color);
-            let mut x = 14 + tag_w;
-            if !style.source.is_empty() {
-                let source = format!("[{}]", style.source);
-                let (sw, _) = OverlayCanvas::measure_text(&source, OverlayFont::Consolas, 14, 600);
-                canvas.draw_text_clipped(
-                    x,
-                    y,
-                    (w - 14 - x).max(0),
-                    &source,
-                    OverlayFont::Consolas,
-                    14,
-                    600,
-                    COL_ACCENT_BLUE,
-                );
-                x += sw + 8;
-            }
-            let shown_line = self.display_redacted_text(style.body);
-            canvas.draw_text_clipped(
-                x,
-                y,
-                (w - 14 - x).max(0),
-                &shown_line,
-                OverlayFont::Consolas,
-                14,
-                400,
-                color,
-            );
-        }
-
-        // Bottom prompt bar (`#171A21`) + clickable Export Diagnostics footer button + `#2E3A4B` border.
-        let prompt_y = panel_h - prompt_h;
-        canvas.fill_rect(0, prompt_y, w, prompt_h, COL_CONSOLE_PROMPT_BG);
-        canvas.fill_rect(0, prompt_y, w, 1, COL_CONSOLE_BORDER);
-        canvas.fill_rect(0, panel_h - 2, w, 2, COL_CONSOLE_BORDER);
-
-        let diag_btn_w = 166;
-        let diag_btn_h = 24;
-        let diag_btn = HitRect::new(w - diag_btn_w - 12, prompt_y + 5, diag_btn_w, diag_btn_h);
-        let diag_bg = if diag_btn.contains(self.cursor_x, self.cursor_y) {
-            COL_BG_HOVER
-        } else {
-            COL_BG_ROW_ALT
-        };
-        canvas.fill_rect(diag_btn.x, diag_btn.y, diag_btn.w, diag_btn.h, diag_bg);
-        canvas.stroke_rect(
-            diag_btn.x,
-            diag_btn.y,
-            diag_btn.w,
-            diag_btn.h,
-            1,
-            COL_CONSOLE_BORDER,
-        );
-        let (dw, dh) =
-            OverlayCanvas::measure_text("Export Diagnostics", OverlayFont::Consolas, 12, 600);
-        canvas.draw_text_styled(
-            diag_btn.x + (diag_btn.w - dw) / 2,
-            diag_btn.y + (diag_btn.h - dh) / 2,
-            "Export Diagnostics",
-            OverlayFont::Consolas,
-            12,
-            600,
-            COL_TEXT_PRIMARY,
-        );
-        self.hit_rects
-            .push((diag_btn, HitAction::ClickExportDiagnostics));
-
-        let prompt = format!("> {}_", self.console_input);
-        canvas.draw_text_clipped(
-            14,
-            prompt_y + 9,
-            (w - diag_btn_w - 36).max(40),
-            &prompt,
-            OverlayFont::Consolas,
-            14,
-            400,
-            COL_TEXT_PRIMARY,
-        );
     }
 
     /// The two lines under the loading bar: what is happening now, and either a detail or a
@@ -6886,13 +6892,20 @@ impl StandaloneOverlayUi {
             let cpu_us = entry.avg_us.min(u64::from(u32::MAX)) as u32;
             self.resmon_collector
                 .record_tick(&entry.name, cpu_us, u64::from(entry.memory_kb));
+            let peak_us = entry.peak_us.min(u64::from(u32::MAX)) as u32;
+            self.resmon_collector
+                .set_details(&entry.name, peak_us, entry.stream_bytes);
         }
         self.resmon_last_sample = Some(now);
     }
 
-    /// Renders the V3.0 native Rust `F8 resmon 1` HUD (`draw_resmon_hud`). Only invoked when
-    /// `self.resmon_hud_open` is `true` (0% overhead when disabled).
-    fn render_resmon_hud_strip(&mut self, canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
+    /// With the console open the resource monitor is the window in front, except for an open menu.
+    fn resmon_over_console(&self) -> bool {
+        self.console_open && self.console_menu.is_none()
+    }
+
+    /// Draws the resource monitor window (`resmon`) and registers its buttons.
+    fn render_resmon_window(&mut self, canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
         self.resmon_state.visible = self.resmon_hud_open;
         if !self.resmon_state.visible {
             return;
@@ -6917,7 +6930,26 @@ impl StandaloneOverlayUi {
             self.record_resmon_sample(&hud.resmon_entries, now);
         }
         let snap = self.resmon_collector.snapshot(self.resmon_state.sort);
-        let _ = crate::resmon_hud::draw_resmon_hud(canvas, &self.resmon_state, &snap);
+        self.resmon_layout = crate::resmon_hud::draw_resmon_window(
+            canvas,
+            &self.resmon_state,
+            &self.resmon_window,
+            &snap,
+            1_000_000.0 / hud.fps.max(1) as f32,
+        );
+        let Some(layout) = &self.resmon_layout else {
+            return;
+        };
+        self.resmon_window.scroll = self.resmon_window.scroll.min(layout.max_scroll);
+        self.hit_rects
+            .push((layout.window, HitAction::ResmonBackdrop));
+        self.hit_rects.push((layout.title, HitAction::ResmonTitle));
+        self.hit_rects
+            .push((layout.collapse, HitAction::ResmonFold));
+        self.hit_rects.push((layout.close, HitAction::ResmonClose));
+        for &(rect, sort) in &layout.headers {
+            self.hit_rects.push((rect, HitAction::ResmonSort(sort)));
+        }
     }
 
     fn render_in_world_hud(&mut self, canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
@@ -6986,10 +7018,11 @@ impl StandaloneOverlayUi {
             render_map_self_label(canvas, &self_name, self.cursor_x, self.cursor_y);
         }
 
-        // 0b. Flat Industrial Resmon HUD Strip (toggled via F8 `resmon` command, zero gradients).
-        // P2-6 (`cb11d46`): step aside while the Pause Menu AmericasM brand logo occupies top-left.
-        if self.resmon_hud_open && !pause_logo_visible {
-            self.render_resmon_hud_strip(canvas, hud);
+        // 0b. The resource monitor, unless the console draws it on top (see `render`). It steps
+        // aside while the Pause Menu shows the brand logo.
+        self.resmon_layout = None;
+        if self.resmon_hud_open && !pause_logo_visible && !self.resmon_over_console() {
+            self.render_resmon_window(canvas, hud);
         }
 
         // 0c. Flat Industrial Netgraph Telemetry Strip (toggled via F8 `netgraph` command, zero gradients).
@@ -8700,6 +8733,30 @@ impl FnvHasher64 {
             Some(HitAction::ClickReconnectLast) => self.u8(12),
             Some(HitAction::ClickDismissDisconnectCard) => self.u8(13),
             Some(HitAction::ClickExportDiagnostics) => self.u8(14),
+            Some(HitAction::ClickOpenLog) => self.u8(110),
+            Some(HitAction::ConsoleMenu(m)) => {
+                self.u8(111);
+                self.u8(m);
+            }
+            Some(HitAction::ConsoleMenuItem(m, i)) => {
+                self.u8(112);
+                self.u8(m);
+                self.u8(i);
+            }
+            Some(HitAction::ConsoleMenuGap) => self.u8(113),
+            Some(HitAction::ConsolePage { older }) => {
+                self.u8(114);
+                self.u8(u8::from(older));
+            }
+            Some(HitAction::ConsoleBackdrop) => self.u8(115),
+            Some(HitAction::ResmonClose) => self.u8(116),
+            Some(HitAction::ResmonFold) => self.u8(117),
+            Some(HitAction::ResmonTitle) => self.u8(118),
+            Some(HitAction::ResmonSort(s)) => {
+                self.u8(119);
+                self.str(s.label());
+            }
+            Some(HitAction::ResmonBackdrop) => self.u8(120),
             Some(HitAction::CreatorPrevModel) => self.u8(15),
             Some(HitAction::CreatorNextModel) => self.u8(16),
             Some(HitAction::CreatorSubmit) => self.u8(17),
@@ -12592,6 +12649,7 @@ mod hud_ammo_tests {
                     avg_us: 110,
                     peak_us: 140,
                     memory_kb: 320,
+                    stream_bytes: 0,
                     handles: 4,
                     warnings: 0,
                 },
@@ -12600,6 +12658,7 @@ mod hud_ammo_tests {
                     avg_us: 510,
                     peak_us: 560,
                     memory_kb: 2048,
+                    stream_bytes: 4096,
                     handles: 9,
                     warnings: 1,
                 },

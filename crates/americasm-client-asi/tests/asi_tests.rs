@@ -1719,7 +1719,7 @@ fn f8_dropdown_console_toggle_commands_history_scroll_and_clipboard() {
     assert!(ui.console_open);
     assert!(ui.captures_input());
 
-    // Render top-half flat `#11161E` console over InWorld and verify top pixel color.
+    // Render the top-half see-through console over InWorld and verify the panel color.
     ui.render(&mut canvas, &hud);
     let log_pixel = ((40 * 1280) + 600) * 4;
     assert_eq!(&canvas.pixels[log_pixel..log_pixel + 4], &COL_CONSOLE_BG);
@@ -4267,7 +4267,7 @@ fn v2_4_client_hot_reload_vfs_blocklist_server_ped_mirror_and_f8_resmon() {
     ws.clear_tracking();
     assert_eq!(ws.replicated_ped_count(), 0);
 
-    // 3. F8 console `resmon` command displays live client resource stats + toggles Flat Industrial HUD strip!
+    // 3. F8 console `resmon` command opens the resource monitor window.
     let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
     ui.enter_world();
     let mut canvas = OverlayCanvas::new(1280, 720);
@@ -4279,6 +4279,7 @@ fn v2_4_client_hot_reload_vfs_blocklist_server_ped_mirror_and_f8_resmon() {
             avg_us: 42,
             peak_us: 95,
             memory_kb: 128,
+            stream_bytes: 0,
             handles: 3,
             warnings: 0,
         }],
@@ -4297,20 +4298,14 @@ fn v2_4_client_hot_reload_vfs_blocklist_server_ped_mirror_and_f8_resmon() {
     ui.dev.set_local_dev_flag(true);
     assert_eq!(ui.execute_console_command("resmon"), None);
     assert!(ui.resmon_hud_open);
-    assert!(
-        ui.console_logs
-            .iter()
-            .any(|l| l.contains("RESMON HUD: ON") && l.contains("42 / 480 US"))
-    );
-    assert!(ui.console_logs.iter().any(|l| l.contains("res-b")));
     ui.render(&mut canvas, &hud);
-    // Verify the top-left Flat Industrial resmon HUD strip actually drew non-transparent pixels!
-    let idx = ((25 * 1280) + 25) * 4;
+    // The window's blue title bar, below where the console ends.
+    let idx = ((375 * 1280) + 400) * 4;
     assert_eq!(
-        canvas.pixels[idx + 3],
-        0xFF,
-        "resmon HUD strip must render opaque Flat Industrial box"
+        canvas.pixels[idx..idx + 4],
+        americasm::resmon_hud::COL_RESMON_TITLE
     );
+    assert_eq!(ui.resmon_collector.len(), 1);
     assert_eq!(ui.execute_console_command("resmon off"), None);
     assert!(!ui.resmon_hud_open);
 
