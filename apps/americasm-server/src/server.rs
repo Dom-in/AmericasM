@@ -393,6 +393,9 @@ fn parse_rules_accept_payload(payload: &[u8]) -> Option<(u64, String)> {
 }
 
 const MASTERLIST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+/// Shortest gap before an early heartbeat (a listing change such as `sv_whitelist`), so an admin
+/// flipping a switch repeatedly does not flood the masterlist.
+const MASTERLIST_EARLY_HEARTBEAT_GAP: Duration = Duration::from_secs(2);
 
 /// Console / admin commands handled by [`Server::execute_command`].
 #[derive(Clone, Debug, PartialEq)]
@@ -464,6 +467,9 @@ pub enum ServerCommand {
     WhitelistAdd(String),
     WhitelistRemove(String),
     WhitelistList,
+    /// `sv_whitelist [true|false]` (also `set sv_whitelist <bool>` and `get sv_whitelist`):
+    /// `None` prints the current value, `Some` changes it and saves it to server.toml.
+    SvWhitelist(Option<bool>),
     AddAce {
         principal: String,
         object: String,
@@ -867,6 +873,12 @@ impl ServerCommand {
                     ),
                 }
             }
+            "sv_whitelist" => match parts.next() {
+                None => Ok(Some(Self::SvWhitelist(None))),
+                Some(value) => crate::config::parse_bool(value)
+                    .map(|b| Some(Self::SvWhitelist(Some(b))))
+                    .ok_or_else(|| "usage: sv_whitelist [true|false]".to_owned()),
+            },
             "add_ace" => {
                 let (Some(p), Some(o), Some(mode)) = (parts.next(), parts.next(), parts.next())
                 else {
@@ -956,6 +968,11 @@ impl ServerCommand {
                     })
                     .unwrap_or(&raw_val)
                     .to_owned();
+                if key.eq_ignore_ascii_case("sv_whitelist") {
+                    return crate::config::parse_bool(&val)
+                        .map(|b| Some(Self::SvWhitelist(Some(b))))
+                        .ok_or_else(|| format!("usage: {cmd} sv_whitelist <true|false>"));
+                }
                 Ok(Some(Self::SetConvar {
                     key: key.to_owned(),
                     value: val,
@@ -966,6 +983,9 @@ impl ServerCommand {
                 let Some(key) = parts.next() else {
                     return Err("usage: get <key>".to_owned());
                 };
+                if key.eq_ignore_ascii_case("sv_whitelist") {
+                    return Ok(Some(Self::SvWhitelist(None)));
+                }
                 Ok(Some(Self::GetConvar(key.to_owned())))
             }
             "convars" => Ok(Some(Self::ListConvars)),
@@ -3225,6 +3245,8 @@ pub struct Server {
     /// The last masterlist delivery failure (connect, unsupported URL, non-2xx status).
     masterlist_last_error: Option<String>,
     last_heartbeat_sent: Option<Instant>,
+    /// A listing change (such as `sv_whitelist`) wants the next heartbeat before the interval.
+    heartbeat_early: bool,
     heartbeat_v2_seq: u64,
     last_heartbeat_v2: Option<SignedServerHeartbeat>,
     quit_requested: bool,
@@ -4241,6 +4263,7 @@ impl Server {
             masterlist_last_accepted: None,
             masterlist_last_error,
             last_heartbeat_sent: None,
+            heartbeat_early: false,
             heartbeat_v2_seq: 0,
             last_heartbeat_v2: None,
             quit_requested: false,
@@ -6686,23 +6709,7 @@ impl Server {
                     ));
                     self.config.onesync_population_mode = mode;
                 }
-                let mut saved_file = false;
-                if let Some(cfg_path) = &self.config.config_path {
-                    // A server.cfg is never rewritten as TOML.
-                    let is_cfg = cfg_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("cfg"));
-                    let existing = match std::fs::read_to_string(cfg_path) {
-                        Ok(text) => Some(text),
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(String::new()),
-                        Err(_) => None,
-                    };
-                    if !is_cfg && let Some(existing) = existing {
-                        let toml_text = patch_server_toml_keys(&existing, &toml_updates);
-                        saved_file = write_config_atomically(cfg_path, &toml_text).is_ok();
-                    }
-                }
+                let saved_file = self.save_server_toml_keys(&toml_updates);
                 self.audit_log.record(
                     "admin_http",
                     "setup",
@@ -8414,8 +8421,70 @@ impl Server {
     }
 
     /// Enables or disables whitelist-only access at runtime.
+    /// Players already in the server stay: the check runs only when someone connects. A change
+    /// sends the next masterlist heartbeat early so the listing shows it within seconds.
     pub fn set_whitelist_only(&mut self, enabled: bool) {
-        self.config.whitelist_only = enabled;
+        if self.config.whitelist_only != enabled {
+            self.config.whitelist_only = enabled;
+            self.heartbeat_early = true;
+        }
+    }
+
+    /// `sv_whitelist <bool>`: changes whitelist-only access now and writes it to server.toml
+    /// (`whitelist_enabled`), like the setup wizard does, so a restart keeps it. Returns whether
+    /// the file was saved; a server.cfg is never rewritten.
+    pub fn set_whitelist_only_saved(&mut self, enabled: bool) -> bool {
+        self.set_whitelist_only(enabled);
+        let updates = [(
+            "visibility",
+            &["whitelist_enabled", "whitelist_only", "whitelisted"][..],
+            enabled.to_string(),
+        )];
+        let saved_file = self.save_server_toml_keys(&updates);
+        self.log_buffer.push(
+            "INFO",
+            "access",
+            format!("sv_whitelist = {enabled} (saved_file={saved_file})"),
+        );
+        saved_file
+    }
+
+    /// Writes only `updates` into the server.toml this server was started from and keeps every
+    /// other line (audit setup-01). Returns whether the file was written. A server.cfg is never
+    /// rewritten as TOML.
+    fn save_server_toml_keys(&self, updates: &[(&str, &[&str], String)]) -> bool {
+        let Some(cfg_path) = &self.config.config_path else {
+            return false;
+        };
+        let is_cfg = cfg_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cfg"));
+        if is_cfg {
+            return false;
+        }
+        let existing = match std::fs::read_to_string(cfg_path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(_) => return false,
+        };
+        let toml_text = patch_server_toml_keys(&existing, updates);
+        write_config_atomically(cfg_path, &toml_text).is_ok()
+    }
+
+    /// Whether a masterlist heartbeat is due now: every interval, or sooner after a listing
+    /// change. Marks it sent.
+    fn take_heartbeat_due(&mut self, now: Instant) -> bool {
+        let due = self.last_heartbeat_sent.is_none_or(|t| {
+            let since = now.saturating_duration_since(t);
+            since >= MASTERLIST_HEARTBEAT_INTERVAL
+                || (self.heartbeat_early && since >= MASTERLIST_EARLY_HEARTBEAT_GAP)
+        });
+        if due {
+            self.last_heartbeat_sent = Some(now);
+            self.heartbeat_early = false;
+        }
+        due
     }
 
     /// Adds a `cta:` identity ID to the whitelist and persists it to SQLite WAL if configured.
@@ -9475,6 +9544,25 @@ impl Server {
                     .record("console", "whitelist_off", "access", "enabled=false");
                 ("Whitelist disabled (server is now Public).".to_owned(), false)
             }
+            ServerCommand::SvWhitelist(None) => (
+                format!("sv_whitelist = {}", self.config.whitelist_only),
+                false,
+            ),
+            ServerCommand::SvWhitelist(Some(enabled)) => {
+                let saved_file = self.set_whitelist_only_saved(enabled);
+                self.audit_log.record(
+                    "console",
+                    "sv_whitelist",
+                    "access",
+                    format!("enabled={enabled} saved_file={saved_file}"),
+                );
+                let note = if enabled {
+                    " (only whitelisted IDs can join; players already here stay)"
+                } else {
+                    " (anyone can join)"
+                };
+                (format!("sv_whitelist = {enabled}{note}"), false)
+            }
             ServerCommand::WhitelistAdd(id) => {
                 let added = self.whitelist_add(&id);
                 self.audit_log.record(
@@ -9686,7 +9774,7 @@ impl Server {
                 }
             }
             ServerCommand::Help => (
-                "Commands: status | players | say <msg> | announce <msg> | kick <id> | ban <id> [reason] | tempban <id> <minutes> [reason] | unban <cta_id|ip> | bans | whitelist <on|off|add|remove|list> | add_ace/remove_ace/add_principal/remove_principal | set/setr/sets <k> <v> | get <k> | convars | mute/unmute <id> | bucket <id> <bucket> | tp <id> <x> <y> <z> | bring <id> [dest] | freeze <id> <on|off> | spectate <admin_id> <target|off> | givecash <id> <amt> | giveweapon <id> <hash> | start/stop/restart/ensure <res> | refresh | resources | pcap <start [player_id]|stop> | backup | bot add/stress/clear | quit"
+                "Commands: status | players | say <msg> | announce <msg> | kick <id> | ban <id> [reason] | tempban <id> <minutes> [reason] | unban <cta_id|ip> | bans | whitelist <on|off|add|remove|list> | sv_whitelist [true|false] | add_ace/remove_ace/add_principal/remove_principal | set/setr/sets <k> <v> | get <k> | convars | mute/unmute <id> | bucket <id> <bucket> | tp <id> <x> <y> <z> | bring <id> [dest] | freeze <id> <on|off> | spectate <admin_id> <target|off> | givecash <id> <amt> | giveweapon <id> <hash> | start/stop/restart/ensure <res> | refresh | resources | pcap <start [player_id]|stop> | backup | bot add/stress/clear | quit"
                     .to_owned(),
                 false,
             ),
@@ -9932,30 +10020,23 @@ impl Server {
                 }
             }
         }
-        if let Some(tx) = &self.heartbeat_tx {
-            let due = self
-                .last_heartbeat_sent
-                .is_none_or(|t| now.saturating_duration_since(t) >= MASTERLIST_HEARTBEAT_INTERVAL);
-            if due {
-                self.last_heartbeat_sent = Some(now);
+        if self.heartbeat_tx.is_some() {
+            if self.take_heartbeat_due(now) {
                 let hb = self.build_signed_heartbeat();
-                let _ = tx.try_send(hb);
+                if let Some(tx) = &self.heartbeat_tx {
+                    let _ = tx.try_send(hb);
+                }
                 if self.config.masterlist_v2_enabled
                     && let Err(err) = self.build_signed_heartbeat_v2()
                 {
                     tracing::debug!(%err, "Masterlist v2 heartbeat validation skipped");
                 }
             }
-        } else if self.config.masterlist_v2_enabled {
-            let due = self
-                .last_heartbeat_sent
-                .is_none_or(|t| now.saturating_duration_since(t) >= MASTERLIST_HEARTBEAT_INTERVAL);
-            if due {
-                self.last_heartbeat_sent = Some(now);
-                if let Err(err) = self.build_signed_heartbeat_v2() {
-                    tracing::debug!(%err, "Masterlist v2 heartbeat validation skipped");
-                }
-            }
+        } else if self.config.masterlist_v2_enabled
+            && self.take_heartbeat_due(now)
+            && let Err(err) = self.build_signed_heartbeat_v2()
+        {
+            tracing::debug!(%err, "Masterlist v2 heartbeat validation skipped");
         }
 
         // 7. Periodic telemetry log.
@@ -26578,6 +26659,163 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// Runs one console line the way the server console and rcon do.
+    fn sv_console(server: &mut Server, line: &str) -> String {
+        let cmd = ServerCommand::parse(line).unwrap().unwrap();
+        server.execute_command(cmd).0
+    }
+
+    /// Lets a fresh client try to join; returns its player ID if the server admitted it.
+    fn sv_try_join(server: &mut Server) -> Option<PlayerId> {
+        let mut client = americasm_proto::ClientTransport::new();
+        client
+            .connect(&server.local_addr().to_string(), "Joiner", 1)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while client.local_player_id().is_none() && Instant::now() < deadline {
+            server.step(Instant::now());
+            client.poll();
+            thread::sleep(Duration::from_millis(2));
+        }
+        client.local_player_id()
+    }
+
+    #[test]
+    fn sv_whitelist_parses_every_spelling() {
+        for (line, want) in [
+            ("sv_whitelist true", Some(true)),
+            ("sv_whitelist 0", Some(false)),
+            ("SV_WHITELIST on", Some(true)),
+            ("sv_whitelist", None),
+            ("set sv_whitelist 1", Some(true)),
+            ("set sv_whitelist \"false\"", Some(false)),
+            ("get sv_whitelist", None),
+        ] {
+            assert_eq!(
+                ServerCommand::parse(line).unwrap(),
+                Some(ServerCommand::SvWhitelist(want)),
+                "{line}"
+            );
+        }
+        assert!(ServerCommand::parse("sv_whitelist maybe").is_err());
+        assert!(ServerCommand::parse("set sv_whitelist maybe").is_err());
+    }
+
+    /// `sv_whitelist` changes who may join on the very next attempt and never removes a player
+    /// who is already in the server.
+    #[test]
+    fn sv_whitelist_toggle_changes_admission_without_kicking() {
+        let mut server = review_server();
+        let (inside, mut inside_client) = review_connect(&mut server);
+        assert_eq!(
+            sv_console(&mut server, "sv_whitelist"),
+            "sv_whitelist = false"
+        );
+
+        // From the admin HTTP console, like the panel sends it.
+        let (status, body) = server.handle_admin_api_request(AdminApiRequest::Console {
+            command: "sv_whitelist true".to_owned(),
+        });
+        assert_eq!(status, 200, "{body}");
+        assert!(server.is_whitelist_only());
+        assert!(sv_console(&mut server, "sv_whitelist").starts_with("sv_whitelist = true"));
+        assert_eq!(
+            sv_try_join(&mut server),
+            None,
+            "stranger joined a whitelisted server"
+        );
+        for _ in 0..50 {
+            server.step(Instant::now());
+            inside_client.poll();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            server.clients.contains_key(&inside),
+            "player already inside was kicked"
+        );
+
+        assert!(
+            sv_console(&mut server, "set sv_whitelist false").starts_with("sv_whitelist = false")
+        );
+        assert!(!server.is_whitelist_only());
+        assert!(
+            sv_try_join(&mut server).is_some(),
+            "open server refused a join"
+        );
+        assert!(server.clients.contains_key(&inside));
+        server.shutdown();
+    }
+
+    /// The change is written to server.toml like the setup wizard writes visibility, so a restart
+    /// keeps it. A server.cfg is left alone.
+    #[test]
+    fn sv_whitelist_toggle_is_saved_to_server_toml() {
+        let dir = std::env::temp_dir().join(format!("sv-whitelist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = dir.join("server.toml");
+        std::fs::write(
+            &toml,
+            "[server]\nname = \"WL\"\n\n[visibility]\nvisibility = \"public\"\nwhitelist_only = false\n",
+        )
+        .unwrap();
+        let mut server = review_server();
+        server.config.config_path = Some(toml.clone());
+        sv_console(&mut server, "sv_whitelist true");
+        let text = std::fs::read_to_string(&toml).unwrap();
+        assert!(text.contains("whitelist_enabled = true"), "{text}");
+        assert!(text.contains("name = \"WL\""), "{text}");
+        assert!(ServerConfig::parse_toml(&text).whitelist_only);
+        sv_console(&mut server, "sv_whitelist false");
+        let text = std::fs::read_to_string(&toml).unwrap();
+        assert!(!ServerConfig::parse_toml(&text).whitelist_only, "{text}");
+
+        let cfg = dir.join("server.cfg");
+        std::fs::write(&cfg, "sv_whitelist false\n").unwrap();
+        server.config.config_path = Some(cfg.clone());
+        sv_console(&mut server, "sv_whitelist true");
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            "sv_whitelist false\n"
+        );
+        assert!(server.is_whitelist_only());
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A change sends a heartbeat right away (not after the 20 s interval) and it carries the
+    /// new whitelisted flag; flipping again within 2 s waits for the gap.
+    #[test]
+    fn sv_whitelist_toggle_sends_heartbeat_at_once() {
+        let mut server = review_server();
+        let (tx, rx) = mpsc::sync_channel(8);
+        server.heartbeat_tx = Some(tx);
+        server.last_heartbeat_sent = Instant::now().checked_sub(Duration::from_secs(5));
+        server.step(Instant::now());
+        assert!(rx.try_recv().is_err(), "heartbeat sent before the interval");
+
+        sv_console(&mut server, "sv_whitelist true");
+        server.step(Instant::now());
+        let hb = rx.try_recv().expect("no heartbeat after sv_whitelist true");
+        assert!(hb.whitelisted);
+        hb.verify(BanList::now_unix_secs()).unwrap();
+
+        // Same value: nothing changed, nothing to send.
+        sv_console(&mut server, "sv_whitelist true");
+        server.step(Instant::now());
+        assert!(rx.try_recv().is_err());
+        // A second change inside the gap waits for it.
+        sv_console(&mut server, "sv_whitelist false");
+        server.step(Instant::now());
+        assert!(rx.try_recv().is_err(), "heartbeat sent inside the 2 s gap");
+        server.step(Instant::now() + MASTERLIST_EARLY_HEARTBEAT_GAP);
+        assert!(
+            !rx.try_recv()
+                .expect("no heartbeat after the gap")
+                .whitelisted
+        );
+        server.shutdown();
     }
 
     #[test]
