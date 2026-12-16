@@ -33,7 +33,7 @@ COPY --chown=10001:10001 resources/ /var/lib/americasm/resources/
 WORKDIR /var/lib/americasm/data
 USER 10001:10001
 
-EXPOSE 30120/udp 30122/tcp 30123/tcp 30140/tcp
+EXPOSE 30120/udp 30120/tcp 30122/tcp 30123/tcp 30140/tcp
 
 ENTRYPOINT ["/usr/local/bin/americasm-server"]
 CMD ["--bind", "0.0.0.0:30120", "--resources-dir", "/var/lib/americasm/resources"]

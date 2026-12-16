@@ -27,6 +27,7 @@ use americasm_browser::whitelist_client::{
 };
 use americasm_resources::ResourceCatalog;
 
+use crate::connect_page::{self, ServerCard};
 use crate::security::TokenBucket;
 use crate::webhook::WebhookHandle;
 use crate::webhook_queue::is_in_memory_sqlite_path;
@@ -482,6 +483,8 @@ struct PendingHttpConn {
     deadline: Instant,
     /// Token already denied when the connection was accepted (answered with 429 once read).
     rate_limited: bool,
+    /// Came in on the game port, which serves the connect page and nothing else.
+    page_only: bool,
 }
 
 /// Strictly non-blocking pure-Rust HTTP/1.1 BLAKE3 asset delivery server with off-tick chunked I/O,
@@ -491,6 +494,10 @@ struct PendingHttpConn {
 pub struct AssetHttpServer {
     listener: TcpListener,
     local_addr: SocketAddr,
+    /// TCP at the game port, so `http://<server>:<game port>` shows the connect page.
+    page_listener: Option<TcpListener>,
+    /// What the connect page shows; `None` = no page.
+    card: Option<ServerCard>,
     asset_cdn_url: Option<String>,
     public_whitelist: Option<PublicWhitelistBackend>,
     ip_buckets: HashMap<IpAddr, TrackedHttpBucket>,
@@ -550,6 +557,8 @@ impl AssetHttpServer {
         Ok(Self {
             listener,
             local_addr,
+            page_listener: None,
+            card: None,
             asset_cdn_url: validated_cdn,
             public_whitelist: None,
             ip_buckets: HashMap::new(),
@@ -564,6 +573,29 @@ impl AssetHttpServer {
     /// submit/withdraw/query Ed25519-signed whitelist applications before connecting over UDP.
     pub fn configure_public_whitelist(&mut self, backend: PublicWhitelistBackend) {
         self.public_whitelist = Some(backend);
+    }
+
+    /// Turns on the connect page at `/`.
+    pub fn set_server_card(&mut self, card: ServerCard) {
+        self.card = Some(card);
+    }
+
+    /// Also answers on `addr`, with the connect page only.
+    pub fn bind_page_listener(&mut self, addr: SocketAddr) -> io::Result<()> {
+        let listener = TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        self.page_listener = Some(listener);
+        Ok(())
+    }
+
+    /// Keeps the card's name and player count current.
+    pub fn update_server_card(&mut self, name: &str, players: usize) {
+        if let Some(card) = &mut self.card {
+            if card.name != name {
+                name.clone_into(&mut card.name);
+            }
+            card.players = players;
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -628,50 +660,58 @@ impl AssetHttpServer {
         }
 
         // 1. Accept new non-blocking connections up to bounded capacity.
-        for _ in 0..MAX_ACCEPT_PER_POLL {
-            if self.pending.len() >= MAX_PENDING_HTTP_CONNS {
-                break;
-            }
-            match self.listener.accept() {
-                Ok((stream, peer)) => {
-                    if stream.set_nonblocking(true).is_err() {
-                        continue;
-                    }
-                    // Per-IP (IPv6: /64) concurrent connection cap; excess sockets are closed.
-                    let key = limiter_key(peer.ip());
-                    let open = self
-                        .pending
-                        .iter()
-                        .filter(|c| limiter_key(c.ip) == key)
-                        .count();
-                    if open >= MAX_PENDING_HTTP_CONNS_PER_IP {
-                        continue;
-                    }
-                    // Charge the rate limiter at accept time, before any request bytes are read.
-                    let rate_limited = !self.allow_ip(peer.ip(), now);
-                    self.pending.push(PendingHttpConn {
-                        stream,
-                        ip: peer.ip(),
-                        req_buf: Vec::with_capacity(512),
-                        expected_total_len: None,
-                        max_req_bytes: MAX_HTTP_REQ_BYTES,
-                        early_error: None,
-                        resp_buf: Vec::new(),
-                        resp_written: 0,
-                        phase: ConnPhase::ReadingHeaders,
-                        deadline: now + CONN_DEADLINE,
-                        rate_limited,
-                    });
-                }
-                Err(e)
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::Interrupted =>
-                {
+        for page_only in [false, true] {
+            for _ in 0..MAX_ACCEPT_PER_POLL {
+                if self.pending.len() >= MAX_PENDING_HTTP_CONNS {
                     break;
                 }
-                Err(e) => {
-                    tracing::debug!(%e, "asset HTTP accept error");
-                    break;
+                let accepted = match &self.page_listener {
+                    Some(listener) if page_only => listener.accept(),
+                    None if page_only => break,
+                    _ => self.listener.accept(),
+                };
+                match accepted {
+                    Ok((stream, peer)) => {
+                        if stream.set_nonblocking(true).is_err() {
+                            continue;
+                        }
+                        // Per-IP (IPv6: /64) concurrent connection cap; excess sockets are closed.
+                        let key = limiter_key(peer.ip());
+                        let open = self
+                            .pending
+                            .iter()
+                            .filter(|c| limiter_key(c.ip) == key)
+                            .count();
+                        if open >= MAX_PENDING_HTTP_CONNS_PER_IP {
+                            continue;
+                        }
+                        // Charge the rate limiter at accept time, before any request bytes are read.
+                        let rate_limited = !self.allow_ip(peer.ip(), now);
+                        self.pending.push(PendingHttpConn {
+                            stream,
+                            ip: peer.ip(),
+                            req_buf: Vec::with_capacity(512),
+                            expected_total_len: None,
+                            max_req_bytes: MAX_HTTP_REQ_BYTES,
+                            early_error: None,
+                            resp_buf: Vec::new(),
+                            resp_written: 0,
+                            phase: ConnPhase::ReadingHeaders,
+                            deadline: now + CONN_DEADLINE,
+                            rate_limited,
+                            page_only,
+                        });
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::Interrupted =>
+                    {
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::debug!(%e, "asset HTTP accept error");
+                        break;
+                    }
                 }
             }
         }
@@ -774,12 +814,23 @@ impl AssetHttpServer {
                     self.pending[idx].resp_written = 0;
                     self.pending[idx].phase = ConnPhase::WritingResponse;
                 } else {
-                    match route_request(
-                        &self.pending[idx].req_buf,
-                        catalog,
-                        self.asset_cdn_url.as_deref(),
-                        self.public_whitelist.as_ref(),
-                    ) {
+                    let page = self
+                        .card
+                        .as_ref()
+                        .and_then(|card| route_connect_page(&self.pending[idx].req_buf, card));
+                    let decision = match page {
+                        Some(resp) => RouteDecision::Immediate(resp),
+                        None if self.pending[idx].page_only => RouteDecision::Immediate(
+                            build_http_response("404 Not Found", "text/plain", &[], b"not found"),
+                        ),
+                        None => route_request(
+                            &self.pending[idx].req_buf,
+                            catalog,
+                            self.asset_cdn_url.as_deref(),
+                            self.public_whitelist.as_ref(),
+                        ),
+                    };
+                    match decision {
                         RouteDecision::Immediate(resp) => {
                             self.pending[idx].resp_buf = resp;
                             self.pending[idx].resp_written = 0;
@@ -1282,6 +1333,48 @@ fn parse_stream_resource_path(path: &str) -> Option<(&str, &str)> {
     Some((res_name, after_res))
 }
 
+/// Answers the connect page's own paths; `None` for anything else.
+fn route_connect_page(req_buf: &[u8], card: &ServerCard) -> Option<Vec<u8>> {
+    let req_str = std::str::from_utf8(req_buf).ok()?;
+    let mut parts = req_str.lines().next()?.split_whitespace();
+    if parts.next()? != "GET" {
+        return None;
+    }
+    match parts.next()?.split('?').next()? {
+        "/" => {
+            let host = extract_header_value(req_str, "Host").unwrap_or("");
+            Some(match connect_page::render(card, host) {
+                Some(page) => build_http_response(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    &[
+                        ("Cache-Control", "no-store"),
+                        (
+                            "Content-Security-Policy",
+                            connect_page::CONTENT_SECURITY_POLICY,
+                        ),
+                        ("Referrer-Policy", "no-referrer"),
+                    ],
+                    page.as_bytes(),
+                ),
+                None => build_http_response(
+                    "400 Bad Request",
+                    "text/plain",
+                    &[],
+                    b"missing or invalid Host header",
+                ),
+            })
+        }
+        connect_page::SCRIPT_PATH => Some(build_http_response(
+            "200 OK",
+            "text/javascript; charset=utf-8",
+            &[("Cache-Control", "max-age=3600")],
+            connect_page::SCRIPT.as_bytes(),
+        )),
+        _ => None,
+    }
+}
+
 fn route_request(
     req_buf: &[u8],
     catalog: &ResourceCatalog,
@@ -1782,6 +1875,7 @@ mod tests {
             },
             deadline: Instant::now() + ASSET_IO_DEADLINE,
             rate_limited: false,
+            page_only: false,
         });
         // A reader that drains as fast as it can, so only the slice limits the poll.
         let drain = thread::spawn(move || {
@@ -1856,6 +1950,7 @@ mod tests {
             },
             deadline: start + ASSET_IO_DEADLINE,
             rate_limited: false,
+            page_only: false,
         });
         let drain = thread::spawn(move || {
             let mut r = reader;

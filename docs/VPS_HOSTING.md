@@ -47,6 +47,7 @@ sent as a git bundle (`git bundle create ops.bundle origin/main`, `scp`, then `g
 | Port | Bound to | Open in the firewall |
 |---|---|---|
 | 30120/udp game | all | yes |
+| 30120/tcp connect page for browsers | all | optional |
 | 30122/tcp asset/resource HTTP | all | yes |
 | 30123 admin API, 30125 RCON, 40120 built-in panel | 127.0.0.1 | no |
 | 30121 web panel | docker bridge (reverse proxy in front) | bridge only |
