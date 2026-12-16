@@ -199,7 +199,7 @@ The game's own systems are on in multiplayer unless a switch hides them: highlig
 
 ### Server list page and privacy
 
-A listed server sends a signed heartbeat every 30 seconds. After the first accepted heartbeat it also sends the list of every resource (started and stopped) and the names of the connected players. It sends this list again within a few seconds when a resource starts or stops or a player joins or leaves, and at least once a minute. Resources are always published.
+A listed server sends a signed heartbeat every 30 seconds. After the first accepted heartbeat it also sends the list of every resource (started and stopped) and one entry per connected player. Player names are not sent unless you turn them on with `sv_privacy_player false`. It sends this list again within a few seconds when a resource starts or stops or a player joins or leaves, and at least once a minute. Resources are always published.
 
 | Setting (`server.cfg`, or the same key in `server.toml`) | Default | Effect |
 |---|---|---|
@@ -209,7 +209,7 @@ A listed server sends a signed heartbeat every 30 seconds. After the first accep
 | `sv_website` | none | An `https://` website. |
 | `sv_discord` | none | An `https://discord.gg/<code>` invite. |
 | `sv_privacy` | `false` | Keeps the server's IP address and port off the public website and API. The console prints a join link (`https://americasm.tech/join/...`) to share instead. |
-| `sv_privacy_player` | `false` | Shows every player as `Player` on the public website and API. The player count stays accurate. |
+| `sv_privacy_player` | not set (names stay private) | `false` publishes the real player names on the website and API. Not set or `true`, the server only sends `Player` once per connected player, so names never leave it. The player count stays accurate. |
 | `sv_privacy_join_epoch` | `0` | Raise it to get a new join link. The old link stops working. |
 
 Links must be public `https://` addresses: no IP addresses in private ranges, no `localhost`, no spaces or quotes. Icon and banner links can be at most 256 characters. The server logs a warning and leaves out any link that breaks these rules. Host the pictures where anyone can load them without signing in.
@@ -220,7 +220,6 @@ sv_banner_url "https://cdn.example.com/myserver/banner.jpg"
 sv_description "Serious RP, custom jobs and cars."
 sv_discord "https://discord.gg/example"
 sv_privacy true
-sv_privacy_player true
 ```
 
 `sv_privacy` hides the address from the server list only. A player who joins still connects to the server directly and can see the address their game connected to.

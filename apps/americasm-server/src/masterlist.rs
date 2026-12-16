@@ -35,6 +35,9 @@ pub const SERVER_INFO_REFRESH: Duration = Duration::from_secs(SERVER_INFO_REFRES
 /// Smallest wait after a rejected or failed report.
 pub const SERVER_INFO_MIN_BACKOFF: Duration = Duration::from_secs(SERVER_INFO_MIN_INTERVAL_SECS);
 
+/// Wait before asking again when the masterlist has no server-info endpoint.
+pub const SERVER_INFO_UNSUPPORTED_RETRY: Duration = Duration::from_secs(60 * 60);
+
 /// Longest wait after repeated rejected or failed reports.
 pub const SERVER_INFO_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
@@ -190,6 +193,21 @@ fn json_string_field(body: &str, key: &str) -> Option<String> {
     None
 }
 
+/// The player list for a report: real names only when the owner chose to publish them, else
+/// `"Player"` once per player, so names never leave this server and the count stays right.
+pub fn reported_players(
+    names: impl IntoIterator<Item = String>,
+    publish_names: bool,
+) -> impl Iterator<Item = String> {
+    names.into_iter().map(move |name| {
+        if publish_names {
+            name
+        } else {
+            "Player".to_owned()
+        }
+    })
+}
+
 /// Keeps resources the masterlist accepts (valid names, at most 1024) sorted by name, and
 /// player names cut to 64 bytes (at most 2048), so one odd name never gets the whole report
 /// refused.
@@ -243,6 +261,8 @@ pub enum ReportOutcome {
     Stale,
     /// 429 (`report_too_frequent`): wait before the next report.
     TooFrequent,
+    /// 404, 405 or 501: this masterlist has no server-info endpoint. Not an error.
+    Unsupported,
     /// Any other answer, or no answer at all.
     Failed(String),
 }
@@ -260,6 +280,7 @@ impl ReportOutcome {
             409 if code == "send_heartbeat_first" => Self::SendHeartbeatFirst,
             409 if code == "stale_report" => Self::Stale,
             429 => Self::TooFrequent,
+            404 | 405 | 501 => Self::Unsupported,
             status => Self::Failed(format!("HTTP {status}: {}", resp.body_for_log())),
         }
     }
@@ -361,6 +382,14 @@ impl ServerInfoScheduler {
                 self.back_off(now);
                 SchedulerAction::None
             }
+            ReportOutcome::Unsupported => {
+                // Heartbeats alone keep the listing. Ask again much later, so a masterlist
+                // that gains the endpoint gets reports without a server restart.
+                self.stored_fingerprint = None;
+                self.backoff = Duration::ZERO;
+                self.retry_at = Some(now + SERVER_INFO_UNSUPPORTED_RETRY);
+                SchedulerAction::None
+            }
         }
     }
 
@@ -448,6 +477,36 @@ mod tests {
         assert_eq!(c(429, r#"{"error":"report_too_frequent"}"#), TooFrequent);
         assert!(matches!(c(401, r#"{"error":"bad sig"}"#), Failed(m) if m.contains("bad sig")));
         assert!(matches!(ReportOutcome::classify(Err("refused")), Failed(_)));
+        for status in [404, 405, 501] {
+            assert_eq!(c(status, "not found"), Unsupported);
+        }
+    }
+
+    #[test]
+    fn a_masterlist_without_server_info_is_left_alone_for_an_hour() {
+        let t0 = Instant::now();
+        let mut s = ServerInfoScheduler::default();
+        s.on_heartbeat_accepted();
+        assert!(s.check_due(t0));
+        s.mark_sent(t0, 1);
+        assert_eq!(
+            s.on_outcome(t0, &ReportOutcome::Unsupported),
+            SchedulerAction::None
+        );
+        // Later heartbeats are still accepted and do not bring the report back early.
+        s.on_heartbeat_accepted();
+        assert!(!s.check_due(t0 + SERVER_INFO_UNSUPPORTED_RETRY - Duration::from_secs(1)));
+        assert!(s.check_due(t0 + SERVER_INFO_UNSUPPORTED_RETRY));
+        assert!(s.wants(t0 + SERVER_INFO_UNSUPPORTED_RETRY, 1));
+    }
+
+    #[test]
+    fn player_names_are_replaced_unless_published() {
+        let names = || ["Zed".to_owned(), "Alice".to_owned()];
+        let hidden: Vec<String> = reported_players(names(), false).collect();
+        assert_eq!(hidden, ["Player", "Player"]);
+        let shown: Vec<String> = reported_players(names(), true).collect();
+        assert_eq!(shown, names());
     }
 
     #[test]

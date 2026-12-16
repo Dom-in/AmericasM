@@ -5,9 +5,9 @@
 //! The report is signed with the same identity as the server's heartbeat, so one server can never
 //! publish or overwrite another server's resource or player list.
 //!
-//! The report always carries real player names. When the server's heartbeat sets
-//! `privacy_players` (`sv_privacy_player true`), the masterlist replaces every name with
-//! `"Player"` before anything is published.
+//! A server puts real player names in the report only when its owner set `sv_privacy_player
+//! false`. Otherwise every entry is already `"Player"` before signing, so names never leave the
+//! server. When the heartbeat also sets `privacy_players`, the masterlist replaces names too.
 
 use crate::browser::{
     HEARTBEAT_MAX_SKEW_SECS, JsonReader, decode_hex_fixed, encode_hex, push_json_str, push_kv_str,

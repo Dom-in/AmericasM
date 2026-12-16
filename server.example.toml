@@ -53,11 +53,12 @@ visibility = "public"
 # sv_discord = "https://discord.gg/example"
 
 # Privacy on the public server list. sv_privacy hides this server's IP address and port and
-# publishes a join link instead (printed in the console). sv_privacy_player shows every player
-# as "Player". Raise sv_privacy_join_epoch to get a new join link; the old one stops working.
+# publishes a join link instead (printed in the console). Player names stay on this server: the
+# list only gets "Player" once per connected player. Set sv_privacy_player = false to publish the
+# real names. Raise sv_privacy_join_epoch to get a new join link; the old one stops working.
 # The list of resources is always public.
 sv_privacy = false
-sv_privacy_player = false
+# sv_privacy_player = false
 sv_privacy_join_epoch = 0
 
 # Restrict joins to Ed25519 cta: identities listed in whitelist_ids / SQLite whitelist.

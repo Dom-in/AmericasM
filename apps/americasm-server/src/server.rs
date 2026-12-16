@@ -8484,8 +8484,9 @@ impl Server {
         )
     }
 
-    /// Every resource the server knows (started and stopped) and every connected player's name,
-    /// trimmed to what `POST /v1/server-info` accepts.
+    /// Every resource the server knows (started and stopped) and one entry per connected
+    /// player, trimmed to what `POST /v1/server-info` accepts. The entries are real names only
+    /// with `sv_privacy_player false`; otherwise each one is `"Player"`.
     fn server_info_contents(&self) -> (Vec<americasm_proto::ReportedResource>, Vec<String>) {
         let catalog = self.resource_mgr.catalog();
         let resources = catalog
@@ -8498,6 +8499,8 @@ impl Server {
             .values()
             .map(|c| c.nickname.clone())
             .chain(self.bots.values().map(|b| b.nickname.clone()));
+        let players =
+            crate::masterlist::reported_players(players, self.config.publishes_player_names());
         crate::masterlist::prepare_server_info(resources, players)
     }
 
@@ -27837,7 +27840,7 @@ mod tests {
             asset_http_bind: None,
             web_panel_bind: None,
             privacy: true,
-            privacy_player: true,
+            privacy_player: Some(true),
             privacy_join_epoch: 4,
             ..ServerConfig::default()
         })
@@ -27871,6 +27874,24 @@ mod tests {
         assert_eq!(parsed.players.len(), server.total_player_count());
         let second = server.build_server_info_report();
         assert!(second.timestamp_unix > first.timestamp_unix);
+    }
+
+    #[test]
+    fn servernet_masterlist_report_holds_names_only_when_the_owner_publishes_them() {
+        let mut server = review_server();
+        let (alice, _ca) = review_connect(&mut server);
+        server.clients.get_mut(&alice).unwrap().nickname = "SecretNick".to_owned();
+        for setting in [None, Some(true)] {
+            server.config.privacy_player = setting;
+            let report = server.build_server_info_report();
+            assert!(!report.to_json().contains("SecretNick"), "{setting:?}");
+            assert_eq!(report.players.len(), server.total_player_count());
+            assert!(report.players.iter().all(|p| p == "Player"));
+        }
+        server.config.privacy_player = Some(false);
+        let report = server.build_server_info_report();
+        assert!(report.players.iter().any(|p| p == "SecretNick"));
+        assert!(!server.build_signed_heartbeat().to_json().contains("privacy"));
     }
 
     #[test]

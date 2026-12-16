@@ -406,11 +406,12 @@ visibility = "public"
 # sv_discord = "https://discord.gg/example"
 
 # Privacy on the public server list. sv_privacy hides this server's IP address and port and
-# publishes a join link instead (printed in the console). sv_privacy_player shows every player
-# as "Player". Raise sv_privacy_join_epoch to get a new join link; the old one stops working.
+# publishes a join link instead (printed in the console). Player names stay on this server: the
+# list only gets "Player" once per connected player. Set sv_privacy_player = false to publish the
+# real names. Raise sv_privacy_join_epoch to get a new join link; the old one stops working.
 # The list of resources is always public.
 sv_privacy = false
-sv_privacy_player = false
+# sv_privacy_player = false
 sv_privacy_join_epoch = 0
 
 # Restrict joins to Ed25519 cta: identities listed in whitelist_ids / SQLite whitelist.
@@ -2632,8 +2633,9 @@ pub struct ServerConfig {
     /// `sv_privacy`: ask the masterlist to keep this server's `ip:port` off public pages and
     /// publish a join link instead.
     pub privacy: bool,
-    /// `sv_privacy_player`: ask the masterlist to publish every player as `"Player"`.
-    pub privacy_player: bool,
+    /// `sv_privacy_player`: player names leave this server only when the owner set it to
+    /// `false`. Unset or `true` reports every player as `"Player"`.
+    pub privacy_player: Option<bool>,
     /// `sv_privacy_join_epoch`: raising it makes the masterlist issue a new join link.
     pub privacy_join_epoch: u32,
     /// Explicit resources listed via `ensure <name>` in `server.cfg`.
@@ -2883,7 +2885,7 @@ impl Default for ServerConfig {
             website: None,
             discord: None,
             privacy: false,
-            privacy_player: false,
+            privacy_player: None,
             privacy_join_epoch: 0,
             ensured_resources: Vec::new(),
             convars: BTreeMap::new(),
@@ -2957,9 +2959,15 @@ impl ServerConfig {
     pub fn server_privacy(&self) -> ServerPrivacy {
         ServerPrivacy {
             hide_endpoint: self.privacy,
-            hide_player_names: self.privacy_player,
+            // Signed only when the owner set it, so default heartbeats keep their old bytes.
+            hide_player_names: self.privacy_player == Some(true),
             join_id_epoch: self.privacy_join_epoch,
         }
+    }
+
+    /// Whether real player names may be sent to the server list (`sv_privacy_player false`).
+    pub fn publishes_player_names(&self) -> bool {
+        self.privacy_player == Some(false)
     }
 
     /// Applies one server-list setting: `icon_url`, `banner_url`, `description`, `website`,
@@ -3000,7 +3008,7 @@ impl ServerConfig {
             }
             "privacy_player" => {
                 if let Some(b) = parse_bool(value) {
-                    self.privacy_player = b;
+                    self.privacy_player = Some(b);
                 }
             }
             "privacy_join_epoch" => {
@@ -5233,7 +5241,23 @@ discord = "https://discord.com/channels/1/2"
     fn server_list_convars_parse_from_toml_and_cfg() {
         let privacy = |c: &ServerConfig| c.server_privacy();
         assert!(privacy(&ServerConfig::default()).is_default());
-        assert!(privacy(&ServerConfig::parse_toml(DEFAULT_SERVER_TOML)).is_default());
+        let fresh = ServerConfig::parse_toml(DEFAULT_SERVER_TOML);
+        assert!(privacy(&fresh).is_default());
+        // Player names are opt-in: only an explicit `false` publishes them.
+        assert!(!fresh.publishes_player_names());
+        assert!(!ServerConfig::default().publishes_player_names());
+        for (value, publishes) in [("false", true), ("true", false), ("maybe", false)] {
+            let line = format!("sv_privacy_player {value}\n");
+            assert_eq!(
+                ServerConfig::parse_cfg(&line).publishes_player_names(),
+                publishes,
+                "{line}"
+            );
+        }
+        assert!(
+            ServerConfig::parse_toml("[visibility]\nsv_privacy_player = false\n")
+                .publishes_player_names()
+        );
 
         let toml = r#"
 [server]
