@@ -20,6 +20,12 @@ for (const name of fs.readdirSync(luaLib)) {
 }
 const extensions = "@typescript-to-lua/language-extensions/index.d.ts";
 files["/lib/lua-language.d.ts"] = fs.readFileSync(path.join(modules, extensions), "utf8");
+// Editors need the same file.
+fs.writeFileSync(
+  path.join(__dirname, "../../../sdk/typescript/lua.d.ts"),
+  "// From @typescript-to-lua/language-extensions (MIT; see THIRD_PARTY_NOTICES.md).\n" +
+    files["/lib/lua-language.d.ts"].replaceAll("\r\n", "\n"),
+);
 const versions = ["typescript", "typescript-to-lua"]
   .map((name) => `${name} ${require(path.join(modules, name, "package.json")).version}`)
   .join(", ");

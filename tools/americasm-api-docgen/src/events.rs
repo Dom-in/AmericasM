@@ -13,7 +13,7 @@ pub enum EventSide {
 }
 
 impl EventSide {
-    fn tag(self) -> &'static str {
+    pub fn tag(self) -> &'static str {
         match self {
             Self::Server => "server",
             Self::Client => "client",
@@ -62,7 +62,7 @@ pub const BUILTIN_EVENTS: &[BuiltinEvent] = &[
     ev("playerDropped", Server, false, &[("source", "integer"), ("reason", "string")], "A player left or was kicked."),
     ev("playerDied", Server, false, &[("victimId", "integer"), ("killerId", "integer"), ("weaponHash", "integer"), ("x", "number"), ("y", "number"), ("z", "number")], "The server confirmed a player death."),
     ev("OnWeaponDamage", Server, true, &[("attacker", "integer"), ("victim", "integer"), ("weaponHash", "integer"), ("damage", "number"), ("hitBone", "integer")], "A player hit another player. Cancel to block the damage."),
-    ev("weaponDamageEvent", Server, true, &[("sender", "integer"), ("data", "table")], "FiveM-shaped form of OnWeaponDamage for converted resources."),
+    ev("weaponDamageEvent", Server, true, &[("sender", "integer"), ("data", "table")], "`OnWeaponDamage` with its details in a table."),
     ev("OnEntityCreating", Server, true, &[("source", "integer"), ("entityType", "string"), ("modelHash", "integer"), ("x", "number"), ("y", "number"), ("z", "number")], "A client wants to create an entity. Cancel to refuse it."),
     ev("explosionEvent", Server, true, &[("sender", "integer"), ("data", "table")], "A client caused an explosion. Cancel to stop it."),
     ev("OnSuspiciousAction", Server, false, &[("source", "integer"), ("category", "string"), ("details", "string"), ("strikes", "integer")], "Anti-cheat flagged a player."),

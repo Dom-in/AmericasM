@@ -104,7 +104,7 @@ Creates a resource-owned map blip for a place (shown on the pause map and minima
 | `x` | `number` | World X coordinate. |
 | `y` | `number` | World Y coordinate. |
 | `z` | `number` | World Z coordinate. |
-| `label?` | `string` | Name on the map (<= 64 bytes); FiveM scripts use BeginTextCommandSetBlipName. |
+| `label?` | `string` | Name on the map (<= 64 bytes). `BeginTextCommandSetBlipName` sets it too. |
 
 ```lua
 local blip = AddBlipForCoord(298.5, -584.2, 43.3, 'Hospital')
@@ -112,7 +112,7 @@ local blip = AddBlipForCoord(298.5, -584.2, 43.3, 'Hospital')
 
 ### `RemoveBlip(blipId: integer) -> boolean` (`client`)
 
-Removes a blip this resource made. FiveM passes the blip by reference; Lua passes the id.
+Removes a blip this resource made. Pass the id itself.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -124,7 +124,7 @@ RemoveBlip(blip)
 
 ### `AddBlipForEntity(entity: integer) -> integer` (`client`)
 
-Creates a blip that follows a player's ped. Ped handles are player server ids in AmericasM's FiveM model (`PlayerPedId()`, `GetPlayerPed(id)`). Returns the blip id, or 0.
+Creates a blip that follows a player's ped. Ped handles are player server ids (`PlayerPedId()`, `GetPlayerPed(id)`). Returns the blip id, or 0.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -163,12 +163,12 @@ if DoesBlipExist(blip) then RemoveBlip(blip) end
 
 ### `SetBlipSprite(blip: integer, sprite: integer|string) -> boolean` (`client`)
 
-Sets the icon from a FiveM sprite id. Common ids map to the closest style of this game (1 plain, 8 waypoint, 40 safehouse, 50/357 garage, 52 shop, 72 car mod, 73 clothes, 75 tattoo, 93 bar, 108 bank, 109 golf, 110 gun shop, 225 car, 280 friend, 315 race, 361 gas, 446 spray shop); other ids pass through raw and leave the icon as it is. A style hash or `BLIP_STYLE_*` name works too.
+Sets the icon from a sprite id. Common ids map to the closest style of this game (1 plain, 8 waypoint, 40 safehouse, 50/357 garage, 52 shop, 72 car mod, 73 clothes, 75 tattoo, 93 bar, 108 bank, 109 golf, 110 gun shop, 225 car, 280 friend, 315 race, 361 gas, 446 spray shop); other ids pass through raw and leave the icon as it is. A style hash or `BLIP_STYLE_*` name works too.
 
 | Parameter | Type | Description |
 |---|---|---|
 | `blip` | `integer` | Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius. |
-| `sprite` | `integer|string` | FiveM sprite id, style hash or style name. |
+| `sprite` | `integer|string` | Sprite id, style hash or style name. |
 
 ```lua
 SetBlipSprite(blip, 50)
@@ -189,7 +189,7 @@ SetBlipSpriteRaw(blip, 'BLIP_STYLE_SAFEHOUSE')
 
 ### `GetBlipSprite(blip: integer) -> integer` (`client`)
 
-The FiveM sprite id of a blip's style where one is mapped, else the style hash.
+The sprite id of a blip's style where one is mapped, else the style hash.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -201,12 +201,12 @@ print(GetBlipSprite(blip))
 
 ### `SetBlipColour(blip: integer, colour: integer) -> boolean` (`client`)
 
-Sets the icon colour from a FiveM colour id (0..85). Values above 255 are 0xRRGGBB. `SetBlipColor` is the same.
+Sets the icon colour from a colour id (0..85). Values above 255 are 0xRRGGBB. `SetBlipColor` is the same.
 
 | Parameter | Type | Description |
 |---|---|---|
 | `blip` | `integer` | Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius. |
-| `colour` | `integer` | FiveM colour id, or 0xRRGGBB. |
+| `colour` | `integer` | Colour id, or 0xRRGGBB. |
 
 ```lua
 SetBlipColour(blip, 3)
@@ -252,7 +252,7 @@ SetBlipAsShortRange(blip, true)
 
 ### `SetBlipDisplay(blip: integer, mode: integer) -> boolean` (`client`)
 
-FiveM display mode. 0 and 1 hide the blip; every other mode shows it (pause map and minimap are not told apart yet).
+Display mode. 0 and 1 hide the blip; every other mode shows it (pause map and minimap are not told apart yet).
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -265,7 +265,7 @@ SetBlipDisplay(blip, 4)
 
 ### `SetBlipCategory(blip: integer, category: integer) -> boolean` (`client`)
 
-FiveM blip category. Kept only: the game has no list it changes yet.
+Blip category. Kept only: the game has no list it changes yet.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -303,7 +303,7 @@ print(GetBlipAlpha(blip))
 
 ### `SetBlipRoute(blip: integer, enabled: boolean) -> boolean` (`client`)
 
-FiveM GPS route to the blip. Kept only: no GPS route call is known in this build yet, so no route line is drawn.
+GPS route to the blip. Kept only: no GPS route call is known in this build yet, so no route line is drawn.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -316,12 +316,12 @@ SetBlipRoute(blip, true)
 
 ### `SetBlipRouteColour(blip: integer, colour: integer) -> boolean` (`client`)
 
-FiveM route colour. Kept only, like `SetBlipRoute`. `SetBlipRouteColor` is the same.
+Route colour. Kept only, like `SetBlipRoute`. `SetBlipRouteColor` is the same.
 
 | Parameter | Type | Description |
 |---|---|---|
 | `blip` | `integer` | Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius. |
-| `colour` | `integer` | FiveM colour id. |
+| `colour` | `integer` | Colour id. |
 
 ```lua
 SetBlipRouteColour(blip, 5)
@@ -611,7 +611,7 @@ SetMapName('Vice City')
 
 ### `IsControlJustPressed(groupOrKeyName: integer|string, control: integer?) -> boolean` (`client`)
 
-FiveM form `IsControlJustPressed(group, control)`: true on the script tick after the control (an `INPUT_*` index, see docs/FIVEM_CONTROLS.md) went down, once per press, even for a tap shorter than a tick; false while disabled. The older form `IsControlJustPressed(keyName)` (`'E'`, `'G'`, `'Tab'`, `'Alt'`, letters, digits, `'F1'`..`'F12'`) still works. Both are suppressed whenever chat, the F8 console or a focused NUI is active.
+`IsControlJustPressed(group, control)`: true on the script tick after the control (an `INPUT_*` index) went down, once per press, even for a tap shorter than a tick; false while disabled. The older form `IsControlJustPressed(keyName)` (`'E'`, `'G'`, `'Tab'`, `'Alt'`, letters, digits, `'F1'`..`'F12'`) still works. Both are suppressed whenever chat, the F8 console or a focused NUI is active.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -624,7 +624,7 @@ if IsControlJustPressed(0, 38) then TriggerServerEvent('garage:open') end
 
 ### `IsControlPressed(group: integer, control: integer) -> boolean` (`client`)
 
-FiveM-style: true while the control (an `INPUT_*` index, see docs/FIVEM_CONTROLS.md) is held on keyboard, mouse or pad, or was pressed since the last script tick. False while the control is disabled this tick, and while chat, the F8 console or a focused NUI owns the input. The group is accepted and ignored.
+True while the control (an `INPUT_*` index) is held on keyboard, mouse or pad, or was pressed since the last script tick. False while the control is disabled this tick, and while chat, the F8 console or a focused NUI owns the input. The group is accepted and ignored.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -728,7 +728,7 @@ local fwd = -GetDisabledControlNormal(0, 31)
 
 ### `DisableControlAction(group: integer, control: integer, disable: boolean) -> nil` (`client`)
 
-Disables a control for the current script tick when `disable` is true or omitted (call it every tick, as in FiveM); passing `false` re-enables it instead. Scripts then read it as up (except the `IsDisabledControl*` reads), and its keys, mouse buttons and pad buttons are hidden from the game too. A key shared with an enabled control is hidden as well; mouse look is never hidden.
+Disables a control for the current script tick when `disable` is true or omitted (call it every tick); passing `false` re-enables it instead. Scripts then read it as up (except the `IsDisabledControl*` reads), and its keys, mouse buttons and pad buttons are hidden from the game too. A key shared with an enabled control is hidden as well; mouse look is never hidden.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -768,7 +768,7 @@ if menuOpen then DisableAllControlActions(0) end
 
 ### `IsUsingKeyboard(padIndex: integer) -> boolean` (`client`)
 
-True when the last input came from keyboard or mouse, false after pad input. `IsInputDisabled(2)` returns the same (FiveM's idiom for keyboard and mouse).
+True when the last input came from keyboard or mouse, false after pad input. `IsInputDisabled(2)` returns the same (a common check for keyboard and mouse).
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -994,7 +994,7 @@ local changed = DbExecute('INSERT INTO res_shop__items (name, price) VALUES (?, 
 
 ### `MySqlExecute(sql: string, params?: any[] | table<string, any>) -> table, string[]?` (`server`)
 
-Runs one MySQL-dialect statement (as FiveM resources write them) on the server database in the shared `res_mysql__*` tables. Used by `@americasm-mysql/lib/MySQL.lua`, which gives converted resources `MySQL.query` / `MySQL.Async` / `exports.oxmysql`. Needs the `db` capability.
+Runs one MySQL-dialect statement on the server database in the shared `res_mysql__*` tables. Used by `@americasm-mysql/lib/MySQL.lua`, which gives converted resources `MySQL.query` / `MySQL.Async` / `exports.oxmysql`. Needs the `db` capability.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -1593,7 +1593,7 @@ ShowNotification('Welcome to Harbor City!')
 
 ### `Notify(notice: string|table) -> nil` (`client`)
 
-Shows a notification: a text, or a table as ox_lib's `lib.notify` takes it. An `info` notice goes to the game's own notification feed (the ticker) as `title: description`; a coloured one, or any when the feed is not available or AMERICASM_NATIVE_NOTIFY=0, is an overlay toast above the minimap. `type` colours the toast (`info`/`inform`, `success`, `warning`, `error`); `duration` is 1000-30000 ms (default 6000). The body is cut to 256 bytes and the title to 64. ESX's and QBCore's notifications and the FiveM feed natives (`BeginTextCommandThefeedPost`...) show through it in the compat resources.
+Shows a notification: a text, or a table as ox_lib's `lib.notify` takes it. An `info` notice goes to the game's own notification feed (the ticker) as `title: description`; a coloured one, or any when the feed is not available or AMERICASM_NATIVE_NOTIFY=0, is an overlay toast above the minimap. `type` colours the toast (`info`/`inform`, `success`, `warning`, `error`); `duration` is 1000-30000 ms (default 6000). The body is cut to 256 bytes and the title to 64. ESX's and QBCore's notifications and the feed natives (`BeginTextCommandThefeedPost`...) show through it in the compat resources.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -2072,7 +2072,7 @@ local n = GetPlayersCount()
 
 ### `GetPlayers() -> string[]` (`shared`)
 
-Returns the connected player IDs as an ascending array of strings (FiveM-style; use tonumber on each).
+Returns the connected player IDs as an ascending array of strings (use tonumber on each).
 
 ```lua
 for _, id in ipairs(GetPlayers()) do print(tonumber(id)) end
@@ -2088,7 +2088,7 @@ local me = GetLocalPlayerServerId()
 
 ### `GetPlayerIdentifier(playerId: integer, index?: integer) -> string?` (`server`)
 
-Returns one identifier of a connected player, or nil. Without `index` it is the verified persistent Ed25519 `cta:<hex>` identity; with it, entry `index` (from 0, as in FiveM) of `GetPlayerIdentifiers`.
+Returns one identifier of a connected player, or nil. Without `index` it is the verified persistent Ed25519 `cta:<hex>` identity; with it, entry `index` (from 0) of `GetPlayerIdentifiers`.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -2625,7 +2625,7 @@ SetVehicleDirt(netId, 0.0)
 
 ### `PerformHttpRequest(url: string, callbackOrMethod?: any, methodOrBody?: string, bodyOrHeaders?: any, headers?: table<string, string>) -> any, string?` (`server`)
 
-Two forms. With a callback (FiveM form `PerformHttpRequest(url, cb, method, data, headers)`) it sends one request off the tick and later calls `cb(status, body, headers, errorData)` with the status code, the response body (max 1 MiB) and the response headers; it returns a request id, or nil and an error. `status` is 0 and `errorData` says why when no answer arrived; `errorData` is `'HTTP <code>'` for 4xx/5xx. Without a callback (`PerformHttpRequest(url, method, body, headers)`) it queues a reliable webhook with retries and returns `ok, message`. Both need the http capability (`allow_http_resources`) and a host in `webhook_allowed_hosts` (ports 80/443, or a `host:port` entry); private, loopback and metadata addresses are blocked after DNS. The callback form may also reach an exact `host:port` in `private_backend_hosts` (e.g. `127.0.0.1:3000`); metadata and link-local addresses stay blocked. Max 16 KiB request body, 16 headers, 8 requests in flight per resource, 15 s timeout, no redirects.
+Two forms. With a callback (`PerformHttpRequest(url, cb, method, data, headers)`) it sends one request off the tick and later calls `cb(status, body, headers, errorData)` with the status code, the response body (max 1 MiB) and the response headers; it returns a request id, or nil and an error. `status` is 0 and `errorData` says why when no answer arrived; `errorData` is `'HTTP <code>'` for 4xx/5xx. Without a callback (`PerformHttpRequest(url, method, body, headers)`) it queues a reliable webhook with retries and returns `ok, message`. Both need the http capability (`allow_http_resources`) and a host in `webhook_allowed_hosts` (ports 80/443, or a `host:port` entry); private, loopback and metadata addresses are blocked after DNS. The callback form may also reach an exact `host:port` in `private_backend_hosts` (e.g. `127.0.0.1:3000`); metadata and link-local addresses stay blocked. Max 16 KiB request body, 16 headers, 8 requests in flight per resource, 15 s timeout, no redirects.
 
 | Parameter | Type | Description |
 |---|---|---|
