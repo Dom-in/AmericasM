@@ -44,6 +44,7 @@ pub mod task_scheduler_store;
 pub mod temp_permissions;
 pub mod voice_router;
 pub mod weapon_drops;
+pub mod web_api;
 pub mod webhook;
 pub mod webhook_queue;
 pub mod websocket;

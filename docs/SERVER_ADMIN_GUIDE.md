@@ -142,6 +142,34 @@ Open `http://<your server>:30120` (your game port) in a browser and the server a
 - Anyone who can open the address sees the name and player count, also on a private server. Turn the page off with `connect_page = false` (`sv_connect_page false` in `server.cfg`). It is off too when `asset_http_bind` is off.
 - The page is plain HTTP. Behind a reverse proxy, keep the `Host` header: the link uses that host with the game port, so the name must also reach the server over UDP.
 
+### Web API for server lists
+
+The same two ports (the game port over TCP, and the asset port) answer three `GET` requests with JSON, for server lists, status bots and dashboards:
+
+| Path | What it holds |
+| --- | --- |
+| `/info.json` | `server` (AmericasM and its version), `resources` (running resources), `vars` (public settings), `icon` (the server icon as Base64, when set) and `version` (a number that changes whenever the rest changes) |
+| `/players.json` | One entry per connected player: `id` (server id), `name`, `ping` |
+| `/dynamic.json` | `hostname`, `clients`, `sv_maxclients`, `gametype`, `mapname` and `iv` (icon version, `"0"` without an icon) |
+
+Secure by default:
+
+- `vars` holds only the values you marked public with `sets` (`[server_info_convars]` in `server.toml`, `SetConvarServerInfo` in scripts), plus `sync_mode` (your `onesync_population_mode`) and `enforced_game_build` (your `allowed_client_builds`, when set). `set` and `setr` values are never listed. A public name that still looks private (it contains `password`, `token`, `key`, `secret`, `database`, `webhook`, `auth`, `license` and the like) is left out anyway, and so is a URL with a user name or password in it.
+- `/players.json` shows only how many players are online: each entry has `id` 0, an empty name and `ping` 0. Set `webapi_players_token` to a random string of 16 characters or more, and a request that sends it in the `X-Players-Token` header gets each player's id, name and ping. Without a token, or with a shorter one (ignored with a warning at startup), nobody gets more than the count. A token in the URL counts for nothing. After 5 wrong tokens in a minute, an address gets `429` for the rest of that minute.
+- No answer holds a player's IP address or identifiers, a password, a token or a database setting, also with `script_player_ips = true`.
+- Each address may send 20 requests at once, then 2 a second, on top of the asset port's own limit; above that it gets `429`. Answers are not cached by browsers (`Cache-Control: no-store`). Websites on other domains can read the public answers, but not the one the token opens.
+- `server_icon` points to a PNG file of 64 KiB at most (96×96 works best); a relative path is next to your `server.toml`. A missing or non-PNG file is left out with a warning.
+
+| `server.toml` | `server.cfg` | Default |
+| --- | --- | --- |
+| `webapi_info = false` | `webapi_info false` | on |
+| `webapi_players = false` | `webapi_players false` | on |
+| `webapi_dynamic = false` | `webapi_dynamic false` | on |
+| `webapi_players_token = "<random>"` | `webapi_players_token <random>` | none |
+| `server_icon = "icon.png"` | `server_icon icon.png` | none |
+
+`server.cfg` also takes the `sv_` names (`sv_webapi_info false` and so on). In `server.cfg`, set the token with its own line as shown, not with `set`, `sets` or `setr`: those would make it a ConVar that scripts could read. A switched-off path answers `404`. The game port keeps its TCP listener while the connect page or any of the three is on, and closes it when all four are off.
+
 ### Your server's look
 
 Every in-game UI follows four replicated ConVars. Set them in `server.cfg` or type them in the server console; players see the change within a second, without reconnecting. A missing or invalid value keeps the AmericasM default.
@@ -166,6 +194,7 @@ With `disable_sp_economy = true`, the server tracks accounts by `cta:` ID. Revie
 | `status` / `players` / `bans` | Show server status, connected players or bans |
 | `say <msg>` / `announce <msg>` | Server chat or global announcement banner |
 | `kick <id>` / `ban <id> [reason]` / `unban <cta\|ip>` | Disconnect a player or manage bans |
+| `sv_whitelist [true\|false]` | Turn whitelist-only access on or off while the server runs, or print it with no argument. See below |
 | `mute <id>` / `unmute <id>` | Server-authoritative voice mute |
 | `tp <id> <x> <y> <z>` / `bring <id> [dest]` | Teleport (auto-grants 5 s anticheat grace) |
 | `freeze <id> <on\|off>` / `spectate <admin_id> <target\|off>` | Replicated State Bag admin controls |
@@ -208,6 +237,16 @@ Scripts read any switch with `GetStorySwitch("name")`, which returns `true`, `fa
 The game's own systems are on in multiplayer unless a switch hides them: highlight and focus mode, the weapon wheel, the phone, and in a car the radio wheel with its vehicle entries. The game's main story script runs to drive them, while the story itself (intro, missions, cutscenes, phone calls) stays off: the client drops that script's own scenes and its changes to the player's position and to the game's clock, speed and weather, and the player arrives on the server's spawn. Time always runs at normal speed, also while an ability is in use.
 
 ---
+
+### Whitelist switch (`sv_whitelist`)
+
+`sv_whitelist true` means only whitelisted identities may join, and the server is marked "Whitelist" on americasm.tech. `sv_whitelist false` lets anyone join. Add identities with `whitelist add <cta:id>`.
+
+- In `server.cfg`, write `sv_whitelist true` (or `set sv_whitelist true`). The older name `sv_whitelist_only` still works. In `server.toml`, the key is `whitelist_enabled` in `[visibility]`.
+- While the server runs, type `sv_whitelist true|false` (or `set sv_whitelist ...`) in the server console, over RCON or in the admin console of the web panel. The next connection attempt uses the new value. `sv_whitelist` with no argument prints the current value.
+- Turning the whitelist on never kicks players who are already in the server. It only affects new joins.
+- The change is saved to `whitelist_enabled` in `server.toml`, so a restart keeps it. A `server.cfg` is never rewritten: edit the `sv_whitelist` line yourself if the server reads one.
+- The server sends its masterlist status at once (at most one extra update every 2 seconds), so americasm.tech shows the change within seconds instead of after the next 20-second update.
 
 ## 5. RCON, the server directory and the admin API
 

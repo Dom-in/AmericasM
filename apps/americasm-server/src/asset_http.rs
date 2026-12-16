@@ -29,6 +29,7 @@ use americasm_resources::ResourceCatalog;
 
 use crate::connect_page::{self, ServerCard};
 use crate::security::TokenBucket;
+use crate::web_api::{self, WebApi, WebApiSource};
 use crate::webhook::WebhookHandle;
 use crate::webhook_queue::is_in_memory_sqlite_path;
 use crate::whitelist_apps::{
@@ -483,7 +484,7 @@ struct PendingHttpConn {
     deadline: Instant,
     /// Token already denied when the connection was accepted (answered with 429 once read).
     rate_limited: bool,
-    /// Came in on the game port, which serves the connect page and nothing else.
+    /// Came in on the game port, which serves the connect page and the web API, nothing else.
     page_only: bool,
 }
 
@@ -498,6 +499,8 @@ pub struct AssetHttpServer {
     page_listener: Option<TcpListener>,
     /// What the connect page shows; `None` = no page.
     card: Option<ServerCard>,
+    /// `/info.json`, `/players.json` and `/dynamic.json`; `None` = all three off.
+    web_api: Option<WebApi>,
     asset_cdn_url: Option<String>,
     public_whitelist: Option<PublicWhitelistBackend>,
     ip_buckets: HashMap<IpAddr, TrackedHttpBucket>,
@@ -559,6 +562,7 @@ impl AssetHttpServer {
             local_addr,
             page_listener: None,
             card: None,
+            web_api: None,
             asset_cdn_url: validated_cdn,
             public_whitelist: None,
             ip_buckets: HashMap::new(),
@@ -580,7 +584,12 @@ impl AssetHttpServer {
         self.card = Some(card);
     }
 
-    /// Also answers on `addr`, with the connect page only.
+    /// Turns on the web API endpoints.
+    pub fn set_web_api(&mut self, api: WebApi) {
+        self.web_api = Some(api);
+    }
+
+    /// Also answers on `addr`, with the connect page and the web API only.
     pub fn bind_page_listener(&mut self, addr: SocketAddr) -> io::Result<()> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
@@ -624,6 +633,16 @@ impl AssetHttpServer {
 
     /// Accepts and advances pending non-blocking HTTP/1.1 connections without ever blocking!
     pub fn poll(&mut self, catalog: &ResourceCatalog, now: Instant) {
+        self.poll_with(catalog, now, None);
+    }
+
+    /// [`Self::poll`], with the running server behind the web API.
+    pub fn poll_with(
+        &mut self,
+        catalog: &ResourceCatalog,
+        now: Instant,
+        source: Option<&dyn WebApiSource>,
+    ) {
         let poll_started = Instant::now();
         // 0. Drain completed off-tick BLAKE3 asset verifications into matching waiting connections.
         while let Ok((job_id, res)) = self.io_rx.try_recv() {
@@ -814,10 +833,15 @@ impl AssetHttpServer {
                     self.pending[idx].resp_written = 0;
                     self.pending[idx].phase = ConnPhase::WritingResponse;
                 } else {
-                    let page = self
-                        .card
-                        .as_ref()
-                        .and_then(|card| route_connect_page(&self.pending[idx].req_buf, card));
+                    let conn = &self.pending[idx];
+                    let api = self.web_api.as_mut().and_then(|api| {
+                        route_web_api(api, &conn.req_buf, limiter_key(conn.ip), now, source)
+                    });
+                    let page = api.or_else(|| {
+                        self.card
+                            .as_ref()
+                            .and_then(|card| route_connect_page(&conn.req_buf, card))
+                    });
                     let decision = match page {
                         Some(resp) => RouteDecision::Immediate(resp),
                         None if self.pending[idx].page_only => RouteDecision::Immediate(
@@ -1331,6 +1355,33 @@ fn parse_stream_resource_path(path: &str) -> Option<(&str, &str)> {
         }
     }
     Some((res_name, after_res))
+}
+
+/// Answers `/info.json`, `/players.json` and `/dynamic.json`; `None` for anything else.
+fn route_web_api(
+    api: &mut WebApi,
+    req_buf: &[u8],
+    limiter_ip: IpAddr,
+    now: Instant,
+    source: Option<&dyn WebApiSource>,
+) -> Option<Vec<u8>> {
+    let req_str = std::str::from_utf8(req_buf).ok()?;
+    let mut parts = req_str.lines().next()?.split_whitespace();
+    let method = parts.next()?;
+    // Only the header carries the token: a query string ends up in logs and browser history.
+    let path = parts.next()?.split('?').next()?;
+    let token = extract_header_value(req_str, web_api::PLAYERS_TOKEN_HEADER);
+    let resp = api.route(method, path, token, limiter_ip, now, source)?;
+    let mut headers = vec![("Cache-Control", "no-store")];
+    if resp.cors {
+        headers.push(("Access-Control-Allow-Origin", "*"));
+    }
+    Some(build_http_response(
+        resp.status,
+        "application/json; charset=utf-8",
+        &headers,
+        resp.body.as_bytes(),
+    ))
 }
 
 /// Answers the connect page's own paths; `None` for anything else.
