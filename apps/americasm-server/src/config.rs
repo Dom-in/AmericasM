@@ -397,6 +397,10 @@ visibility = "public"
 # public_endpoint = "203.0.113.10:30120"
 
 # Restrict joins to Ed25519 cta: identities listed in whitelist_ids / SQLite whitelist.
+# true: only whitelisted identities may join, and the server is marked "Whitelist" on
+# https://americasm.tech. Change it while the server runs with `sv_whitelist true|false` in the
+# server console, RCON or the admin console; the new value is written back to this key.
+# In server.cfg the same switch is `sv_whitelist true` (or `sv_whitelist_only true`).
 whitelist_enabled = false
 whitelist_ids = []
 
@@ -3717,7 +3721,15 @@ impl ServerConfig {
                     cfg.ensured_resources.retain(|r| r != &tokens[1]);
                 }
                 "set" if tokens.len() >= 3 => {
-                    cfg.convars.insert(tokens[1].clone(), tokens[2..].join(" "));
+                    // `set sv_whitelist <bool>` is the same switch as `sv_whitelist <bool>`.
+                    match parse_bool(&tokens[2]) {
+                        Some(b) if tokens[1].eq_ignore_ascii_case("sv_whitelist") => {
+                            cfg.whitelist_only = b;
+                        }
+                        _ => {
+                            cfg.convars.insert(tokens[1].clone(), tokens[2..].join(" "));
+                        }
+                    }
                 }
                 "setr" if tokens.len() >= 3 => {
                     cfg.replicated_convars
@@ -3837,7 +3849,7 @@ impl ServerConfig {
                         cfg.connecting_timeout_ms = v.clamp(1_000, 300_000);
                     }
                 }
-                "sv_whitelist_only" if tokens.len() >= 2 => {
+                "sv_whitelist_only" | "sv_whitelist" if tokens.len() >= 2 => {
                     if let Some(b) = parse_bool(&tokens[1]) {
                         cfg.whitelist_only = b;
                     }
@@ -4324,7 +4336,7 @@ fn unquote(s: &str) -> &str {
         .unwrap_or(s)
 }
 
-fn parse_bool(s: &str) -> Option<bool> {
+pub(crate) fn parse_bool(s: &str) -> Option<bool> {
     match s.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
         "false" | "0" | "no" | "off" => Some(false),
@@ -4388,6 +4400,25 @@ mod tests {
         assert_eq!(mode(&path), 0o640);
         assert_eq!(fs::read_to_string(&path).unwrap(), "name = \"b\"\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `sv_whitelist <bool>` is an alias of `sv_whitelist_only` and takes the same values.
+    #[test]
+    fn cfg_sv_whitelist_sets_whitelist_only() {
+        for (value, want) in [("true", true), ("false", false), ("1", true), ("0", false)] {
+            let cfg = ServerConfig::parse_cfg(&format!("sv_whitelist {value}\n"));
+            assert_eq!(cfg.whitelist_only, want, "sv_whitelist {value}");
+            let cfg = ServerConfig::parse_cfg(&format!("set sv_whitelist {value}\n"));
+            assert_eq!(cfg.whitelist_only, want, "set sv_whitelist {value}");
+            assert!(!cfg.convars.contains_key("sv_whitelist"));
+        }
+        // The later line wins, whichever name it uses.
+        let cfg = ServerConfig::parse_cfg("sv_whitelist_only true\nsv_whitelist false\n");
+        assert!(!cfg.whitelist_only);
+        let cfg = ServerConfig::parse_cfg("sv_whitelist false\nsv_whitelist_only 1\n");
+        assert!(cfg.whitelist_only);
+        // A value that is not a bool leaves the default.
+        assert!(!ServerConfig::parse_cfg("sv_whitelist maybe\n").whitelist_only);
     }
 
     #[test]

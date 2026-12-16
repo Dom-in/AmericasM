@@ -146,6 +146,7 @@ With `disable_sp_economy = true`, the server tracks accounts by `cta:` ID. Revie
 | `status` / `players` / `bans` | Show server status, connected players or bans |
 | `say <msg>` / `announce <msg>` | Server chat or global announcement banner |
 | `kick <id>` / `ban <id> [reason]` / `unban <cta\|ip>` | Disconnect a player or manage bans |
+| `sv_whitelist [true\|false]` | Turn whitelist-only access on or off while the server runs, or print it with no argument. See below |
 | `mute <id>` / `unmute <id>` | Server-authoritative voice mute |
 | `tp <id> <x> <y> <z>` / `bring <id> [dest]` | Teleport (auto-grants 5 s anticheat grace) |
 | `freeze <id> <on\|off>` / `spectate <admin_id> <target\|off>` | Replicated State Bag admin controls |
@@ -188,6 +189,16 @@ Scripts read any switch with `GetStorySwitch("name")`, which returns `true`, `fa
 The game's own systems are on in multiplayer unless a switch hides them: highlight and focus mode, the weapon wheel, the phone, and in a car the radio wheel with its vehicle entries. The game's main story script runs to drive them, while the story itself (intro, missions, cutscenes, phone calls) stays off: the client drops that script's own scenes and its changes to the player's position and to the game's clock, speed and weather, and the player arrives on the server's spawn. Time always runs at normal speed, also while an ability is in use.
 
 ---
+
+### Whitelist switch (`sv_whitelist`)
+
+`sv_whitelist true` means only whitelisted identities may join, and the server is marked "Whitelist" on americasm.tech. `sv_whitelist false` lets anyone join. Add identities with `whitelist add <cta:id>`.
+
+- In `server.cfg`, write `sv_whitelist true` (or `set sv_whitelist true`). The older name `sv_whitelist_only` still works. In `server.toml`, the key is `whitelist_enabled` in `[visibility]`.
+- While the server runs, type `sv_whitelist true|false` (or `set sv_whitelist ...`) in the server console, over RCON or in the admin console of the web panel. The next connection attempt uses the new value. `sv_whitelist` with no argument prints the current value.
+- Turning the whitelist on never kicks players who are already in the server. It only affects new joins.
+- The change is saved to `whitelist_enabled` in `server.toml`, so a restart keeps it. A `server.cfg` is never rewritten: edit the `sv_whitelist` line yourself if the server reads one.
+- The server sends its masterlist status at once (at most one extra update every 2 seconds), so americasm.tech shows the change within seconds instead of after the next 20-second update.
 
 ## 5. RCON, the server directory and the admin API
 
