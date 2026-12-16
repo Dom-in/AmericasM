@@ -15901,8 +15901,55 @@ mod tests {
 
     #[test]
     fn nonfatal_tick_hook_fallback_completes_lmp2_aead_handshake_and_writes_diag_log() {
-        let tmp =
-            std::env::temp_dir().join(format!("cta_asi_tick_fallback_{}", std::process::id()));
+        with_connected_fallback("tick_fallback", |_, _| {});
+    }
+
+    #[test]
+    fn server_removal_retires_the_driver_while_snapshot_gaps_do_not() {
+        with_connected_fallback("driver_removal", |rt, send| {
+            let id = NetEntityId(19);
+            let ptr = 0x5080;
+            let mut state = PlayerState {
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 0,
+                veh_model: 0x2134,
+                ..PlayerState::default()
+            };
+            let now = Instant::now();
+            rt.local_driven_veh = Some((state.veh_model, id, now, ptr));
+            let _ = rt.prepare_local_frame(&mut state, Some(ptr), Some(id), now);
+            assert!(rt.world_seat(Some(ptr), 0).drives());
+            let before = rt.transport.rx_wire_packets();
+            send(ReliableMsg::NetEvent {
+                sender_id: PlayerId::SERVER,
+                target: americasm_proto::EventTarget::Player(PlayerId(42)),
+                name: americasm_proto::EVENT_VEHICLE_REMOVED.to_owned(),
+                payload: americasm_proto::encode_vehicle_removed(20, &[id]),
+            });
+            for _ in 0..20 {
+                poll_transport_and_events(rt);
+                if rt.transport.rx_wire_packets() > before {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(rt.transport.rx_wire_packets() > before);
+            let next = now + Duration::from_millis(100);
+            let report = rt.prepare_local_frame(&mut state, Some(ptr), Some(id), next);
+            let seat = rt.world_seat(Some(ptr), 0);
+            assert!(!seat.drives(), "the stale-car pass must unseat this driver");
+            assert_eq!(seat.index(), 0, "protect the seat until native exit");
+            assert!(report.is_none(), "never register the deleted body again");
+            assert!(rt.local_driven_veh.is_none(), "do not park it on exit");
+            assert!(rt.world_seat(Some(0x7020), 0).drives());
+        });
+    }
+
+    fn with_connected_fallback(
+        tag: &str,
+        exercise: impl FnOnce(&mut AsiRuntime, &mut dyn FnMut(ReliableMsg)),
+    ) {
+        let tmp = std::env::temp_dir().join(format!("cta_asi_{tag}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -16037,6 +16084,20 @@ mod tests {
         assert!(log_contents.contains("tick_hook: fallback_bg_poll"));
         assert!(log_contents.contains("connected: pid=42 server='DropIn Test' encrypted=true"));
 
+        exercise(&mut rt, &mut |msg| {
+            let packet = Packet {
+                header: PacketHeader {
+                    seq: 2,
+                    ..welcome_pkt.header
+                },
+                payload: PacketPayload::Reliable(msg),
+            };
+            let mut encrypted = Vec::new();
+            cipher
+                .encrypt_into(&encode_packet(&packet).unwrap(), &mut encrypted)
+                .unwrap();
+            srv_sock.send_to(&encrypted, cli_addr).unwrap();
+        });
         rt.transport.disconnect("test cleanup");
         let _ = fs::remove_dir_all(&tmp);
     }
