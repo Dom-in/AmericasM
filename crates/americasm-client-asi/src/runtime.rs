@@ -9719,6 +9719,9 @@ fn run_script_tick_inner(paused: bool) {
                 loss_pct: rt.transport.packet_loss_pct(),
             };
             crate::diag_log::log("net_feel", &report.line());
+            if let Some(walk) = report.ped_walk_line() {
+                crate::diag_log::log("net_feel_ped", &walk);
+            }
             // One log line holds at most 512 characters: the main thread's part (tick, lua,
             // wsync) goes on its own line so it is never cut off.
             let perf = crate::perf_stats::take_report_line();

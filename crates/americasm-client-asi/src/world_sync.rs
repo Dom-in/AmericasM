@@ -3528,6 +3528,20 @@ pub struct WorldSyncFeelStats {
     /// animation keeps up with the real movement.
     pub ped_engine_walk_m: f32,
     pub ped_net_walk_m: f32,
+    /// Remote ped frames whose network speed was at least 0.5 m/s, the summed network and
+    /// engine speeds over those frames (m/s), and which locomotion command each got. A walker
+    /// whose engine speed stays near zero while it moves is being slid, not walked.
+    pub ped_move_frames: u32,
+    pub ped_move_net_speed_sum: f32,
+    pub ped_move_engine_speed_sum: f32,
+    pub ped_cmd_goto: u32,
+    pub ped_cmd_goto_failed: u32,
+    pub ped_cmd_hold: u32,
+    pub ped_cmd_stop: u32,
+    pub ped_cmd_heading: u32,
+    pub ped_cmd_snap: u32,
+    /// Moving frames whose position we wrote ourselves (damped position or fallback).
+    pub ped_move_pos_writes: u32,
     /// Remote vehicle pose writes that needed a warp (`> 4 m` in one frame).
     pub veh_warps: u32,
     /// Remote vehicle pose writes that teleported a physics body the engine had moved more than
@@ -8163,6 +8177,37 @@ impl StandaloneWorldSync {
             {
                 blended_net_vel[..2].copy_from_slice(&xy);
             }
+            let net_speed = st.vel[0].hypot(st.vel[1]);
+            let moving = net_speed >= 0.5;
+            if moving {
+                let f = &mut self.feel;
+                f.ped_move_frames = f.ped_move_frames.saturating_add(1);
+                f.ped_move_net_speed_sum += net_speed;
+                f.ped_move_engine_speed_sum += cur_vel[0].hypot(cur_vel[1]);
+                match &cmd {
+                    crate::locomotion::LocomotionCommand::HardSnap { .. } => {
+                        f.ped_cmd_snap = f.ped_cmd_snap.saturating_add(1);
+                    }
+                    crate::locomotion::LocomotionCommand::GoToPoint { damped_pos, .. } => {
+                        f.ped_cmd_goto = f.ped_cmd_goto.saturating_add(1);
+                        if damped_pos.is_some() {
+                            f.ped_move_pos_writes = f.ped_move_pos_writes.saturating_add(1);
+                        }
+                    }
+                    crate::locomotion::LocomotionCommand::HoldNativeTask { damped_pos, .. } => {
+                        f.ped_cmd_hold = f.ped_cmd_hold.saturating_add(1);
+                        if damped_pos.is_some() {
+                            f.ped_move_pos_writes = f.ped_move_pos_writes.saturating_add(1);
+                        }
+                    }
+                    crate::locomotion::LocomotionCommand::StopAt { .. } => {
+                        f.ped_cmd_stop = f.ped_cmd_stop.saturating_add(1);
+                    }
+                    crate::locomotion::LocomotionCommand::AchieveHeading { .. } => {
+                        f.ped_cmd_heading = f.ped_cmd_heading.saturating_add(1);
+                    }
+                }
+            }
             match cmd {
                 crate::locomotion::LocomotionCommand::HardSnap { pos, heading } => {
                     self.feel.ped_snaps = self.feel.ped_snaps.saturating_add(1);
@@ -8221,6 +8266,10 @@ impl StandaloneWorldSync {
                         av.last_heading = desired_heading;
                     } else {
                         // Graceful fallback if locomotion AOBs or CTask pool are unavailable.
+                        if moving {
+                            self.feel.ped_cmd_goto_failed =
+                                self.feel.ped_cmd_goto_failed.saturating_add(1);
+                        }
                         av.loco.rollback_failed_move_task();
                         let fallback_pos = damped_pos.unwrap_or(target_pos);
                         let (update_portal, warp) = should_update_ped_portal(

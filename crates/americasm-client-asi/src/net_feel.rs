@@ -116,6 +116,32 @@ pub struct NetFeelReport {
 }
 
 impl NetFeelReport {
+    /// How remote walkers were moved: a second line, since the main one nears the log's line cap.
+    /// `engine_speed` well under `net_speed` with `goto` frames means the walk task runs but the
+    /// legs don't carry the body (sliding); `goto_failed` or `pos_writes` near `frames` means the
+    /// body is placed by us, not walked.
+    pub fn ped_walk_line(&self) -> Option<String> {
+        let w = &self.world;
+        if w.ped_move_frames == 0 {
+            return None;
+        }
+        let n = w.ped_move_frames as f32;
+        Some(format!(
+            "frames={} net_speed={:.2} engine_speed={:.2} goto={} goto_failed={} hold={} stop={} \
+             heading={} snap={} pos_writes={}",
+            w.ped_move_frames,
+            w.ped_move_net_speed_sum / n,
+            w.ped_move_engine_speed_sum / n,
+            w.ped_cmd_goto,
+            w.ped_cmd_goto_failed,
+            w.ped_cmd_hold,
+            w.ped_cmd_stop,
+            w.ped_cmd_heading,
+            w.ped_cmd_snap,
+            w.ped_move_pos_writes,
+        ))
+    }
+
     /// One greppable `key=value` line.
     pub fn line(&self) -> String {
         let f = &self.frames;

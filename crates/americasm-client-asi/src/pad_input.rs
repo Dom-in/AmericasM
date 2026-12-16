@@ -648,6 +648,9 @@ fn on_reading(state: &mut PadState) {
             TEST_HOLD_RT.load(Ordering::Relaxed),
         );
     }
+    if !(pause_up || map_open || settings.is_some()) {
+        qa_walk(state, now);
+    }
     script_reading(state, now, !(pause_up || map_open || settings.is_some()));
     // What the game gets when nothing below adds to it (the mouse only adds on its own screens).
     LAST_BUTTONS.store(state.buttons, Ordering::Relaxed);
@@ -1363,6 +1366,59 @@ fn script_reading(state: &mut PadState, now: u64, apply_blocks: bool) {
     }
 }
 
+/// Test setting `AMERICASM_QA_WALK=<delay seconds>`: after the delay (counted from the first
+/// in-play pad reading) the left stick walks, runs and turns the local player in a repeating
+/// pattern, so a second test client can watch a real walker without anyone at the keyboard.
+/// Unset or not a number: off. Read once.
+fn qa_walk(state: &mut PadState, now: u64) {
+    static DELAY_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static FIRST_MS: AtomicU64 = AtomicU64::new(0);
+    let Some(delay) = *DELAY_MS.get_or_init(|| {
+        std::env::var("AMERICASM_QA_WALK")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|s| s * 1_000)
+    }) else {
+        return;
+    };
+    let first = match FIRST_MS.load(Ordering::Relaxed) {
+        0 => {
+            FIRST_MS.store(now.max(1), Ordering::Relaxed);
+            now.max(1)
+        }
+        t => t,
+    };
+    let Some(since) = now.checked_sub(first).and_then(|e| e.checked_sub(delay)) else {
+        return;
+    };
+    if let Some((lx, ly)) = qa_walk_stick(since) {
+        state.axes[AXIS_LX] = lx;
+        state.axes[AXIS_LY] = ly;
+    }
+}
+
+/// The QA walk pattern at `ms` into it: `(stick x, stick y)`, or `None` while standing.
+/// Walk straight, stand, run on a curve, stand, walk on the other curve, stand; 33 s a round.
+pub fn qa_walk_stick(ms: u64) -> Option<(f32, f32)> {
+    const STEPS: [(u64, Option<(f32, f32)>); 6] = [
+        (8_000, Some((0.0, 0.5))),
+        (3_000, None),
+        (8_000, Some((0.25, 1.0))),
+        (3_000, None),
+        (8_000, Some((-0.35, 0.5))),
+        (3_000, None),
+    ];
+    let round: u64 = STEPS.iter().map(|s| s.0).sum();
+    let mut t = ms % round;
+    for (len, stick) in STEPS {
+        if t < len {
+            return stick;
+        }
+        t -= len;
+    }
+    None
+}
+
 /// Buttons and triggers a test holds down for the game until `TEST_HOLD_UNTIL`
 /// ([`crate::ability_probe`]).
 static TEST_HOLD_BUTTONS: AtomicU32 = AtomicU32::new(0);
@@ -1639,6 +1695,14 @@ mod tests {
         assert_eq!(s.axes[AXIS_LT], 0.8);
         assert_eq!(s.axes[AXIS_RT], 0.0);
         assert_eq!(s.axes[AXIS_LX], 0.1);
+    }
+
+    #[test]
+    fn qa_walk_pattern_walks_stands_and_runs() {
+        assert_eq!(qa_walk_stick(0), Some((0.0, 0.5)));
+        assert_eq!(qa_walk_stick(9_000), None);
+        assert_eq!(qa_walk_stick(12_000), Some((0.25, 1.0)));
+        assert_eq!(qa_walk_stick(33_000), Some((0.0, 0.5)));
     }
 
     #[test]
