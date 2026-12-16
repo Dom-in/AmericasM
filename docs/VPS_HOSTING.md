@@ -63,7 +63,8 @@ believe and have the proxy pass the real client address:
 - In the proxy's panel block, the same two lines the Scripts route uses (Cloudflare in front):
   `request_header X-AmericasM-Client-IP {remote_host}` and
   `request_header @cf X-AmericasM-Client-IP {http.request.header.CF-Connecting-IP}`, where
-  `@cf` matches Cloudflare's IP ranges.
+  `@cf` matches Cloudflare's IP ranges. Put both lines and the `reverse_proxy` inside
+  `route { }`: otherwise Caddy runs the plain line last and the panel only sees Cloudflare.
 
 ## server.toml (the parts that matter)
 
