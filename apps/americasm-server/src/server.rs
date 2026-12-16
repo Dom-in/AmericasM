@@ -16253,6 +16253,11 @@ impl Server {
                         .is_some_and(|v| v.owner == sender_id)
                         || self.entity_authority.owner_of(net_id) == Some(sender_id))
                         && is_client_writable_entity_bag_key(&delta.key))
+                    || (is_occupant_writable_entity_bag_key(&delta.key)
+                        && self
+                            .entity_authority
+                            .player_seat(sender_id)
+                            .is_some_and(|(car, _)| car == net_id))
             }
         };
         if !authorized {
@@ -22008,6 +22013,12 @@ pub fn is_client_writable_player_bag_key(key: &str) -> bool {
 }
 
 /// Explicit strict allowlist of State Bag keys a non-admin entity owner may write on their owned `Entity(id)`.
+/// Entity State Bag keys anyone sitting in the car may write, not only its owner: the car radio,
+/// which every occupant may change (issue #163).
+pub fn is_occupant_writable_entity_bag_key(key: &str) -> bool {
+    key == "entity:radio"
+}
+
 pub fn is_client_writable_entity_bag_key(key: &str) -> bool {
     key == "entity:anim"
         || key == "entity:lights"
@@ -24693,6 +24704,91 @@ mod tests {
                 .vehicle_rx_seq
                 .contains_key(&car_id),
             "outgoing owner's vehicle_rx_seq was not cleared on handoff"
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn anyone_in_the_car_may_set_its_radio_but_not_its_other_keys_and_bystanders_may_not() {
+        // Issue #163: a passenger changes the station for the whole car.
+        let mut server = review_server();
+        let (driver, _c1) = review_connect(&mut server);
+        let (passenger, _c2) = review_connect(&mut server);
+        let (bystander, _c3) = review_connect(&mut server);
+        let now = server.started_at + Duration::from_secs(1);
+        server.handle_local_state(
+            driver,
+            PlayerState {
+                player_id: driver,
+                seq: 1,
+                tick_ms: 1_000,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 0,
+                pos: [10.0, 20.0, 30.0],
+                veh_pos: [10.0, 20.0, 30.0],
+                veh_model: 0x56c8_a501,
+                ..PlayerState::default()
+            },
+            now,
+        );
+        let (car_id, _) = server.entity_authority.player_seat(driver).unwrap();
+        server.handle_local_vehicle_state(
+            driver,
+            VehicleState {
+                net_id: car_id,
+                owner: driver,
+                model: 0x56c8_a501,
+                pos: [10.0, 20.0, 30.0],
+                ..VehicleState::default()
+            },
+            7,
+            now,
+        );
+        server.handle_local_state(
+            passenger,
+            PlayerState {
+                player_id: passenger,
+                seq: 1,
+                tick_ms: 1_010,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 1,
+                pos: [10.0, 20.0, 30.0],
+                veh_net_id: car_id,
+                veh_pos: [10.0, 20.0, 30.0],
+                veh_model: 0x56c8_a501,
+                ..PlayerState::default()
+            },
+            now + Duration::from_millis(10),
+        );
+        assert_eq!(
+            server.entity_authority.player_seat(passenger).map(|(car, _)| car),
+            Some(car_id),
+            "the passenger sits in the car"
+        );
+        let write = |key: &str, station: i64| StateBagDelta {
+            target: BagTarget::Entity(car_id),
+            key: key.to_owned(),
+            value: BagValue::Int(station),
+            revision: 1,
+            replicated: true,
+        };
+        let at = now + Duration::from_millis(20);
+        server.handle_state_bag_write(passenger, write("entity:radio", 0x1234), at);
+        assert_eq!(
+            server.state_bags.get(BagTarget::Entity(car_id), "entity:radio"),
+            Some(&BagValue::Int(0x1234)),
+            "the passenger's station is the car's"
+        );
+        server.handle_state_bag_write(passenger, write("entity:look", 1), at);
+        assert!(
+            server.state_bags.get(BagTarget::Entity(car_id), "entity:look").is_none(),
+            "a passenger may not write the car's other keys"
+        );
+        server.handle_state_bag_write(bystander, write("entity:radio", 0x9999), at);
+        assert_eq!(
+            server.state_bags.get(BagTarget::Entity(car_id), "entity:radio"),
+            Some(&BagValue::Int(0x1234)),
+            "a player outside the car may not change its radio"
         );
         server.shutdown();
     }
@@ -28548,8 +28644,13 @@ mod tests {
 
     #[test]
     fn a_driver_may_share_the_car_radio_but_not_on_a_player_bag() {
-        // Issue #163: the car's owner (its driver) writes the radio state on the car.
+        // Issue #163: the car's owner (its driver) writes the radio state on the car, and so may
+        // anyone sitting in it; no other key is open to riders.
         assert!(is_client_writable_entity_bag_key("entity:radio"));
+        assert!(is_occupant_writable_entity_bag_key("entity:radio"));
+        for key in ["entity:look", "entity:lights", "entity:anim", "entity:custom:x"] {
+            assert!(!is_occupant_writable_entity_bag_key(key));
+        }
         assert!(!is_client_writable_player_bag_key("entity:radio"));
         assert_eq!(
             client_bag_value_limit("entity:radio"),

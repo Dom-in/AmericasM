@@ -1,12 +1,12 @@
-//! Car radio sync (issue #163): everyone in a car hears the same game radio, on or off and on
-//! the same station.
+//! Car radio sync (issue #163): everyone in and around a car hears the same game radio, on or
+//! off and on the same station.
 //!
-//! The car's driver is its server owner, so the driver alone may write the `entity:radio` state
-//! bag on the car. The driver's client reads its car radio and writes the bag when the driver
-//! turns the radio on or off or changes the station. Every other occupant's client puts that
-//! state on its own copy of the car. A player who gets into a car with a shared state adopts it:
-//! a passenger at once, a new driver during the first seconds at the wheel. After that the new
-//! driver's own changes are shared.
+//! The car's radio is its `entity:radio` state bag, which every client receives. Anyone sitting
+//! in the car may write it (the server checks the seat): their client reads the car radio and
+//! writes the bag when they turn the radio on or off or change the station. Every other client
+//! puts the bag's state on its own copy of the car, whether they sit in it or are near it. A
+//! player who gets into a car with a shared state adopts it during the first seconds in the
+//! seat; after that their own changes are shared.
 //!
 //! The bag holds an integer: `0` when the radio is off, otherwise the station's 32-bit name hash
 //! (the value `GET_RADIO_STATION_NAME` returns for a wheel slot).
@@ -31,9 +31,10 @@ pub const RADIO_BAG_KEY: &str = "entity:radio";
 
 /// How often the car radio is read, in milliseconds.
 pub const CHECK_INTERVAL_MS: u64 = 500;
-/// How long a new driver's own radio is not shared, in milliseconds. The game switches a car
-/// radio on by itself when a player gets in; the shared state is put on the car meanwhile.
-pub const DRIVER_SETTLE_MS: u64 = 2_000;
+/// How long the radio of a player who just sat down is not shared, in milliseconds. The game
+/// switches a car radio on by itself when a player gets in; the shared state is put on the car
+/// meanwhile.
+pub const SETTLE_MS: u64 = 2_000;
 /// How long an apply gets to land before it is read back, in milliseconds (a retune takes a
 /// moment).
 pub const APPLY_SETTLE_MS: u64 = 1_500;
@@ -159,6 +160,10 @@ pub struct RadioSync {
     next_check_ms: u64,
     /// The last state this client wrote for the current car.
     published: Option<RadioState>,
+    /// The car's shared state and what its radio played at the last check, to tell a change
+    /// someone else shared from one the local player made.
+    seen_shared: Option<RadioState>,
+    last_heard: Option<RadioState>,
     applying: Option<Applying>,
     gave_up: Option<RadioState>,
     /// An apply may have left an on/off override on the current car.
@@ -220,22 +225,35 @@ impl RadioSync {
         self.next_check_ms = tick.now_ms + CHECK_INTERVAL_MS;
         let seat = self.seat?;
         let heard = tick.heard?;
+        let shared = tick.shared;
+        let settling = tick.now_ms.saturating_sub(seat.since_ms) < SETTLE_MS;
+        let new_shared = shared != self.seen_shared;
+        self.seen_shared = shared;
+        // The radio changed while nothing of ours was landing: the local player did it.
+        let local_change = self.last_heard.is_some_and(|h| h != heard) && self.applying.is_none();
+        self.last_heard = Some(heard);
 
-        if !seat.drives {
-            let shared = tick.shared?;
+        if Some(heard) == shared {
+            self.applying = None;
+            self.gave_up = None;
+            if self.overridden && seat.drives && !settling {
+                // The driver's own radio controls work again.
+                self.overridden = false;
+                return Some(RadioAction::ReleaseOverride);
+            }
+            return None;
+        }
+        if let Some(shared) = shared
+            && !local_change
+            && (settling || new_shared || self.applying.is_some())
+        {
+            // Someone else changed the car's radio, or we just sat down: adopt it.
             return self.follow(shared, heard, tick.now_ms);
         }
-        if tick.now_ms.saturating_sub(seat.since_ms) < DRIVER_SETTLE_MS {
-            // A new driver adopts the car's shared state before sharing their own.
-            return tick
-                .shared
-                .and_then(|shared| self.follow(shared, heard, tick.now_ms));
+        if settling {
+            return None;
         }
-        if self.overridden {
-            self.overridden = false;
-            return Some(RadioAction::ReleaseOverride);
-        }
-        if Some(heard) != tick.shared && Some(heard) != self.published {
+        if (local_change || shared.is_none()) && Some(heard) != self.published {
             self.published = Some(heard);
             return Some(RadioAction::Publish(heard));
         }
@@ -288,6 +306,50 @@ impl RadioSync {
             attempt: tries,
         })
     }
+}
+
+/// How often the radio of a car near the player, which they do not sit in, is checked (ms).
+pub const COPY_CHECK_MS: u64 = 1_000;
+/// Applies to such a car before giving up on a state (its radio may not read back).
+pub const MAX_COPY_TRIES: u8 = 3;
+
+/// The radio put on a nearby car's local copy: the copy (engine handle), the shared state,
+/// tries so far and when it is next checked.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CopyRadio {
+    pub handle: u32,
+    pub state: RadioState,
+    pub tries: u8,
+    pub next_ms: u64,
+}
+
+/// For a car near the player that they do not sit in: whether to put `want` (the car's shared
+/// state) on its copy now. `heard` is what the copy plays, `None` when it cannot be read.
+/// Returns the new record, and the attempt to make (counting from 0) if any.
+pub fn plan_copy(
+    prev: Option<CopyRadio>,
+    handle: u32,
+    want: RadioState,
+    heard: Option<RadioState>,
+    now_ms: u64,
+) -> (CopyRadio, Option<u8>) {
+    let fresh = CopyRadio {
+        handle,
+        state: want,
+        tries: 0,
+        next_ms: now_ms,
+    };
+    let mut rec = match prev {
+        Some(p) if p.handle == handle && p.state == want => p,
+        _ => fresh,
+    };
+    if now_ms < rec.next_ms || heard == Some(want) || rec.tries >= MAX_COPY_TRIES {
+        return (rec, None);
+    }
+    let attempt = rec.tries;
+    rec.tries += 1;
+    rec.next_ms = now_ms + APPLY_SETTLE_MS.max(COPY_CHECK_MS);
+    (rec, Some(attempt))
 }
 
 /// The native calls that put `state` on a car, in order. Odd attempts also tune by name for an
@@ -398,6 +460,25 @@ mod tests {
     }
 
     #[test]
+    fn a_nearby_car_gets_its_shared_radio_a_few_times_at_most() {
+        let (rec, go) = plan_copy(None, HANDLE, JAZZ, Some(ROCK), 0);
+        assert_eq!(go, Some(0));
+        // Not again before the retune had its time.
+        assert_eq!(plan_copy(Some(rec), HANDLE, JAZZ, Some(ROCK), 500).1, None);
+        let (rec, go) = plan_copy(Some(rec), HANDLE, JAZZ, None, APPLY_SETTLE_MS);
+        assert_eq!(go, Some(1));
+        let (rec, go) = plan_copy(Some(rec), HANDLE, JAZZ, None, 2 * APPLY_SETTLE_MS);
+        assert_eq!(go, Some(2));
+        let (rec, go) = plan_copy(Some(rec), HANDLE, JAZZ, None, 10 * APPLY_SETTLE_MS);
+        assert_eq!(go, None, "given up after {MAX_COPY_TRIES}");
+        // A new shared state, or a new copy of the car, starts over.
+        assert_eq!(plan_copy(Some(rec), HANDLE, ROCK, None, 11 * APPLY_SETTLE_MS).1, Some(0));
+        assert_eq!(plan_copy(Some(rec), HANDLE + 1, JAZZ, None, 11 * APPLY_SETTLE_MS).1, Some(0));
+        // Already playing it: nothing to do.
+        assert_eq!(plan_copy(None, HANDLE, JAZZ, Some(JAZZ), 0).1, None);
+    }
+
+    #[test]
     fn the_bag_value_round_trips_and_rejects_other_values() {
         for state in [RadioState::Off, ROCK, RadioState::Station(u32::MAX)] {
             assert_eq!(RadioState::from_bag(&state.to_bag()), Some(state));
@@ -466,10 +547,44 @@ mod tests {
     }
 
     #[test]
-    fn a_passenger_never_shares_their_own_radio() {
+    fn a_passenger_shares_their_own_change_and_the_driver_follows() {
         let mut sync = RadioSync::new();
-        assert_eq!(sync.step(tick(0, false, None, Some(ROCK))), None);
-        assert_eq!(sync.step(tick(10_000, false, None, Some(JAZZ))), None);
+        assert_eq!(sync.step(tick(0, false, Some(ROCK), Some(ROCK))), None);
+        assert_eq!(sync.step(tick(SETTLE_MS, false, Some(ROCK), Some(ROCK))), None);
+        // The passenger tunes in to another station on their wheel.
+        assert_eq!(
+            sync.step(tick(SETTLE_MS + 500, false, Some(ROCK), Some(JAZZ))),
+            Some(RadioAction::Publish(JAZZ))
+        );
+        assert_eq!(sync.step(tick(SETTLE_MS + 1_000, false, Some(JAZZ), Some(JAZZ))), None);
+
+        // The driver's client sees the passenger's change and puts it on the car.
+        let mut driver = RadioSync::new();
+        assert_eq!(driver.step(tick(0, true, Some(ROCK), Some(ROCK))), None);
+        assert_eq!(driver.step(tick(SETTLE_MS, true, Some(ROCK), Some(ROCK))), None);
+        assert_eq!(
+            driver.step(tick(SETTLE_MS + 500, true, Some(JAZZ), Some(ROCK))),
+            Some(RadioAction::Apply {
+                state: JAZZ,
+                attempt: 0
+            })
+        );
+    }
+
+    #[test]
+    fn a_state_we_gave_up_on_is_not_overwritten_by_our_own_radio() {
+        let mut sync = RadioSync::new();
+        let mut now = 0;
+        while sync.step(tick(now, false, Some(JAZZ), Some(ROCK))) != Some(RadioAction::GiveUp(JAZZ)) {
+            now += CHECK_INTERVAL_MS;
+            assert!(now < 60_000);
+        }
+        assert_eq!(sync.step(tick(now + 5_000, false, Some(JAZZ), Some(ROCK))), None);
+        // A change the player makes afterwards is theirs to share.
+        assert_eq!(
+            sync.step(tick(now + 6_000, false, Some(JAZZ), Some(RadioState::Off))),
+            Some(RadioAction::Publish(RadioState::Off))
+        );
     }
 
     #[test]
@@ -516,21 +631,21 @@ mod tests {
         assert_eq!(sync.step(tick(0, true, None, Some(ROCK))), None);
         assert_eq!(sync.step(tick(1_000, true, None, Some(ROCK))), None);
         assert_eq!(
-            sync.step(tick(DRIVER_SETTLE_MS, true, None, Some(ROCK))),
+            sync.step(tick(SETTLE_MS, true, None, Some(ROCK))),
             Some(RadioAction::Publish(ROCK))
         );
         // Waiting for the server's echo: not written twice.
         assert_eq!(
-            sync.step(tick(DRIVER_SETTLE_MS + 500, true, None, Some(ROCK))),
+            sync.step(tick(SETTLE_MS + 500, true, None, Some(ROCK))),
             None
         );
         assert_eq!(
-            sync.step(tick(DRIVER_SETTLE_MS + 1_000, true, Some(ROCK), Some(ROCK))),
+            sync.step(tick(SETTLE_MS + 1_000, true, Some(ROCK), Some(ROCK))),
             None
         );
         assert_eq!(
             sync.step(tick(
-                DRIVER_SETTLE_MS + 1_500,
+                SETTLE_MS + 1_500,
                 true,
                 Some(ROCK),
                 Some(RadioState::Off)
@@ -560,7 +675,7 @@ mod tests {
         );
         assert_eq!(
             sync.step(tick(
-                DRIVER_SETTLE_MS,
+                SETTLE_MS,
                 true,
                 Some(RadioState::Off),
                 Some(RadioState::Off)
@@ -570,7 +685,7 @@ mod tests {
         // Same as the car's state: nothing to share.
         assert_eq!(
             sync.step(tick(
-                DRIVER_SETTLE_MS + 500,
+                SETTLE_MS + 500,
                 true,
                 Some(RadioState::Off),
                 Some(RadioState::Off)
@@ -580,7 +695,7 @@ mod tests {
         // The driver's own change is shared.
         assert_eq!(
             sync.step(tick(
-                DRIVER_SETTLE_MS + 1_000,
+                SETTLE_MS + 1_000,
                 true,
                 Some(RadioState::Off),
                 Some(JAZZ)
@@ -600,7 +715,7 @@ mod tests {
         // Now at the wheel of the same car.
         assert_eq!(sync.step(tick(3_000, true, Some(ROCK), Some(ROCK))), None);
         assert_eq!(
-            sync.step(tick(3_000 + DRIVER_SETTLE_MS, true, Some(ROCK), Some(ROCK))),
+            sync.step(tick(3_000 + SETTLE_MS, true, Some(ROCK), Some(ROCK))),
             Some(RadioAction::ReleaseOverride)
         );
     }
@@ -621,11 +736,11 @@ mod tests {
         assert!(sync.due(700, Some((CAR, HANDLE)), true));
         assert_eq!(sync.step(tick(700, true, None, Some(ROCK))), None);
         assert_eq!(
-            sync.step(tick(700 + DRIVER_SETTLE_MS, true, None, Some(ROCK))),
+            sync.step(tick(700 + SETTLE_MS, true, None, Some(ROCK))),
             Some(RadioAction::Publish(ROCK))
         );
         // A different car (another engine handle) is a new car too.
-        assert!(sync.due(700 + DRIVER_SETTLE_MS + 1, Some((CAR, HANDLE + 1)), true));
+        assert!(sync.due(700 + SETTLE_MS + 1, Some((CAR, HANDLE + 1)), true));
     }
 
     #[test]
