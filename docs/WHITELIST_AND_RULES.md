@@ -9,7 +9,7 @@ Applications only matter when the server is whitelisted. `sv_whitelist true` mea
 - Set it at start-up with `sv_whitelist true` in `server.cfg` (`sv_whitelist_only` also works) or `whitelist_enabled = true` under `[visibility]` in `server.toml`.
 - Change it while the server runs with `sv_whitelist true|false` or `set sv_whitelist ...` in the server console, RCON or the web panel console. `sv_whitelist` alone prints the current value.
 - The next join attempt uses the new value. Players already in the server stay connected.
-- The value is saved to `server.toml` (`whitelist_enabled`), and the masterlist gets an update at once so the listing changes within seconds.
+- The value is saved to `server.toml` (`whitelist_enabled`) or `server.cfg` (`sv_whitelist`), and the masterlist gets an update at once so the listing changes within seconds.
 - A player whose application is accepted can join, like an identity added with `whitelist add <cta:id>`.
 
 ### Architecture

@@ -142,6 +142,52 @@ fn console_exec_runs_a_cfg_inside_the_server_folder_only() {
     let _ = fs::remove_file(outside);
 }
 
+/// An RCON user may run `exec`, so its answer must not show what is in a file.
+#[test]
+fn console_exec_never_shows_the_text_of_a_file() {
+    let dir = server_folder("exec_secret");
+    fs::write(dir.join("admin_token.txt"), "TOPSECRETTOKEN\n").unwrap();
+    fs::write(
+        dir.join("odd.cfg"),
+        "TOPSECRETONE\n\
+         TOPSECRETTWO with words\n\
+         kick TOPSECRETTHREE\n\
+         quit TOPSECRETFOUR\n\
+         rcon_password TOPSECRETFIVE\n\
+         set webapi_players_token TOPSECRETSIX_0123456789\n\
+         webapi_players_token TOPSECRETSEVEN_0123456789\n\
+         set sv_whitelist true\n\
+         ensure extra\n",
+    )
+    .unwrap();
+    let mut cfg = ServerConfig::load_checked(&dir.join("server.cfg")).unwrap();
+    cfg.config_path = Some(dir.join("server.cfg"));
+    let mut server = Server::bind(cfg).unwrap();
+    let mut exec = |line: &str| {
+        server
+            .execute_command(ServerCommand::parse(line).unwrap().unwrap())
+            .0
+    };
+
+    let out = exec("exec admin_token.txt");
+    assert!(out.contains("only .cfg files"), "{out}");
+    assert!(!out.contains("TOPSECRET"), "{out}");
+
+    let out = exec("exec odd.cfg");
+    assert!(!out.contains("TOPSECRET"), "{out}");
+    for line in 1..=7 {
+        assert!(out.contains(&format!("odd.cfg line {line}: ")), "line {line}: {out}");
+    }
+    // The lines that are commands still ran.
+    assert!(running(&server).contains(&"extra".to_owned()), "{out}");
+    assert!(server.is_whitelist_only());
+    for name in ["webapi_players_token", "set", "kick"] {
+        assert_eq!(server.get_convar(name), None, "{name}");
+    }
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn console_and_cfg_parse_the_shared_commands_alike() {
     let parse = |line: &str| ServerCommand::parse(line).unwrap().unwrap();

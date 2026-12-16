@@ -66,13 +66,13 @@ Without `--config`, the server reads `server.toml` when the folder has one and `
 - `ensure <resource>` (or `start`, `restart`) starts a resource and `stop <resource>` takes it out of the list again. `ensure [folder]` starts every resource inside `resources/[folder]`, including nested `[folders]`.
 - `set`, `setr` and `sets <name> <value>` store a server-only, replicated and server-info convar. `setr` values reach every player and `sets` values are published in the server list, so the server warns when either is used for a name that looks like a secret (password, token, key, database or webhook). Use `set` for those.
 - Any other `name value` line stores the convar `name`, as `set` does. When the name is a near miss of a setting (`sv_maxclient`), the server warns and suggests the setting.
-- `exec <file>` reads another cfg in place, relative to the folder of `server.cfg`. A file that is already being read is skipped.
+- `exec <file.cfg>` reads another cfg in place (only `.cfg` files), relative to the folder of `server.cfg`. A file that is already being read is skipped.
 - `add_ace`, `remove_ace`, `add_principal`, `remove_principal`, `add_admin cta:<id>` and `add_whitelist cta:<id>` manage permissions, admins and the whitelist.
 - Comments start with `#`, or with `//` at the start of a word, so `https://...` is a value. Put values with spaces, `#` or `//` in double quotes.
 
 A bad value or malformed line gives a startup warning such as `server.cfg line 7: invalid value for 'sv_maxclients' (expected a whole number); line ignored. Fix: Set 'sv_maxclients' to a whole number (for example: max_players 64)`. The default stays in place and the server starts. Warnings never print the value, so passwords, tokens and database addresses stay out of the log.
 
-The server console, RCON and the web panel console take the same `start`, `stop`, `restart`, `ensure` (also `[folder]`), `refresh`, `set`, `setr`, `sets`, `exec`, `add_ace`, `remove_ace`, `add_principal` and `remove_principal` commands, with the same quoting and comments. `exec` there runs the commands of a cfg file while the server runs. It reads only files inside the server folder, never runs a bare `stop` (which would shut the server down), and reports server settings such as `sv_maxclients`, which apply at the next start.
+The server console, RCON and the web panel console take the same `start`, `stop`, `restart`, `ensure` (also `[folder]`), `refresh`, `set`, `setr`, `sets`, `exec`, `add_ace`, `remove_ace`, `add_principal` and `remove_principal` commands, with the same quoting and comments. `exec` there runs the commands of a cfg file while the server runs. It reads only `.cfg` files inside the server folder, reports a line it does not know by its number without showing the text, never runs a bare `stop` (which would shut the server down), and reports server settings such as `sv_maxclients`, which apply at the next start.
 
 `americasm-server --init`, the web panel setup page, starters, recipes and the hot reload switch all save into `server.cfg` in place: comments, order, line endings and every other line stay, and the file is replaced atomically. Starters and recipes rewrite the `ensure` lines, so they refuse a `server.cfg` that lists resources through `exec`, `stop` or `ensure [folder]`.
 
@@ -245,7 +245,7 @@ The game's own systems are on in multiplayer unless a switch hides them: highlig
 - In `server.cfg`, write `sv_whitelist true` (or `set sv_whitelist true`). The older name `sv_whitelist_only` still works. In `server.toml`, the key is `whitelist_enabled` in `[visibility]`.
 - While the server runs, type `sv_whitelist true|false` (or `set sv_whitelist ...`) in the server console, over RCON or in the admin console of the web panel. The next connection attempt uses the new value. `sv_whitelist` with no argument prints the current value.
 - Turning the whitelist on never kicks players who are already in the server. It only affects new joins.
-- The change is saved to `whitelist_enabled` in `server.toml`, so a restart keeps it. A `server.cfg` is never rewritten: edit the `sv_whitelist` line yourself if the server reads one.
+- The change is saved to `whitelist_enabled` in `server.toml`, or to the `sv_whitelist` line in `server.cfg`, so a restart keeps it.
 - The server sends its masterlist status at once (at most one extra update every 2 seconds), so americasm.tech shows the change within seconds instead of after the next 20-second update.
 
 ## 5. RCON, the server directory and the admin API

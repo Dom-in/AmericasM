@@ -84,7 +84,16 @@ const CFG_NAME_ALIASES: &[(&str, &str)] = &[
     ("sv_hostname", "name"),
     ("sv_maxclients", "max_players"),
     ("endpoint_add_udp", "bind"),
+    ("sv_whitelist", "whitelist_only"),
 ];
+
+/// Settings `set <name> <value>` changes too, instead of storing a convar: the whitelist switch,
+/// and a token that scripts could read if it became a convar.
+pub fn set_changes_setting(name: &str) -> bool {
+    ["sv_whitelist", "webapi_players_token", "sv_webapi_players_token"]
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(name.trim()))
+}
 
 /// Lists whose items older `server.cfg` files separate with spaces (`sv_tags pvp drift`).
 const CFG_SPACE_SEPARATED_LISTS: &[&str] = &[
@@ -378,6 +387,9 @@ impl CfgEval {
         let (Some(key), true) = (args.first(), args.len() >= 2) else {
             return self.usage(file, line_no, cmd, "<name> <value>");
         };
+        if set_changes_setting(key) {
+            return self.setting_or_convar(file, line_no, key, &args[1..]);
+        }
         let mut value = args[1..].join(" ");
         if cmd != "set"
             && let Some((message, fix)) = public_convar_warning(cmd, key)
@@ -486,6 +498,13 @@ impl CfgEval {
                 self,
                 format!("'exec {target}' reads from a resource, which is not supported"),
                 "Use a path relative to the server folder, for example 'exec cfg/permissions.cfg'",
+            );
+        }
+        if !is_cfg_path(Path::new(target)) {
+            return skip(
+                self,
+                format!("'exec {target}' was skipped: only .cfg files are read"),
+                "Give the file a name that ends in .cfg",
             );
         }
         let Some(base) = base else {
@@ -664,12 +683,21 @@ pub fn patch_server_cfg_keys(existing: &str, updates: &[(&str, &[&str], String)]
         for line in &mut lines {
             let code = strip_cfg_comment(line);
             let tokens = tokenize_cfg_line(code.trim());
-            let Some(first) = tokens.first() else {
+            // `set sv_whitelist true` is a setting line as well.
+            let words = match tokens.as_slice() {
+                [set, name, ..]
+                    if ["set", "setr", "sets"].iter().any(|s| set.eq_ignore_ascii_case(s))
+                        && set_changes_setting(name) =>
+                {
+                    &tokens[..2]
+                }
+                [_, ..] => &tokens[..1],
+                [] => continue,
+            };
+            let Some(setting) = words.last().and_then(|name| resolve_cfg_setting(name)) else {
                 continue;
             };
-            let Some(setting) = resolve_cfg_setting(first) else {
-                continue;
-            };
+            let first = words.join(" ");
             if setting.section != section || !keys.iter().any(|k| *k == setting.key) {
                 continue;
             }
@@ -824,8 +852,8 @@ pub const DEFAULT_SERVER_CFG: &str = r#"# ======================================
 # Every server.toml setting works here as `<setting> <value>` (`sv_<setting>` works too). A
 # setting from a server.toml section such as [loading_screen] is written loading_screen.<key>.
 # Any other `name value` line stores a convar, like `set name value`.
-# Restart americasm-server after editing to apply changes; `exec <file>` in the console or
-# over RCON runs a cfg file's commands while the server runs.
+# Restart americasm-server after editing to apply changes; `exec <file.cfg>` in the console
+# or over RCON runs a cfg file's commands while the server runs.
 
 ## Server ----------------------------------------------------------------------
 # Name shown in the server browser and the welcome banner.
@@ -837,6 +865,15 @@ asset_http_bind "0.0.0.0:30122"
 # Web page with a Connect button for people who open http://<your server>:30120 in a
 # browser (TCP on the game port; also on the asset port above). Needs asset_http_bind.
 sv_connect_page true
+# Public JSON for server lists and status bots on the game and asset ports: /info.json,
+# /players.json and /dynamic.json. /players.json shows only the player count unless a request
+# sends webapi_players_token (16 characters or more) in its X-Players-Token header.
+webapi_info true
+webapi_players true
+webapi_dynamic true
+# webapi_players_token "a-long-random-string"
+# PNG (64 KiB at most, 96x96 works best) sent in /info.json as Base64:
+# server_icon "icon.png"
 # Hardware tier: high (64 default slots) or standard (32 default slots).
 sv_profile high
 # Most players at once (1 to 1024).
@@ -859,8 +896,9 @@ visibility public
 # sv_masterlist "https://americasm.tech"
 # Optional public ip:port advertised to the masterlist:
 # sv_endpoint "203.0.113.10:30120"
-# Only identities on the whitelist may join. `add_whitelist cta:<id>` adds one.
-whitelist_enabled false
+# true: only identities on the whitelist may join. `add_whitelist cta:<id>` adds one. Change it
+# while the server runs with `sv_whitelist true|false` in the console; this line is updated.
+sv_whitelist false
 
 ## World -----------------------------------------------------------------------
 # Gameplay preset: rp-starter, freeroam, blank-sandbox or custom.
@@ -1032,7 +1070,8 @@ pub fn is_cfg_path(path: &Path) -> bool {
 }
 
 /// Resolves an `exec` path typed in the console or over RCON. It must be relative, stay inside
-/// `base` (the server folder) after symlinks are followed, and exist.
+/// `base` (the server folder), name a `.cfg` file after symlinks are followed, and exist. The
+/// folder also holds files such as `admin_token.txt`, which an RCON user must not read this way.
 pub fn resolve_console_exec_path(base: &Path, target: &str) -> Result<PathBuf, String> {
     let target = target.trim();
     if target.is_empty() {
@@ -1052,6 +1091,10 @@ pub fn resolve_console_exec_path(base: &Path, target: &str) -> Result<PathBuf, S
             "exec {target}: only paths inside the server folder are allowed (no '..' or absolute paths)"
         ));
     }
+    let only_cfg = || Err(format!("exec {target}: only .cfg files can be run"));
+    if !is_cfg_path(rel) {
+        return only_cfg();
+    }
     let base = base
         .canonicalize()
         .map_err(|err| format!("exec {target}: server folder unreadable ({err})"))?;
@@ -1063,6 +1106,9 @@ pub fn resolve_console_exec_path(base: &Path, target: &str) -> Result<PathBuf, S
         return Err(format!(
             "exec {target}: the file is outside the server folder"
         ));
+    }
+    if !is_cfg_path(&path) {
+        return only_cfg();
     }
     if !path.is_file() {
         return Err(format!("exec {target}: not a file"));
@@ -1122,6 +1168,11 @@ mod tests {
             rcon_allow_remote,
             asset_http_bind,
             connect_page,
+            webapi_info,
+            webapi_players,
+            webapi_dynamic,
+            webapi_players_token,
+            server_icon,
             asset_cdn_url,
             admin_api_token,
             webpanel_delegation_token,
@@ -1202,7 +1253,8 @@ mod tests {
             max_connecting_queue, connecting_timeout_ms, whitelist_only, whitelist_ids,
             max_egress_bytes_per_sec, client_relay_event_allowlist, server_key_path,
             enable_anticheat, enable_wan_discovery, rate_limit, rcon_password, rcon_bind,
-            rcon_allow_remote, asset_http_bind, connect_page, asset_cdn_url, admin_api_token,
+            rcon_allow_remote, asset_http_bind, connect_page, webapi_info, webapi_players,
+            webapi_dynamic, webapi_players_token, server_icon, asset_cdn_url, admin_api_token,
             webpanel_delegation_token, admin_api_bind, web_panel_bind, config_path,
             masterlist_url, public_endpoint, tags, icon_url, banner_url, description, website,
             discord, ensured_resources, convars, replicated_convars, server_info_convars,
@@ -1313,6 +1365,10 @@ mod tests {
             );
             for written in [cfg_name.clone(), key.clone(), format!("sv_{key}")] {
                 if (!section.is_empty() || key.starts_with("sv_")) && written != cfg_name {
+                    continue;
+                }
+                // In a cfg `sv_whitelist` is the on/off switch; `whitelist` is the list of ids.
+                if key == "whitelist" && written == "sv_whitelist" {
                     continue;
                 }
                 let line = format!("{written} {}\n", cfg_value_from_toml(&value));
@@ -1506,6 +1562,50 @@ mod tests {
         assert_eq!(load.warnings.len(), 1, "{:?}", load.warnings);
     }
 
+    #[test]
+    fn set_changes_the_whitelist_and_never_stores_the_players_token() {
+        for line in [
+            "sv_whitelist true",
+            "SV_WHITELIST 1",
+            "set sv_whitelist true",
+            "set sv_whitelist \"on\"",
+            "setr sv_whitelist yes",
+            "sv_whitelist_only true",
+            "whitelist_enabled true",
+        ] {
+            let load = load_cfg_text("server.cfg", &format!("{line}\n"), None);
+            assert!(load.config.whitelist_only, "{line}");
+            assert!(load.warnings.is_empty(), "{line}: {:?}", load.warnings);
+            assert!(load.config.convars.is_empty(), "{line}");
+            assert!(load.config.replicated_convars.is_empty(), "{line}");
+        }
+        for line in [
+            "webapi_players_token TOKEN_0123456789",
+            "sv_webapi_players_token TOKEN_0123456789",
+            "set webapi_players_token TOKEN_0123456789",
+            "setr sv_webapi_players_token TOKEN_0123456789",
+            "sets webapi_players_token \"TOKEN_0123456789\"",
+        ] {
+            let cfg = load_cfg_text("server.cfg", &format!("{line}\n"), None).config;
+            assert_eq!(
+                cfg.webapi_players_token.as_deref(),
+                Some("TOKEN_0123456789"),
+                "{line}"
+            );
+            assert!(cfg.convars.is_empty(), "{line}");
+            assert!(cfg.replicated_convars.is_empty(), "{line}");
+            assert!(cfg.server_info_convars.is_empty(), "{line}");
+        }
+        // Saving the switch changes every line that sets it, whichever way it is written.
+        let keys = &["whitelist_enabled", "whitelist_only", "whitelisted"][..];
+        let text = "set sv_whitelist false # doors\nsv_whitelist false\nset other false\n";
+        let next = patch_server_cfg_keys(text, &[("visibility", keys, "true".to_owned())]);
+        assert_eq!(
+            next,
+            "set sv_whitelist true # doors\nsv_whitelist true\nset other false\n"
+        );
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "americasm_server_cfg_{tag}_{}_{:?}",
@@ -1634,6 +1734,8 @@ mod tests {
         let dir = temp_dir("console_exec");
         fs::create_dir_all(dir.join("cfg")).unwrap();
         fs::write(dir.join("cfg/ok.cfg"), "ensure a\n").unwrap();
+        fs::write(dir.join("admin_token.txt"), "TOPSECRET\n").unwrap();
+        fs::write(dir.join("server.toml"), "name = \"x\"\n").unwrap();
         let outside = temp_dir("console_exec_outside");
         fs::write(outside.join("x.cfg"), "ensure a\n").unwrap();
         assert!(resolve_console_exec_path(&dir, "cfg/ok.cfg").is_ok());
@@ -1645,10 +1747,25 @@ mod tests {
             "@res/x.cfg".to_owned(),
             "cfg/missing.cfg".to_owned(),
             "cfg".to_owned(),
+            "admin_token.txt".to_owned(),
+            "./admin_token.txt".to_owned(),
+            "server.toml".to_owned(),
             String::new(),
         ] {
             assert!(resolve_console_exec_path(&dir, &bad).is_err(), "{bad} must be refused");
         }
+        // A .cfg name that points at another kind of file is refused as well.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("admin_token.txt"), dir.join("link.cfg")).unwrap();
+            assert!(resolve_console_exec_path(&dir, "link.cfg").is_err());
+        }
+        // `exec` in server.cfg follows the same rule.
+        fs::write(dir.join("server.cfg"), "exec admin_token.txt\n").unwrap();
+        let load = load_cfg_file(&dir.join("server.cfg")).unwrap();
+        assert!(load.config.convars.is_empty());
+        assert_eq!(load.warnings.len(), 1, "{:?}", load.warnings);
+        assert!(!load.warnings[0].to_string().contains("TOPSECRET"));
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
     }

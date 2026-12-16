@@ -470,7 +470,7 @@ pub enum ServerCommand {
     WhitelistRemove(String),
     WhitelistList,
     /// `sv_whitelist [true|false]` (also `set sv_whitelist <bool>` and `get sv_whitelist`):
-    /// `None` prints the current value, `Some` changes it and saves it to server.toml.
+    /// `None` prints the current value, `Some` changes it and saves it to the config file.
     SvWhitelist(Option<bool>),
     AddAce {
         principal: String,
@@ -968,6 +968,11 @@ impl ServerCommand {
                     return crate::config::parse_bool(&words[2..].join(" "))
                         .map(|b| Some(Self::SvWhitelist(Some(b))))
                         .ok_or_else(|| format!("usage: {cmd} sv_whitelist <true|false>"));
+                }
+                if crate::server_cfg::set_changes_setting(key) {
+                    return Err(format!(
+                        "usage: '{key}' is a startup setting; write '{key} <value>' in server.cfg"
+                    ));
                 }
                 Ok(Some(Self::SetConvar {
                     key: key.to_owned(),
@@ -8653,8 +8658,8 @@ impl Server {
     }
 
     /// `sv_whitelist <bool>`: changes whitelist-only access now and writes it to server.toml
-    /// (`whitelist_enabled`), like the setup wizard does, so a restart keeps it. Returns whether
-    /// the file was saved; a server.cfg is never rewritten.
+    /// (`whitelist_enabled`) or to its line in server.cfg, like the setup wizard does, so a
+    /// restart keeps it. Returns whether the file was saved.
     pub fn set_whitelist_only_saved(&mut self, enabled: bool) -> bool {
         self.set_whitelist_only(enabled);
         let updates = [(
@@ -10032,7 +10037,9 @@ impl Server {
 
     /// Console and RCON `exec`: runs the lines of a cfg file inside the server folder as console
     /// commands, the way server.cfg reads them. A line that would stop the server is skipped;
-    /// a startup setting is reported, since it applies at the next start.
+    /// a startup setting is reported, since it applies at the next start. A line that is not a
+    /// known command is reported by its number only: the answer goes to whoever typed `exec`,
+    /// and the file may hold something they must not see.
     pub fn exec_cfg(&mut self, target: &str) -> String {
         let base = self
             .config
@@ -10097,7 +10104,7 @@ impl Server {
                 )),
                 _ => match ServerCommand::parse(line) {
                     Ok(Some(ServerCommand::Quit)) => {
-                        out.push(format!("{at}: '{line}' would stop the server; skipped"));
+                        out.push(format!("{at}: would stop the server; skipped"));
                     }
                     Ok(Some(cmd)) => {
                         let (text, _) = self.execute_command(cmd);
@@ -10108,25 +10115,36 @@ impl Server {
                     Ok(None) => {}
                     Err(err) => match self.dispatch_console_script_command(line) {
                         Ok(true) => {}
-                        Ok(false) | Err(_)
-                            if crate::server_cfg::resolve_cfg_setting(&words[0]).is_some() =>
-                        {
+                        Err(script_err) => out.push(format!("{at}: {script_err}")),
+                        Ok(false) if crate::server_cfg::resolve_cfg_setting(&words[0]).is_some() => {
                             out.push(format!(
                                 "{at}: '{}' is a startup setting; it applies when the server restarts",
                                 words[0]
                             ));
                         }
-                        Ok(false) | Err(_) if words.len() >= 2 => {
+                        // A known command with a wrong argument. Only its usage text is safe to
+                        // show: other errors quote the argument.
+                        Ok(false) if !err.starts_with("unknown command ") => {
+                            out.push(if err.starts_with("usage: ") {
+                                format!("{at}: {err}")
+                            } else {
+                                format!("{at}: wrong argument; line skipped")
+                            });
+                        }
+                        Ok(false) if words.len() >= 2 => {
                             // As in server.cfg: `name value` stores the convar `name`.
-                            let cmd = ServerCommand::SetConvar {
+                            let (text, _) = self.execute_command(ServerCommand::SetConvar {
                                 key: words[0].clone(),
                                 value: words[1..].join(" "),
                                 scope: americasm_scripting::ConVarScope::ServerOnly,
-                            };
-                            out.push(self.execute_command(cmd).0);
+                            });
+                            out.push(if text.starts_with("set ") {
+                                format!("{at}: not a command; stored as a convar")
+                            } else {
+                                format!("{at}: not a command, and not a valid convar; line skipped")
+                            });
                         }
-                        Ok(false) => out.push(format!("{at}: {err}")),
-                        Err(script_err) => out.push(format!("{at}: {script_err}")),
+                        Ok(false) => out.push(format!("{at}: unknown command; line skipped")),
                     },
                 },
             }
@@ -27285,9 +27303,9 @@ mod tests {
     }
 
     /// The change is written to server.toml like the setup wizard writes visibility, so a restart
-    /// keeps it. A server.cfg is left alone.
+    /// keeps it. In a server.cfg only the value on its line changes.
     #[test]
-    fn sv_whitelist_toggle_is_saved_to_server_toml() {
+    fn sv_whitelist_toggle_is_saved_to_the_config_file() {
         let dir = std::env::temp_dir().join(format!("sv-whitelist-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let toml = dir.join("server.toml");
@@ -27308,12 +27326,12 @@ mod tests {
         assert!(!ServerConfig::parse_toml(&text).whitelist_only, "{text}");
 
         let cfg = dir.join("server.cfg");
-        std::fs::write(&cfg, "sv_whitelist false\n").unwrap();
+        std::fs::write(&cfg, "# mine\nsv_whitelist false # doors\n").unwrap();
         server.config.config_path = Some(cfg.clone());
         sv_console(&mut server, "sv_whitelist true");
         assert_eq!(
             std::fs::read_to_string(&cfg).unwrap(),
-            "sv_whitelist false\n"
+            "# mine\nsv_whitelist true # doors\n"
         );
         assert!(server.is_whitelist_only());
         server.shutdown();
