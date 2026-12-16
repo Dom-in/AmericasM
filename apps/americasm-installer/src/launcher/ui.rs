@@ -58,6 +58,7 @@ pub enum Id {
     Refresh,
     Row(usize),
     RowStar(usize),
+    RowJoin(usize),
     InspectorBackdrop,
     InspectorClose,
     InspectorFullDetail,
@@ -147,7 +148,7 @@ impl Anim {
         self.vals.retain(|(id, _), _| {
             !matches!(
                 id,
-                Id::Row(_) | Id::RowStar(_) | Id::Recent(_) | Id::HomeServer(_)
+                Id::Row(_) | Id::RowStar(_) | Id::RowJoin(_) | Id::Recent(_) | Id::HomeServer(_)
             )
         });
     }
@@ -187,7 +188,6 @@ pub enum Icon {
     Refresh,
     Star,
     StarFilled,
-    Chevron,
     Back,
     Copy,
     External,
@@ -205,6 +205,7 @@ pub enum Icon {
     SortDown,
     SortUp,
     Expand,
+    Lock,
 }
 
 /// Draws a 24-unit line icon scaled into a `size` box at (x, y).
@@ -256,6 +257,28 @@ pub fn icon(g: &mut Gfx, ic: Icon, x: f32, y: f32, size: f32, c: C) {
         Icon::SortUp => {
             g.line(x + 12.0 * s, y + 19.0 * s, x + 12.0 * s, y + 5.5 * s, c, w);
             g.polyline(&[p(7.5, 10.0), p(12.0, 5.5), p(16.5, 10.0)], c, w, false);
+        }
+        Icon::Lock => {
+            g.polyline(
+                &[p(5.0, 11.0), p(19.0, 11.0), p(19.0, 20.5), p(5.0, 20.5)],
+                c,
+                w,
+                true,
+            );
+            g.polyline(
+                &[
+                    p(8.5, 11.0),
+                    p(8.5, 8.0),
+                    p(9.5, 5.6),
+                    p(12.0, 4.5),
+                    p(14.5, 5.6),
+                    p(15.5, 8.0),
+                    p(15.5, 11.0),
+                ],
+                c,
+                w,
+                false,
+            );
         }
         Icon::Expand => {
             g.polyline(&[p(14.0, 4.5), p(19.5, 4.5), p(19.5, 10.0)], c, w, false);
@@ -339,7 +362,6 @@ pub fn icon(g: &mut Gfx, ic: Icon, x: f32, y: f32, size: f32, c: C) {
                 g.polyline(&pts, c, w * 0.9, true);
             }
         }
-        Icon::Chevron => g.polyline(&[p(9.0, 5.5), p(15.5, 12.0), p(9.0, 18.5)], c, w, false),
         Icon::Back => {
             g.polyline(&[p(11.0, 5.5), p(4.5, 12.0), p(11.0, 18.5)], c, w, false);
             g.line(x + 5.0 * s, y + 12.0 * s, x + 19.5 * s, y + 12.0 * s, c, w);

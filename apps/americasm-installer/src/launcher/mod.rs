@@ -2489,6 +2489,11 @@ impl State {
                     self.toggle_favorite(&e);
                 }
             }
+            Id::RowJoin(i) => {
+                if let Some(e) = self.filtered().get(i).map(|e| e.endpoint.clone()) {
+                    self.connect(&e);
+                }
+            }
             Id::InspectorBackdrop | Id::InspectorClose => self.close_inspector(),
             Id::InspectorFullDetail => {
                 if let Some(ep) = self.inspector.clone() {
@@ -4510,6 +4515,49 @@ mod render_tests {
         assert!(
             st.hits.iter().any(|h| h.id == Id::PreDownload),
             "Pre-download button must render once server publishes prefetch_specs"
+        );
+    }
+
+    #[test]
+    fn server_rows_offer_join_and_favorite_inside_the_row() {
+        let mut st = State::new(None);
+        st.entries = sample();
+        st.refreshed_once = true;
+        st.onboarding_dismissed = true;
+        st.page = Page::Servers;
+
+        let _com = crate::gui::ComGuard::init();
+        let mut g = Gfx::new().unwrap();
+        let _bmp = g.offscreen_target(1280, 800, 96.0).unwrap();
+        st.size = (1280.0, 800.0);
+        for _ in 0..10 {
+            st.last_frame = Some(Instant::now() - Duration::from_millis(20));
+            st.paint_frame(&mut g);
+            g.end().unwrap();
+        }
+        let find = |id: Id| st.hits.iter().find(|h| h.id == id).map(|h| h.r);
+        let row = find(Id::Row(0)).expect("row 0 hit");
+        let join = find(Id::RowJoin(0)).expect("Join button on row 0");
+        let star = find(Id::RowStar(0)).expect("favorite star on row 0");
+        for r in [join, star] {
+            assert!(
+                r.x >= row.x && r.right() <= row.right(),
+                "{r:?} outside {row:?}"
+            );
+            assert!(
+                r.y >= row.y && r.bottom() <= row.bottom(),
+                "{r:?} outside {row:?}"
+            );
+        }
+        assert!(join.right() < star.x, "Join sits left of the star");
+        // Rows share one panel, so they touch with no gap between them.
+        let next = find(Id::Row(1)).expect("row 1 hit");
+        assert!((next.y - row.bottom()).abs() < 0.5);
+        // Clicking the Join area hits Join, not the row behind it.
+        let (cx, cy) = (join.x + join.w / 2.0, join.y + join.h / 2.0);
+        assert_eq!(
+            st.hit_at(cx, cy).map(|h| h.id.clone()),
+            Some(Id::RowJoin(0))
         );
     }
 

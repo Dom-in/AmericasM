@@ -2002,9 +2002,13 @@ fn servers(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         return empty_servers(st, g, x, y, w) - y0;
     }
 
-    let row_h = 84.0;
+    // One bordered panel holds every row, like the website's server list.
+    let row_h = server_row_height(w);
+    let panel = server_list_panel(g, x, y, w, rows.len(), row_h);
+    y += LIST_HEAD_H;
+    let clipped = g.push_round_clip(panel, 12.0);
     for (i, e) in rows.iter().enumerate() {
-        let rr = R::new(x, y, w, row_h - 8.0);
+        let rr = R::new(x, y, w, row_h);
         if rr.bottom() < st.view.y - 100.0 || rr.y > st.view.bottom() + 100.0 {
             y += row_h;
             continue;
@@ -2012,6 +2016,10 @@ fn servers(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         server_row(st, g, i, e, rr);
         y += row_h;
     }
+    if clipped {
+        g.pop_layer();
+    }
+    g.round_stroke(panel, 12.0, BORDER, 1.0);
     y + 40.0 - y0
 }
 
@@ -2143,6 +2151,112 @@ fn empty_servers(st: &mut State, g: &mut Gfx, x: f32, y: f32, w: f32) -> f32 {
     y + 280.0
 }
 
+/// Below this list width a row drops the rank, the tag chips and the Join button.
+const ROW_COMPACT_W: f32 = 600.0;
+/// From this list width a row shows its rank number in front of the icon.
+const ROW_RANK_W: f32 = 880.0;
+const ROW_PAD: f32 = 18.0;
+const ROW_GAP: f32 = 16.0;
+const LIST_HEAD_H: f32 = 38.0;
+/// Steel blue used by the website for tag chips.
+const STEEL: C = ui::hex(0x95C6F0);
+
+fn server_row_height(list_w: f32) -> f32 {
+    if list_w < ROW_COMPACT_W { 72.0 } else { 88.0 }
+}
+
+/// Column boxes for one server row, laid out like the website's server list:
+/// rank, icon, name block, players, then Join and the favorite star.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowCols {
+    rank: Option<R>,
+    icon: R,
+    text: R,
+    players: R,
+    join: Option<R>,
+    star: R,
+    tags: bool,
+}
+
+fn server_row_columns(rr: R, join_w: f32) -> RowCols {
+    let compact = rr.w < ROW_COMPACT_W;
+    let mut x = rr.x + ROW_PAD;
+    let rank = (rr.w >= ROW_RANK_W).then(|| {
+        let r = R::new(x, rr.y, 28.0, rr.h);
+        x += 28.0 + ROW_GAP;
+        r
+    });
+    let icon_s = if compact { 44.0 } else { 48.0 };
+    let icon = R::new(x, rr.cy() - icon_s / 2.0, icon_s, icon_s);
+    x = icon.right() + ROW_GAP;
+    let star = R::new(rr.right() - ROW_PAD - 36.0, rr.cy() - 18.0, 36.0, 36.0);
+    let join = (!compact).then(|| R::new(star.x - 6.0 - join_w, rr.cy() - 17.0, join_w, 34.0));
+    let actions_x = join.map_or(star.x, |j| j.x);
+    let players_w = if compact { 96.0 } else { 150.0 };
+    let players = R::new(actions_x - ROW_GAP - players_w, rr.y, players_w, rr.h);
+    let text = R::new(x, rr.y, (players.x - ROW_GAP - x).max(60.0), rr.h);
+    RowCols {
+        rank,
+        icon,
+        text,
+        players,
+        join,
+        star,
+        tags: !compact,
+    }
+}
+
+/// The one-line description under a server name: the owner's description, else where it
+/// was found (LAN) or its address.
+fn server_row_description(st: &State, e: &HubServerEntry) -> (String, T, C) {
+    let desc = st
+        .showcase_for(&e.endpoint)
+        .description
+        .as_deref()
+        .and_then(sanitize_server_description)
+        .map(|d| d.lines().next().unwrap_or_default().to_owned());
+    match desc {
+        Some(d) => (d, left(T::new(13.5, Weight::Regular)), TEXT_2),
+        None if e.lan => (
+            "Found on your local network".to_owned(),
+            left(T::new(13.5, Weight::Regular)),
+            TEXT_3,
+        ),
+        None => (
+            e.endpoint.clone(),
+            left(T::new(12.5, Weight::Regular).mono()),
+            TEXT_3,
+        ),
+    }
+}
+
+/// Draws the bordered list panel with its "Server / Players" header strip. Returns the top
+/// of the first row.
+fn server_list_panel(g: &mut Gfx, x: f32, y: f32, w: f32, rows: usize, row_h: f32) -> R {
+    let panel = R::new(x, y, w, LIST_HEAD_H + rows as f32 * row_h);
+    g.round(panel, 12.0, BG_SURFACE);
+    if g.push_round_clip(panel, 12.0) {
+        g.fill(R::new(x, y, w, LIST_HEAD_H), BG_INSET.a(0.45));
+        g.pop_layer();
+    }
+    g.fill(R::new(x, y + LIST_HEAD_H - 1.0, w, 1.0), BORDER);
+    let cols = server_row_columns(R::new(x, y + LIST_HEAD_H, w, row_h), 0.0);
+    let head = T::new(12.5, Weight::Semi);
+    g.text(
+        "Server",
+        R::new(cols.icon.x, y, 120.0, LIST_HEAD_H),
+        left(head),
+        TEXT_3,
+    );
+    g.text(
+        "Players",
+        R::new(cols.players.x, y, cols.players.w, LIST_HEAD_H),
+        head.right(),
+        TEXT_3,
+    );
+    panel
+}
+
 fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) {
     let id = Id::Row(i);
     let appear = st
@@ -2150,8 +2264,6 @@ fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) 
         .start_to(&id, 3, -0.06 * i.min(12) as f32, 1.0, 8.0)
         .max(0.0);
     let old = g.alpha;
-    g.alpha *= ease_out(appear);
-    let rr = rr.offset(0.0, (1.0 - ease_out(appear)) * 8.0);
     hit(st, id.clone(), rr);
     let hv = hover(st, &id);
     let pr = press(st, &id);
@@ -2161,185 +2273,168 @@ fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) 
         .is_some_and(|ep| ep.eq_ignore_ascii_case(&e.endpoint));
     let sel_a = st.anim.to(&id, 5, if selected { 1.0 } else { 0.0 }, 16.0);
 
-    let bg = BG_SURFACE.mix(BG_SURFACE_HI, (hv * 0.55 + sel_a * 0.65).min(1.0));
-    let border = BORDER
-        .mix(ui::hex(0x465872), hv * 0.8)
-        .mix(GREEN_HI.a(0.70), sel_a);
-    g.round(rr, 12.0, bg);
-    g.round_stroke(rr, 12.0, border, 1.0);
-    g.fill(
-        R::new(rr.x + 12.0, rr.y + 1.0, (rr.w - 24.0).max(0.0), 1.0),
-        TOP_HIGHLIGHT,
-    );
-    if sel_a > 0.01 {
-        g.round(
-            R::new(rr.x + 1.0, rr.y + 12.0, 3.0, rr.h - 24.0),
-            1.5,
-            GREEN_HI.a(sel_a),
+    // Rows share one panel: a divider between rows, a fill on hover or selection.
+    if i > 0 {
+        g.fill(R::new(rr.x, rr.y, rr.w, 1.0), BORDER);
+    }
+    let fill = (hv * 0.8 + sel_a * 0.65).min(1.0);
+    if fill > 0.01 {
+        g.fill(
+            R::new(rr.x, rr.y + 1.0, rr.w, rr.h - 1.0),
+            BG_SURFACE_HI.a(fill),
         );
+    }
+    if sel_a > 0.01 {
+        g.fill(R::new(rr.x, rr.y + 1.0, 3.0, rr.h - 1.0), GREEN_HI.a(sel_a));
     }
     if pr > 0.01 {
-        g.round(rr, 12.0, C::rgb(255, 255, 255).a(0.03 * pr));
+        g.fill(rr, C::rgb(255, 255, 255).a(0.03 * pr));
     }
     if focused(st, &id) {
-        g.round_stroke(rr, 12.0, ui::BLUE, 2.0);
+        g.round_stroke(rr.inset(3.0, 3.0), 8.0, ui::BLUE, 2.0);
     }
+    g.alpha *= ease_out(appear);
 
-    let ic = R::new(rr.x + 15.0, rr.cy() - 22.0, 44.0, 44.0);
-    server_icon(st, g, e, ic, 11.0);
+    let join_w = ui::button_width(g, "Join", true);
+    let cols = server_row_columns(rr, join_w);
 
-    // Right cluster: players + capacity bar, ping dot + ms, favorite star, chevron.
-    let compact_row = rr.w < 680.0;
-    let chevron_x = rr.right() - 28.0;
-    icon(
-        g,
-        Icon::Chevron,
-        chevron_x,
-        rr.cy() - 8.0,
-        16.0,
-        TEXT_3.mix(WHITE, (hv + sel_a).min(1.0)),
-    );
-    let star_r = R::new(chevron_x - 42.0, rr.cy() - 18.0, 36.0, 36.0);
-    let ping_w = if compact_row { 68.0 } else { 78.0 };
-    let ping_r = R::new(star_r.x - ping_w - 4.0, rr.y, ping_w, rr.h);
-    let players_w = if compact_row { 84.0 } else { 96.0 };
-    let players_r = R::new(ping_r.x - players_w - 10.0, rr.y, players_w, rr.h);
-
-    let (pt, pc) = ping_text(e);
-    let (pt_w, _) = g.measure(&pt, ts::SMALL_M, ping_r.w);
-    ui::paint_ping_dot(
-        g,
-        (ping_r.right() - pt_w - 10.0).max(ping_r.x + 4.0),
-        rr.cy(),
-        e.ping_ms,
-        e.online,
-    );
-    g.text(
-        &pt,
-        R::new(ping_r.x, rr.y, ping_r.w - 2.0, rr.h),
-        ts::SMALL_M.right(),
-        pc,
-    );
-
-    let ptxt = players_text(e);
-    g.text(
-        &ptxt,
-        R::new(players_r.x, rr.y + 15.0, players_r.w, 20.0),
-        ts::BODY_M.right(),
-        WHITE,
-    );
-    if let Some((p, m)) = e.players {
-        let bar_w = if compact_row { 64.0 } else { 74.0 };
-        ui::paint_capacity_bar(
-            g,
-            R::new(players_r.right() - bar_w, rr.y + 44.0, bar_w, 4.5),
-            p,
-            m,
-        );
-    } else {
+    if let Some(rank) = cols.rank {
         g.text(
-            "players",
-            R::new(players_r.x, rr.y + 39.0, players_r.w, 18.0),
-            ts::SMALL.right(),
+            &(i + 1).to_string(),
+            rank,
+            T::new(13.0, Weight::Semi).right(),
             TEXT_3,
         );
     }
+    server_icon(st, g, e, cols.icon, 10.0);
 
-    // Middle block: server name + status badges, tag chips + description snippet.
-    let tx = ic.right() + 14.0;
-    let tw = (players_r.x - tx - 14.0).max(80.0);
-    let name = e.display_name().to_owned();
-    let (nw, _) = g.measure(&name, ts::LABEL, tw);
-    let nw = nw.min(tw * 0.72);
-    g.text(
-        &name,
-        R::new(tx, rr.y + 13.0, nw + 2.0, 22.0),
-        left(ts::LABEL),
-        WHITE,
-    );
-
-    let mut bx = tx + nw + 8.0;
-    let trust = ServerTrustBadges::from_entry(e);
-    let mut badges: Vec<(&str, C)> = Vec::new();
-    if is_whitelisted(e) {
-        badges.push(("Whitelist", ui::BLUE));
-    }
-    if trust.verified_identity {
-        badges.push(("Verified", OK));
-    }
-    if e.lan {
-        badges.push(("LAN", SILVER));
-    }
-    if e.online == Some(false) {
-        badges.push(("Offline", TEXT_3));
-    }
-    for (label, c) in badges {
-        let est = g.measure(label, T::new(11.5, Weight::Semi), 100.0).0 + 18.0;
-        if bx + est > tx + tw {
-            break;
-        }
-        bx += ui::chip(g, label, bx, rr.y + 13.0, c, c.a(0.14)) + 6.0;
-    }
-
-    // Row 2: compact tag chips + subtitle description.
-    let mut sx = tx;
-    let tag_limit = if tw >= 360.0 {
-        3
-    } else if tw >= 220.0 {
-        1
+    // Name block: name with verified/whitelist marks, description, tag chips.
+    let tags = if cols.tags {
+        server_tags(e, 5)
     } else {
-        0
+        Vec::new()
     };
-    let tags = server_tags(e, tag_limit);
+    let (desc, desc_t, desc_c) = server_row_description(st, e);
+    let block_h = 22.0 + 20.0 + if tags.is_empty() { 0.0 } else { 27.0 };
+    let tx = cols.text.x;
+    let tw = cols.text.w;
+    let mut ty = rr.cy() - block_h / 2.0;
+
+    let name_t = T::new(16.0, Weight::Semi);
+    let name = e.display_name().to_owned();
+    let trust = ServerTrustBadges::from_entry(e);
+    let whitelisted = is_whitelisted(e);
+    let marks_w = if trust.verified_identity { 22.0 } else { 0.0 }
+        + if whitelisted { 20.0 } else { 0.0 }
+        + if e.lan { 46.0 } else { 0.0 };
+    let (nw, _) = g.measure(&name, name_t, tw);
+    let nw = nw.min((tw - marks_w).max(tw * 0.6));
+    g.text(&name, R::new(tx, ty, nw + 2.0, 22.0), left(name_t), WHITE);
+    let mut bx = tx + nw + 8.0;
+    if trust.verified_identity && bx + 16.0 <= tx + tw {
+        icon(g, Icon::Shield, bx, ty + 3.0, 16.0, OK);
+        bx += 22.0;
+    }
+    if whitelisted && bx + 14.0 <= tx + tw {
+        icon(g, Icon::Lock, bx, ty + 4.0, 14.0, TEXT_2);
+        bx += 20.0;
+    }
+    if e.lan && bx + 40.0 <= tx + tw {
+        ui::chip(g, "LAN", bx, ty, SILVER, SILVER.a(0.12));
+    }
+    ty += 22.0;
+    g.text(&desc, R::new(tx, ty + 1.0, tw, 18.0), desc_t, desc_c);
+    ty += 27.0;
+    let mut cx = tx;
+    let chip_t = T::new(11.5, Weight::Medium);
     for t in &tags {
-        let est = g.measure(t, T::new(11.5, Weight::Medium), 120.0).0 + 16.0;
-        if sx + est > tx + tw * 0.55 {
+        let cw = g.measure(t, chip_t, 160.0).0 + 16.0;
+        if cx + cw > tx + tw {
             break;
         }
-        let tr = R::new(sx, rr.y + 40.0, est, 20.0);
-        g.round(tr, 5.0, BG_INSET_SOFT);
-        g.round_stroke(tr, 5.0, BORDER_SUBTLE, 1.0);
-        g.text(t, tr, T::new(11.5, Weight::Medium).center(), TEXT_2);
-        sx += est + 6.0;
+        let cr = R::new(cx, ty, cw, 20.0);
+        g.round(cr, 4.0, STEEL.a(0.08));
+        g.round_stroke(cr, 4.0, STEEL.a(0.16), 1.0);
+        g.text(t, cr, chip_t.center(), STEEL);
+        cx += cw + 6.0;
     }
-    let rem_w = (tx + tw - sx).max(0.0);
-    if rem_w >= 48.0 {
-        let custom_desc = st
-            .showcase_for(&e.endpoint)
-            .description
-            .as_deref()
-            .and_then(sanitize_server_description)
-            .map(|d| d.lines().next().unwrap_or_default().to_owned());
-        let (sub_txt, sub_style, sub_col) = if let Some(desc) = custom_desc {
-            (desc, left(T::new(12.5, Weight::Regular)), TEXT_2)
-        } else if tags.is_empty() {
-            (
-                server_subtitle(st, e),
-                left(T::new(12.5, Weight::Regular)),
-                TEXT_2,
-            )
-        } else if e.lan {
-            (
-                "Local network".to_owned(),
-                left(T::new(12.5, Weight::Regular)),
-                TEXT_3,
-            )
-        } else {
-            (
-                e.endpoint.clone(),
-                left(T::new(12.0, Weight::Regular).mono()),
-                TEXT_3,
-            )
+
+    // Players: count over max, capacity bar, then ping.
+    let pr_ = cols.players;
+    let right = pr_.right();
+    let top = rr.cy() - 26.0;
+    if e.online == Some(false) {
+        let t = T::new(12.5, Weight::Semi);
+        let pw = g.measure("Offline", t, 100.0).0 + 20.0;
+        let pill = R::new(right - pw, rr.cy() - 11.0, pw, 22.0);
+        g.round_stroke(pill, 11.0, BORDER, 1.0);
+        g.text("Offline", pill, t.center(), TEXT_3);
+    } else {
+        let count_t = T::new(16.0, Weight::Semi);
+        let max_t = T::new(16.0, Weight::Medium);
+        let (count, max) = match e.players {
+            Some((p, m)) => (p.to_string(), format!(" / {m}")),
+            None => ("–".to_owned(), String::new()),
         };
+        let full = e.players.is_some_and(|(p, m)| m > 0 && p >= m);
+        let mw = if max.is_empty() {
+            0.0
+        } else {
+            g.measure(&max, max_t, pr_.w).0
+        };
+        let cw = g.measure(&count, count_t, pr_.w).0;
         g.text(
-            &sub_txt,
-            R::new(sx, rr.y + 40.0, rem_w, 20.0),
-            sub_style,
-            sub_col,
+            &max,
+            R::new(right - mw - 1.0, top, mw + 2.0, 20.0),
+            left(max_t),
+            TEXT_3,
+        );
+        g.text(
+            &count,
+            R::new(right - mw - cw - 1.0, top, cw + 2.0, 20.0),
+            left(count_t),
+            if full { DANGER } else { WHITE },
+        );
+        icon(
+            g,
+            Icon::Users,
+            right - mw - cw - 22.0,
+            top + 2.5,
+            15.0,
+            TEXT_3,
+        );
+        let bar_w = pr_.w.min(110.0);
+        match e.players {
+            Some((p, m)) => {
+                ui::paint_capacity_bar(g, R::new(right - bar_w, top + 26.0, bar_w, 4.0), p, m)
+            }
+            None => g.round(R::new(right - bar_w, top + 26.0, bar_w, 4.0), 2.0, BG_INSET),
+        }
+        let (pt, pc) = ping_text(e);
+        let ping_t = T::new(12.0, Weight::Medium);
+        let (ptw, _) = g.measure(&pt, ping_t, pr_.w);
+        g.text(
+            &pt,
+            R::new(right - ptw - 1.0, top + 36.0, ptw + 2.0, 16.0),
+            left(ping_t),
+            pc,
+        );
+        ui::paint_ping_dot(g, right - ptw - 9.0, top + 44.0, e.ping_ms, e.online);
+    }
+
+    // Join and the favorite star (registered after the row so they win its clicks).
+    if let Some(jr) = cols.join {
+        button(
+            st,
+            g,
+            Id::RowJoin(i),
+            jr,
+            "Join",
+            Some(Icon::Play),
+            BtnKind::Primary,
         );
     }
-
-    // Favorite star (registered last so it wins over the row).
+    let star_r = cols.star;
     let sid = Id::RowStar(i);
     hit(st, sid.clone(), star_r);
     let shv = hover(st, &sid);
@@ -2347,7 +2442,7 @@ fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) 
         .anim
         .to(&sid, 4, if e.favorite { 1.0 } else { 0.0 }, 12.0);
     if shv > 0.01 {
-        g.round(star_r, 9.0, BG_SURFACE_HI.a(shv));
+        g.round(star_r, 8.0, STAR.a(0.10 * shv));
     }
     let size = 18.0 + 3.0 * (pop * (1.0 - pop) * 4.0);
     let sx = star_r.cx() - size / 2.0;
@@ -2355,14 +2450,13 @@ fn server_row(st: &mut State, g: &mut Gfx, i: usize, e: &HubServerEntry, rr: R) 
     if e.favorite {
         icon(g, Icon::StarFilled, sx, sy, size, STAR);
     } else {
-        icon(g, Icon::Star, sx, sy, size, TEXT_3.mix(STAR, shv * 0.8));
+        icon(g, Icon::Star, sx, sy, size, TEXT_3.mix(STAR, shv));
     }
     if focused(st, &sid) {
-        g.round_stroke(star_r, 9.0, ui::BLUE, 2.0);
+        g.round_stroke(star_r, 8.0, ui::BLUE, 2.0);
     }
     g.alpha = old;
 }
-
 // ------------------------------------------------------------------ slide-over server inspector
 
 fn paint_inspector_drawer(st: &mut State, g: &mut Gfx, view: R) {
@@ -4350,4 +4444,60 @@ fn greeting() -> &'static str {
             .copied()
             .unwrap_or_else(|| time_greeting(local_hour()))
     })
+}
+
+#[cfg(test)]
+mod server_row_layout_tests {
+    use super::*;
+
+    fn inside(outer: R, inner: R) -> bool {
+        inner.x >= outer.x - 0.01
+            && inner.right() <= outer.right() + 0.01
+            && inner.y >= outer.y - 0.01
+            && inner.bottom() <= outer.bottom() + 0.01
+    }
+
+    #[test]
+    fn columns_run_left_to_right_without_overlap_at_every_width() {
+        for w in [
+            320.0_f32, 480.0, 599.0, 600.0, 760.0, 879.0, 880.0, 1100.0, 1440.0,
+        ] {
+            let rr = R::new(40.0, 100.0, w, server_row_height(w));
+            let c = server_row_columns(rr, 80.0);
+            let mut boxes: Vec<R> = Vec::new();
+            boxes.extend(c.rank);
+            boxes.extend([c.icon, c.text, c.players]);
+            boxes.extend(c.join);
+            boxes.push(c.star);
+            for b in &boxes {
+                assert!(inside(rr, *b), "{b:?} leaves the {w}px row");
+            }
+            for pair in boxes.windows(2) {
+                assert!(
+                    pair[0].right() <= pair[1].x + 0.01,
+                    "{:?} overlaps {:?} at {w}px",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_rows_drop_rank_tags_and_join_like_the_website() {
+        let wide = server_row_columns(R::new(0.0, 0.0, 1100.0, 88.0), 80.0);
+        assert!(wide.rank.is_some() && wide.join.is_some() && wide.tags);
+        assert!(
+            wide.text.w >= 400.0,
+            "wide rows give the name block the space"
+        );
+
+        let mid = server_row_columns(R::new(0.0, 0.0, 700.0, 88.0), 80.0);
+        assert!(mid.rank.is_none() && mid.join.is_some() && mid.tags);
+
+        let narrow = server_row_columns(R::new(0.0, 0.0, 420.0, 72.0), 80.0);
+        assert!(narrow.rank.is_none() && narrow.join.is_none() && !narrow.tags);
+        assert_eq!(server_row_height(420.0), 72.0);
+        assert_eq!(server_row_height(700.0), 88.0);
+    }
 }
