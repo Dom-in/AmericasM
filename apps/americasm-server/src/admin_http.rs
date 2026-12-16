@@ -5299,7 +5299,7 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
         <span class="logo">AM</span>
         <div>
           <h1>AmericasM Setup Wizard</h1>
-          <div class="muted">Configure server.toml without editing files manually</div>
+          <div class="muted">Configure server.cfg or server.toml without editing files manually</div>
         </div>
       </div>
       <a href="/" class="btn">Back to Admin Panel</a>
@@ -5307,7 +5307,7 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
 
     <section class="card">
       <h2>Admin Token</h2>
-      <p class="muted">Required to read and save <code>server.toml</code> (copied from <code>admin_token.txt</code>).</p>
+      <p class="muted">Required to read and save <code>server.cfg</code> or <code>server.toml</code> (copied from <code>admin_token.txt</code>).</p>
       <div class="row">
         <input id="setup-token" type="password" class="input" placeholder="Admin token" aria-label="Admin token" autocomplete="off">
         <button id="setup-load-btn" type="button" class="btn">Load current settings</button>
@@ -5559,11 +5559,11 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       saveBtn.disabled = false;
       saveBtn.textContent = "Save Configuration";
       if (r.ok && r.data && r.data.saved_file === false) {
-        setMsg(msg, "Applied to the running server, but not saved: this server reads server.cfg (or its config file is not writable). Put the same values in that file to keep them after a restart.", "err");
+        setMsg(msg, "Applied to the running server, but not saved: the config file is not writable. Put the same values in it to keep them after a restart.", "err");
       } else if (r.ok && r.data && r.data.restart_required === true) {
-        setMsg(msg, "Saved to server.toml. Restart required for changes to take effect.", "ok");
+        setMsg(msg, "Saved to the config file. Restart required for changes to take effect.", "ok");
       } else if (r.ok) {
-        setMsg(msg, "Saved to server.toml.", "ok");
+        setMsg(msg, "Saved to the config file.", "ok");
       } else {
         setMsg(msg, "Couldn't save: " + describe(r), "err");
       }

@@ -116,12 +116,12 @@ cd docker
 CTA_ADMIN_API_TOKEN="$(openssl rand -hex 32)" docker compose up -d
 ```
 
-Allow UDP port `30120` for players and TCP port `30122` for resource downloads & whitelist endpoints. Configure showcase metadata (`icon_url`, `banner_url`, `description`, `website`, `discord`), `allow_csharp_resources`, `allow_node_resources`, and privacy defaults (`script_player_ips = false`) in `server.toml`, or start with a FiveM-style `server.cfg`:
+Allow UDP port `30120` for players and TCP port `30122` for resource downloads & whitelist endpoints. The first launch writes a commented `server.cfg` (the same as [server.example.cfg](server.example.cfg)): one command per line, `ensure` for resources, `set`/`setr`/`sets` for convars, and every `server.toml` setting as `<setting> <value>`, such as showcase metadata (`icon_url`, `banner_url`, `description`, `website`, `discord`), `allow_csharp_resources`, `allow_node_resources` and privacy defaults (`script_player_ips false`). A folder with a `server.toml` keeps using it. For example:
 
 ```cfg
 sv_hostname "My City"
 sv_maxclients 64
-sv_tags "freeroam,eu"
+sv_tags "freeroam, eu"
 ensure americasm-chat
 ensure americasm-spawnmanager
 ensure americasm-vehicles

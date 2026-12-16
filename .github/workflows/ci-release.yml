@@ -84,6 +84,7 @@ jobs:
           Copy-Item "$t\americasm-diag.exe" "$dist\americasm-diag.exe"
           Copy-Item "americasm-signatures.toml" "$dist\americasm-signatures.toml"
           Copy-Item "server.example.toml" "$dist\server.example.toml"
+          Copy-Item "server.example.cfg" "$dist\server.example.cfg"
           Copy-Item -Recurse "resources" "$dist\resources"
           # The C# runtime: americasm-server looks for it in dotnet\ beside itself.
           New-Item -ItemType Directory -Force -Path "$dist\dotnet" | Out-Null
@@ -296,7 +297,7 @@ jobs:
           mkdir -p "$DIST"
           T="target/${{ matrix.target }}/release"
           cp "$T/americasm-server" "$T/americasm-webpanel" "$T/americasm-cli" "$T/americasm-diag" "$DIST/"
-          cp server.example.toml "$DIST/"
+          cp server.example.toml server.example.cfg "$DIST/"
           cp -r resources "$DIST/resources"
           dotnet build dotnet/AmericasM.Runtime -c Release -o "$DIST/dotnet"
           tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}"

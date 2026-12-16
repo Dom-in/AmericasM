@@ -28,7 +28,7 @@ Open PowerShell (or a terminal) in your server folder and run the server:
 .\americasm-server.exe
 ```
 
-On first launch with no `server.toml`, the server automatically writes a commented default `server.toml` (`AmericasM 3.0 Official Server`, safe defaults, and bundled resources), generates `admin_token.txt` (keep this file private), prints the join address and listening UDP port, and stays running.
+On first launch with no config file, the server writes a commented default `server.cfg` (`AmericasM 3.0 Official Server`, safe defaults and the bundled resources), generates `admin_token.txt` (keep this file private), prints the join address and listening UDP port, and stays running. `server.example.cfg` in the repository is the same file. A folder that already has a `server.toml` keeps using it, see [The config file](#the-config-file).
 
 On Linux or macOS, build from the repository root with Rust 1.88 or later and run from the same directory so it finds `resources/`:
 
@@ -45,7 +45,7 @@ Run `americasm-cli doctor` to verify your UDP port is free, `resources/` is pres
 .\americasm-cli.exe doctor .
 ```
 
-Then connect to `127.0.0.1:30120` locally (or your server IP and port for remote players). If anything is misconfigured on startup (busy port, bad TOML line, unknown key, missing resource, or unreachable database), the server exits with a plain-English error and the exact fix.
+Then connect to `127.0.0.1:30120` locally (or your server IP and port for remote players). If anything is misconfigured on startup (busy port, bad TOML line, unknown key, missing resource, or unreachable database), the server exits with a plain-English error and the exact fix. A bad `server.cfg` line only gives a warning with the file, line and fix, and the server starts; an invalid `sv_database_url` is the exception and stops startup.
 
 ### Starter presets & changing modes
 
@@ -54,7 +54,27 @@ Then connect to `127.0.0.1:30120` locally (or your server IP and port for remote
 - **`rp-starter`** (`americasm-server --init --non-interactive --preset rp-starter`) starts the built-in AmericasM roleplay scripts (character creator, Job Center, shops, inventory, garage, economy).
 - **`blank-sandbox`** (`americasm-server --init --non-interactive --preset blank-sandbox`) starts no resources (`enabled_resources = []`) while keeping core networking and identities active.
 
-To change built-in modes later from the panel, open World & Presets and choose **Save for next start** twice (or edit `server.toml` directly and restart). **Apply live controls** updates world settings for connected players without rewriting `server.toml`.
+To change built-in modes later from the panel, open World & Presets and choose **Save for next start** twice (or edit the config file directly and restart). **Apply live controls** updates world settings for connected players without rewriting the file.
+
+### The config file
+
+Without `--config`, the server reads `server.toml` when the folder has one and `server.cfg` otherwise, and logs which one it uses. When both are present, `server.toml` wins and the server warns that `server.cfg` is ignored. `--config <file>` picks one; a missing `server.cfg` or `server.toml` named there is created with the defaults.
+
+`server.cfg` holds one command per line, read from top to bottom. A later line wins over an earlier one.
+
+- Every `server.toml` setting is a line `<setting> <value>`, and `sv_<setting>` works too: `max_players 48`, `sv_enable_pvp false`, `weather RAIN`. `sv_hostname`, `sv_maxclients` and `endpoint_add_udp` are the same as `name`, `max_players` and `bind`. A setting from a section with its own keys is written `<section>.<key>`: `loading_screen.title "Welcome"`, `characters.locked_groups "police, gangs"`, `scripting.watchdog_hard_us 5000`, `story.disable_focus_mode true`, `shop_zones.my_barber "barber | Cut | 1, 2, 3 | 8"`. A list setting takes its items separated by commas: `sv_tags "rp, drift"`.
+- `ensure <resource>` (or `start`, `restart`) starts a resource and `stop <resource>` takes it out of the list again. `ensure [folder]` starts every resource inside `resources/[folder]`, including nested `[folders]`.
+- `set`, `setr` and `sets <name> <value>` store a server-only, replicated and server-info convar. `setr` values reach every player and `sets` values are published in the server list, so the server warns when either is used for a name that looks like a secret (password, token, key, database or webhook). Use `set` for those.
+- Any other `name value` line stores the convar `name`, as `set` does. When the name is a near miss of a setting (`sv_maxclient`), the server warns and suggests the setting.
+- `exec <file.cfg>` reads another cfg in place (only `.cfg` files), relative to the folder of `server.cfg`. A file that is already being read is skipped.
+- `add_ace`, `remove_ace`, `add_principal`, `remove_principal`, `add_admin cta:<id>` and `add_whitelist cta:<id>` manage permissions, admins and the whitelist.
+- Comments start with `#`, or with `//` at the start of a word, so `https://...` is a value. Put values with spaces, `#` or `//` in double quotes.
+
+A bad value or malformed line gives a startup warning such as `server.cfg line 7: invalid value for 'sv_maxclients' (expected a whole number); line ignored. Fix: Set 'sv_maxclients' to a whole number (for example: max_players 64)`. The default stays in place and the server starts. Warnings never print the value, so passwords, tokens and database addresses stay out of the log.
+
+The server console, RCON and the web panel console take the same `start`, `stop`, `restart`, `ensure` (also `[folder]`), `refresh`, `set`, `setr`, `sets`, `exec`, `add_ace`, `remove_ace`, `add_principal` and `remove_principal` commands, with the same quoting and comments. `exec` there runs the commands of a cfg file while the server runs. It reads only `.cfg` files inside the server folder, reports a line it does not know by its number without showing the text, never runs a bare `stop` (which would shut the server down), and reports server settings such as `sv_maxclients`, which apply at the next start.
+
+`americasm-server --init`, the web panel setup page, starters, recipes and the hot reload switch all save into `server.cfg` in place: comments, order, line endings and every other line stay, and the file is replaced atomically. Starters and recipes rewrite the `ensure` lines, so they refuse a `server.cfg` that lists resources through `exec`, `stop` or `ensure [folder]`.
 
 ## 1. Capacity profiles
 
@@ -74,7 +94,7 @@ Set `--max-players` or `sv_maxclients` to change the slot count, up to 1,024. Th
   --asset-http-bind 0.0.0.0:30122
 ```
 
-The server reads `server.toml` or `server.cfg`. This example uses the `server.cfg` format.
+The server reads `server.cfg` or `server.toml`. This example uses the `server.cfg` format.
 
 ```cfg
 sv_hostname "Harbor City RP"
@@ -225,7 +245,7 @@ The game's own systems are on in multiplayer unless a switch hides them: highlig
 - In `server.cfg`, write `sv_whitelist true` (or `set sv_whitelist true`). The older name `sv_whitelist_only` still works. In `server.toml`, the key is `whitelist_enabled` in `[visibility]`.
 - While the server runs, type `sv_whitelist true|false` (or `set sv_whitelist ...`) in the server console, over RCON or in the admin console of the web panel. The next connection attempt uses the new value. `sv_whitelist` with no argument prints the current value.
 - Turning the whitelist on never kicks players who are already in the server. It only affects new joins.
-- The change is saved to `whitelist_enabled` in `server.toml`, so a restart keeps it. A `server.cfg` is never rewritten: edit the `sv_whitelist` line yourself if the server reads one.
+- The change is saved to `whitelist_enabled` in `server.toml`, or to the `sv_whitelist` line in `server.cfg`, so a restart keeps it.
 - The server sends its masterlist status at once (at most one extra update every 2 seconds), so americasm.tech shows the change within seconds instead of after the next 30-second update.
 
 ## 5. RCON, the server directory and the admin API

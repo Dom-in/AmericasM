@@ -1,5 +1,5 @@
-//! Server recipes: one choice in the web panel that turns `server.toml` into a ready
-//! roleplay, freeroam or race server on the next start.
+//! Server recipes: one choice in the web panel that turns `server.cfg` or `server.toml` into a
+//! ready roleplay, freeroam or race server on the next start.
 //!
 //! A recipe rewrites only the keys it owns (startup resources, world rules, tags) and keeps
 //! every other line. The previous file is saved next to it as `<name>.before-recipe` first.
@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::config::{
-    ALL_BUNDLED_RESOURCES, ServerConfig, WorldPreset, patch_server_toml_keys,
+    ALL_BUNDLED_RESOURCES, ServerConfig, WorldPreset, parse_config_text, patch_config_text,
     write_config_atomically,
 };
 
@@ -169,21 +169,29 @@ fn write_race_resource(resources_dir: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Applies `recipe` to the `server.toml` at `path`. Running resources are untouched; the new
-/// setup starts with the next server start.
+/// Applies `recipe` to the `server.cfg` or `server.toml` at `path`. Running resources are
+/// untouched; the new setup starts with the next server start.
 pub fn apply_recipe(path: Option<&Path>, resources_dir: &Path, recipe: Recipe) -> (u16, String) {
+    let is_cfg = path.is_some_and(crate::server_cfg::is_cfg_path);
     let Some(path) = path.filter(|p| {
-        p.extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+        is_cfg
+            || p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
     }) else {
         return json_err(
             409,
-            "Recipes need a server.toml. This server reads another config file.",
+            "Recipes need a server.cfg or server.toml. This server reads another config file.",
         );
     };
     let Ok(existing) = fs::read_to_string(path) else {
-        return json_err(409, "Cannot read the existing server.toml");
+        return json_err(409, "Cannot read the existing config file");
     };
+    if is_cfg && crate::server_cfg::cfg_resource_list_is_custom(&existing) {
+        return json_err(
+            409,
+            "This server.cfg uses exec, stop or ensure [folder]. Edit it directly.",
+        );
+    }
     let resources = recipe.resources();
     if resources.is_empty() {
         return json_err(500, "This recipe has no resources");
@@ -211,7 +219,7 @@ pub fn apply_recipe(path: Option<&Path>, resources_dir: &Path, recipe: Recipe) -
             ),
         );
     }
-    let before = ServerConfig::parse_toml(&existing);
+    let before = parse_config_text(path, &existing);
     let mut updates = recipe.settings();
     updates.push((
         "resources",
@@ -232,16 +240,15 @@ pub fn apply_recipe(path: Option<&Path>, resources_dir: &Path, recipe: Recipe) -
             toml_list(&mutate),
         ));
     }
-    let mut next = patch_server_toml_keys(&existing, &updates);
-    if existing.starts_with('\u{feff}') {
-        next.insert(0, '\u{feff}');
-    }
-    if existing.contains("\r\n") {
-        next = next.replace('\n', "\r\n");
-    }
-    let check = ServerConfig::parse_toml(&next);
-    if check.enabled_resources != resources || !check.disabled_resources.is_empty() {
-        return json_err(409, "Could not verify the new server.toml. Nothing was changed.");
+    let next = patch_config_text(path, &existing, &updates);
+    let check = parse_config_text(path, &next);
+    let listed = if is_cfg {
+        &check.ensured_resources
+    } else {
+        &check.enabled_resources
+    };
+    if *listed != resources || !check.disabled_resources.is_empty() {
+        return json_err(409, "Could not verify the new config file. Nothing was changed.");
     }
     let race_added = if recipe == Recipe::Race {
         match write_race_resource(resources_dir) {
@@ -254,11 +261,11 @@ pub fn apply_recipe(path: Option<&Path>, resources_dir: &Path, recipe: Recipe) -
     let mut backup_name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     backup_name.push(".before-recipe");
     let backup = path.with_file_name(backup_name);
-    if fs::write(&backup, &existing).is_err() {
-        return json_err(500, "Could not save a backup of server.toml. Nothing was changed.");
+    if crate::config::write_private_file(&backup, existing.as_bytes()).is_err() {
+        return json_err(500, "Could not save a backup of the config file. Nothing was changed.");
     }
     if write_config_atomically(path, &next).is_err() {
-        return json_err(500, "Could not save server.toml");
+        return json_err(500, "Could not save the config file");
     }
     let unknown = resources
         .iter()
@@ -364,6 +371,58 @@ mod tests {
         assert_eq!(status, 200, "{body}");
         assert!(body.contains(r#""race_added":false"#));
         assert_eq!(fs::read_to_string(race.join("resource.toml")).unwrap(), "mine");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recipe_rewrites_server_cfg_in_place() {
+        let base = "# my server\r\nsv_hostname \"My Server\" # name\r\nensure americasm-lib\r\nonesync on\r\nensure old-mode\r\n";
+        for recipe in [Recipe::Roleplay, Recipe::Freeroam, Recipe::Race] {
+            let dir = temp_dir(&format!("cfg-{}", recipe.id()));
+            add_resources(&dir, recipe);
+            let cfg = dir.join("server.cfg");
+            fs::write(&cfg, base).unwrap();
+            let (status, body) = apply_recipe(Some(&cfg), &dir.join("resources"), recipe);
+            assert_eq!(status, 200, "{body}");
+            let text = fs::read_to_string(&cfg).unwrap();
+            assert!(text.starts_with("# my server\r\nsv_hostname \"My Server\" # name\r\nensure "), "{text}");
+            assert!(text.contains("\r\nonesync on\r\n"), "other lines stay: {text}");
+            let parsed = ServerConfig::parse_cfg(&text);
+            assert_eq!(parsed.ensured_resources, recipe.resources());
+            assert_eq!(parsed.name, "My Server");
+            assert_eq!(fs::read_to_string(dir.join("server.cfg.before-recipe")).unwrap(), base);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        let dir = temp_dir("cfg-exec");
+        add_resources(&dir, Recipe::Freeroam);
+        let cfg = dir.join("server.cfg");
+        fs::write(&cfg, "exec resources.cfg\n").unwrap();
+        let (status, _) = apply_recipe(Some(&cfg), &dir.join("resources"), Recipe::Freeroam);
+        assert_eq!(status, 409, "an exec'd resource list is not rewritten");
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "exec resources.cfg\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_starter_rewrites_server_cfg_in_place() {
+        let dir = temp_dir("starter-cfg");
+        let path = dir.join("server.cfg");
+        let text = crate::server_cfg::render_server_cfg(&crate::config::SetupWizardConfig {
+            preset: WorldPreset::Freeroam,
+            ..Default::default()
+        });
+        let text = format!("# owner\n{text}whitelist_enabled true\n");
+        fs::write(&path, &text).unwrap();
+        let (status, body) = crate::config::stage_starter(Some(&path), WorldPreset::RpStarter);
+        assert_eq!(status, 200, "{body}");
+        let next = fs::read_to_string(&path).unwrap();
+        assert!(next.starts_with("# owner\n"));
+        let cfg = ServerConfig::parse_cfg(&next);
+        assert_eq!(cfg.preset, WorldPreset::RpStarter);
+        assert_eq!(cfg.ensured_resources, WorldPreset::RpStarter.starter_resources());
+        assert!(cfg.whitelist_only, "owner lines stay");
+        fs::write(&path, format!("{text}ensure my-own-mode\n")).unwrap();
+        assert_eq!(crate::config::stage_starter(Some(&path), WorldPreset::RpStarter).0, 409);
         let _ = fs::remove_dir_all(&dir);
     }
 }

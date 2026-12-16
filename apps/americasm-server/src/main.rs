@@ -20,6 +20,10 @@ use americasm_server::{
     format_startup_summary_card_with_asset_port, global_log_buffer, parse_bind_port,
     render_server_toml, resolve_default_db_path,
 };
+use americasm_server::config::write_config_atomically;
+use americasm_server::server_cfg::{
+    is_cfg_path, patch_server_cfg_keys, render_server_cfg, setup_wizard_updates,
+};
 use anyhow::{Context, Result};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
@@ -45,9 +49,10 @@ struct Cli {
     #[arg(long, hide = true, requires = "worker_crash_count", default_value_t = 0)]
     worker_last_crash: u64,
 
-    /// Path to optional TOML (`server.toml`) or resource-based CFG (`server.cfg`) config file.
-    #[arg(long, default_value = "server.toml")]
-    config: PathBuf,
+    /// Config file: `server.cfg` (one command per line) or `server.toml`. Without it the server
+    /// reads `server.toml` when there is one, else `server.cfg`, created on first launch.
+    #[arg(long)]
+    config: Option<PathBuf>,
 
     /// Validate the config file, print "config OK" and exit without starting the server.
     #[arg(long)]
@@ -115,7 +120,7 @@ struct Cli {
     #[arg(long)]
     web_panel_bind: Option<String>,
 
-    /// Run guided first-run server setup (`server.toml` + `admin_token.txt`) and exit cleanly.
+    /// Run guided first-run server setup (`server.cfg` + `admin_token.txt`) and exit cleanly.
     #[arg(long, default_value_t = false)]
     init: bool,
 
@@ -123,7 +128,7 @@ struct Cli {
     #[arg(long, requires = "init")]
     preset: Option<WorldPreset>,
 
-    /// Never prompt on stdin (generate safe default `server.toml` + `admin_token.txt` automatically).
+    /// Never prompt on stdin (generate safe default `server.cfg` + `admin_token.txt` automatically).
     #[arg(long, default_value_t = false)]
     non_interactive: bool,
 
@@ -153,76 +158,91 @@ fn main() -> ExitCode {
     }
 }
 
+/// The config file without `--config`: `server.toml` when there is one (installs from before
+/// server.cfg was the default keep working), else `server.cfg`.
+fn default_config_path() -> PathBuf {
+    if Path::new("server.toml").exists() {
+        PathBuf::from("server.toml")
+    } else {
+        PathBuf::from("server.cfg")
+    }
+}
+
 fn run_server() -> std::result::Result<(), String> {
     let cli = Cli::parse();
+    let config_path = cli.config.clone().unwrap_or_else(default_config_path);
     if cli.supervise && cli.worker_crash_count.is_none() {
-        return supervisor::run(&cli.config).map_err(|e| format!("Supervisor error: {e}"));
+        return supervisor::run(&config_path).map_err(|e| format!("Supervisor error: {e}"));
     }
 
     if cli.check_config {
-        if !cli.config.exists() {
-            return Err(format!("config file not found: {}", cli.config.display()));
+        if !config_path.exists() {
+            return Err(format!("config file not found: {}", config_path.display()));
         }
-        ServerConfig::load_checked(&cli.config).map_err(|e| e.to_string())?;
+        ServerConfig::load_checked(&config_path).map_err(|e| e.to_string())?;
         println!("config OK");
         return Ok(());
     }
 
     if cli.init {
-        return run_init_setup(&cli).map_err(|e| format!("Setup error: {e}"));
+        return run_init_setup(&cli, &config_path).map_err(|e| format!("Setup error: {e}"));
     }
 
-    let mut is_cfg_file = false;
-    let config_label: String;
-    let mut cfg = if cli.config.exists() {
-        is_cfg_file = cli
-            .config
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("cfg"));
-        config_label = cli.config.display().to_string();
-        ServerConfig::load_checked(&cli.config).map_err(|e| e.to_string())?
-    } else if cli.config == Path::new("server.toml") && Path::new("server.cfg").exists() {
-        is_cfg_file = true;
-        config_label = "server.cfg".to_owned();
-        ServerConfig::load_checked(Path::new("server.cfg")).map_err(|e| e.to_string())?
-    } else if cli.config == Path::new("server.toml") {
-        config_label = cli.config.display().to_string();
+    let is_cfg_file = is_cfg_path(&config_path);
+    let config_label = config_path.display().to_string();
+    // A missing server.cfg or server.toml is created with the defaults; any other name must exist.
+    let default_name = config_path
+        .file_name()
+        .is_some_and(|n| n == "server.cfg" || n == "server.toml");
+    let mut cfg = if config_path.exists() {
+        if cli.config.is_none() && is_cfg_file {
+            tracing::info!(config = %config_label, "using server.cfg");
+        } else if cli.config.is_none() && Path::new("server.cfg").exists() {
+            tracing::warn!(
+                "both server.toml and server.cfg are here; using server.toml and ignoring server.cfg (remove one, or pick one with --config)"
+            );
+        } else {
+            tracing::info!(config = %config_label, "using config file");
+        }
+        ServerConfig::load_checked(&config_path).map_err(|e| e.to_string())?
+    } else if default_name {
         let res_dir_hint = cli
             .resources_dir
             .as_deref()
             .unwrap_or_else(|| Path::new("resources"));
-        match americasm_server::config::write_first_run_server_toml(
-            &cli.config,
-            Some(res_dir_hint),
-        ) {
+        let written = if is_cfg_file {
+            americasm_server::server_cfg::write_first_run_server_cfg(&config_path, Some(res_dir_hint))
+        } else {
+            americasm_server::config::write_first_run_server_toml(&config_path, Some(res_dir_hint))
+        };
+        match written {
             Ok(true) => {
                 let abs = std::env::current_dir()
-                    .map(|d| d.join(&cli.config))
-                    .unwrap_or_else(|_| cli.config.clone());
+                    .map(|d| d.join(&config_path))
+                    .unwrap_or_else(|_| config_path.clone());
                 tracing::info!(
                     path = %abs.display(),
-                    "generated default server.toml on first launch (edit to customize visibility, world AI, and Lua scripts)"
+                    "generated default config on first launch (edit it to change the name, visibility, world and resources)"
                 );
             }
             Ok(false) => {}
             Err(err) => {
                 tracing::warn!(
-                    path = %cli.config.display(),
+                    path = %config_path.display(),
                     %err,
-                    "could not auto-generate default server.toml; using built-in defaults"
+                    "could not create the default config; using built-in defaults"
                 );
             }
         }
-        if cli.config.exists() {
-            ServerConfig::load_checked(&cli.config).map_err(|e| e.to_string())?
+        if config_path.exists() {
+            ServerConfig::load_checked(&config_path).map_err(|e| e.to_string())?
         } else {
             ServerConfig::default()
         }
     } else {
         return Err(format!(
-            "Startup error: config file '{}' was not found.\n  Fix: Check the --config path, or run without --config to generate a default server.toml.",
-            cli.config.display()
+            "Startup error: config file '{}' was not found.\n  Fix: Check the --config path, or run without --config to create a default server.cfg.",
+            config_path.display()
         ));
     };
 
@@ -358,18 +378,8 @@ fn run_server() -> std::result::Result<(), String> {
     if cli.dev {
         cfg.hot_reload = true;
     }
-    // Audit setup-01: if the server.cfg fallback was loaded, point the setup wizard at it (it
-    // refuses to write .cfg files) instead of creating a server.toml that would shadow it.
-    cfg.config_path = Some(
-        if !cli.config.exists()
-            && cli.config == Path::new("server.toml")
-            && Path::new("server.cfg").exists()
-        {
-            PathBuf::from("server.cfg")
-        } else {
-            cli.config.clone()
-        },
-    );
+    // The setup wizard saves into the file that was read.
+    cfg.config_path = Some(config_path.clone());
     if cfg.db_path.is_none() {
         cfg.db_path = Some(resolve_default_db_path(Path::new(".")));
     }
@@ -415,7 +425,7 @@ fn run_server() -> std::result::Result<(), String> {
     let supervised = cli.worker_crash_count.is_some();
     if let Some(count) = cli.worker_crash_count {
         server
-            .supervise(&cli.config, count, cli.worker_last_crash)
+            .supervise(&config_path, count, cli.worker_last_crash)
             .map_err(|err| format!("Startup error: supervisor setup failed ({err})."))?;
     }
 
@@ -613,8 +623,16 @@ fn validate_startup_resources(
     let mut catalog = ResourceCatalog::new(&cfg.resources_dir);
     catalog.set_import_fxmanifest(false);
     let (_count, discover_errs) = catalog.refresh();
+    let remove_hint = |res_name: &str| {
+        if is_cfg_file {
+            format!("remove the 'ensure {res_name}' line from {config_label}")
+        } else {
+            format!("remove \"{res_name}\" from 'enabled_resources' in {config_label}")
+        }
+    };
     for res_name in &cfg.ensured_resources {
-        if cfg.disabled_resources.contains(res_name) {
+        // `ensure [folder]` starts whatever is in the folder; it is resolved when the server starts.
+        if cfg.disabled_resources.contains(res_name) || americasm_resources::is_category_dir_name(res_name) {
             continue;
         }
         if catalog.discovered().contains_key(res_name) {
@@ -627,16 +645,18 @@ fn validate_startup_resources(
                 .is_some_and(|n| n == res_name)
         }) {
             return Err(format!(
-                "Startup error: resource '{res_name}' in '{}' failed to load ({err}).\n  Fix: Fix the manifest in '{}/{}' or remove \"{res_name}\" from 'enabled_resources' in {config_label}.",
+                "Startup error: resource '{res_name}' in '{}' failed to load ({err}).\n  Fix: Fix the manifest in '{}/{}' or {}.",
                 cfg.resources_dir.display(),
                 cfg.resources_dir.display(),
-                dir
+                dir,
+                remove_hint(res_name)
             ));
         }
         return Err(format!(
-            "Startup error: resource '{res_name}' listed in {config_label} was not found in '{}'.\n  Fix: Copy the '{res_name}' folder into '{}', or remove \"{res_name}\" from 'enabled_resources' in {config_label}.",
+            "Startup error: resource '{res_name}' listed in {config_label} was not found in '{}'.\n  Fix: Copy the '{res_name}' folder into '{}', or {}.",
             cfg.resources_dir.display(),
             cfg.resources_dir.display(),
+            remove_hint(res_name)
         ));
     }
     Ok(())
@@ -826,7 +846,7 @@ fn read_secret_file(path: &Path) -> io::Result<String> {
     Ok(trimmed)
 }
 
-fn run_init_setup(cli: &Cli) -> Result<()> {
+fn run_init_setup(cli: &Cli, config_path: &Path) -> Result<()> {
     let interactive = !cli.non_interactive && io::stdin().is_terminal();
     let mut setup = SetupWizardConfig::default();
     if let Some(preset) = cli.preset {
@@ -908,20 +928,29 @@ fn run_init_setup(cli: &Cli) -> Result<()> {
         }
     }
 
-    let toml_text = render_server_toml(&setup);
+    let is_cfg = is_cfg_path(config_path);
+    let text = if !is_cfg {
+        render_server_toml(&setup)
+    } else if cli.preset.is_none() && config_path.exists() {
+        // An existing server.cfg keeps its comments, order and other lines.
+        let existing = std::fs::read_to_string(config_path)
+            .with_context(|| format!("failed to read {}", config_path.display()))?;
+        patch_server_cfg_keys(&existing, &setup_wizard_updates(&setup))
+    } else {
+        render_server_cfg(&setup)
+    };
     if cli.preset.is_some() {
         let mut file = americasm_server::config::private_file_options()
             .create_new(true)
-            .open(&cli.config)
-            .with_context(|| format!("--preset needs a new config path: {}", cli.config.display()))?;
-        file.write_all(toml_text.as_bytes())
-            .with_context(|| format!("failed to write {}", cli.config.display()))?;
+            .open(config_path)
+            .with_context(|| format!("--preset needs a new config path: {}", config_path.display()))?;
+        file.write_all(text.as_bytes())
+            .with_context(|| format!("failed to write {}", config_path.display()))?;
     } else {
-        americasm_server::config::write_config_atomically(&cli.config, &toml_text)
-            .with_context(|| format!("failed to write {}", cli.config.display()))?;
+        write_config_atomically(config_path, &text)
+            .with_context(|| format!("failed to write {}", config_path.display()))?;
     }
-    let token_path = cli
-        .config
+    let token_path = config_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.join(DEFAULT_ADMIN_TOKEN_FILE))
@@ -940,7 +969,7 @@ fn run_init_setup(cli: &Cli) -> Result<()> {
     let _ = writeln!(
         io::stdout(),
         "AmericasM setup complete:\n  Config : {}\n  Token  : {} ({})\n  Panel  : http://{}\n  {}\nRun `americasm-server` to start.",
-        cli.config.display(),
+        config_path.display(),
         token_path.display(),
         if created { "generated" } else { "existing" },
         if setup.web_panel_bind.is_empty() {

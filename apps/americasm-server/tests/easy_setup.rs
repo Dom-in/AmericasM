@@ -1,5 +1,5 @@
 //! Regression tests for T-002 easy server setup:
-//! - first-run default `server.toml` generation, load, validation, and join output
+//! - first-run default `server.cfg` generation, load, validation, and join output
 //! - plain-English startup errors with exact fix and non-zero exit (zero panic backtrace):
 //!   port in use, bad TOML (file/line/col/key), unknown key suggestion, missing `resources/`,
 //!   missing listed resource, unreachable database.
@@ -76,7 +76,7 @@ fn run_expect_quick_exit(mut cmd: Command, timeout: Duration) -> Option<std::pro
 }
 
 #[test]
-fn first_run_generates_default_server_toml_prints_join_info_and_keeps_running() {
+fn first_run_generates_default_server_cfg_prints_join_info_and_keeps_running() {
     let dir = unique_tmp_dir("first_run");
     let res_dir = repo_resources_dir();
     let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -100,9 +100,9 @@ fn first_run_generates_default_server_toml_prints_join_info_and_keeps_running() 
         .spawn()
         .unwrap();
 
-    // Give the server time to generate server.toml, start resources, and bind.
+    // Give the server time to generate server.cfg, start resources, and bind.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !dir.join("server.toml").exists() && Instant::now() < deadline {
+    while !dir.join("server.cfg").exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     std::thread::sleep(Duration::from_millis(1200));
@@ -118,21 +118,29 @@ fn first_run_generates_default_server_toml_prints_join_info_and_keeps_running() 
         "first run should start cleanly and exit 0 on quit.\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 
-    let toml_path = dir.join("server.toml");
-    assert!(toml_path.exists(), "first run must create server.toml");
-    let toml_text = fs::read_to_string(&toml_path).unwrap();
+    let cfg_path = dir.join("server.cfg");
+    assert!(cfg_path.exists(), "first run must create server.cfg");
+    assert!(!dir.join("server.toml").exists(), "first run writes server.cfg only");
+    let cfg_text = fs::read_to_string(&cfg_path).unwrap();
     assert!(
-        toml_text.contains("AmericasM 3.0 Official Server"),
-        "default server.toml must use 'AmericasM 3.0 Official Server':\n{toml_text}"
+        cfg_text.contains("sv_hostname \"AmericasM 3.0 Official Server\""),
+        "default server.cfg must use 'AmericasM 3.0 Official Server':\n{cfg_text}"
     );
     assert!(
-        toml_text.contains("americasm-map-markers"),
-        "default server.toml must reference americasm-map-markers:\n{toml_text}"
+        cfg_text.contains("ensure americasm-map-markers"),
+        "default server.cfg must ensure americasm-map-markers:\n{cfg_text}"
     );
+    assert!(cfg_text.contains("\n# "), "the generated file explains itself");
 
-    // Reload generated config cleanly.
-    let loaded = ServerConfig::load(&toml_path).expect("generated server.toml must load");
+    // Reload generated config cleanly, with the default resources.
+    let loaded = ServerConfig::load_checked(&cfg_path).expect("generated server.cfg must load");
     assert_eq!(loaded.name, "AmericasM 3.0 Official Server");
+    assert!(loaded.ensured_resources.contains(&"americasm-lib".to_owned()));
+    assert!(
+        stdout.contains("Resources Loaded : ") && !stdout.contains("Resources Loaded : 0 running"),
+        "the default resources start:\n{stdout}"
+    );
+    assert!(stderr.contains("server.cfg") || stdout.contains("server.cfg"), "logs which file is used");
 
     assert!(
         stdout.contains(&format!("127.0.0.1:{port}")),
