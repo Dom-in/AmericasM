@@ -1726,6 +1726,73 @@ pub const MAX_PENDING_MODEL_REQUESTS: usize = 16;
 /// Maximum valid world coordinate magnitude accepted from network state (`20 km`).
 pub const MAX_WORLD_COORD_ABS: f32 = 20_000.0;
 
+/// Test setting `AMERICASM_PED_WALK`: comma-separated switches for how a moving remote walker is
+/// driven, to compare in game (unset = the normal way):
+/// - `free`: while its engine body is within [`PED_FREE_WALK_DRIFT_M`] of where it should be
+///   shown, don't place it; the walk task carries it, so the legs move the body.
+/// - `nowarp`: placing a walker never passes the engine's last flag (portal rescan / warp) unless
+///   it really warps.
+/// - `novel`: don't write the walker's velocity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PedWalkMode {
+    pub free: bool,
+    pub nowarp: bool,
+    pub novel: bool,
+}
+
+impl PedWalkMode {
+    /// Where to place a walker that should be shown at `shown`, or `None` to leave it where its
+    /// task put it. Normal: always `shown`. `free`: left alone within [`PED_FREE_WALK_DRIFT_M`];
+    /// further off it is pulled a fifth of the way per frame (no visible pop), and past 2 m
+    /// placed outright.
+    pub fn place_walker(self, engine_pos: [f32; 3], shown: [f32; 3]) -> Option<[f32; 3]> {
+        if !self.free {
+            return Some(shown);
+        }
+        let off = (engine_pos[0] - shown[0]).hypot(engine_pos[1] - shown[1]);
+        if off < PED_FREE_WALK_DRIFT_M {
+            None
+        } else if off > 2.0 {
+            Some(shown)
+        } else {
+            Some([
+                engine_pos[0] + (shown[0] - engine_pos[0]) * 0.2,
+                engine_pos[1] + (shown[1] - engine_pos[1]) * 0.2,
+                shown[2],
+            ])
+        }
+    }
+
+    pub fn parse(v: &str) -> Self {
+        let mut m = Self::default();
+        for t in v.split(',').map(str::trim) {
+            match t {
+                "free" => m.free = true,
+                "nowarp" => m.nowarp = true,
+                "novel" => m.novel = true,
+                _ => {}
+            }
+        }
+        m
+    }
+
+    fn get() -> Self {
+        static MODE: std::sync::OnceLock<PedWalkMode> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            let m = std::env::var("AMERICASM_PED_WALK")
+                .map(|v| Self::parse(&v))
+                .unwrap_or_default();
+            if m != Self::default() {
+                crate::diag_log::log("ped_walk_mode", &format!("{m:?}"));
+            }
+            m
+        })
+    }
+}
+
+/// `free` walk mode: a walker this close (m) to where it should be shown is left to its task.
+pub const PED_FREE_WALK_DRIFT_M: f32 = 0.6;
+
 /// Portal/occlusion update thresholds for fast `r9b = 0` per-frame ped movement.
 const PED_PORTAL_WARP_DIST_SQ: f32 = 4.0 * 4.0;
 const PED_PORTAL_ACCUM_DIST_SQ: f32 = 1.5 * 1.5;
@@ -8179,6 +8246,7 @@ impl StandaloneWorldSync {
             }
             let net_speed = st.vel[0].hypot(st.vel[1]);
             let moving = net_speed >= 0.5;
+            let walk_mode = PedWalkMode::get();
             if moving {
                 let f = &mut self.feel;
                 f.ped_move_frames = f.ped_move_frames.saturating_add(1);
@@ -8188,17 +8256,11 @@ impl StandaloneWorldSync {
                     crate::locomotion::LocomotionCommand::HardSnap { .. } => {
                         f.ped_cmd_snap = f.ped_cmd_snap.saturating_add(1);
                     }
-                    crate::locomotion::LocomotionCommand::GoToPoint { damped_pos, .. } => {
+                    crate::locomotion::LocomotionCommand::GoToPoint { .. } => {
                         f.ped_cmd_goto = f.ped_cmd_goto.saturating_add(1);
-                        if damped_pos.is_some() {
-                            f.ped_move_pos_writes = f.ped_move_pos_writes.saturating_add(1);
-                        }
                     }
-                    crate::locomotion::LocomotionCommand::HoldNativeTask { damped_pos, .. } => {
+                    crate::locomotion::LocomotionCommand::HoldNativeTask { .. } => {
                         f.ped_cmd_hold = f.ped_cmd_hold.saturating_add(1);
-                        if damped_pos.is_some() {
-                            f.ped_move_pos_writes = f.ped_move_pos_writes.saturating_add(1);
-                        }
                     }
                     crate::locomotion::LocomotionCommand::StopAt { .. } => {
                         f.ped_cmd_stop = f.ped_cmd_stop.saturating_add(1);
@@ -8243,13 +8305,15 @@ impl StandaloneWorldSync {
                     };
                     if ok {
                         apply_heading(desired_heading);
-                        if let Some(pos) = damped_pos {
+                        if let Some(pos) = damped_pos.and_then(|p| walk_mode.place_walker(engine_pos, p))
+                        {
                             let (update_portal, warp) = should_update_ped_portal(
                                 av.last_pos,
                                 av.last_portal_pos,
                                 pos,
                                 false,
                             );
+                            let update_portal = update_portal && !(walk_mode.nowarp && !warp);
                             unsafe {
                                 engine_set_ped_pos(base, ws, av.ped_ptr, pos, update_portal, warp);
                             }
@@ -8257,10 +8321,14 @@ impl StandaloneWorldSync {
                             if update_portal {
                                 av.last_portal_pos = pos;
                             }
+                            if moving {
+                                self.feel.ped_move_pos_writes =
+                                    self.feel.ped_move_pos_writes.saturating_add(1);
+                            }
                         } else {
                             av.last_pos = engine_pos;
                         }
-                        if tracking_vel_xy.is_some() || write_vel_z {
+                        if (tracking_vel_xy.is_some() || write_vel_z) && !walk_mode.novel {
                             write_ped_velocity(base, ext, av.handle, blended_net_vel, write_vel_z);
                         }
                         av.last_heading = desired_heading;
@@ -8375,9 +8443,12 @@ impl StandaloneWorldSync {
                     damped_pos,
                     tracking_vel_xy,
                 } => {
-                    if let Some(pos) = damped_pos {
+                    if let Some(pos) =
+                        damped_pos.and_then(|p| walk_mode.place_walker(engine_pos, p))
+                    {
                         let (update_portal, warp) =
                             should_update_ped_portal(av.last_pos, av.last_portal_pos, pos, false);
+                        let update_portal = update_portal && !(walk_mode.nowarp && !warp);
                         unsafe {
                             engine_set_ped_pos(base, ws, av.ped_ptr, pos, update_portal, warp);
                         }
@@ -8385,10 +8456,14 @@ impl StandaloneWorldSync {
                         if update_portal {
                             av.last_portal_pos = pos;
                         }
+                        if moving {
+                            self.feel.ped_move_pos_writes =
+                                self.feel.ped_move_pos_writes.saturating_add(1);
+                        }
                     } else {
                         av.last_pos = engine_pos;
                     }
-                    if tracking_vel_xy.is_some() || write_vel_z {
+                    if (tracking_vel_xy.is_some() || write_vel_z) && !walk_mode.novel {
                         write_ped_velocity(base, ext, av.handle, blended_net_vel, write_vel_z);
                     }
                     if update_heading {
