@@ -3448,23 +3448,28 @@ impl Server {
             persisted_ace_rules,
             history,
         ) = if let Some(db_path) = &config.db_path {
-            let postgres = match config.validated_storage_dsn() {
-                Ok(Some(dsn @ crate::storage_pg::StorageDsn::Postgres { .. })) => {
-                    tracing::info!(
-                        url = %dsn.redacted_url(),
-                        "using PostgreSQL for characters, economy, bans, whitelist, world \
-                         and ACE data (local SQLite keeps a working copy)"
-                    );
-                    Some(crate::pg_wire::PgConfig::from_dsn(&dsn).map_err(io::Error::other)?)
+            let remote = match config.validated_storage_dsn() {
+                Ok(Some(dsn)) => {
+                    let remote = crate::remote_db::RemoteConfig::from_dsn(&dsn)
+                        .map_err(io::Error::other)?;
+                    if let Some(cfg) = &remote {
+                        tracing::info!(
+                            url = %dsn.redacted_url(),
+                            database = cfg.product(),
+                            "using this database for characters, economy, bans, whitelist, \
+                             world, ACE and script data (local SQLite keeps a working copy)"
+                        );
+                    }
+                    remote
                 }
                 _ => None,
             };
-            let (server_db, snap) = ServerDb::open_with_postgres(
+            let (server_db, snap) = ServerDb::open_with_remote(
                 db_path,
                 config.characters_path.as_deref(),
                 config.economy_path.as_deref(),
                 config.bans_path.as_deref(),
-                postgres,
+                remote,
             )
             .map_err(io::Error::other)?;
             if snap.imported_legacy_characters > 0

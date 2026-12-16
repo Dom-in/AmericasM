@@ -425,11 +425,20 @@ fn parse_port(bind: &str, fallback: u16) -> u16 {
         .unwrap_or(fallback)
 }
 
-fn parse_postgres_host_port(url: &str) -> Result<(String, u16), String> {
-    let rest = url
-        .strip_prefix("postgres://")
-        .or_else(|| url.strip_prefix("postgresql://"))
-        .ok_or_else(|| "expected postgres:// or postgresql:// URL".to_owned())?;
+/// The product, and its default port, for a server database URL.
+fn server_database(url: &str) -> Option<(&'static str, u16, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    match scheme.to_ascii_lowercase().as_str() {
+        "postgres" | "postgresql" => Some(("PostgreSQL", 5432, rest)),
+        "mysql" => Some(("MySQL", 3306, rest)),
+        "mariadb" => Some(("MariaDB", 3306, rest)),
+        _ => None,
+    }
+}
+
+fn parse_server_host_port(url: &str) -> Result<(&'static str, String, u16), String> {
+    let (product, default_port, rest) = server_database(url)
+        .ok_or_else(|| "expected a postgres://, mysql:// or mariadb:// URL".to_owned())?;
     let authority_and_path = rest.split('?').next().unwrap_or(rest);
     let authority = authority_and_path
         .split('/')
@@ -447,9 +456,9 @@ fn parse_postgres_host_port(url: &str) -> Result<(String, u16), String> {
             p.parse::<u16>()
                 .map_err(|_| "invalid port in database_url".to_owned())?
         } else {
-            5432
+            default_port
         };
-        return Ok((host.to_owned(), port));
+        return Ok((product, host.to_owned(), port));
     }
     if let Some((host, p)) = host_port.rsplit_once(':') {
         let port = p
@@ -458,9 +467,9 @@ fn parse_postgres_host_port(url: &str) -> Result<(String, u16), String> {
         if host.is_empty() {
             return Err("missing host in database_url".to_owned());
         }
-        Ok((host.to_owned(), port))
+        Ok((product, host.to_owned(), port))
     } else {
-        Ok((host_port.to_owned(), 5432))
+        Ok((product, host_port.to_owned(), default_port))
     }
 }
 
@@ -472,8 +481,8 @@ fn check_database(server_dir: &Path, cfg: &ParsedServerConfig) -> DoctorCheck {
 
     if let Some(raw_url) = effective_url {
         let trimmed = raw_url.trim();
-        if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
-            let (host, port) = match parse_postgres_host_port(trimmed) {
+        if server_database(trimmed).is_some() {
+            let (product, host, port) = match parse_server_host_port(trimmed) {
                 Ok(hp) => hp,
                 Err(reason) => {
                     return DoctorCheck {
@@ -481,7 +490,7 @@ fn check_database(server_dir: &Path, cfg: &ParsedServerConfig) -> DoctorCheck {
                         name: "database".to_owned(),
                         detail: format!("invalid database_url ({reason})"),
                         fix: Some(
-                            "Set database_url = \"postgres://user:pass@host:5432/db\" under [server] in server.toml or remove it to use local SQLite.".to_owned(),
+                            "Set database_url = \"postgres://user:pass@host:5432/db\" (or mysql:// / mariadb:// with port 3306) under [server] in server.toml or remove it to use local SQLite.".to_owned(),
                         ),
                     };
                 }
@@ -495,7 +504,7 @@ fn check_database(server_dir: &Path, cfg: &ParsedServerConfig) -> DoctorCheck {
                     return DoctorCheck {
                         status: CheckStatus::Fail,
                         name: "database".to_owned(),
-                        detail: format!("cannot resolve PostgreSQL host '{target}' ({err})"),
+                        detail: format!("cannot resolve {product} host '{target}' ({err})"),
                         fix: Some(
                             "Check the host in 'database_url' under [server] in server.toml (or AMERICASM_DATABASE_URL), or remove it to use local SQLite.".to_owned(),
                         ),
@@ -510,7 +519,7 @@ fn check_database(server_dir: &Path, cfg: &ParsedServerConfig) -> DoctorCheck {
                         return DoctorCheck {
                             status: CheckStatus::Ok,
                             name: "database".to_owned(),
-                            detail: format!("PostgreSQL endpoint {target} is reachable"),
+                            detail: format!("{product} endpoint {target} is reachable"),
                             fix: None,
                         };
                     }
@@ -518,16 +527,16 @@ fn check_database(server_dir: &Path, cfg: &ParsedServerConfig) -> DoctorCheck {
                 }
             }
             let detail = match last_err {
-                Some(e) => format!("cannot reach PostgreSQL at {target} ({e})"),
-                None => format!("no addresses resolved for PostgreSQL host '{target}'"),
+                Some(e) => format!("cannot reach {product} at {target} ({e})"),
+                None => format!("no addresses resolved for {product} host '{target}'"),
             };
             return DoctorCheck {
                 status: CheckStatus::Fail,
                 name: "database".to_owned(),
                 detail,
-                fix: Some(
-                    "Start PostgreSQL and verify 'database_url' under [server] in server.toml (or AMERICASM_DATABASE_URL), or remove it to use local SQLite.".to_owned(),
-                ),
+                fix: Some(format!(
+                    "Start {product} and verify 'database_url' under [server] in server.toml (or AMERICASM_DATABASE_URL), or remove it to use local SQLite."
+                )),
             };
         }
         if let Some(rest) = trimmed.strip_prefix("sqlite://") {
@@ -571,7 +580,7 @@ fn check_database(server_dir: &Path, cfg: &ParsedServerConfig) -> DoctorCheck {
         return DoctorCheck {
             status: CheckStatus::Fail,
             name: "database".to_owned(),
-            detail: "unsupported database_url scheme (expected postgres://, postgresql://, or sqlite://)".to_owned(),
+            detail: "unsupported database_url scheme (expected postgres://, postgresql://, mysql://, mariadb:// or sqlite://)".to_owned(),
             fix: Some(
                 "Fix 'database_url' under [server] in server.toml or remove it to use local SQLite."
                     .to_owned(),

@@ -340,6 +340,8 @@ struct DbHandleInner {
     enqueue_wait_micros: AtomicU64,
     /// PostgreSQL push thread when `database_url` is `postgres://` (see [`crate::pg_mirror`]).
     pg_mirror: Mutex<Option<crate::pg_mirror::PgMirror>>,
+    /// The same for script data (see [`crate::pg_script_mirror`]).
+    pg_scripts: Mutex<Option<crate::pg_script_mirror::PgScriptMirror>>,
 }
 
 /// Cloneable thread-safe handle to the off-tick SQLite WAL worker, implementing [`DbBridge`].
@@ -953,6 +955,24 @@ impl ServerDb {
         legacy_bans: Option<&Path>,
         postgres: Option<crate::pg_wire::PgConfig>,
     ) -> Result<(Self, LoadedDbSnapshot), String> {
+        Self::open_with_remote(
+            db_path,
+            legacy_characters,
+            legacy_economy,
+            legacy_bans,
+            postgres.map(crate::remote_db::RemoteConfig::Postgres),
+        )
+    }
+
+    /// Like [`Self::open`], with PostgreSQL, MySQL or MariaDB as the store of record when
+    /// `remote` is set (see [`crate::pg_mirror`]). Fails if that database cannot be reached.
+    pub fn open_with_remote(
+        db_path: &Path,
+        legacy_characters: Option<&Path>,
+        legacy_economy: Option<&Path>,
+        legacy_bans: Option<&Path>,
+        postgres: Option<crate::remote_db::RemoteConfig>,
+    ) -> Result<(Self, LoadedDbSnapshot), String> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -966,25 +986,32 @@ impl ServerDb {
         configure_wal_pragmas(&conn)?;
         let schema_version = run_migrations(&mut conn)?;
         crate::player_blocks::ensure_player_blocks_schema(&conn)?;
+        let mut synced_scripts = None;
         if let Some(cfg) = &postgres {
+            let (product, target) = (cfg.product(), cfg.target());
             let report = crate::pg_mirror::startup_sync(&mut conn, cfg)
-                .map_err(|e| format!("PostgreSQL ({}:{}): {e}", cfg.host, cfg.port))?;
+                .map_err(|e| format!("{product} ({target}): {e}"))?;
             if report.pulled {
                 tracing::info!(
                     rows = report.rows,
-                    "loaded core data from PostgreSQL (store of record)"
+                    database = product,
+                    "loaded core data from the database (store of record)"
                 );
             } else if report.pushed_unsynced {
                 tracing::warn!(
                     rows = report.rows,
-                    "uploaded local changes PostgreSQL missed during the last run"
+                    database = product,
+                    "uploaded local changes the database missed during the last run"
                 );
             } else {
                 tracing::info!(
                     rows = report.rows,
-                    "PostgreSQL was empty: uploaded the local data to it once"
+                    database = product,
+                    "the database was empty: uploaded the local data to it once"
                 );
             }
+            synced_scripts = crate::pg_script_mirror::startup_sync(&conn, cfg)
+                .map_err(|e| format!("{product} ({target}): {e}"))?;
         }
 
         let mut snapshot = LoadedDbSnapshot {
@@ -1054,7 +1081,7 @@ impl ServerDb {
                 || snapshot.imported_legacy_bans > 0)
         {
             crate::pg_mirror::push_all(&conn, cfg)
-                .map_err(|e| format!("PostgreSQL: upload imported legacy data: {e}"))?;
+                .map_err(|e| format!("{}: upload imported legacy data: {e}", cfg.product()))?;
         }
         snapshot.whitelist_ids = load_whitelist(&conn)?;
         snapshot.world_vehicles = load_world_vehicles(&conn)?;
@@ -1084,9 +1111,17 @@ impl ServerDb {
                 blocked_enqueues: AtomicU64::new(0),
                 enqueue_wait_micros: AtomicU64::new(0),
                 pg_mirror: Mutex::new(None),
+                pg_scripts: Mutex::new(None),
             }),
         };
+        let mut script_writes = None;
         if let Some(cfg) = postgres {
+            if let Some(synced) = synced_scripts {
+                let scripts =
+                    crate::pg_script_mirror::PgScriptMirror::spawn(db_path, cfg.clone(), synced)?;
+                script_writes = Some(scripts.writes());
+                *handle.inner.pg_scripts.lock().expect("pg scripts lock") = Some(scripts);
+            }
             let mirror = crate::pg_mirror::PgMirror::spawn(db_path, cfg)?;
             *handle.inner.pg_mirror.lock().expect("pg mirror lock") = Some(mirror);
         }
@@ -1097,7 +1132,7 @@ impl ServerDb {
             .map_err(|e| format!("failed to spawn SQLite WAL worker thread: {e}"))?;
         let lua_worker = thread::Builder::new()
             .name("larp-sqlite-lua".to_owned())
-            .spawn(move || lua_worker_loop(lua_conn, lua_rx))
+            .spawn(move || lua_worker_loop(lua_conn, lua_rx, script_writes))
             .map_err(|e| format!("failed to spawn Lua SQLite worker thread: {e}"))?;
 
         Ok((
@@ -1211,7 +1246,19 @@ impl ServerDb {
         if let Some(mut m) = mirror
             && let Err(err) = m.shutdown()
         {
-            tracing::warn!(%err, "PostgreSQL: not every change was saved before shutdown");
+            tracing::warn!(%err, "database: not every change was saved before shutdown");
+        }
+        let scripts = self
+            .handle
+            .inner
+            .pg_scripts
+            .lock()
+            .expect("pg scripts lock")
+            .take();
+        if let Some(mut m) = scripts
+            && let Err(err) = m.shutdown()
+        {
+            tracing::warn!(%err, "database: not all script data was saved before shutdown");
         }
         res
     }
@@ -1797,7 +1844,11 @@ fn mark_legacy_import_done(conn: &Connection, kind: &str) -> Result<(), String> 
 }
 
 fn worker_loop(conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<DbHandleInner>) {
-    let pg_seq = if inner.pg_mirror.lock().expect("pg mirror lock").is_some() {
+    // Counted also while `database_url` is switched off, so the next start with PostgreSQL
+    // uploads those changes instead of pulling older rows over them.
+    let pg_seq = if inner.pg_mirror.lock().expect("pg mirror lock").is_some()
+        || crate::pg_mirror::was_used(&conn)
+    {
         Some(crate::pg_mirror::read_local_seq(&conn))
     } else {
         None
@@ -1900,7 +1951,37 @@ fn worker_loop(conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<DbHan
     }
 }
 
-fn lua_worker_loop(conn: Connection, rx: mpsc::Receiver<LuaDbCommand>) {
+/// Runs a script write. With `count`, the write and its PostgreSQL change counter commit together
+/// (see [`crate::pg_script_mirror`]).
+fn script_write<T, E>(
+    conn: &Connection,
+    count: bool,
+    fail: impl Fn(String) -> E,
+    write: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, E> {
+    if !count {
+        return write(conn);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| fail(format!("script write BEGIN failed: {e}")))?;
+    crate::pg_script_mirror::count_write(&tx).map_err(&fail)?;
+    let out = write(&tx)?;
+    tx.commit()
+        .map_err(|e| fail(format!("script write COMMIT failed: {e}")))?;
+    Ok(out)
+}
+
+fn lua_worker_loop(
+    conn: Connection,
+    rx: mpsc::Receiver<LuaDbCommand>,
+    script_writes: Option<crate::pg_script_mirror::ScriptWrites>,
+) {
+    let count = crate::pg_script_mirror::counts_writes(&conn);
+    let written = || {
+        if let Some(w) = &script_writes {
+            w.written();
+        }
+    };
     while let Ok(cmd) = rx.recv() {
         match cmd {
             LuaDbCommand::Query {
@@ -1930,7 +2011,10 @@ fn lua_worker_loop(conn: Connection, rx: mpsc::Receiver<LuaDbCommand>) {
                         reply.send(Err("DbExecute expired in queue and was skipped".to_owned()));
                     continue;
                 }
-                let res = exec_lua_execute(&conn, &resource, &sql, &params).map(|affected| {
+                let res = script_write(&conn, count, std::convert::identity, |c| {
+                    exec_lua_execute(c, &resource, &sql, &params)
+                })
+                .map(|affected| {
                     let id = if affected == 0 {
                         0
                     } else {
@@ -1939,6 +2023,7 @@ fn lua_worker_loop(conn: Connection, rx: mpsc::Receiver<LuaDbCommand>) {
                     (affected, id)
                 });
                 let _ = reply.send(res);
+                written();
             }
             LuaDbCommand::Transaction {
                 resource,
@@ -1954,6 +2039,7 @@ fn lua_worker_loop(conn: Connection, rx: mpsc::Receiver<LuaDbCommand>) {
                     continue;
                 }
                 let _ = reply.send(exec_lua_transaction(&conn, &resource, &steps));
+                written();
             }
             LuaDbCommand::ChangeColumn {
                 resource,
@@ -1969,6 +2055,7 @@ fn lua_worker_loop(conn: Connection, rx: mpsc::Receiver<LuaDbCommand>) {
                     continue;
                 }
                 let _ = reply.send(exec_lua_change_column(&conn, &resource, &change));
+                written();
             }
             LuaDbCommand::KvpGet {
                 resource,
@@ -1999,7 +2086,14 @@ fn lua_worker_loop(conn: Connection, rx: mpsc::Receiver<LuaDbCommand>) {
                     }));
                     continue;
                 }
-                let _ = reply.send(exec_kvp_set(&conn, &resource, &key, &value));
+                let fail = |message| ScriptError::Runtime {
+                    resource: resource.clone(),
+                    message,
+                };
+                let _ = reply.send(script_write(&conn, count, fail, |c| {
+                    exec_kvp_set(c, &resource, &key, &value)
+                }));
+                written();
             }
             LuaDbCommand::KvpDelete {
                 resource,
@@ -2014,7 +2108,14 @@ fn lua_worker_loop(conn: Connection, rx: mpsc::Receiver<LuaDbCommand>) {
                     }));
                     continue;
                 }
-                let _ = reply.send(exec_kvp_delete(&conn, &resource, &key));
+                let fail = |message| ScriptError::Runtime {
+                    resource: resource.clone(),
+                    message,
+                };
+                let _ = reply.send(script_write(&conn, count, fail, |c| {
+                    exec_kvp_delete(c, &resource, &key)
+                }));
+                written();
             }
             LuaDbCommand::KvpList {
                 resource,
@@ -2799,6 +2900,7 @@ fn exec_lua_transaction(
 ) -> Result<Vec<(u64, i64)>, String> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|e| format!("transaction BEGIN failed: {e}"))?;
+    crate::pg_script_mirror::count_write(&tx)?;
     let mut out = Vec::with_capacity(steps.len());
     for (idx, step) in steps.iter().enumerate() {
         let res = if step.query {
@@ -2880,6 +2982,7 @@ fn rebuild_in_transaction(
 ) -> Result<(), String> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|e| format!("column change BEGIN failed: {e}"))?;
+    crate::pg_script_mirror::count_write(&tx)?;
     let table = change.table.to_ascii_lowercase();
     let broken_before = foreign_key_violations(&tx, &table)?;
     run_column_change(
@@ -3231,6 +3334,40 @@ mod tests {
     }
 
     #[test]
+    fn core_writes_are_counted_while_postgres_is_switched_off() {
+        // A database that was used with PostgreSQL once, then started without `database_url`.
+        let path = temp_db("pg-seq-off");
+        let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
+        db.shutdown().unwrap();
+        drop(db);
+        let conn = Connection::open(&path).unwrap();
+        crate::pg_mirror::local_instance_id(&conn).unwrap();
+        drop(conn);
+        let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
+        db.enqueue_upsert_economy(account("cta:offline", 5));
+        db.flush().unwrap();
+        db.shutdown().unwrap();
+        drop(db);
+        // So the next start with PostgreSQL uploads this change instead of pulling over it.
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(crate::pg_mirror::read_local_seq(&conn), 1);
+        drop(conn);
+
+        // A database never used with PostgreSQL counts nothing.
+        let fresh = temp_db("pg-seq-never");
+        let (mut db, _) = ServerDb::open(&fresh, None, None, None).unwrap();
+        db.enqueue_upsert_economy(account("cta:local", 5));
+        db.flush().unwrap();
+        db.shutdown().unwrap();
+        drop(db);
+        let conn = Connection::open(&fresh).unwrap();
+        assert_eq!(crate::pg_mirror::read_local_seq(&conn), 0);
+        drop(conn);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&fresh);
+    }
+
+    #[test]
     fn pg_change_counter_is_written_with_the_batch_and_drives_startup() {
         use crate::pg_mirror::{StartupAction, startup_action};
         let path = temp_db("pg-seq");
@@ -3457,7 +3594,7 @@ mod tests {
         })
         .unwrap();
         tx.send(LuaDbCommand::Shutdown).unwrap();
-        lua_worker_loop(conn, rx);
+        lua_worker_loop(conn, rx, None);
         assert!(reply_rx.recv().unwrap().is_err());
     }
 
@@ -3827,6 +3964,7 @@ mod tests {
         let conn = Connection::open_in_memory().expect("open in-memory sqlite");
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;\
+             CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);\
              CREATE TABLE res_mysql__qc_chk (id INT PRIMARY KEY, bal INT, code TEXT);\
              INSERT INTO res_mysql__qc_chk (id, bal, code) VALUES (1, 50, 'ok');",
         )

@@ -210,7 +210,7 @@ Open `target/docs-site/index.html` in your browser.
 | [DotNet Runtime](dotnet/) | `AmericasM.Runtime` `.NET 8` C# scripting host library |
 | [Voice](crates/americasm-voice/) | Proximity voice chat using Opus & WASAPI recovery |
 | [NUI](crates/americasm-nui/) | WebView2 overlays for resource interfaces |
-| [Server](apps/americasm-server/) | Dedicated server with SQLite or PostgreSQL storage |
+| [Server](apps/americasm-server/) | Dedicated server with SQLite, PostgreSQL, MySQL or MariaDB storage |
 | [Web panel](apps/americasm-webpanel/) | Browser-based server administration |
 | [Launcher & Installer](apps/americasm-installer/) | Direct2D/DirectWrite launcher, setup, signature checks, and delta updates |
 | [Tools](tools/) | CLI (`validate`, `conflicts`, `import-fivem`), packet capture, benchmarks, and docgen |
