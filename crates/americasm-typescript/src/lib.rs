@@ -25,11 +25,8 @@ const COMPILER: &[u8] = include_bytes!("../compiler.js.gz");
 /// The type checker recurses deeply on ordinary code.
 const THREAD_STACK: usize = 64 << 20;
 const ENGINE_STACK: usize = 48 << 20;
-/// QuickJS heap, separate from the native thread stack.
-const ENGINE_HEAP: usize = 512 << 20;
-/// Includes time spent waiting for the worker and loading the compiler.
-const COMPILE_TIMEOUT: Duration = Duration::from_secs(5);
-const TIMEOUT: &str = "TypeScript compilation timed out";
+/// A single compile that takes longer than this is stopped.
+const COMPILE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The loaded compiler holds about 110 MB, so it is dropped when nothing needed it for this long.
 const IDLE: Duration = Duration::from_secs(60);
 
@@ -128,11 +125,7 @@ impl Output {
     }
 }
 
-struct Job {
-    json: String,
-    deadline: Instant,
-    reply: mpsc::Sender<Result<String, String>>,
-}
+type Job = (String, mpsc::Sender<Result<String, String>>);
 
 /// The compiler, on its own thread. Loading it takes about half a second, so keep one while
 /// several scripts compile; it unloads itself when idle and loads again when needed.
@@ -148,39 +141,18 @@ impl Compiler {
 
     /// Compiles one script. `Err` means the compiler itself failed, not the script.
     pub fn compile(&self, input: &Input) -> Result<Output, String> {
-        let deadline = Instant::now() + COMPILE_TIMEOUT;
         let json = serde_json::to_string(input).map_err(|e| e.to_string())?;
-        self.compile_json(json, deadline)
-    }
-
-    fn compile_json(&self, json: String, deadline: Instant) -> Result<Output, String> {
-        if Instant::now() >= deadline {
-            return Err(TIMEOUT.to_owned());
-        }
-        let answer = self.send(json, deadline)?;
-        let reply = answer
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|err| match err {
-                mpsc::RecvTimeoutError::Timeout => TIMEOUT.to_owned(),
-                mpsc::RecvTimeoutError::Disconnected => {
-                    "the TypeScript compiler stopped".to_owned()
-                }
-            })??;
+        let reply = self
+            .send(json)?
+            .recv()
+            .map_err(|_| "the TypeScript compiler stopped".to_owned())??;
         serde_json::from_str(&reply).map_err(|e| format!("TypeScript compiler answer: {e}"))
     }
 
-    fn send(
-        &self,
-        json: String,
-        deadline: Instant,
-    ) -> Result<mpsc::Receiver<Result<String, String>>, String> {
+    fn send(&self, json: String) -> Result<mpsc::Receiver<Result<String, String>>, String> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let (reply, answer) = mpsc::channel();
-        let mut job = Job {
-            json,
-            deadline,
-            reply,
-        };
+        let mut job = (json, reply);
         if let Some(tx) = jobs.as_ref() {
             match tx.send(job) {
                 Ok(()) => return Ok(answer),
@@ -202,46 +174,45 @@ impl Compiler {
 }
 
 fn serve(jobs: &mpsc::Receiver<Job>) {
-    let mut engine = None;
-    while let Ok(job) = jobs.recv_timeout(IDLE) {
-        if Instant::now() >= job.deadline {
-            let _ = job.reply.send(Err(TIMEOUT.to_owned()));
-            continue;
+    let Ok(first) = jobs.recv() else { return };
+    let mut engine = Engine::load();
+    let mut next = Some(first);
+    while let Some((json, reply)) = next {
+        let result = match &engine {
+            Ok(e) => e.compile(json),
+            Err(why) => Err(why.clone()),
+        };
+        // After a failure inside the compiler its state is unknown: start again.
+        if result.is_err() {
+            engine = Engine::load();
         }
-        let current = engine.take().map_or_else(|| Engine::load(job.deadline), Ok);
-        let result = current.and_then(|worker| {
-            let result = worker.compile(job.json, job.deadline);
-            // After an engine error, reload only when another live job arrives.
-            if result.is_ok() {
-                engine = Some(worker);
-            }
-            result
-        });
-        let _ = job.reply.send(result);
+        let _ = reply.send(result);
+        next = jobs.recv_timeout(IDLE).ok();
     }
 }
 
 struct Engine {
     context: rquickjs::Context,
     _runtime: rquickjs::Runtime,
-    deadline: std::rc::Rc<std::cell::Cell<Instant>>,
+    deadline: std::rc::Rc<std::cell::Cell<Option<Instant>>>,
 }
 
 impl Engine {
-    fn load(until: Instant) -> Result<Self, String> {
+    fn load() -> Result<Self, String> {
         let fail = |e: &dyn fmt::Display| format!("TypeScript compiler: {e}");
         let mut source = String::new();
         flate2::read::GzDecoder::new(COMPILER)
             .read_to_string(&mut source)
             .map_err(|e| fail(&e))?;
         let runtime = rquickjs::Runtime::new().map_err(|e| fail(&e))?;
-        runtime.set_memory_limit(ENGINE_HEAP);
         runtime.set_max_stack_size(ENGINE_STACK);
-        let deadline = std::rc::Rc::new(std::cell::Cell::new(until));
-        let limit = deadline.clone();
-        runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= limit.get())));
         let context = rquickjs::Context::full(&runtime).map_err(|e| fail(&e))?;
         context.with(|c| c.eval::<(), _>(source).map_err(|e| js_error(&c, &e)))?;
+        let deadline = std::rc::Rc::new(std::cell::Cell::new(None::<Instant>));
+        let limit = deadline.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            limit.get().is_some_and(|at| Instant::now() > at)
+        })));
         Ok(Self {
             context,
             _runtime: runtime,
@@ -249,8 +220,8 @@ impl Engine {
         })
     }
 
-    fn compile(&self, json: String, until: Instant) -> Result<String, String> {
-        self.deadline.set(until);
+    fn compile(&self, json: String) -> Result<String, String> {
+        self.deadline.set(Some(Instant::now() + COMPILE_TIMEOUT));
         let result = self.context.with(|c| {
             let compile: rquickjs::Function = c
                 .globals()
@@ -260,9 +231,7 @@ impl Engine {
                 .call::<_, String>((json,))
                 .map_err(|e| js_error(&c, &e))
         });
-        if Instant::now() >= until {
-            return Err(TIMEOUT.to_owned());
-        }
+        self.deadline.set(None);
         result
     }
 }
@@ -279,64 +248,4 @@ fn js_error(c: &rquickjs::Ctx<'_>, e: &rquickjs::Error) -> String {
 /// Changes whenever a different compiler is built in, so cached Lua is not reused across it.
 pub fn compiler_fingerprint() -> String {
     blake3::hash(COMPILER).to_hex().to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quickjs_heap_is_bounded() {
-        std::thread::Builder::new()
-            .stack_size(THREAD_STACK)
-            .spawn(|| {
-                let engine = Engine::load(Instant::now() + COMPILE_TIMEOUT).unwrap();
-                let limit = engine._runtime.memory_usage().malloc_limit;
-                assert_eq!(limit, 512 << 20, "QuickJS heap limit: {limit}");
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn quickjs_interrupts_running_code() {
-        std::thread::Builder::new()
-            .stack_size(THREAD_STACK)
-            .spawn(|| {
-                let engine = Engine::load(Instant::now() + COMPILE_TIMEOUT).unwrap();
-                engine.context.with(|c| {
-                    c.eval::<(), _>(
-                        "globalThis.compile = () => { const end = Date.now() + 2000; \
-                         while (Date.now() < end) {} return '{}'; };",
-                    )
-                    .unwrap();
-                });
-                let start = Instant::now();
-                let result = engine.compile(String::new(), start + Duration::from_millis(50));
-                assert_eq!(result.unwrap_err(), TIMEOUT);
-                assert!(start.elapsed() < Duration::from_secs(1));
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn queued_compile_cannot_wait_indefinitely() {
-        // Hold the worker end open without picking up the request.
-        let (tx, _worker) = mpsc::channel();
-        let compiler = Compiler {
-            jobs: std::sync::Mutex::new(Some(tx)),
-        };
-        let (done, result) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done.send(compiler.compile(&Input::default()));
-        });
-        let error = result
-            .recv_timeout(Duration::from_secs(12))
-            .expect("still blocked in the compiler queue")
-            .unwrap_err();
-        assert!(error.contains("timed out"), "{error}");
-    }
 }

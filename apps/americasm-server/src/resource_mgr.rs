@@ -169,7 +169,6 @@ impl TypeScriptStep {
         bundle: &mut ResourceBundle,
         others: &BTreeMap<String, ResourceBundle>,
         write_editor_files: bool,
-        deadline: Option<Instant>,
     ) -> Result<Option<americasm_typescript::Report>, americasm_resources::ResourceError> {
         let node = self.node.read().unwrap_or_else(|e| e.into_inner()).clone();
         if bundle.typescript_scripts().is_empty()
@@ -187,17 +186,15 @@ impl TypeScriptStep {
         }
         let server_runs_node = node.contains(bundle.name());
         self.compiler
-            .compile_until(bundle, others, server_runs_node, deadline)
+            .compile(bundle, others, server_runs_node)
             .map(Some)
     }
 
     fn catalog_step(self) -> americasm_resources::PrepareBundle {
-        Box::new(move |bundle, others, reload| {
-            // A restart is synchronous on the game tick. Share one budget across all scripts.
-            let deadline = reload.then(|| Instant::now() + std::time::Duration::from_secs(3));
+        Box::new(move |bundle, others| {
             *self.others.lock().unwrap_or_else(|e| e.into_inner()) = others.clone();
             let name = bundle.name().to_owned();
-            if let Some(report) = self.compile(bundle, others, true, deadline)? {
+            if let Some(report) = self.compile(bundle, others, true)? {
                 for d in &report.warnings {
                     tracing::warn!("{name}/{d}");
                 }
@@ -217,7 +214,7 @@ impl TypeScriptStep {
         };
         let others = self.others.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // Errors are reported by the restart itself.
-        let _ = self.compile(&mut bundle, &others, false, None);
+        let _ = self.compile(&mut bundle, &others, false);
     }
 }
 

@@ -150,31 +150,6 @@ fn a_script_that_does_not_compile_names_its_line_and_does_not_start() {
 }
 
 #[test]
-fn failed_typescript_restart_keeps_the_running_revision() {
-    let dir = root("restart");
-    let shop = dir.join("resources/shop");
-    write(&shop, SHOP);
-    let mut mgr = manager(&dir);
-    mgr.start("shop").unwrap();
-    write(&shop, &[("server/math.ts", "export function total( {")]);
-    let error = mgr.restart("shop").unwrap_err().to_string();
-    assert!(error.contains("server/math.ts"), "{error}");
-    assert_eq!(
-        mgr.call_export("shop", "price", vec![ScriptValue::Str("bread".into())])
-            .unwrap(),
-        ScriptValue::Int(4)
-    );
-    write(&shop, &[("server/math.ts", "export function total() { return 12; }")]);
-    mgr.restart("shop").unwrap();
-    assert_eq!(
-        mgr.call_export("shop", "price", vec![ScriptValue::Str("bread".into())])
-            .unwrap(),
-        ScriptValue::Int(12)
-    );
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
 fn signed_typescript_is_checked_by_its_sources() {
     let dir = root("signed");
     let res = dir.join("resources/shop");

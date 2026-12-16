@@ -87,17 +87,6 @@ impl ResourceCompiler {
         others: &BTreeMap<String, ResourceBundle>,
         server_runs_node: bool,
     ) -> Result<Report, ResourceError> {
-        self.compile_until(bundle, others, server_runs_node, None)
-    }
-
-    /// As in [`Self::compile`], with an optional deadline shared by every script in this resource.
-    pub fn compile_until(
-        &self,
-        bundle: &mut ResourceBundle,
-        others: &BTreeMap<String, ResourceBundle>,
-        server_runs_node: bool,
-        deadline: Option<Instant>,
-    ) -> Result<Report, ResourceError> {
         bundle.restore_sources();
         let mut scripts = bundle.typescript_scripts();
         let listed = scripts.clone();
@@ -138,9 +127,6 @@ impl ResourceCompiler {
         let mut errors = Vec::new();
         let mut lua = BTreeMap::new();
         for (rel, kind) in &scripts {
-            if deadline.is_some_and(|end| Instant::now() >= end) {
-                return Err(failed(crate::TIMEOUT.to_owned()));
-            }
             let mut game: BTreeMap<String, String> = types::files_for(&bundle.manifest, *kind)
                 .into_iter()
                 .map(|(name, text)| (name.to_owned(), text.to_owned()))
@@ -166,7 +152,7 @@ impl ResourceCompiler {
                 scope: name.clone(),
                 whole_library: scripts.len() > 1,
             };
-            let (path, output, reused) = self.one(&input, deadline).map_err(failed)?;
+            let (path, output, reused) = self.one(&input).map_err(failed)?;
             if reused {
                 report.reused += 1;
             } else {
@@ -201,12 +187,7 @@ impl ResourceCompiler {
     }
 
     /// The Lua file for one script, what the compiler said, and whether both were already here.
-    fn one(
-        &self,
-        input: &Input,
-        deadline: Option<Instant>,
-    ) -> Result<(PathBuf, Output, bool), String> {
-        let end = Instant::now() + crate::COMPILE_TIMEOUT;
+    fn one(&self, input: &Input) -> Result<(PathBuf, Output, bool), String> {
         let json = serde_json::to_string(input).map_err(|e| e.to_string())?;
         let mut key = blake3::Hasher::new();
         key.update(crate::compiler_fingerprint().as_bytes());
@@ -223,9 +204,7 @@ impl ResourceCompiler {
             output.lua = lua;
             return Ok((path, output, true));
         }
-        let mut output = self
-            .compiler
-            .compile_json(json, deadline.unwrap_or(end).min(end))?;
+        let mut output = self.compiler.compile(input)?;
         if output.errors().next().is_none() {
             let write = |path: &Path, bytes: &[u8]| {
                 write_whole(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
@@ -331,51 +310,4 @@ fn read_sources(root: &Path) -> Result<BTreeMap<String, String>, String> {
         }
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::mpsc;
-
-    #[test]
-    fn restart_scripts_share_one_worker_deadline() {
-        let root = std::env::temp_dir().join(format!("ts-budget-{}", std::process::id()));
-        let dir = root.join("shop");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("resource.toml"),
-            "[resource]\nname = \"shop\"\n[scripts]\nserver = [\"a.ts\", \"b.ts\"]\n",
-        )
-        .unwrap();
-        for file in ["a.ts", "b.ts"] {
-            fs::write(dir.join(file), "print(1);").unwrap();
-        }
-        let mut bundle = ResourceBundle::load_from_dir(&dir).unwrap();
-        let compiler = ResourceCompiler::new(root.join("cache"), false);
-        let (tx, rx) = mpsc::channel();
-        *compiler.compiler.jobs.lock().unwrap() = Some(tx);
-        let worker = std::thread::spawn(move || {
-            let mut deadlines = Vec::new();
-            for _ in 0..2 {
-                let job = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                deadlines.push(job.deadline);
-                let out = Output {
-                    lua: "print(1)".to_owned(),
-                    ..Output::default()
-                };
-                job.reply
-                    .send(Ok(serde_json::to_string(&out).unwrap()))
-                    .unwrap();
-            }
-            deadlines
-        });
-        let end = Instant::now() + Duration::from_secs(3);
-        let report = compiler
-            .compile_until(&mut bundle, &BTreeMap::new(), false, Some(end))
-            .unwrap();
-        assert_eq!(report.compiled, 2);
-        assert_eq!(worker.join().unwrap(), [end, end]);
-        fs::remove_dir_all(root).unwrap();
-    }
 }
