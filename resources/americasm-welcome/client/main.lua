@@ -2,6 +2,29 @@
 
 local open = false
 local focusOwned = false
+-- A card that arrived while a blocking UI was up (the ASX character selector). It opens once
+-- that UI is done, so it never covers the selector or takes its input.
+local waitingCard = nil
+local waiting = false
+
+local function started(name)
+    if type(GetResourceState) ~= "function" then
+        return false
+    end
+    local ok, state = pcall(GetResourceState, name)
+    return ok and state == "started"
+end
+
+-- The ASX selector is up until a character is loaded.
+local function characterSelectPending()
+    if not started("asx-multichar") or not started("asx-core") then
+        return false
+    end
+    local ok, loaded = pcall(function()
+        return exports["asx-core"]:IsPlayerLoaded()
+    end)
+    return ok and loaded == false
+end
 
 local function otherNuiOwnsFocus()
     if focusOwned then
@@ -13,7 +36,7 @@ local function otherNuiOwnsFocus()
             return true
         end
     end
-    return false
+    return characterSelectPending()
 end
 
 local function resourceRunning(name)
@@ -69,13 +92,33 @@ RegisterNetEvent("americasm:welcome:show", function(content)
             end
         end
     end
-    setOpen(true, {
+    local card = {
         title = tostring(content.title or ""),
         message = tostring(content.message or ""),
         rules = type(content.rules) == "table" and content.rules or {},
         link = tostring(content.link or ""),
         keys = keys,
-    })
+    }
+    if setOpen(true, card) or not otherNuiOwnsFocus() then
+        return
+    end
+    waitingCard = card
+    if waiting or type(CreateThread) ~= "function" or type(Wait) ~= "function" then
+        return
+    end
+    waiting = true
+    CreateThread(function()
+        while waitingCard ~= nil do
+            Wait(1000)
+            if waitingCard ~= nil and not otherNuiOwnsFocus() then
+                local nextCard = waitingCard
+                if setOpen(true, nextCard) or not otherNuiOwnsFocus() then
+                    waitingCard = nil
+                end
+            end
+        end
+        waiting = false
+    end)
 end)
 
 -- Tell the server this client can show the card now (see the server's ready handler).
@@ -101,6 +144,7 @@ end
 
 AddEventHandler("onResourceStop", function(resName)
     if resName == "americasm-welcome" then
+        waitingCard = nil
         setOpen(false, nil, true)
     end
 end)
