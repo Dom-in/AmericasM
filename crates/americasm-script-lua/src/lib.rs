@@ -402,6 +402,7 @@ struct BridgeState {
     next_entity_id: u32,
     db_bridge: Option<Arc<dyn DbBridge>>,
     http_bridge: Option<Arc<dyn HttpBridge>>,
+    net_event_limiter: Option<Arc<americasm_scripting::NetEventLimiter>>,
     websocket_bridge: Option<Arc<dyn WebSocketBridge>>,
     /// Finished callback-form `PerformHttpRequest` answers, filled off the tick thread.
     http_results: Arc<Mutex<VecDeque<(Arc<str>, u64, HttpResponse)>>>,
@@ -500,6 +501,7 @@ impl Default for BridgeState {
             next_entity_id: 1,
             db_bridge: None,
             http_bridge: None,
+            net_event_limiter: None,
             websocket_bridge: None,
             http_results: Arc::new(Mutex::new(VecDeque::new())),
             economy_bridge: None,
@@ -641,6 +643,9 @@ impl BridgeState {
         }
         if let Some(http) = host.http_bridge() {
             self.http_bridge = Some(http);
+        }
+        if let Some(limiter) = host.net_event_limiter() {
+            self.net_event_limiter = Some(limiter);
         }
         if let Some(econ) = host.economy_bridge() {
             self.economy_bridge = Some(econ);
@@ -3446,6 +3451,37 @@ impl LuaScriptRuntime {
                         r.total_event_handlers += 1;
                     }
                     Ok(())
+                })?,
+            )?;
+        }
+
+        // 2b. `SetNetEventRateLimit(name, count, windowMs)`
+        if self.side == ScriptSide::Server {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "SetNetEventRateLimit",
+                lua.create_function(move |_, (name, count, window): (Value, Value, Value)| {
+                    let integer = |what: &str, v: &Value| match v {
+                        Value::Integer(n) => Ok(*n),
+                        Value::Number(f) if f.is_finite() && f.fract() == 0.0 => Ok(*f as i64),
+                        _ => Err(mlua::Error::RuntimeError(format!(
+                            "SetNetEventRateLimit: {what} must be a whole number"
+                        ))),
+                    };
+                    let Value::String(name) = &name else {
+                        return Err(mlua::Error::RuntimeError(
+                            "SetNetEventRateLimit: the event name must be a string".to_owned(),
+                        ));
+                    };
+                    let (count, window) =
+                        (integer("count", &count)?, integer("windowMs", &window)?);
+                    let Some(limiter) = bridge.lock_recover().net_event_limiter.clone() else {
+                        return Ok(());
+                    };
+                    limiter
+                        .set(&res, &name.to_str()?, count, window)
+                        .map_err(mlua::Error::RuntimeError)
                 })?,
             )?;
         }

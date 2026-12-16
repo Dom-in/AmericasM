@@ -19,6 +19,7 @@ pub mod host;
 pub mod instance_world_api;
 pub mod kvp;
 pub mod mysql_compat;
+pub mod net_event_limits;
 pub mod notice;
 pub mod ownership;
 pub mod persistent_scheduler;
@@ -72,6 +73,7 @@ pub use kvp::{
     MAX_SERVER_KVP_KEYS_PER_RESOURCE, validate_kvp_key, validate_kvp_prefix, validate_kvp_resource,
     validate_kvp_value,
 };
+pub use net_event_limits::{EVENT_NET_EVENT_RATE_LIMITED, NetEventLimiter, NetEventVerdict};
 pub use notice::{EVENT_NOTIFY, HudNotice, NoticeKind};
 pub use ownership::{DisposalReport, OwnedHandle, OwnedKind, ResourceOwnershipRegistry};
 pub use persistent_scheduler::{
@@ -1032,6 +1034,11 @@ pub trait ScriptHostApi: Send + Sync {
     fn purge_persistent_tasks_for_resource(&self, resource: &str) -> usize {
         self.persistent_task_bridge()
             .map_or(0, |b| b.purge_resource_jobs(resource))
+    }
+
+    /// The per-event limits server scripts set (`SetNetEventRateLimit`).
+    fn net_event_limiter(&self) -> Option<Arc<NetEventLimiter>> {
+        None
     }
 
     /// Enqueues a `playerConnecting` deferral lifecycle action (`defer`/`update`/`done`).

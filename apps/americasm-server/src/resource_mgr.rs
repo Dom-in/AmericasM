@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use americasm_proto::{
     AsiReleaseSignature, BagTarget, BagValue, PlayerId, PlayerIdentity, ShopZone, StateBagStore,
@@ -20,8 +21,9 @@ use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_script_wasm::{WasmSandboxConfig, WasmScriptRuntime};
 use americasm_scripting::{
-    AceEngine, CapabilityPolicy, DbBridge, DeferralAction, EconomyBridge, HttpBridge,
-    InMemoryHostApi, OutboundEvent, PersistentTaskBridge, ResourceMetrics, RoutingBucketOp,
+    AceEngine, CapabilityPolicy, DbBridge, DeferralAction, EVENT_NET_EVENT_RATE_LIMITED,
+    EconomyBridge, HttpBridge, InMemoryHostApi, NetEventVerdict, OutboundEvent,
+    PersistentTaskBridge, ResourceMetrics, RoutingBucketOp,
     ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
     TypedEventRegistry, decode_script_args, resource_db_table_prefix,
 };
@@ -799,6 +801,9 @@ impl ResourceManager {
     /// Dispatches the server-originated `playerDropped(src, reason)` event to all running server Lua VMs
     /// (uses `source: None` so untrusted clients cannot spoof `playerDropped` via `RegisterNetEvent`).
     pub fn dispatch_player_dropped(&mut self, player_id: PlayerId, reason: &str) {
+        if let Some(limiter) = self.host.net_event_limiter() {
+            limiter.remove_player(player_id);
+        }
         if self.catalog.running().is_empty() {
             return;
         }
@@ -1201,6 +1206,31 @@ impl ResourceManager {
             .dispatch_command_checked(source, is_admin, command, args, raw, &self.host);
         self.host.set_active_origin_player(prev_origin);
         res
+    }
+
+    /// Counts a client->server NetEvent against the limits scripts set with
+    /// `SetNetEventRateLimit`. A dropped one must not be dispatched.
+    pub fn check_net_event_limit(
+        &self,
+        sender_id: PlayerId,
+        name: &str,
+        now: Instant,
+    ) -> NetEventVerdict {
+        self.host
+            .net_event_limiter()
+            .map_or(NetEventVerdict::Allow, |l| l.check(sender_id, name, now))
+    }
+
+    /// Dispatches the server-originated `onNetEventRateLimited(player, eventName)` event.
+    pub fn dispatch_net_event_rate_limited(&mut self, player_id: PlayerId, name: &str) {
+        let _ = self.dispatch_event_all(&ScriptEvent {
+            name: EVENT_NET_EVENT_RATE_LIMITED.to_owned(),
+            source: None,
+            args: vec![
+                ScriptValue::Int(i64::from(player_id.raw())),
+                ScriptValue::Str(name.to_owned()),
+            ],
+        });
     }
 
     /// Dispatches a client->server NetEvent to all loaded VMs listening via `RegisterNetEvent`.

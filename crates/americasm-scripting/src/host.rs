@@ -977,6 +977,7 @@ struct HostState {
     shop_zones_version: u64,
     db_bridge: Option<Arc<dyn DbBridge>>,
     http_bridge: Option<Arc<dyn HttpBridge>>,
+    net_event_limiter: Arc<crate::NetEventLimiter>,
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
     persistent_task_bridge: Option<Arc<dyn PersistentTaskBridge>>,
     kvp_bridge: Arc<dyn KvpBridge>,
@@ -1087,6 +1088,7 @@ impl InMemoryHostApi {
                 shop_zones_version: 1,
                 db_bridge: None,
                 http_bridge: None,
+                net_event_limiter: Arc::default(),
                 economy_bridge: None,
                 persistent_task_bridge: None,
                 kvp_bridge: Arc::new(InMemoryKvpStore::default()),
@@ -3056,6 +3058,12 @@ impl ScriptHostApi for InMemoryHostApi {
         self.inner.lock().expect("host lock").db_bridge.clone()
     }
 
+    fn net_event_limiter(&self) -> Option<Arc<crate::NetEventLimiter>> {
+        Some(Arc::clone(
+            &self.inner.lock().expect("host lock").net_event_limiter,
+        ))
+    }
+
     fn http_bridge(&self) -> Option<Arc<dyn HttpBridge>> {
         self.inner.lock().expect("host lock").http_bridge.clone()
     }
@@ -3661,6 +3669,7 @@ impl ScriptHostApi for InMemoryHostApi {
         st.instance_env_ops.purge_resource(resource);
         st.instance_var_ops.purge_resource(resource);
         st.kvp_find_handles.clear_resource(resource);
+        st.net_event_limiter.remove_resource(resource);
         st.resource_capabilities.remove(resource);
         let _ = st.ace.lock().expect("ace lock").revoke_resource(resource);
         for (_, kind) in &report.disposed {
