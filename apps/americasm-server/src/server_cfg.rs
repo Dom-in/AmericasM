@@ -88,9 +88,25 @@ const CFG_NAME_ALIASES: &[(&str, &str)] = &[
 ];
 
 /// Settings `set <name> <value>` changes too, instead of storing a convar: the whitelist switch,
-/// and a token that scripts could read if it became a convar.
+/// the server list settings (an owner who writes `set sv_privacy true` must not stay public), and
+/// a token that scripts could read if it became a convar.
+const CFG_SET_SETTINGS: &[&str] = &[
+    "sv_whitelist",
+    "webapi_players_token",
+    "sv_webapi_players_token",
+    "sv_icon_url",
+    "sv_banner_url",
+    "sv_description",
+    "sv_website",
+    "sv_discord",
+    "sv_privacy",
+    "sv_privacy_player",
+    "sv_privacy_join_epoch",
+];
+
+/// Whether `set <name> <value>` changes a setting (see [`CFG_SET_SETTINGS`]).
 pub fn set_changes_setting(name: &str) -> bool {
-    ["sv_whitelist", "webapi_players_token", "sv_webapi_players_token"]
+    CFG_SET_SETTINGS
         .iter()
         .any(|n| n.eq_ignore_ascii_case(name.trim()))
 }
@@ -896,6 +912,19 @@ visibility public
 # sv_masterlist "https://americasm.tech"
 # Optional public ip:port advertised to the masterlist:
 # sv_endpoint "203.0.113.10:30120"
+# Server list page (all optional). Links must be public https:// addresses:
+# sv_icon_url "https://cdn.example.com/myserver/icon.png"
+# sv_banner_url "https://cdn.example.com/myserver/banner.jpg"
+# sv_description "Serious RP, custom jobs and cars."
+# sv_website "https://example.com"
+# sv_discord "https://discord.gg/example"
+# sv_privacy hides this server's IP address and port on the list and publishes a join link
+# instead (printed in the console). Player names stay on this server: the list only gets
+# "Player" once per connected player. Set sv_privacy_player false to publish the real names.
+# Raise sv_privacy_join_epoch to get a new join link; the old one stops working.
+sv_privacy false
+# sv_privacy_player false
+sv_privacy_join_epoch 0
 # true: only identities on the whitelist may join. `add_whitelist cta:<id>` adds one. Change it
 # while the server runs with `sv_whitelist true|false` in the console; this line is updated.
 sv_whitelist false
@@ -1187,6 +1216,9 @@ mod tests {
             description,
             website,
             discord,
+            privacy,
+            privacy_player,
+            privacy_join_epoch,
             ensured_resources,
             convars,
             replicated_convars,
@@ -1257,7 +1289,7 @@ mod tests {
             webapi_dynamic, webapi_players_token, server_icon, asset_cdn_url, admin_api_token,
             webpanel_delegation_token, admin_api_bind, web_panel_bind, config_path,
             masterlist_url, public_endpoint, tags, icon_url, banner_url, description, website,
-            discord, ensured_resources, convars, replicated_convars, server_info_convars,
+            discord, privacy, privacy_player, privacy_join_epoch, ensured_resources, convars, replicated_convars, server_info_convars,
             story_switches, visibility, preset, enable_police, enable_wanted_police,
             enable_npc_encounters, traffic_density, ped_density, onesync_population_mode,
             blip_mode, enable_pvp, purge_story_hud, weather, time_hour, time_minute,
