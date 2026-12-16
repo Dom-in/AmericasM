@@ -10,7 +10,10 @@
 - **Server game files ask first.** The first time a server wants to load its own cars, maps or models into your game, the loading screen asks you (Allow / Play without them) and remembers your answer for that server. Servers verified on the server list skip the question.
 - **Switching servers.** Once a server's own game files are loaded, the game can't unload them. Joining a different server now asks you to restart the game, instead of carrying the first server's files over. Rejoining the same server works as before.
 - **Slow or far servers.** Server downloads that time out or drop are tried again, so a first join on a busy server no longer leaves resources unloaded.
-- **Roleplay (ASX) servers.** A new player with no characters sees the character slots instead of an empty screen. The creator waits for the identity form, no longer opens a name box on top of the creator, and a new character starts at the spawn you picked.
+- **Roleplay (ASX) servers.** A new player with no characters sees the character slots instead of an empty screen. The creator waits for the identity form, no longer opens a name box on top of the creator, and a new character starts at the spawn you picked instead of being pulled back to the creator. The welcome card waits until you have picked a character, so it no longer covers the character selector.
+- **Client console (F8).** Press F8 for the client console: set and save console variables (`set`, `seta`), bind commands to keys (`bind`, `unbind`), and show the FPS counter, frame stats or the netgraph. Developer tools such as `resmon` need developer mode, which a server turns on with `setr sv_devMode true`. A server can't change your own console settings.
+- **Server page in the launcher.** Clicking a server in the launcher opens its own page, like on the website, with the players online, the resources it runs and the Connect button.
+- **Download cache.** Scripts and pages from servers are kept in a separate, scrambled cache, so the download cache can now use up to twice the disk space (up to 4 GB each for game files and for scripts).
 - **Teleports.** A teleport you make yourself is no longer undone a moment later.
 - **Fullscreen.** A fix for server pages and menus that stopped drawing when the game runs in exclusive fullscreen.
 - **Launcher.** The launcher opens on the server list once the setup checklist is done. Setup and the launcher call the VODKA (or other host) folder the "Launcher folder", and the folder with the game itself the "Game files folder".
@@ -36,6 +39,10 @@
 - **Script data in PostgreSQL.** With a database server, the tables and key-value data scripts create are stored there too, so moving a server to another machine keeps them.
 - **An invalid `database_url`** is reported instead of quietly falling back to the local file.
 - **Connect page.** `connect_page = false` turns the browser connect page on the game port off.
+- **Web API for server lists, on by default.** The game port and the asset port answer `/info.json`, `/players.json` and `/dynamic.json` for server lists and status bots. Only public settings are shown, and player names only with `webapi_players_token`. Turn each one off with `webapi_info = false`, `webapi_players = false` or `webapi_dynamic = false`.
+- **Whitelist switch.** `sv_whitelist true|false` in `server.cfg`, the server console, RCON or the panel console turns whitelist-only access on or off while the server runs. It is saved to `server.toml`, and players already in the server stay.
+- **Faster restarts.** The server keeps the file hashes of its resources in `cache/`, so a restart doesn't read big game files again.
+- **Node.js resources.** TypeScript files and `import` work in Node resources, and a Node resource whose script has exited no longer holds up the server.
 - **Security.** On Linux, new `server.toml` files, databases and backups can be read by their owner only. Behind a trusted reverse proxy, the panel counts wrong logins per visitor instead of locking everyone out (`AMERICASM_WEBPANEL_TRUSTED_PROXIES`). Installing from the Scripts page uses one fixed commit, so files can't change between review and install.
 - **Resource monitor** shows the client tick reports from players again.
 
