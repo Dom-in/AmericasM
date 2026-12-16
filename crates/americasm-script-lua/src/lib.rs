@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+mod audio_lua;
 mod blip_lua;
 mod hash_literals;
 mod natives_lua;
@@ -974,6 +975,9 @@ impl BridgeState {
                 }
                 ClientWorldOp::DiscordPresence(op) => {
                     host.set_discord_presence(&res, op)?;
+                }
+                ClientWorldOp::AudioStream { op, .. } => {
+                    host.audio_stream(&res, op)?;
                 }
             }
         }
@@ -3678,6 +3682,8 @@ impl LuaScriptRuntime {
             self.install_natives(&globals, lua)?;
             // 8e. Discord Rich Presence: `SetDiscordAppId`, `SetRichPresence` and friends.
             self.install_discord_presence(&globals, lua, &res_arc)?;
+            // 8f. Audio streams and the game's radio: `PlayAudioStream`, `GetPlayerRadioState`.
+            self.install_audio_streams(&globals, lua, &res_arc)?;
         }
         // 8c. The world clock and weather: `SetWorldTime`, `SetWorldWeather`, `FreezeWorldTime`
         //     (server only), `GetWorldTime`, `GetWorldWeather` (both sides).

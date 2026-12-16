@@ -70,6 +70,40 @@ SOFTWARE.
 
 ---
 
+## c4k3ss/GTA-VI-Spotify-Radio
+
+- **Repository:** https://github.com/c4k3ss/GTA-VI-Spotify-Radio
+- **License:** MIT License
+- **Used for:**
+  - the layout of the game's radio object on build 1.0.2.1 (where the game keeps it, its vtable, and the offsets of the current station, the player's vehicle, the on flag and a station's name hash) that `crates/americasm-client-asi/src/game_radio.rs` reads for `GetPlayerRadioState`;
+  - the server's station on the radio wheel (`SetCustomRadioStation`) in `crates/americasm-client-asi/src/custom_radio/`: copying an idle station onto the wheel, its wheel row and name through the game's row scan and text lookup, the song text helpers, the station's picture on the wheel (a texture slot of our own answered only to the wheel's lookups), and playing a stream through the game's wave player in place of the station's carrier song. `patch.rs`, `station.rs`, `icon.rs` and `mixer.rs` there are adapted from that project's `hook.rs`, `setup.rs`, `icon.rs`, `songs.rs` and `inject.rs`; the game addresses and offsets come from it.
+
+```text
+MIT License
+
+Copyright (c) 2026 c4k3ss
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
 ## Geckomacabre/vimp and ReVIved-MP (research reference only)
 
 - **Repositories:** https://github.com/Geckomacabre/vimp (commit `c4a47fe`, GPL-3.0), which credits ReVIved-MP (DerpyLeader) for several findings.

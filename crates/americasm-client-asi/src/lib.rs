@@ -65,6 +65,8 @@ pub mod open_interiors;
 pub mod police_quiet;
 pub mod presentation_playback;
 pub mod process_audio;
+pub mod custom_radio;
+pub mod game_radio;
 pub mod game_volume;
 pub mod script_audio;
 pub mod process_mem;

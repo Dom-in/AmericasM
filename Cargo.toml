@@ -65,6 +65,10 @@ lewton = "0.10.2"
 memchr = "2.8.3"
 mlua = { version = "0.10.5", features = ["lua54", "vendored", "serialize", "send"] }
 opus-pure = "0.2.4"
+# Audio stream decoding (MP3, AAC): pure Rust, the same in the game under Windows, Wine and Proton.
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "aac", "isomp4"] }
+# Radio wheel icons from resources (PNG): pure Rust, the same under Windows, Wine and Proton.
+png = "0.17"
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
