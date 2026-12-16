@@ -3172,6 +3172,14 @@ const ENDED_SESSION_HOLD: Duration = Duration::from_secs(15);
 const ENDED_SESSION_RESEND_GAP: Duration = Duration::from_millis(100);
 const ENDED_SESSION_MAX_RESENDS: u8 = 40;
 
+type StagedRestart = (americasm_resources::ResourceBundle, americasm_resources::ManifestDiff);
+
+struct TypeScriptRestart {
+    name: String,
+    revision: u32,
+    worker: std::thread::JoinHandle<Result<StagedRestart, String>>,
+}
+
 pub struct Server {
     config: ServerConfig,
     socket: Arc<UdpSocket>,
@@ -3232,6 +3240,8 @@ pub struct Server {
     /// Restarts resources whose files changed (`hot_reload` / `--dev`).
     hot_reload: crate::hot_reload::HotReloader,
     hot_reload_synced_at: Option<Instant>,
+    queued_restarts: VecDeque<String>,
+    active_restart: Option<TypeScriptRestart>,
     pending_resource_config_applies:
         Arc<Mutex<Vec<(String, BTreeMap<String, americasm_resources::ConfigValue>)>>>,
     asset_http: Option<AssetHttpServer>,
@@ -3858,7 +3868,9 @@ impl Server {
             americasm_script_cs::default_runtime_dir(),
         );
         resource_mgr.set_node_resources(&config.allow_node_resources, &config.node_path);
-        hot_reload.set_prewarm(resource_mgr.typescript_prewarm());
+        if !config.require_signed_resources {
+            hot_reload.set_prewarm(resource_mgr.typescript_prewarm());
+        }
         if !config.allow_node_resources.is_empty() {
             tracing::warn!(
                 resources = ?config.allow_node_resources,
@@ -4363,6 +4375,8 @@ impl Server {
             webhook,
             hot_reload,
             hot_reload_synced_at: None,
+            queued_restarts: VecDeque::new(),
+            active_restart: None,
             resource_mgr,
             pending_resource_config_applies,
             asset_http,
@@ -5546,6 +5560,7 @@ impl Server {
         let now = Instant::now();
         self.sync_script_snapshot();
         let stopped = self.resource_mgr.stop(name).map_err(|e| e.to_string())?;
+        self.queued_restarts.retain(|queued| queued != name);
         self.flush_script_outputs(now);
         if stopped {
             self.discard_deferred_manifest(name);
@@ -5794,9 +5809,67 @@ impl Server {
         }
     }
 
+    fn queue_typescript_restart(&mut self, name: &str) -> bool {
+        if !self.config.require_signed_resources {
+            return false;
+        }
+        let catalog = self.resource_mgr.catalog();
+        let Some(bundle) = catalog.running().get(name).or_else(|| catalog.discovered().get(name)) else {
+            return false;
+        };
+        if bundle.typescript_scripts().is_empty() {
+            return false;
+        }
+        if !self.queued_restarts.iter().any(|queued| queued == name) {
+            self.queued_restarts.push_back(name.to_owned());
+        }
+        true
+    }
+
+    fn poll_typescript_restarts(&mut self, now: Instant) {
+        if let Some(active) = &self.active_restart {
+            if !active.worker.is_finished() {
+                return;
+            }
+            let Some(job) = self.active_restart.take() else { return };
+            let name = job.name;
+            let result = job.worker.join().unwrap_or_else(|_| Err("compiler worker panicked".into()))
+                .and_then(|staged| {
+                    if self.manifest_revision != job.revision {
+                        return Err("resource set changed during compilation, retry restart".into());
+                    }
+                    self.sync_script_snapshot();
+                    let diff = self.resource_mgr.apply_restart(&name, staged).map_err(|e| e.to_string())?;
+                    self.publish_restart(&name, &diff, now);
+                    Ok(())
+                });
+            if let Err(error) = result {
+                self.log_buffer.push("ERROR", "resources", format!("restart '{name}' failed: {error}"));
+                tracing::warn!(resource = %name, %error, "TypeScript restart failed");
+            }
+        }
+        if let Some(name) = self.queued_restarts.pop_front() {
+            let catalog = self.resource_mgr.reload_snapshot();
+            let target = name.clone();
+            match std::thread::Builder::new().name("ts-restart".into()).spawn(move || {
+                catalog.stage_reload_resource(&target).map_err(|e| e.to_string())
+            }) {
+                Ok(worker) => self.active_restart = Some(TypeScriptRestart {
+                    name,
+                    revision: self.manifest_revision,
+                    worker,
+                }),
+                Err(error) => {
+                    self.log_buffer.push("ERROR", "resources", format!("restart '{name}' failed: {error}"));
+                }
+            }
+        }
+    }
+
     /// Hands the running resources' folders to the hot-reload watcher and restarts the ones whose
     /// files changed. Disk access happens on the watcher thread, never here.
     fn poll_hot_reload(&mut self, now: Instant) {
+        self.poll_typescript_restarts(now);
         if !self.hot_reload.enabled() {
             self.hot_reload_synced_at = None;
             return;
@@ -5817,6 +5890,9 @@ impl Server {
         }
         for name in self.hot_reload.drain() {
             if !self.resource_mgr.catalog().is_running(&name) {
+                continue;
+            }
+            if self.queue_typescript_restart(&name) {
                 continue;
             }
             let line = match self.restart_resource(&name) {
@@ -5862,6 +5938,11 @@ impl Server {
         let now = Instant::now();
         self.sync_script_snapshot();
         let diff = self.resource_mgr.restart(name).map_err(|e| e.to_string())?;
+        self.publish_restart(name, &diff, now);
+        Ok(diff)
+    }
+
+    fn publish_restart(&mut self, name: &str, diff: &americasm_resources::ManifestDiff, now: Instant) {
         self.flush_script_outputs(now);
         self.log_buffer.push(
             "INFO",
@@ -5894,7 +5975,6 @@ impl Server {
         if name.eq_ignore_ascii_case("americasm-loadingscreen") {
             self.reload_loading_screen_from_config(now);
         }
-        Ok(diff)
     }
 
     fn build_resource_started_payload(&self, res_name: &str) -> Vec<u8> {
@@ -7273,6 +7353,10 @@ impl Server {
                     format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json_str(&err)),
                 ),
             },
+            AdminApiRequest::RestartResource { resource } if self.queue_typescript_restart(&resource) => {
+                self.audit_log.record("admin_http", "restart_resource", &resource, "queued");
+                (202, r#"{"ok":true,"queued":true}"#.to_owned())
+            }
             AdminApiRequest::RestartResource { resource } => match self.restart_resource(&resource)
             {
                 Ok(diff) => {
@@ -9596,6 +9680,9 @@ impl Server {
                 Ok(false) => (format!("Resource '{name}' is not running."), false),
                 Err(err) => (format!("Failed to stop '{name}': {err}"), false),
             },
+            ServerCommand::Restart(name) if self.queue_typescript_restart(&name) => {
+                (format!("Queued restart of '{name}'."), false)
+            }
             ServerCommand::Restart(name) => match self.restart_resource(&name) {
                 Ok(diff) => (
                     format!(

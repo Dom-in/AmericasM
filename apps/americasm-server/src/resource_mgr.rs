@@ -630,6 +630,10 @@ impl ResourceManager {
             .set_prepare(self.typescript.clone().catalog_step());
     }
 
+    pub(crate) fn reload_snapshot(&self) -> ResourceCatalog {
+        self.catalog.reload_snapshot(self.typescript.clone().catalog_step())
+    }
+
     /// Compiles the TypeScript of the resource in a folder, for a thread other than the game
     /// loop: a restart right after reuses the Lua.
     pub fn typescript_prewarm(&self) -> crate::hot_reload::Prewarm {
@@ -1127,10 +1131,16 @@ impl ResourceManager {
         if !self.catalog.discovered().contains_key(name) && !self.catalog.is_running(name) {
             let _ = self.catalog.refresh();
         }
-        let was_running = self.catalog.is_running(name);
+        let staged = self.catalog.stage_reload_resource(name)?;
+        self.apply_restart(name, staged)
+    }
 
-        // Stage and pre-validate replacement BEFORE retiring any active working revision.
-        let (bundle, diff) = self.catalog.stage_reload_resource(name)?;
+    pub(crate) fn apply_restart(
+        &mut self,
+        name: &str,
+        (bundle, diff): (ResourceBundle, ManifestDiff),
+    ) -> Result<ManifestDiff, ScriptError> {
+        let was_running = self.catalog.is_running(name);
         self.check_db_namespace_unique(name)?;
         // Same gate as `start()`: a hot-reload must not load tampered or never-signed code.
         self.verify_bundle_signature(&bundle, name)?;
