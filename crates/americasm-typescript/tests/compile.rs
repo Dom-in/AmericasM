@@ -8,6 +8,16 @@ const TYPES: &str = "declare function print(...args: any[]): void;\n\
     declare function report(value: unknown): void;\n\
     declare function split(text: string): LuaMultiReturn<[string, string]>;\n";
 
+/// A server script checked against the real shared and server types.
+fn files_with_types(files: &[(&str, &str)]) -> Input {
+    let mut i = input(files[0].0, files);
+    i.types = BTreeMap::from([
+        ("shared.d.ts".to_owned(), include_str!("../../../sdk/typescript/shared.d.ts").to_owned()),
+        ("server.d.ts".to_owned(), include_str!("../../../sdk/typescript/server.d.ts").to_owned()),
+    ]);
+    i
+}
+
 fn input(entry: &str, files: &[(&str, &str)]) -> Input {
     Input {
         files: files
@@ -19,7 +29,7 @@ fn input(entry: &str, files: &[(&str, &str)]) -> Input {
         strict: true,
         check: true,
         jsx_factory: "h".to_owned(),
-        blocked: Vec::new(),
+        ..Input::default()
     }
 }
 
@@ -164,6 +174,51 @@ try { throw new Error("boom"); } catch (e) { report((e as Error).message); }
         ..wrong
     };
     assert_eq!(compile(&unchecked).diagnostics, []);
+
+    // Scripts of one resource know each other's globals, share imported files, and can hand each
+    // other a Map. A type from a server file is fine: types do not reach the Lua.
+    let files = [
+        ("shared/config.ts", "const Config = { max: 3 };\n"),
+        ("shared/store.ts", "export const store = new Map<string, number>();\n"),
+        ("server/db.ts", "export interface Row { n: number }\nexport const KEY = \"db-secret\";\n"),
+        (
+            "client/a.ts",
+            "import { store } from \"../shared/store\";\nstore.set(\"a\", Config.max);\n",
+        ),
+        (
+            "client/b.ts",
+            "import { store } from \"../shared/store\";\nimport type { Row } from \"../server/db\";\n\
+             const row: Row = { n: 0 };\nfor (const [k, v] of store) report(k + v + row.n);\n",
+        ),
+    ];
+    let mut lua = String::new();
+    for (entry, visible) in [
+        ("shared/config.ts", vec![]),
+        ("client/a.ts", vec!["shared/config.ts", "client/b.ts"]),
+        ("client/b.ts", vec!["shared/config.ts", "client/a.ts"]),
+    ] {
+        let out = compile(&Input {
+            visible: visible.into_iter().map(str::to_owned).collect(),
+            blocked: vec!["server/db.ts".to_owned()],
+            whole_library: true,
+            scope: "shop".to_owned(),
+            ..input(entry, &files)
+        });
+        assert_eq!(out.diagnostics, [], "{entry}");
+        assert!(!out.lua.contains("db-secret"), "{entry}");
+        lua += &format!("(function(...)\n{}end)();\n", out.lua);
+    }
+    let all = Output {
+        lua,
+        ..Output::default()
+    };
+    assert_eq!(run(&all).unwrap(), ["a30"]);
+
+    // `print` and `console.log` are known and both print.
+    let shared = files_with_types(&[("server/log.ts", "print(\"a\", 1);\nconsole.log(\"b\");\n")]);
+    let out = compile(&shared);
+    assert_eq!(out.diagnostics, []);
+    assert_eq!(out.lua.matches("print(").count(), 2, "{}", out.lua);
 
     // A syntax error is an error, checked or not.
     let broken = Input {

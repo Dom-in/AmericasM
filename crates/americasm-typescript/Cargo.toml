@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+americasm-resources.workspace = true
+americasm-scripting.workspace = true
 blake3.workspace = true
 flate2.workspace = true
 rquickjs.workspace = true

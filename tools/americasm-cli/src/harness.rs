@@ -697,11 +697,26 @@ pub fn run_resource_tests_profiled(
     // Resolve static @<dep>/<path> imports in topological order.
     let mut loaded_bundles: BTreeMap<String, ResourceBundle> = BTreeMap::new();
     let mut ordered_bundles: Vec<ResourceBundle> = Vec::with_capacity(load_order.len());
+    let mut typescript = None;
     for name in &load_order {
         let mut bundle = pool
             .get(name)
             .cloned()
             .ok_or_else(|| format!("missing bundle '{name}'"))?;
+        if !bundle.typescript_scripts().is_empty() {
+            let compiler = typescript.get_or_insert_with(|| {
+                americasm_typescript::ResourceCompiler::new(
+                    std::env::temp_dir().join("americasm-cli-typescript"),
+                    true,
+                )
+            });
+            let report = compiler
+                .compile(&mut bundle, &pool, false)
+                .map_err(|e| e.to_string())?;
+            for line in report.lines(name) {
+                eprintln!("{line}");
+            }
+        }
         bundle
             .resolve_imports_from(&loaded_bundles)
             .map_err(|e| format!("failed to resolve imports for '{name}': {e}"))?;

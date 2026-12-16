@@ -5,6 +5,13 @@
 //! installs Node.js or any package. The engine sees only the text handed to it: no files, no
 //! network.
 
+mod editor;
+mod resource;
+mod types;
+
+pub use editor::{types_dir, write_editor_files};
+pub use resource::{Report, ResourceCompiler};
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
@@ -41,6 +48,15 @@ pub struct Input {
     pub jsx_factory: String,
     /// Files this script must not import, such as server files from a client script.
     pub blocked: Vec<String>,
+    /// The resource's other scripts on the same side: keys of `files`. Their globals are known
+    /// here; their code is not part of the Lua.
+    pub visible: Vec<String>,
+    /// Scripts with the same scope load an imported file once and share it: the resource's name.
+    pub scope: String,
+    /// The resource has several TypeScript scripts, so any of them may be the one that loads the
+    /// language library for all: give each the whole library instead of the parts it uses.
+    #[serde(rename = "wholeLibrary")]
+    pub whole_library: bool,
 }
 
 /// How bad a [`Diagnostic`] is.

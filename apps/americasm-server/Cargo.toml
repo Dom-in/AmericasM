@@ -18,6 +18,7 @@ americasm-script-cs.workspace = true
 americasm-script-node.workspace = true
 mlua.workspace = true
 americasm-script-wasm.workspace = true
+americasm-typescript.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 getrandom.workspace = true

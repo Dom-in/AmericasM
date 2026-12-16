@@ -97,6 +97,7 @@ dependencies = [
  "americasm-script-lua",
  "americasm-script-wasm",
  "americasm-scripting",
+ "americasm-typescript",
  "americasm-vfs",
  "blake3",
  "clap",
@@ -280,6 +281,7 @@ dependencies = [
  "americasm-script-node",
  "americasm-script-wasm",
  "americasm-scripting",
+ "americasm-typescript",
  "anyhow",
  "blake3",
  "clap",
@@ -296,8 +298,10 @@ dependencies = [
 
 [[package]]
 name = "americasm-typescript"
-version = "3.1.3"
+version = "3.2.0"
 dependencies = [
+ "americasm-resources",
+ "americasm-scripting",
  "blake3",
  "flate2",
  "mlua",

@@ -425,23 +425,22 @@ fn dev_once_triggers_hot_reload_http_and_watcher_detects_edit_quickly() {
 }
 
 #[test]
-fn scaffold_ts_template_references_dts_and_validates_cleanly() {
+fn scaffold_ts_template_compiles_and_runs_without_any_install() {
     let tmp = unique_tmp_dir("ts_template");
     fs::create_dir_all(&tmp).expect("mkdir");
     let bundled_resources = workspace_resources_dir();
 
     let scaffold = scaffold_resource("v3-ts-demo", TemplateKind::Ts, &tmp).expect("scaffold ts");
     assert!(scaffold.root_dir.join("resource.toml").is_file());
-    assert!(scaffold.root_dir.join("tsconfig.json").is_file());
-    assert!(scaffold.root_dir.join("package.json").is_file());
-    assert!(scaffold.root_dir.join("src/server/main.ts").is_file());
-    assert!(scaffold.root_dir.join("src/client/main.ts").is_file());
-    assert!(scaffold.root_dir.join("src/shared/config.ts").is_file());
-
-    let tsconfig = fs::read_to_string(scaffold.root_dir.join("tsconfig.json")).expect("read tsconfig");
-    assert!(tsconfig.contains("americasm.d.ts"));
-    let server_ts = fs::read_to_string(scaffold.root_dir.join("src/server/main.ts")).expect("read ts");
-    assert!(server_ts.contains("americasm.d.ts"));
+    // Nothing to install: no package.json, and the editor files are there already.
+    assert!(!scaffold.root_dir.join("package.json").exists());
+    assert!(scaffold.root_dir.join("server/main.ts").is_file());
+    assert!(scaffold.root_dir.join("client/main.ts").is_file());
+    assert!(scaffold.root_dir.join("shared/config.ts").is_file());
+    let tsconfig = fs::read_to_string(scaffold.root_dir.join("server/tsconfig.json"))
+        .expect("read tsconfig");
+    assert!(tsconfig.contains(".americasm/types/server.d.ts"), "{tsconfig}");
+    assert!(tsconfig.contains(".americasm/types/lib.d.ts"), "{tsconfig}");
 
     let val = validate_path(&scaffold.root_dir, Some(&bundled_resources)).expect("validate ts");
     assert!(val.is_ok(), "ts template validation errors: {:?}", val.errors);

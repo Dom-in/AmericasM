@@ -1,7 +1,8 @@
 // compile(json) -> json, called from ../../src/lib.rs. Everything lives in memory.
 //
 // in:  { files: { "client/main.ts": text }, types: { "server.d.ts": text }, entry, strict,
-//        jsxFactory, blocked: ["server/..."] }
+//        jsxFactory, blocked: ["server/..."], visible: ["shared/..."], scope,
+//        wholeLibrary }
 // out: { lua, modules: [{ file, firstLine }], diagnostics: [{ level, file, line, column, code,
 //        text }] }
 "use strict";
@@ -75,6 +76,13 @@ function align(lua, map) {
   return out;
 }
 
+/** Every name that `start` leads to, itself included. */
+function reach(start, next) {
+  const found = new Set([start]);
+  for (const name of found) for (const other of next(name)) found.add(other);
+  return found;
+}
+
 globalThis.compile = (json) => {
   const input = JSON.parse(json);
   const read = (name) =>
@@ -103,7 +111,10 @@ globalThis.compile = (json) => {
     sourceMap: true,
     removeComments: true,
     luaTarget: tstl.LuaTarget.Lua54,
-    luaLibImport: tstl.LuaLibImportKind.RequireMinimal,
+    // Scripts share one copy of the language library, so it has to have what each of them needs.
+    luaLibImport: input.wholeLibrary
+      ? tstl.LuaLibImportKind.Require
+      : tstl.LuaLibImportKind.RequireMinimal,
     noImplicitSelf: true,
     noHeader: true,
   };
@@ -138,15 +149,27 @@ globalThis.compile = (json) => {
       "/lib/lua-language.d.ts",
       ...Object.keys(input.types).map((name) => TYPES + name),
       ...declarations.map((name) => ROOT + name),
+      // The resource's other scripts share their globals with this one.
+      ...input.visible.map((name) => ROOT + name),
       ROOT + input.entry,
     ],
     options,
     host,
   });
+  // Each listed script reports its own problems, so only this one and what it imports count here.
+  const own = reach(ROOT + input.entry, (name) =>
+    ts
+      .preProcessFile(read(name) ?? "")
+      .importedFiles.map((i) => ts.resolveModuleName(i.fileName, name, options, host).resolvedModule)
+      .filter((m) => m && m.resolvedFileName.startsWith(ROOT))
+      .map((m) => m.resolvedFileName),
+  );
+  for (const name of declarations) own.add(ROOT + name);
+  const mine = (d) => !d.file || own.has(d.file.fileName);
   const checks = input.check
-    ? [...program.getGlobalDiagnostics(), ...program.getSemanticDiagnostics()]
+    ? [...program.getGlobalDiagnostics(), ...program.getSemanticDiagnostics()].filter(mine)
     : [];
-  const syntax = program.getSyntacticDiagnostics();
+  const syntax = program.getSyntacticDiagnostics().filter(mine);
   const emitted = {};
   let built = [];
   if (!syntax.length) {
@@ -162,7 +185,7 @@ globalThis.compile = (json) => {
       writeFile(name, text) {
         emitted[name.slice("/out/".length)] = text;
       },
-    }).diagnostics;
+    }).diagnostics.filter(mine);
   }
 
   const diagnostics = [];
@@ -182,38 +205,58 @@ globalThis.compile = (json) => {
   ts.sortAndDeduplicateDiagnostics(checks).forEach(report(false));
   ts.sortAndDeduplicateDiagnostics(built).forEach(report(true));
 
+  // Only what the Lua loads goes along: an import that is used for types alone leaves no trace.
+  const stem = (name) => name.replace(/\.(tsx?|json|[mc]ts)$/, "");
+  const entry = stem(input.entry);
+  const needed = reach(entry, (name) =>
+    [...(emitted[name + ".lua"] ?? "").matchAll(/require\("([^"]+)"\)/g)]
+      .map((m) => m[1].replaceAll(".", "/"))
+      .filter((other) => emitted[other + ".lua"] !== undefined),
+  );
+  needed.delete(entry);
+  const sources = new Map(
+    program
+      .getSourceFiles()
+      .filter((f) => f.fileName.startsWith(ROOT) && !f.isDeclarationFile)
+      .map((f) => [stem(f.fileName.slice(ROOT.length)), f.fileName.slice(ROOT.length)]),
+  );
   // Server files must never end up in what players download.
-  const used = program.getSourceFiles().map((f) => f.fileName).filter((n) => n.startsWith(ROOT) && !/\.d\.[mc]?ts$/.test(n));
-  for (const name of used.map((n) => n.slice(ROOT.length))) {
-    if (input.blocked.includes(name)) {
-      diagnostics.push({ level: "error", file: name, line: 0, column: 0, code: 0, text: `${input.entry} is sent to players and must not import the server file ${name}` });
+  for (const name of needed) {
+    const file = sources.get(name);
+    if (input.blocked.includes(file)) {
+      diagnostics.push({
+        level: "error",
+        file: input.entry,
+        line: 0,
+        column: 0,
+        code: 0,
+        text: `this script is sent to players, so it must not import the server file ${file}`,
+      });
     }
   }
   if (diagnostics.some((d) => d.level === "error")) {
     return JSON.stringify({ lua: "", modules: [], diagnostics });
   }
 
-  const stem = (name) => name.replace(/\.(tsx?|json|[mc]ts)$/, "");
-  const entry = stem(input.entry);
   const aligned = (name) =>
     emitted[name + ".lua.map"]
       ? align(emitted[name + ".lua"], JSON.parse(emitted[name + ".lua.map"]))
       : emitted[name + ".lua"].split("\n");
-  const others = Object.keys(emitted)
-    .filter((name) => name.endsWith(".lua") && name !== entry + ".lua" && name !== "lualib_bundle.lua")
-    .map((name) => name.slice(0, -".lua".length))
-    .sort();
-  const lualib = emitted["lualib_bundle.lua"];
+  const others = [...needed].filter((name) => name !== "lualib_bundle").sort();
+  const lualib = needed.has("lualib_bundle") && emitted["lualib_bundle.lua"].replace(/^ +/gm, "");
   const main = aligned(entry);
   if (!others.length && !lualib) {
     return JSON.stringify({ lua: main.join("\n") + "\n", modules: [], diagnostics });
   }
 
-  // One file that holds every module. `require` finds them by the name the compiler gave them.
+  // One file that holds every module. `require` finds them by the name the compiler gave them, and
+  // the scripts of a resource share what they loaded, as imports of one file should.
   const key = (name) => JSON.stringify(name.replaceAll("/", "."));
+  const scope = JSON.stringify(input.scope);
   const lines = main;
   lines[0] =
-    "local ____modules, ____loaded = {}, {} " +
+    `____ts_loaded = ____ts_loaded or {} ____ts_loaded[${scope}] = ____ts_loaded[${scope}] or {} ` +
+    `local ____modules, ____loaded = {}, ____ts_loaded[${scope}] ` +
     "local function require(name) local m = ____loaded[name] if not m then " +
     'local load = ____modules[name] or error("module " .. name .. " was not found", 2) ' +
     "m = { load(name) } ____loaded[name] = m end return m[1] end " +
@@ -227,8 +270,7 @@ globalThis.compile = (json) => {
     const code = aligned(name);
     code[0] = `____modules[${key(name)}] = function(...) ` + (code[0] ?? "");
     lines.push(...code, "end");
-    const file = used.find((n) => stem(n.slice(ROOT.length)) === name);
-    modules.push({ file: file ? file.slice(ROOT.length) : name, firstLine: base + 1 });
+    modules.push({ file: sources.get(name) ?? name, firstLine: base + 1 });
   }
   if (lualib) lines.push("____modules.lualib_bundle = function(...)", ...lualib.split("\n"), "end");
   lines.push(`return require(${key(entry)})`);
