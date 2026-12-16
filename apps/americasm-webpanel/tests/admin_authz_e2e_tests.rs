@@ -1119,3 +1119,64 @@ fn sec_authz_r2_01_and_02_webpanel_delegation_header_and_console_temp_block() {
     };
     assert_ne!(fp_of(prop_hdrs), fp_of(app_hdrs));
 }
+
+fn login_from(panel: &mut WebPanelServer, peer: IpAddr, client_header: Option<&str>, token: &str) -> u16 {
+    let host = panel.local_addr().to_string();
+    let extra = client_header.map(|h| format!("{h}\r\n")).unwrap_or_default();
+    let body = format!(r#"{{"token":"{token}"}}"#);
+    let raw = format!(
+        "POST /api/login HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    split_http(&panel.dispatch_in_process(raw.as_bytes(), peer, Instant::now())).0
+}
+
+#[test]
+fn wrong_tokens_through_a_trusted_proxy_lock_out_only_that_client() {
+    let proxy = IpAddr::V4(Ipv4Addr::new(172, 18, 0, 2));
+    let mut cfg = WebPanelConfig::new("http://127.0.0.1:9", "upstream-secret-token");
+    cfg.bind = "127.0.0.1:0".to_owned();
+    cfg.panel_token = "owner-secret-token-123456".to_owned();
+    cfg.trusted_proxies = americasm_webpanel::parse_trusted_proxies("172.16.0.0/12, ::1");
+    let mut panel = WebPanelServer::bind(cfg).expect("bind webpanel");
+
+    let attacker = Some("X-AmericasM-Client-IP: 203.0.113.9");
+    let statuses: Vec<u16> = (0..8).map(|_| login_from(&mut panel, proxy, attacker, "wrong")).collect();
+    assert_eq!(statuses.last(), Some(&429), "{statuses:?}");
+    // The attacker can't pick another address with a header of their own: the proxy sets it.
+    // The real admin behind the same proxy still gets in.
+    let admin = Some("X-AmericasM-Client-IP: 198.51.100.7");
+    assert_eq!(login_from(&mut panel, proxy, admin, "owner-secret-token-123456"), 200);
+    // Without the header, the last X-Forwarded-For entry is used.
+    let xff = Some("X-Forwarded-For: 203.0.113.9, 198.51.100.8");
+    assert_eq!(login_from(&mut panel, proxy, xff, "owner-secret-token-123456"), 200);
+
+    // A peer that is not a trusted proxy can't choose its address with the header.
+    let stranger = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50));
+    let spoof: Vec<u16> = (0..8)
+        .map(|i| {
+            let h = format!("X-AmericasM-Client-IP: 203.0.113.{}", 100 + i);
+            login_from(&mut panel, stranger, Some(&h), "wrong")
+        })
+        .collect();
+    assert_eq!(spoof.last(), Some(&429), "{spoof:?}");
+}
+
+#[test]
+fn trusted_proxy_list_parses_ips_and_cidrs() {
+    let list = americasm_webpanel::parse_trusted_proxies("172.16.0.0/12, ::1, bad, 10.0.0.1/40, 192.0.2.7");
+    assert_eq!(list.len(), 3);
+    let peer = IpAddr::V4(Ipv4Addr::new(172, 31, 255, 1));
+    let raw = b"GET / HTTP/1.1\r\nX-AmericasM-Client-IP: 203.0.113.5\r\n\r\n";
+    assert_eq!(
+        americasm_webpanel::resolve_client_ip(peer, raw, &list),
+        "203.0.113.5".parse::<IpAddr>().unwrap()
+    );
+    let outside = IpAddr::V4(Ipv4Addr::new(172, 32, 0, 1));
+    assert_eq!(americasm_webpanel::resolve_client_ip(outside, raw, &list), outside);
+    let mapped: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+    assert_eq!(
+        americasm_webpanel::resolve_client_ip(mapped, raw, &list),
+        "203.0.113.5".parse::<IpAddr>().unwrap()
+    );
+}

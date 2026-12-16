@@ -103,6 +103,77 @@ pub struct WebPanelConfig {
     /// Optional delegation secret authenticating `X-AmericasM-*` headers to `americasm-server`
     /// (`X-AmericasM-Delegation-Token`). Auto-loaded from `AMERICASM_WEBPANEL_DELEGATION_TOKEN`.
     pub delegation_token: Option<String>,
+    /// Reverse proxies (IP or CIDR) whose client-address header is believed. Behind a proxy
+    /// every visitor otherwise shares the proxy's address, so one stranger's wrong tokens would
+    /// lock the real admin out. Loaded from `AMERICASM_WEBPANEL_TRUSTED_PROXIES`.
+    pub trusted_proxies: Vec<(IpAddr, u8)>,
+}
+
+/// Parses a comma-separated list of IPs and CIDRs (`172.16.0.0/12, ::1`); bad entries are skipped.
+pub fn parse_trusted_proxies(raw: &str) -> Vec<(IpAddr, u8)> {
+    raw.split(',')
+        .filter_map(|item| {
+            let item = item.trim();
+            let (addr, bits) = match item.split_once('/') {
+                Some((a, b)) => (a.trim(), Some(b.trim().parse::<u8>().ok()?)),
+                None => (item, None),
+            };
+            let ip = canonical_ip(addr.parse::<IpAddr>().ok()?);
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            let bits = bits.unwrap_or(max);
+            (bits <= max).then_some((ip, bits))
+        })
+        .collect()
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+fn ip_in_net(ip: IpAddr, (net, bits): (IpAddr, u8)) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            let mask = if bits == 0 { 0 } else { u32::MAX << (32 - u32::from(bits)) };
+            u32::from(a) & mask == u32::from(n) & mask
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            let mask = if bits == 0 { 0 } else { u128::MAX << (128 - u32::from(bits)) };
+            u128::from(a) & mask == u128::from(n) & mask
+        }
+        _ => false,
+    }
+}
+
+/// The address rate limits and the login lockout count against. For a trusted proxy that is
+/// the `X-AmericasM-Client-IP` it set (the same header the site's proxy already sets for the
+/// Scripts service), else the last `X-Forwarded-For` entry; for anyone else the TCP peer.
+pub fn resolve_client_ip(peer: IpAddr, raw: &[u8], trusted: &[(IpAddr, u8)]) -> IpAddr {
+    let peer = canonical_ip(peer);
+    if !trusted.iter().any(|&net| ip_in_net(peer, net)) {
+        return peer;
+    }
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    let Ok(headers) = std::str::from_utf8(&raw[..end]) else {
+        return peer;
+    };
+    let parse = |v: &str| v.trim().trim_matches(['[', ']']).parse::<IpAddr>().ok();
+    if let Some(ip) = extract_request_header(headers, "x-americasm-client-ip").and_then(parse) {
+        return canonical_ip(ip);
+    }
+    headers
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("x-forwarded-for"))
+        .last()
+        .and_then(|(_, v)| v.rsplit(',').next().and_then(parse))
+        .map_or(peer, canonical_ip)
 }
 
 impl WebPanelConfig {
@@ -123,6 +194,9 @@ impl WebPanelConfig {
             accounts_file: None,
             admin_accounts: Vec::new(),
             delegation_token,
+            trusted_proxies: std::env::var("AMERICASM_WEBPANEL_TRUSTED_PROXIES")
+                .map(|raw| parse_trusted_proxies(&raw))
+                .unwrap_or_default(),
         }
     }
 
@@ -375,6 +449,7 @@ impl WebPanelServer {
 
     /// Processes a single raw HTTP/1.1 request in-process without opening a client TCP socket.
     pub fn dispatch_in_process(&mut self, raw: &[u8], ip: IpAddr, now: Instant) -> Vec<u8> {
+        let ip = resolve_client_ip(ip, raw, &self.config.trusted_proxies);
         self.dispatch_request(raw, ip, now)
     }
 
@@ -498,7 +573,11 @@ impl WebPanelServer {
             }
 
             if !done && ready {
-                let ip = self.pending[idx].ip;
+                let ip = resolve_client_ip(
+                    self.pending[idx].ip,
+                    &self.pending[idx].req_buf,
+                    &self.config.trusted_proxies,
+                );
                 let oversized = self.pending[idx].oversized;
                 let resp = if oversized {
                     build_json_response(413, r#"{"error":"request payload too large"}"#)

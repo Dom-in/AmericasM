@@ -54,6 +54,17 @@ sent as a git bundle (`git bundle create ops.bundle origin/main`, `scp`, then `g
 
 Reach the admin side with an SSH tunnel, e.g. `ssh -L 30123:127.0.0.1:30123 <host>`.
 
+Behind the reverse proxy every panel visitor arrives from the proxy's address. So that one
+stranger's wrong tokens don't lock everyone out of the panel, tell the panel which proxy to
+believe and have the proxy pass the real client address:
+
+- `/etc/americasm/webpanel.env`: `AMERICASM_WEBPANEL_TRUSTED_PROXIES=172.16.0.0/12` (the
+  docker bridge range the proxy connects from).
+- In the proxy's panel block, the same two lines the Scripts route uses (Cloudflare in front):
+  `request_header X-AmericasM-Client-IP {remote_host}` and
+  `request_header @cf X-AmericasM-Client-IP {http.request.header.CF-Connecting-IP}`, where
+  `@cf` matches Cloudflare's IP ranges.
+
 ## server.toml (the parts that matter)
 
 ```toml
