@@ -426,8 +426,7 @@ lib = {}
 
 ---@class AmericasmExports_asx_radiostation
 ---@field GetStation fun(): table The station: { name, url }.
----@field IsVehiclePlayingStation fun(netId: integer): boolean Whether a car's driver plays the station.
----@field SetVehiclePlayingStation fun(netId: integer, on: boolean): boolean Shares that a car plays the station (or no longer does), as its driver would.
+---@field IsVehiclePlayingStation fun(netId: integer): boolean Whether a car's radio plays the station.
 
 ---@class AmericasmExports_asx_shops
 ---@field GetShops fun(): table Shop locations and their catalogs.

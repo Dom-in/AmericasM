@@ -785,14 +785,12 @@ interface AmericasmExports_asx_police {
   RecentCalls(): Record<string, any>;
 }
 
-/** The server's own 24/7 station on the radio wheel. Drivers tune in with the wheel and the car plays it; passengers and players nearby hear that car too. (v0.2.0) */
+/** The server's own 24/7 station on the radio wheel, with its name and picture. The car radio sync plays it for everyone in and around the car. (v0.2.0) */
 interface AmericasmExports_asx_radiostation {
   /** The station: { name, url }. */
   GetStation(): Record<string, any>;
-  /** Whether a car's driver plays the station. */
+  /** Whether a car's radio plays the station. */
   IsVehiclePlayingStation(netId: number): boolean;
-  /** Shares that a car plays the station (or no longer does), as its driver would. */
-  SetVehiclePlayingStation(netId: number, on: boolean): boolean;
 }
 
 /** ASX stores: markets, hardware and licensed gun stores. Prices and distance are checked on the server; money and items change in one transaction. (v0.1.0) */

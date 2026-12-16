@@ -3861,15 +3861,14 @@ ASX police: cuffs, escort, search, fines, jail, dispatch calls and the MDT (peop
 
 ### `asx-radiostation` (`v0.2.0`)
 
-The server's own 24/7 station on the radio wheel. Drivers tune in with the wheel and the car plays it; passengers and players nearby hear that car too.
+The server's own 24/7 station on the radio wheel, with its name and picture. The car radio sync plays it for everyone in and around the car.
 
 #### Server Exports
 
 | Export | Signature | Returns | Description |
 |---|---|---|---|
 | `exports["asx-radiostation"].GetStation` | `()` | `table` | The station: { name, url }. |
-| `exports["asx-radiostation"].IsVehiclePlayingStation` | `(netId: integer)` | `boolean` | Whether a car's driver plays the station. |
-| `exports["asx-radiostation"].SetVehiclePlayingStation` | `(netId: integer, on: boolean)` | `boolean` | Shares that a car plays the station (or no longer does), as its driver would. |
+| `exports["asx-radiostation"].IsVehiclePlayingStation` | `(netId: integer)` | `boolean` | Whether a car's radio plays the station. |
 
 ### `asx-shops` (`v0.1.0`)
 
