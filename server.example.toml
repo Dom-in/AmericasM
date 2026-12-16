@@ -19,6 +19,17 @@ asset_http_bind = "0.0.0.0:30122"
 # (TCP on the game port; also on the asset port above).
 connect_page = true
 
+# Public JSON for server lists and status bots on the same two ports: /info.json, /players.json
+# and /dynamic.json. Set any of them to false to turn it off. /players.json shows only the
+# player count unless a request sends webapi_players_token (16 characters or more) in its
+# X-Players-Token header.
+webapi_info = true
+webapi_players = true
+webapi_dynamic = true
+# webapi_players_token = "a-long-random-string"
+# PNG (64 KiB at most, 96x96 works best) sent in /info.json as Base64.
+# server_icon = "icon.png"
+
 # Hardware tier profile: "high" (64 default slots) or "standard" (32 default slots).
 profile = "high"
 
@@ -62,6 +73,10 @@ sv_privacy = false
 sv_privacy_join_epoch = 0
 
 # Restrict joins to Ed25519 cta: identities listed in whitelist_ids / SQLite whitelist.
+# true: only whitelisted identities may join, and the server is marked "Whitelist" on
+# https://americasm.tech. Change it while the server runs with `sv_whitelist true|false` in the
+# server console, RCON or the admin console; the new value is written back to this key.
+# In server.cfg the same switch is `sv_whitelist true` (or `sv_whitelist_only true`).
 whitelist_enabled = false
 whitelist_ids = []
 

@@ -372,6 +372,17 @@ asset_http_bind = "0.0.0.0:30122"
 # (TCP on the game port; also on the asset port above).
 connect_page = true
 
+# Public JSON for server lists and status bots on the same two ports: /info.json, /players.json
+# and /dynamic.json. Set any of them to false to turn it off. /players.json shows only the
+# player count unless a request sends webapi_players_token (16 characters or more) in its
+# X-Players-Token header.
+webapi_info = true
+webapi_players = true
+webapi_dynamic = true
+# webapi_players_token = "a-long-random-string"
+# PNG (64 KiB at most, 96x96 works best) sent in /info.json as Base64.
+# server_icon = "icon.png"
+
 # Hardware tier profile: "high" (64 default slots) or "standard" (32 default slots).
 profile = "high"
 
@@ -415,6 +426,10 @@ sv_privacy = false
 sv_privacy_join_epoch = 0
 
 # Restrict joins to Ed25519 cta: identities listed in whitelist_ids / SQLite whitelist.
+# true: only whitelisted identities may join, and the server is marked "Whitelist" on
+# https://americasm.tech. Change it while the server runs with `sv_whitelist true|false` in the
+# server console, RCON or the admin console; the new value is written back to this key.
+# In server.cfg the same switch is `sv_whitelist true` (or `sv_whitelist_only true`).
 whitelist_enabled = false
 whitelist_ids = []
 
@@ -1420,6 +1435,14 @@ const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "sv_asset_http_bind",
     "connect_page",
     "sv_connect_page",
+    "webapi_info",
+    "sv_webapi_info",
+    "webapi_players",
+    "sv_webapi_players",
+    "webapi_dynamic",
+    "sv_webapi_dynamic",
+    "webapi_players_token",
+    "server_icon",
     "asset_cdn_url",
     "sv_asset_cdn_url",
     "profile",
@@ -1791,6 +1814,12 @@ fn validate_typed_toml_value(
         | "script_player_ips"
         | "connect_page"
         | "sv_connect_page"
+        | "webapi_info"
+        | "sv_webapi_info"
+        | "webapi_players"
+        | "sv_webapi_players"
+        | "webapi_dynamic"
+        | "sv_webapi_dynamic"
         | "masterlist_v2_enabled"
         | "masterlist_v2"
         | "privacy"
@@ -2597,6 +2626,16 @@ pub struct ServerConfig {
     /// Serve a web page with the server's card and a Connect button on the asset port and on TCP
     /// at the game port (default `true`; needs `asset_http_bind`).
     pub connect_page: bool,
+    /// Serve `/info.json` on the connect page's ports (default `true`; needs `asset_http_bind`).
+    pub webapi_info: bool,
+    /// Serve `/players.json` (default `true`; ids, names and pings only with the players token).
+    pub webapi_players: bool,
+    /// Serve `/dynamic.json` (default `true`).
+    pub webapi_dynamic: bool,
+    /// Secret a `/players.json` request sends in `X-Players-Token` to see ids, names and pings.
+    pub webapi_players_token: Option<String>,
+    /// PNG file sent as Base64 in `/info.json` (relative paths resolve next to the config file).
+    pub server_icon: Option<PathBuf>,
     /// Optional external CDN base URL (`https://...` or `http://127.0.0.1[:port]` for local tests)
     /// advertised in `/manifest` and used for `302 Found` stream asset redirects while preserving
     /// authoritative BLAKE3 hashes on `/manifest`.
@@ -2810,6 +2849,10 @@ impl fmt::Debug for ServerConfig {
             .field("database_url", &self.database_url.as_ref().map(|_| "***"))
             .field("rcon_password", &self.rcon_password.as_ref().map(|_| "***"))
             .field(
+                "webapi_players_token",
+                &self.webapi_players_token.as_ref().map(|_| "***"),
+            )
+            .field(
                 "admin_api_token",
                 &self.admin_api_token.as_ref().map(|_| "***"),
             )
@@ -2870,6 +2913,11 @@ impl Default for ServerConfig {
             rcon_allow_remote: false,
             asset_http_bind: Some(DEFAULT_ASSET_HTTP_BIND.to_owned()),
             connect_page: true,
+            webapi_info: true,
+            webapi_players: true,
+            webapi_dynamic: true,
+            webapi_players_token: None,
+            server_icon: None,
             asset_cdn_url: None,
             admin_api_token: None,
             webpanel_delegation_token: None,
@@ -3386,6 +3434,30 @@ impl ServerConfig {
                         cfg.connect_page = b;
                     }
                 }
+                "webapi_info" | "sv_webapi_info" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.webapi_info = b;
+                    }
+                }
+                "webapi_players" | "sv_webapi_players" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.webapi_players = b;
+                    }
+                }
+                "webapi_dynamic" | "sv_webapi_dynamic" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.webapi_dynamic = b;
+                    }
+                }
+                "webapi_players_token" => {
+                    cfg.webapi_players_token =
+                        Some(unquoted.trim().to_owned()).filter(|t| !t.is_empty());
+                }
+                "server_icon" => {
+                    cfg.server_icon = Some(unquoted.trim())
+                        .filter(|p| !p.is_empty())
+                        .map(PathBuf::from);
+                }
                 "asset_cdn_url" | "sv_asset_cdn_url" => {
                     let trimmed = unquoted.trim();
                     if trimmed.is_empty()
@@ -3793,6 +3865,30 @@ impl ServerConfig {
                         cfg.connect_page = b;
                     }
                 }
+                "webapi_info" | "sv_webapi_info" if tokens.len() >= 2 => {
+                    if let Some(b) = parse_bool(&tokens[1]) {
+                        cfg.webapi_info = b;
+                    }
+                }
+                "webapi_players" | "sv_webapi_players" if tokens.len() >= 2 => {
+                    if let Some(b) = parse_bool(&tokens[1]) {
+                        cfg.webapi_players = b;
+                    }
+                }
+                "webapi_dynamic" | "sv_webapi_dynamic" if tokens.len() >= 2 => {
+                    if let Some(b) = parse_bool(&tokens[1]) {
+                        cfg.webapi_dynamic = b;
+                    }
+                }
+                // Its own command, not a ConVar, so scripts cannot read it.
+                "webapi_players_token" | "sv_webapi_players_token"
+                    if tokens.len() >= 2 && !tokens[1].is_empty() =>
+                {
+                    cfg.webapi_players_token = Some(tokens[1].clone());
+                }
+                "server_icon" | "sv_server_icon" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    cfg.server_icon = Some(PathBuf::from(&tokens[1]));
+                }
                 "sv_asset_cdn_url" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     if let Ok(valid) = validate_asset_cdn_url(&tokens[1]) {
                         cfg.asset_cdn_url = Some(valid);
@@ -3846,11 +3942,19 @@ impl ServerConfig {
                     cfg.apply_listing_setting(&tokens[0], &tokens[1..].join(" "));
                 }
                 "set" if tokens.len() >= 3 => {
-                    let value = tokens[2..].join(" ");
-                    if tokens[1].to_ascii_lowercase().starts_with("sv_") {
-                        cfg.apply_listing_setting(&tokens[1], &value);
+                    // `set sv_whitelist <bool>` is the same switch as `sv_whitelist <bool>`.
+                    match parse_bool(&tokens[2]) {
+                        Some(b) if tokens[1].eq_ignore_ascii_case("sv_whitelist") => {
+                            cfg.whitelist_only = b;
+                        }
+                        _ => {
+                            let value = tokens[2..].join(" ");
+                            if tokens[1].to_ascii_lowercase().starts_with("sv_") {
+                                cfg.apply_listing_setting(&tokens[1], &value);
+                            }
+                            cfg.convars.insert(tokens[1].clone(), value);
+                        }
                     }
-                    cfg.convars.insert(tokens[1].clone(), value);
                 }
                 "setr" if tokens.len() >= 3 => {
                     cfg.replicated_convars
@@ -3970,7 +4074,7 @@ impl ServerConfig {
                         cfg.connecting_timeout_ms = v.clamp(1_000, 300_000);
                     }
                 }
-                "sv_whitelist_only" if tokens.len() >= 2 => {
+                "sv_whitelist_only" | "sv_whitelist" if tokens.len() >= 2 => {
                     if let Some(b) = parse_bool(&tokens[1]) {
                         cfg.whitelist_only = b;
                     }
@@ -4479,7 +4583,7 @@ pub fn listing_link_problem(raw: &str, max_len: usize) -> Option<String> {
     })
 }
 
-fn parse_bool(s: &str) -> Option<bool> {
+pub(crate) fn parse_bool(s: &str) -> Option<bool> {
     match s.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
         "false" | "0" | "no" | "off" => Some(false),
@@ -4543,6 +4647,25 @@ mod tests {
         assert_eq!(mode(&path), 0o640);
         assert_eq!(fs::read_to_string(&path).unwrap(), "name = \"b\"\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `sv_whitelist <bool>` is an alias of `sv_whitelist_only` and takes the same values.
+    #[test]
+    fn cfg_sv_whitelist_sets_whitelist_only() {
+        for (value, want) in [("true", true), ("false", false), ("1", true), ("0", false)] {
+            let cfg = ServerConfig::parse_cfg(&format!("sv_whitelist {value}\n"));
+            assert_eq!(cfg.whitelist_only, want, "sv_whitelist {value}");
+            let cfg = ServerConfig::parse_cfg(&format!("set sv_whitelist {value}\n"));
+            assert_eq!(cfg.whitelist_only, want, "set sv_whitelist {value}");
+            assert!(!cfg.convars.contains_key("sv_whitelist"));
+        }
+        // The later line wins, whichever name it uses.
+        let cfg = ServerConfig::parse_cfg("sv_whitelist_only true\nsv_whitelist false\n");
+        assert!(!cfg.whitelist_only);
+        let cfg = ServerConfig::parse_cfg("sv_whitelist false\nsv_whitelist_only 1\n");
+        assert!(cfg.whitelist_only);
+        // A value that is not a bool leaves the default.
+        assert!(!ServerConfig::parse_cfg("sv_whitelist maybe\n").whitelist_only);
     }
 
     #[test]
@@ -4676,6 +4799,46 @@ mod tests {
         assert!(ServerConfig::parse_toml(DEFAULT_SERVER_TOML).connect_page);
         assert!(!ServerConfig::parse_toml("connect_page = false\n").connect_page);
         assert!(!ServerConfig::parse_cfg("sv_connect_page false\n").connect_page);
+    }
+
+    #[test]
+    fn web_api_endpoints_are_on_unless_turned_off() {
+        let on = |c: &ServerConfig| [c.webapi_info, c.webapi_players, c.webapi_dynamic];
+        assert_eq!(on(&ServerConfig::default()), [true; 3]);
+        assert_eq!(
+            on(&ServerConfig::parse_toml(DEFAULT_SERVER_TOML)),
+            [true; 3]
+        );
+        let toml = "webapi_info = false\nwebapi_players = false\nwebapi_dynamic = false\n";
+        assert_eq!(on(&ServerConfig::parse_toml(toml)), [false; 3]);
+        let cfg = "webapi_info false\nsv_webapi_players false\nWEBAPI_DYNAMIC 0\n";
+        assert_eq!(on(&ServerConfig::parse_cfg(cfg)), [false; 3]);
+        let cfg = ServerConfig::parse_cfg("webapi_players false\n");
+        assert_eq!(on(&cfg), [true, false, true]);
+        assert!(validate_server_toml("server.toml", "webapi_info = maybe\n").is_err());
+        assert!(validate_server_toml("server.toml", "webapi_players = false\n").is_ok());
+    }
+
+    #[test]
+    fn players_token_and_icon_come_from_toml_or_cfg() {
+        let defaults = ServerConfig::parse_toml(DEFAULT_SERVER_TOML);
+        assert_eq!(defaults.webapi_players_token, None);
+        assert_eq!(defaults.server_icon, None);
+        let toml = ServerConfig::parse_toml(
+            "webapi_players_token = \"TOML_TOKEN_0123456789\"\nserver_icon = \"icon.png\"\n",
+        );
+        assert_eq!(
+            toml.webapi_players_token.as_deref(),
+            Some("TOML_TOKEN_0123456789")
+        );
+        assert_eq!(toml.server_icon, Some(PathBuf::from("icon.png")));
+        assert!(!format!("{toml:?}").contains("TOML_TOKEN"));
+        let cfg =
+            ServerConfig::parse_cfg("webapi_players_token CFG_TOKEN_0123\nserver_icon logo.png\n");
+        assert_eq!(cfg.webapi_players_token.as_deref(), Some("CFG_TOKEN_0123"));
+        assert_eq!(cfg.server_icon, Some(PathBuf::from("logo.png")));
+        assert!(cfg.convars.is_empty(), "scripts must not read the token");
+        assert!(!format!("{cfg:?}").contains("CFG_TOKEN"));
     }
 
     #[test]
