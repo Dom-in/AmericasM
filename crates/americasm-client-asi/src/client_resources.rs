@@ -4336,6 +4336,28 @@ mod nui_attach_tests {
     }
 
     #[test]
+    fn hiding_a_waiting_frame_removes_its_script_lease_too() {
+        let mut mgr = ClientResourceManager::new();
+        for name in ["selector", "welcome"] {
+            mgr.nui
+                .mount_frame(
+                    name,
+                    &format!("https://americasm-nui.local/{name}/ui/index.html"),
+                    NuiLayer::Modal,
+                )
+                .unwrap();
+            mgr.host.set_nui_focus(name, true, true).unwrap();
+        }
+        mgr.drain_flush();
+        assert!(mgr.sync_streamer_nui_visibility_with(true, |r| r == "selector"));
+        assert_eq!(mgr.nui.focus_owner(), Some("welcome"));
+        mgr.host.set_nui_focus("welcome", false, false).unwrap();
+        mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), None);
+        assert_eq!(mgr.host.nui_focus_owner(), None);
+    }
+
+    #[test]
     fn emergency_focus_lockout_drops_rejected_script_claims() {
         let mut mgr = ClientResourceManager::new();
         mgr.host.set_nui_focus("selector", true, true).unwrap();
@@ -4346,6 +4368,15 @@ mod nui_attach_tests {
         mgr.drain_flush();
         assert_eq!(mgr.nui.focus_owner(), None);
         assert_eq!(mgr.host.nui_focus_owner(), None);
+
+        // Model an expired lockout without making this test sleep for ten seconds.
+        mgr.nui.user_emergency_release_focus_at(
+            Instant::now() - americasm_nui::EMERGENCY_FOCUS_LOCKOUT,
+        );
+        mgr.host.set_nui_focus("welcome", true, true).unwrap();
+        mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), Some("welcome"));
+        assert_eq!(mgr.host.nui_focus_owner().as_deref(), Some("welcome"));
     }
 
     #[test]
