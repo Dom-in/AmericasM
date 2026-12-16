@@ -344,6 +344,68 @@ fn url_allowed(url: &str) -> bool {
 /// Redirects a stream follows at most.
 const MAX_REDIRECTS: usize = 5;
 
+/// Resolves the host of `url` and refuses it unless every address it resolves to is on the
+/// public internet. Run before each connection, redirects included, so a name or a numeric form
+/// (`2130706433`, `0x7f000001`) that leads to this machine or a private network never connects.
+fn check_resolved(url: &str) -> Result<Vec<std::net::SocketAddr>, String> {
+    use std::net::ToSocketAddrs;
+    let parts = split_url(url).ok_or("not a valid address")?;
+    let addrs: Vec<std::net::SocketAddr> = (parts.host.as_str(), parts.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot find {}: {e}", parts.host))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("cannot find {}", parts.host));
+    }
+    if addrs.iter().any(|a| !is_public(a.ip())) {
+        return Err(format!("{} leads to a local or private network", parts.host));
+    }
+    Ok(addrs)
+}
+
+/// Whether an address is on the public internet: not this machine, a private or shared network,
+/// link-local, multicast, documentation or reserved space.
+fn is_public(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    fn v4(ip: Ipv4Addr) -> bool {
+        let [a, b, c, _] = ip.octets();
+        !(ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || ip.is_documentation()
+            || a == 0
+            || (a == 100 && (64..128).contains(&b)) // shared address space (carrier NAT)
+            || (a == 192 && b == 0 && c == 0) // IETF protocol assignments
+            || (a == 198 && (18..20).contains(&b)) // benchmarking
+            || a >= 240) // reserved
+    }
+    match ip {
+        IpAddr::V4(ip) => v4(ip),
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return v4(mapped);
+            }
+            let seg = ip.segments();
+            // NAT64 (64:ff9b::/96) carries an IPv4 address in its last 32 bits.
+            if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let [.., hi, lo] = seg;
+                return v4(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)));
+            }
+            !(ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // unique local
+                || (seg[0] & 0xffc0) == 0xfe80 // link-local
+                || (seg[0] & 0xffc0) == 0xfec0 // site-local
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
+                || seg[..6] == [0, 0, 0, 0, 0, 0]) // IPv4-compatible
+        }
+    }
+}
+
 /// Decodes MP3, AAC (ADTS) and M4A from a file or an internet address with Symphonia: pure
 /// Rust, so it plays the same under Windows, Wine and Proton.
 fn decode_compressed(
@@ -552,7 +614,7 @@ fn redirect_target(from: &str, location: &str) -> Option<String> {
 #[cfg(windows)]
 mod http {
     //! HTTP and HTTPS through WinHTTP (also present under Wine), read as the audio arrives.
-    use super::{MAX_REDIRECTS, redirect_target, split_url, url_allowed};
+    use super::{MAX_REDIRECTS, check_resolved, redirect_target, split_url, url_allowed};
     use std::ffi::c_void;
 
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
@@ -765,6 +827,7 @@ mod http {
             if !url_allowed(&url) {
                 return Err("the address is not allowed".to_owned());
             }
+            check_resolved(&url)?;
             match request(&url)? {
                 Step::Body(body, ct) => return Ok((body, ct)),
                 Step::Redirect(to) => url = to,
@@ -778,7 +841,7 @@ mod http {
 mod http {
     //! Plain `http://` over a socket on builds without WinHTTP (the game client itself runs on
     //! the Windows build, under Wine or Proton elsewhere).
-    use super::{MAX_REDIRECTS, redirect_target, split_url, url_allowed};
+    use super::{MAX_REDIRECTS, check_resolved, redirect_target, split_url, url_allowed};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
     use std::time::Duration;
@@ -791,11 +854,13 @@ mod http {
             if !url_allowed(&url) {
                 return Err("the address is not allowed".to_owned());
             }
+            // The addresses just checked: the name is not looked up a second time.
+            let addrs = check_resolved(&url)?;
             let parts = split_url(&url).ok_or("not a valid address")?;
             if parts.secure {
                 return Err("https streams need the Windows build".to_owned());
             }
-            let stream = TcpStream::connect((parts.host.as_str(), parts.port))
+            let stream = TcpStream::connect(&addrs[..])
                 .map_err(|e| format!("cannot reach {}: {e}", parts.host))?;
             stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
             let mut w = &stream;
@@ -997,8 +1062,8 @@ mod tests {
     #[test]
     fn urls_split_and_redirects_resolve() {
         assert_eq!(
-            split_url("https://ic2.smcdn.pl/2330-1.mp3"),
-            Some(UrlParts { secure: true, host: "ic2.smcdn.pl".into(), port: 443, path: "/2330-1.mp3".into() })
+            split_url("https://edge2.example.com/station.mp3"),
+            Some(UrlParts { secure: true, host: "edge2.example.com".into(), port: 443, path: "/station.mp3".into() })
         );
         assert_eq!(
             split_url("http://h:8000?x=1#f"),
@@ -1007,11 +1072,37 @@ mod tests {
         assert_eq!(split_url("http://[::1]:81/a").map(|p| (p.host, p.port)), Some(("::1".into(), 81)));
         assert_eq!(split_url("http://u@h/"), None);
         assert_eq!(split_url("ftp://h/"), None);
-        let from = "https://waw.ic.smcdn.pl/live/2330-1.mp3";
-        assert_eq!(redirect_target(from, "https://ic2.smcdn.pl/2330-1.mp3").as_deref(), Some("https://ic2.smcdn.pl/2330-1.mp3"));
-        assert_eq!(redirect_target(from, "/x.mp3").as_deref(), Some("https://waw.ic.smcdn.pl:443/x.mp3"));
-        assert_eq!(redirect_target(from, "y.mp3").as_deref(), Some("https://waw.ic.smcdn.pl:443/live/y.mp3"));
+        let from = "https://radio.example.com/live/station.mp3";
+        assert_eq!(redirect_target(from, "https://edge2.example.com/station.mp3").as_deref(), Some("https://edge2.example.com/station.mp3"));
+        assert_eq!(redirect_target(from, "/x.mp3").as_deref(), Some("https://radio.example.com:443/x.mp3"));
+        assert_eq!(redirect_target(from, "y.mp3").as_deref(), Some("https://radio.example.com:443/live/y.mp3"));
         assert_eq!(redirect_target(from, "//cdn.example/z").as_deref(), Some("https://cdn.example/z"));
+    }
+
+    #[test]
+    fn only_public_addresses_are_streamed_from() {
+        use std::net::IpAddr;
+        for refused in [
+            "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1",
+            "0.0.0.0", "224.0.0.1", "255.255.255.255", "198.18.0.1", "240.0.0.1", "192.0.2.1",
+            "::1", "::", "fc00::1", "fd12::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1",
+            "::ffff:192.168.0.1", "64:ff9b::7f00:1", "2001:db8::1", "::127.0.0.1",
+        ] {
+            assert!(!is_public(refused.parse::<IpAddr>().unwrap()), "{refused}");
+        }
+        for public in ["1.1.1.1", "8.8.8.8", "193.0.0.1", "2606:4700::1111", "64:ff9b::808:808"] {
+            assert!(is_public(public.parse::<IpAddr>().unwrap()), "{public}");
+        }
+        // Names and numeric forms that lead to this machine never connect.
+        for url in [
+            "http://localhost/a.mp3",
+            "http://127.0.0.1/a.mp3",
+            "http://[::1]/a.mp3",
+            "http://2130706433/a.mp3",
+            "http://0x7f000001/a.mp3",
+        ] {
+            assert!(check_resolved(url).is_err(), "{url}");
+        }
     }
 
     #[test]
