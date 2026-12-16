@@ -1795,6 +1795,43 @@ impl PedWalkMode {
     }
 }
 
+/// Watches a remote walker in `free` mode for a body that stopped walking on its own.
+///
+/// In game (2026-12-16) a walker sometimes ended up with its engine speed at 0 for minutes while
+/// its player kept walking (after a fall it sat 1-1.8 m under the network height): the walk task
+/// no longer moved it, so it was only pulled along, sliding. A walker whose engine speed stays
+/// under a quarter of its network speed for [`WALK_STALL_AFTER`] is placed afresh (a hard snap
+/// that also gives it a new walk task), at most once per [`WALK_STALL_RETRY`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WalkStall {
+    since: Option<Instant>,
+    last_unstick: Option<Instant>,
+}
+
+pub const WALK_STALL_AFTER: Duration = Duration::from_millis(1_000);
+pub const WALK_STALL_RETRY: Duration = Duration::from_secs(3);
+
+impl WalkStall {
+    /// Notes one frame; `true` when the walker should be placed afresh now.
+    pub fn note(&mut self, net_speed: f32, engine_speed: f32, now: Instant) -> bool {
+        let stalled = net_speed >= 0.8 && engine_speed < net_speed * 0.25;
+        if !stalled {
+            self.since = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        let retry_ok = self
+            .last_unstick
+            .is_none_or(|t| now.saturating_duration_since(t) >= WALK_STALL_RETRY);
+        if now.saturating_duration_since(since) >= WALK_STALL_AFTER && retry_ok {
+            self.last_unstick = Some(now);
+            self.since = None;
+            return true;
+        }
+        false
+    }
+}
+
 /// `free` walk mode: a walker this close (m) to where it should be shown is left to its task.
 pub const PED_FREE_WALK_DRIFT_M: f32 = 0.6;
 
@@ -1963,6 +2000,8 @@ struct RemoteAvatar {
     /// missing no engine call is made on it.
     missing_comps: u8,
     anim_graph_loco: AnimGraphLocoState,
+    /// A walker whose engine body stopped walking on its own (see [`WalkStall`]).
+    walk_stall: WalkStall,
     spawned_at: Instant,
     ticks_since_spawn: u8,
     last_update: Instant,
@@ -7559,6 +7598,7 @@ impl StandaloneWorldSync {
                             actions: crate::remote_actions::RemoteActions::default(),
                             missing_comps: 0,
                             anim_graph_loco: AnimGraphLocoState::new(),
+                            walk_stall: WalkStall::default(),
                             spawned_at: now,
                             ticks_since_spawn: 0,
                             last_update: now,
@@ -8201,6 +8241,28 @@ impl StandaloneWorldSync {
             // Compute FiveM `NetBlenderPedNetworkVelocity` preserving live engine `curVel.z`
             // (gravity / stairs / curbs) unless vertical divergence exceeds `1.5 m`.
             let cur_vel = read_ped_velocity(base, ext, av.handle).unwrap_or([0.0; 3]);
+            let unstick = PedWalkMode::get().free
+                && action.is_none()
+                && av.walk_stall.note(
+                    st.vel[0].hypot(st.vel[1]),
+                    cur_vel[0].hypot(cur_vel[1]),
+                    now,
+                );
+            if unstick {
+                let n = AVATAR_WALK_UNSTICKS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 30 || n.is_multiple_of(20) {
+                    crate::diag_log::log(
+                        "avatar_walk_unstick",
+                        &format!(
+                            "pid={} n={n} net_speed={:.2} engine_z={:.2} net_z={:.2}",
+                            pid.raw(),
+                            st.vel[0].hypot(st.vel[1]),
+                            engine_pos[2],
+                            st.pos[2]
+                        ),
+                    );
+                }
+            }
             let (mut blended_net_vel, write_vel_z) = crate::locomotion::blend_ped_network_velocity(
                 engine_pos,
                 cur_vel,
@@ -8220,11 +8282,15 @@ impl StandaloneWorldSync {
                 &mut av.loco,
                 engine_pos,
                 engine_heading,
-                target_pos,
+                if unstick {
+                    [st.pos[0], st.pos[1], st.pos[2].max(final_z)]
+                } else {
+                    target_pos
+                },
                 st.heading,
                 st.vel,
                 dt_s,
-                force_snap,
+                force_snap || unstick,
                 action_flags,
                 now,
             );
@@ -11022,6 +11088,7 @@ pub(crate) fn read_entity_heading(entity: usize) -> Option<f32> {
 }
 
 /// Standing avatars whose heading was set directly because turn tasks left them facing away.
+static AVATAR_WALK_UNSTICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static AVATAR_TURN_SNAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Remote walker height events logged so far (jumps, pins, places).
 static AVATAR_HEIGHT_EVENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -18763,6 +18830,33 @@ mod layout_tests {
     }
 
     #[test]
+    fn walk_stall_unsticks_after_a_second_and_not_again_too_soon() {
+        let t0 = Instant::now();
+        let mut w = WalkStall::default();
+        assert!(!w.note(1.5, 0.0, t0));
+        assert!(!w.note(1.5, 0.0, t0 + Duration::from_millis(900)));
+        assert!(w.note(1.5, 0.0, t0 + Duration::from_millis(1_000)));
+        assert!(!w.note(1.5, 0.0, t0 + Duration::from_millis(2_500)));
+        assert!(w.note(1.5, 0.0, t0 + Duration::from_millis(4_100)));
+        let mut ok = WalkStall::default();
+        assert!(!ok.note(1.5, 1.2, t0));
+        assert!(!ok.note(1.5, 1.2, t0 + Duration::from_secs(5)));
+        assert!(!ok.note(0.3, 0.0, t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn ped_walk_mode_parses_and_free_mode_pulls_gently() {
+        let m = PedWalkMode::parse("free, nowarp");
+        assert!(m.free && m.nowarp && !m.novel);
+        let o = [0.0, 0.0, 0.0];
+        assert_eq!(PedWalkMode::default().place_walker(o, [0.3, 0.0, 0.0]), Some([0.3, 0.0, 0.0]));
+        assert_eq!(m.place_walker(o, [0.3, 0.0, 0.0]), None);
+        let p = m.place_walker(o, [1.0, 0.0, 0.5]).unwrap();
+        assert!((p[0] - 0.2).abs() < 1e-5 && p[2] == 0.5);
+        assert_eq!(m.place_walker(o, [3.0, 0.0, 0.0]), Some([3.0, 0.0, 0.0]));
+    }
+
+    #[test]
     fn v9_engine_walk_counts_forward_progress_not_wall_pushback() {
         let o = [0.0, 0.0, 0.0];
         // Network moved 1 m along +x; the engine walked the ped 0.9 m the same way.
@@ -18920,6 +19014,7 @@ mod layout_tests {
             actions: crate::remote_actions::RemoteActions::default(),
             missing_comps: 0,
             anim_graph_loco: AnimGraphLocoState::new(),
+            walk_stall: WalkStall::default(),
             spawned_at: now,
             ticks_since_spawn: 0,
             last_update: now,
