@@ -129,6 +129,15 @@ const WORLD_READY_MIN_PEDS: u32 = 4;
 /// `camGameplayDirector` u32: milliseconds since the last input (the idle zoom starts past a limit).
 const GAMEPLAY_DIR_IDLE_MS_OFF: usize = 0xA7C;
 const WORLD_READY_SETTLE: Duration = Duration::from_secs(5);
+/// How long after the world is ready the story's boot intro may still run. A swap 48 s in
+/// left the story alone; one at 1 s made it play the player's death (#162, #189).
+const STORY_INTRO_HOLD: Duration = Duration::from_secs(50);
+
+/// Whether the player's character may not be swapped yet, because the story's boot intro that
+/// started at `world_ready_since` may still be running.
+fn story_intro_holds_swaps(world_ready_since: Option<Instant>, now: Instant) -> bool {
+    world_ready_since.is_some_and(|t| now.saturating_duration_since(t) < STORY_INTRO_HOLD)
+}
 
 /// How often the ragdoll holding a downed player on the floor is renewed; shorter than
 /// [`DOWNED_RAGDOLL_MIN_MS`] so the ragdoll never settles into a get-up.
@@ -2778,6 +2787,8 @@ pub struct AsiRuntime {
     last_loading_theme: Option<LoadingScreenTheme>,
     world_ready: bool,
     world_ready_since: Option<Instant>,
+    /// The player was told their character waits for the story's boot intro.
+    intro_hold_told: bool,
     character_locked: bool,
     last_error: Option<String>,
     scratch_remote_peds: Vec<(PlayerId, PlayerState)>,
@@ -3799,6 +3810,7 @@ impl AsiRuntime {
             last_loading_theme: None,
             world_ready: false,
             world_ready_since: None,
+            intro_hold_told: false,
             character_locked: false,
             last_error: None,
             scratch_remote_peds: Vec::new(),
@@ -10029,6 +10041,17 @@ fn run_script_tick_inner(paused: bool) {
             } else {
                 lp.heading
             };
+            // The story's boot intro decides the player died ("WASTED", a fade, a hospital move)
+            // when the player's character is swapped while it runs (issues #162 and #189), so
+            // swaps wait until it is over. The player hears why once.
+            let intro_hold = story_intro_holds_swaps(rt.world_ready_since, now);
+            if intro_hold && rt.world_sync.has_pending_local_model_swap() && !rt.intro_hold_told
+            {
+                rt.intro_hold_told = true;
+                crate::overlay_d3d12::push_toast("Loading your character...".into());
+                crate::diag_log::log("story_intro_hold", "first character swap waits");
+            }
+            rt.world_sync.hold_local_model_swaps(intro_hold);
             if unsafe {
                 rt.world_sync
                     .step_local_model_swap(title, lp.pos, swap_heading, in_veh, now)
@@ -15273,6 +15296,15 @@ mod tests {
             assert!(!rt.active_speakers.contains_key(&pid));
             assert!(rt.active_speakers.contains_key(&other));
         }
+    }
+
+    #[test]
+    fn character_swaps_wait_for_the_story_intro_after_the_world_is_ready() {
+        let ready = Instant::now();
+        assert!(!story_intro_holds_swaps(None, ready));
+        assert!(story_intro_holds_swaps(Some(ready), ready));
+        assert!(story_intro_holds_swaps(Some(ready), ready + Duration::from_secs(49)));
+        assert!(!story_intro_holds_swaps(Some(ready), ready + STORY_INTRO_HOLD));
     }
 
     #[test]

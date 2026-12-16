@@ -3513,6 +3513,8 @@ pub struct StandaloneWorldSync {
     /// New remote cars are held because the game's new-vehicle table is filling (v10.16).
     new_veh_table_holding: bool,
     pending_local_swap: Option<PendingLocalModelSwap>,
+    /// See [`Self::hold_local_model_swaps`].
+    local_swaps_held: bool,
     stale_local_reqs: Vec<PedModelRequestBuf>,
     last_local_swap_at: Option<Instant>,
     /// Since when the local model swap waits for the game's ped job queue to drain.
@@ -4906,6 +4908,16 @@ impl StandaloneWorldSync {
         });
     }
 
+    /// Holds (or lets go of) the last step of local swaps: the model still loads meanwhile.
+    pub fn hold_local_model_swaps(&mut self, held: bool) {
+        self.local_swaps_held = held;
+    }
+
+    /// Whether a local swap is queued or under way.
+    pub fn has_pending_local_model_swap(&self) -> bool {
+        self.pending_local_swap.is_some()
+    }
+
     /// The model the local player became last and the outfit hash it wears (`(0, 0)` before the
     /// first swap).
     pub fn local_outfit(&self) -> (u64, u32) {
@@ -5270,8 +5282,9 @@ impl StandaloneWorldSync {
             return false;
         }
 
-        // Step 3b: Enforce 1500 ms minimum cooldown between consecutive destroy+recreate swaps.
-        if is_local_model_swap_cooling_down(self.last_local_swap_at, now) {
+        // Step 3b: Enforce 1500 ms minimum cooldown between consecutive destroy+recreate swaps,
+        // and wait while swaps are held (the story's boot intro is still running).
+        if self.local_swaps_held || is_local_model_swap_cooling_down(self.last_local_swap_at, now) {
             self.pending_local_swap = Some(swap);
             return false;
         }
