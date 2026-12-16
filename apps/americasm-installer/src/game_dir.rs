@@ -579,11 +579,26 @@ pub fn resolve_game_dir_for_launch(
     ask_missing: impl FnOnce() -> Option<PathBuf>,
     confirm_repair: impl FnOnce(&str, &Path, Option<&str>) -> Option<PathBuf>,
 ) -> Result<GameDirLaunchCheck, InstallerError> {
+    resolve_with(
+        install_dir,
+        || discover_game_dir_in_system(install_dir),
+        ask_missing,
+        confirm_repair,
+    )
+}
+
+/// [`resolve_game_dir_for_launch`] with the search passed in.
+pub(crate) fn resolve_with(
+    install_dir: &Path,
+    discover: impl FnOnce() -> Option<PathBuf>,
+    ask_missing: impl FnOnce() -> Option<PathBuf>,
+    confirm_repair: impl FnOnce(&str, &Path, Option<&str>) -> Option<PathBuf>,
+) -> Result<GameDirLaunchCheck, InstallerError> {
     let Some(host) = crate::host::detect_host(install_dir) else {
         return Ok(GameDirLaunchCheck::Ready);
     };
     let file_path = install_dir.join(GAME_DIR_FILENAME);
-    match heal_game_dir_file(install_dir, ask_missing)? {
+    match heal_with(install_dir, discover, ask_missing)? {
         GameDirHeal::AlreadySet => Ok(GameDirLaunchCheck::Ready),
         GameDirHeal::Written(dir) => Ok(GameDirLaunchCheck::Healed(dir)),
         GameDirHeal::NotFound => Ok(GameDirLaunchCheck::Cancelled {
@@ -1041,7 +1056,8 @@ mod tests {
 
         // 4. Missing file when user cancels folder picker MUST return Cancelled, not Ready.
         fs::remove_file(&file_path).unwrap();
-        let cancelled = resolve_game_dir_for_launch(&install, || None, |_, _, _| None).unwrap();
+        // The search is stubbed out so a game folder installed on this machine is not found.
+        let cancelled = resolve_with(&install, || None, || None, |_, _, _| None).unwrap();
         assert!(
             matches!(cancelled, GameDirLaunchCheck::Cancelled { .. }),
             "cancelled missing-file prompt must return Cancelled, not Ready; got {cancelled:?}"

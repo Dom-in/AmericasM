@@ -273,6 +273,12 @@ fn hyperport_builtin_sets_dual_prefix_vodka_mouse_fix_and_checks_d3d12() {
         fs::write(exe_dir.join("D3D12").join("D3D12Core.dll"), b"MZ").unwrap();
         assert!(check_host_runtimes(&host).is_ok());
 
+        // Hyperport refuses a cache inside its folder: a portable launch uses the default
+        // AppData folder, under both prefixes. Resolve it before the spec so the override is set.
+        let cache = default_appdata()
+            .data_mp_dir
+            .join("host-cache")
+            .join("hyperport");
         let spec = build_game_launch_spec_with_appdata(&install, None, true, None).unwrap();
         assert_eq!(spec.env_prefix, "HYPERPORT");
         assert_eq!(
@@ -283,12 +289,6 @@ fn hyperport_builtin_sets_dual_prefix_vodka_mouse_fix_and_checks_d3d12() {
             spec.env["LARP_DATA_DIR"],
             install.join("data-mp").to_string_lossy()
         );
-        // Hyperport refuses a cache inside its folder: a portable launch uses the default
-        // AppData folder, under both prefixes.
-        let cache = default_appdata()
-            .data_mp_dir
-            .join("host-cache")
-            .join("hyperport");
         assert_eq!(spec.env["HYPERPORT_CACHE_DIR"], cache.to_string_lossy());
         assert_eq!(spec.env["LARP_CACHE_DIR"], cache.to_string_lossy());
         assert_eq!(
