@@ -9,8 +9,9 @@ use std::str::FromStr;
 
 use americasm_proto::{
     BotMode, DEFAULT_GAME_BUILD_HASH, DEFAULT_PORT, MAX_ALLOWED_PLAYERS, MAX_RESOURCES_IN_WELCOME,
-    MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN, ServerMetadata, ServerProfile,
-    sanitize_discord_invite_url, sanitize_https_public_url, sanitize_server_description,
+    MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN, ServerMetadata, ServerPrivacy,
+    ServerProfile, sanitize_discord_invite_url, sanitize_https_public_url,
+    sanitize_server_description,
 };
 use americasm_scripting::{parse_ace_principal_spec, parse_ace_rule_spec};
 
@@ -406,6 +407,23 @@ visibility = "public"
 
 # Optional explicit public ip:port advertised to the masterlist:
 # public_endpoint = "203.0.113.10:30120"
+
+# Server list page (all optional; links must be public https:// addresses, icon and banner
+# links at most 256 characters, or the masterlist drops them and the server logs a warning).
+# sv_icon_url = "https://cdn.example.com/myserver/icon.png"      # square, 256x256 PNG/JPG/WebP
+# sv_banner_url = "https://cdn.example.com/myserver/banner.jpg"  # wide, 1600x400 JPG/WebP
+# sv_description = "Serious RP, custom jobs and cars."           # plain text, up to 500 characters
+# sv_website = "https://example.com"
+# sv_discord = "https://discord.gg/example"
+
+# Privacy on the public server list. sv_privacy hides this server's IP address and port and
+# publishes a join link instead (printed in the console). Player names stay on this server: the
+# list only gets "Player" once per connected player. Set sv_privacy_player = false to publish the
+# real names. Raise sv_privacy_join_epoch to get a new join link; the old one stops working.
+# The list of resources is always public.
+sv_privacy = false
+# sv_privacy_player = false
+sv_privacy_join_epoch = 0
 
 # Restrict joins to Ed25519 cta: identities listed in whitelist_ids / SQLite whitelist.
 # true: only whitelisted identities may join, and the server is marked "Whitelist" on
@@ -1487,10 +1505,21 @@ const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "tags",
     "sv_tags",
     "icon_url",
+    "sv_icon_url",
     "banner_url",
+    "sv_banner_url",
     "description",
+    "sv_description",
     "website",
+    "sv_website",
     "discord",
+    "sv_discord",
+    "privacy",
+    "sv_privacy",
+    "privacy_player",
+    "sv_privacy_player",
+    "privacy_join_epoch",
+    "sv_privacy_join_epoch",
     "preset",
     "world_preset",
     "enable_police",
@@ -1713,7 +1742,10 @@ fn validate_typed_toml_value(
                 ));
             }
         }
-        "max_egress_bytes_per_sec" | "godmode_damage_threshold" => {
+        "max_egress_bytes_per_sec"
+        | "godmode_damage_threshold"
+        | "privacy_join_epoch"
+        | "sv_privacy_join_epoch" => {
             if unq.parse::<u32>().is_err() {
                 return Err(err(
                     "a non-negative whole number",
@@ -1789,7 +1821,11 @@ fn validate_typed_toml_value(
         | "webapi_dynamic"
         | "sv_webapi_dynamic"
         | "masterlist_v2_enabled"
-        | "masterlist_v2" => {
+        | "masterlist_v2"
+        | "privacy"
+        | "sv_privacy"
+        | "privacy_player"
+        | "sv_privacy_player" => {
             if parse_bool(unq).is_none() {
                 return Err(err(
                     "true or false",
@@ -2633,6 +2669,14 @@ pub struct ServerConfig {
     pub website: Option<String>,
     /// Optional Discord invite URL (`https://discord.gg/...` or `https://discord.com/invite/...`).
     pub discord: Option<String>,
+    /// `sv_privacy`: ask the masterlist to keep this server's `ip:port` off public pages and
+    /// publish a join link instead.
+    pub privacy: bool,
+    /// `sv_privacy_player`: player names leave this server only when the owner set it to
+    /// `false`. Unset or `true` reports every player as `"Player"`.
+    pub privacy_player: Option<bool>,
+    /// `sv_privacy_join_epoch`: raising it makes the masterlist issue a new join link.
+    pub privacy_join_epoch: u32,
     /// Explicit resources listed via `ensure <name>` in `server.cfg`.
     pub ensured_resources: Vec<String>,
     /// Server-only (non-replicated) ConVars loaded from `server.toml` `[convars]` or `server.cfg` `set <key> <val>`.
@@ -2888,6 +2932,9 @@ impl Default for ServerConfig {
             description: None,
             website: None,
             discord: None,
+            privacy: false,
+            privacy_player: None,
+            privacy_join_epoch: 0,
             ensured_resources: Vec::new(),
             convars: BTreeMap::new(),
             replicated_convars: BTreeMap::new(),
@@ -2953,6 +3000,73 @@ impl ServerConfig {
             discord: self.discord.clone(),
         }
         .sanitized()
+    }
+
+    /// Returns the signed masterlist privacy settings (`sv_privacy`, `sv_privacy_player`,
+    /// `sv_privacy_join_epoch`).
+    pub fn server_privacy(&self) -> ServerPrivacy {
+        ServerPrivacy {
+            hide_endpoint: self.privacy,
+            // Signed only when the owner set it, so default heartbeats keep their old bytes.
+            hide_player_names: self.privacy_player == Some(true),
+            join_id_epoch: self.privacy_join_epoch,
+        }
+    }
+
+    /// Whether real player names may be sent to the server list (`sv_privacy_player false`).
+    pub fn publishes_player_names(&self) -> bool {
+        self.privacy_player == Some(false)
+    }
+
+    /// Applies one server-list setting: `icon_url`, `banner_url`, `description`, `website`,
+    /// `discord`, `privacy`, `privacy_player` or `privacy_join_epoch`, each also with an `sv_`
+    /// prefix. An empty value clears a text setting. A link the masterlist would drop is dropped
+    /// here with a warning, so the owner sees why the server list shows no icon. Returns `false`
+    /// for any other key.
+    fn apply_listing_setting(&mut self, key: &str, value: &str) -> bool {
+        let key = key.to_ascii_lowercase();
+        let key = key.strip_prefix("sv_").unwrap_or(&key);
+        let value = value.trim();
+        let link = |max_len: usize| {
+            let clean = sanitize_https_public_url(value, max_len);
+            if let Some(problem) = listing_link_problem(value, max_len) {
+                tracing::warn!(setting = %format!("sv_{key}"), value, "{problem}; ignoring it");
+            }
+            clean
+        };
+        match key {
+            "icon_url" => self.icon_url = link(MAX_SERVER_IMAGE_URL_LEN),
+            "banner_url" => self.banner_url = link(MAX_SERVER_IMAGE_URL_LEN),
+            "website" => self.website = link(MAX_SERVER_WEBSITE_URL_LEN),
+            "discord" => {
+                self.discord = sanitize_discord_invite_url(value);
+                if self.discord.is_none() && !value.is_empty() {
+                    tracing::warn!(
+                        setting = "sv_discord",
+                        value,
+                        "not an https://discord.gg/<code> invite; ignoring it"
+                    );
+                }
+            }
+            "description" => self.description = sanitize_server_description(value),
+            "privacy" => {
+                if let Some(b) = parse_bool(value) {
+                    self.privacy = b;
+                }
+            }
+            "privacy_player" => {
+                if let Some(b) = parse_bool(value) {
+                    self.privacy_player = Some(b);
+                }
+            }
+            "privacy_join_epoch" => {
+                if let Ok(epoch) = value.parse::<u32>() {
+                    self.privacy_join_epoch = epoch;
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Parses a `server.toml` file (supports `[section]` headers, `#` comments,
@@ -3369,20 +3483,23 @@ impl ServerConfig {
                 "tags" | "sv_tags" => {
                     cfg.tags = parse_string_list(val);
                 }
-                "icon_url" => {
-                    cfg.icon_url = sanitize_https_public_url(unquoted, MAX_SERVER_IMAGE_URL_LEN);
-                }
-                "banner_url" => {
-                    cfg.banner_url = sanitize_https_public_url(unquoted, MAX_SERVER_IMAGE_URL_LEN);
-                }
-                "description" => {
-                    cfg.description = sanitize_server_description(unquoted);
-                }
-                "website" => {
-                    cfg.website = sanitize_https_public_url(unquoted, MAX_SERVER_WEBSITE_URL_LEN);
-                }
-                "discord" => {
-                    cfg.discord = sanitize_discord_invite_url(unquoted);
+                "icon_url"
+                | "sv_icon_url"
+                | "banner_url"
+                | "sv_banner_url"
+                | "description"
+                | "sv_description"
+                | "website"
+                | "sv_website"
+                | "discord"
+                | "sv_discord"
+                | "privacy"
+                | "sv_privacy"
+                | "privacy_player"
+                | "sv_privacy_player"
+                | "privacy_join_epoch"
+                | "sv_privacy_join_epoch" => {
+                    cfg.apply_listing_setting(&key, unquoted);
                 }
                 // World & AI toggles
                 "preset" | "world_preset" if !unquoted.is_empty() => {
@@ -3812,6 +3929,18 @@ impl ServerConfig {
                 "stop" if tokens.len() >= 2 => {
                     cfg.ensured_resources.retain(|r| r != &tokens[1]);
                 }
+                "sv_icon_url"
+                | "sv_banner_url"
+                | "sv_description"
+                | "sv_website"
+                | "sv_discord"
+                | "sv_privacy"
+                | "sv_privacy_player"
+                | "sv_privacy_join_epoch"
+                    if tokens.len() >= 2 =>
+                {
+                    cfg.apply_listing_setting(&tokens[0], &tokens[1..].join(" "));
+                }
                 "set" if tokens.len() >= 3 => {
                     // `set sv_whitelist <bool>` is the same switch as `sv_whitelist <bool>`.
                     match parse_bool(&tokens[2]) {
@@ -3819,7 +3948,11 @@ impl ServerConfig {
                             cfg.whitelist_only = b;
                         }
                         _ => {
-                            cfg.convars.insert(tokens[1].clone(), tokens[2..].join(" "));
+                            let value = tokens[2..].join(" ");
+                            if tokens[1].to_ascii_lowercase().starts_with("sv_") {
+                                cfg.apply_listing_setting(&tokens[1], &value);
+                            }
+                            cfg.convars.insert(tokens[1].clone(), value);
                         }
                     }
                 }
@@ -4426,6 +4559,28 @@ fn unquote(s: &str) -> &str {
                 .and_then(|inner| inner.strip_suffix('\''))
         })
         .unwrap_or(s)
+}
+
+/// Why the masterlist would drop the server-list link `raw` (icon, banner or website), or `None`
+/// when it is empty or fine.
+pub fn listing_link_problem(raw: &str, max_len: usize) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || sanitize_https_public_url(raw, max_len).is_some() {
+        return None;
+    }
+    Some(if raw.len() > max_len {
+        format!(
+            "link is {} characters long, the limit is {max_len}",
+            raw.len()
+        )
+    } else if !raw
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        "link does not start with https://".to_owned()
+    } else {
+        "link is not a public https:// address (no IPs, localhost, spaces or quotes)".to_owned()
+    })
 }
 
 pub(crate) fn parse_bool(s: &str) -> Option<bool> {
@@ -5243,6 +5398,119 @@ discord = "https://discord.com/channels/1/2"
         assert_eq!(bad.description.as_deref(), Some("Safe text only"));
         assert_eq!(bad.website, None);
         assert_eq!(bad.discord, None);
+    }
+
+    #[test]
+    fn server_list_convars_parse_from_toml_and_cfg() {
+        let privacy = |c: &ServerConfig| c.server_privacy();
+        assert!(privacy(&ServerConfig::default()).is_default());
+        let fresh = ServerConfig::parse_toml(DEFAULT_SERVER_TOML);
+        assert!(privacy(&fresh).is_default());
+        // Player names are opt-in: only an explicit `false` publishes them.
+        assert!(!fresh.publishes_player_names());
+        assert!(!ServerConfig::default().publishes_player_names());
+        for (value, publishes) in [("false", true), ("true", false), ("maybe", false)] {
+            let line = format!("sv_privacy_player {value}\n");
+            assert_eq!(
+                ServerConfig::parse_cfg(&line).publishes_player_names(),
+                publishes,
+                "{line}"
+            );
+        }
+        assert!(
+            ServerConfig::parse_toml("[visibility]\nsv_privacy_player = false\n")
+                .publishes_player_names()
+        );
+
+        let toml = r#"
+[server]
+sv_icon_url = "https://cdn.example.com/icon.png"
+sv_banner_url = "https://cdn.example.com/banner.jpg"
+sv_description = "Serious RP"
+sv_website = "https://example.com"
+sv_discord = "https://discord.gg/example"
+sv_privacy = true
+privacy_player = true
+sv_privacy_join_epoch = 3
+"#;
+        let t = ServerConfig::parse_toml(toml);
+        assert_eq!(
+            t.icon_url.as_deref(),
+            Some("https://cdn.example.com/icon.png")
+        );
+        assert_eq!(
+            t.banner_url.as_deref(),
+            Some("https://cdn.example.com/banner.jpg")
+        );
+        assert_eq!(t.description.as_deref(), Some("Serious RP"));
+        assert_eq!(t.website.as_deref(), Some("https://example.com"));
+        assert_eq!(t.discord.as_deref(), Some("https://discord.gg/example"));
+        assert_eq!(
+            privacy(&t),
+            ServerPrivacy {
+                hide_endpoint: true,
+                hide_player_names: true,
+                join_id_epoch: 3
+            }
+        );
+        validate_server_toml("server.toml", toml).expect("sv_ listing keys are known");
+
+        let cfg = r#"
+sv_icon_url "https://cdn.example.com/icon.png"
+set sv_banner_url "https://cdn.example.com/banner.jpg"
+sv_description "Serious RP, custom jobs and cars."
+sv_discord "https://discord.gg/example"
+sv_privacy true
+SV_PRIVACY_PLAYER 1
+sv_privacy_join_epoch 7
+"#;
+        let c = ServerConfig::parse_cfg(cfg);
+        assert_eq!(
+            c.icon_url.as_deref(),
+            Some("https://cdn.example.com/icon.png")
+        );
+        assert_eq!(
+            c.banner_url.as_deref(),
+            Some("https://cdn.example.com/banner.jpg")
+        );
+        assert_eq!(
+            c.description.as_deref(),
+            Some("Serious RP, custom jobs and cars.")
+        );
+        assert_eq!(c.discord.as_deref(), Some("https://discord.gg/example"));
+        assert_eq!(
+            privacy(&c),
+            ServerPrivacy {
+                hide_endpoint: true,
+                hide_player_names: true,
+                join_id_epoch: 7
+            }
+        );
+        // Bad values leave the defaults.
+        let odd = ServerConfig::parse_cfg(
+            "sv_privacy maybe\nsv_privacy_join_epoch -1\nsv_icon_url http://x.example/i.png\n",
+        );
+        assert!(privacy(&odd).is_default());
+        assert_eq!(odd.icon_url, None);
+        assert!(validate_server_toml("server.toml", "sv_privacy = maybe\n").is_err());
+        assert!(validate_server_toml("server.toml", "sv_privacy_join_epoch = -1\n").is_err());
+    }
+
+    #[test]
+    fn listing_links_explain_why_they_are_dropped() {
+        let max = MAX_SERVER_IMAGE_URL_LEN;
+        assert_eq!(listing_link_problem("", max), None);
+        assert_eq!(
+            listing_link_problem("https://cdn.example.com/i.png", max),
+            None
+        );
+        let plain = listing_link_problem("http://cdn.example.com/i.png", max).unwrap();
+        assert!(plain.contains("https://"), "{plain}");
+        let long = format!("https://cdn.example.com/{}", "a".repeat(max));
+        let too_long = listing_link_problem(&long, max).unwrap();
+        assert!(too_long.contains("256"), "{too_long}");
+        let private = listing_link_problem("https://192.168.1.5/i.png", max).unwrap();
+        assert!(private.contains("public"), "{private}");
     }
 
     #[test]

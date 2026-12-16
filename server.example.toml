@@ -55,6 +55,23 @@ visibility = "public"
 # Optional explicit public ip:port advertised to the masterlist:
 # public_endpoint = "203.0.113.10:30120"
 
+# Server list page (all optional; links must be public https:// addresses, icon and banner
+# links at most 256 characters, or the masterlist drops them and the server logs a warning).
+# sv_icon_url = "https://cdn.example.com/myserver/icon.png"      # square, 256x256 PNG/JPG/WebP
+# sv_banner_url = "https://cdn.example.com/myserver/banner.jpg"  # wide, 1600x400 JPG/WebP
+# sv_description = "Serious RP, custom jobs and cars."           # plain text, up to 500 characters
+# sv_website = "https://example.com"
+# sv_discord = "https://discord.gg/example"
+
+# Privacy on the public server list. sv_privacy hides this server's IP address and port and
+# publishes a join link instead (printed in the console). Player names stay on this server: the
+# list only gets "Player" once per connected player. Set sv_privacy_player = false to publish the
+# real names. Raise sv_privacy_join_epoch to get a new join link; the old one stops working.
+# The list of resources is always public.
+sv_privacy = false
+# sv_privacy_player = false
+sv_privacy_join_epoch = 0
+
 # Restrict joins to Ed25519 cta: identities listed in whitelist_ids / SQLite whitelist.
 # true: only whitelisted identities may join, and the server is marked "Whitelist" on
 # https://americasm.tech. Change it while the server runs with `sv_whitelist true|false` in the

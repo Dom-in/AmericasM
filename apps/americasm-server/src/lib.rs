@@ -22,6 +22,7 @@ pub mod instance_state;
 pub mod interest;
 pub mod lag_comp;
 pub mod log_buffer;
+pub mod masterlist;
 pub mod mysql_wire;
 pub mod pg_mirror;
 pub mod pg_script_mirror;

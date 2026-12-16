@@ -16,7 +16,12 @@ pub const DEFAULT_MASTERLIST_PORT: u16 = 30130;
 pub use crate::config::DEFAULT_PUBLIC_MASTERLIST_URL;
 
 /// Maximum accepted clock skew / replay window for signed heartbeats (seconds).
-pub const HEARTBEAT_MAX_SKEW_SECS: u64 = 120;
+///
+/// Game-server clocks drift, and a heartbeat outside this window is rejected outright (the server
+/// then looks offline even though it is running). The masterlist also refuses any heartbeat older
+/// than the newest one it already accepted from the same server, so this window bounds clock drift,
+/// not replays.
+pub const HEARTBEAT_MAX_SKEW_SECS: u64 = 300;
 
 /// Maximum accepted length for `icon_url` and `banner_url`.
 pub const MAX_SERVER_IMAGE_URL_LEN: usize = 256;
@@ -75,6 +80,33 @@ impl ServerMetadata {
     }
 }
 
+/// Owner-chosen privacy settings carried, signed, in 2.x heartbeats.
+///
+/// | Server convar | Field |
+/// |---|---|
+/// | `sv_privacy true` | [`hide_endpoint`](Self::hide_endpoint) |
+/// | `sv_privacy_player true` | [`hide_player_names`](Self::hide_player_names) |
+/// | `sv_privacy_join_epoch <n>` | [`join_id_epoch`](Self::join_id_epoch) |
+///
+/// The masterlist applies these server-side: a hidden endpoint never appears in a public
+/// response, and hidden player names are replaced by `"Player"` before anything is published.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ServerPrivacy {
+    /// Hide the real `ip:port` from public pages and APIs; publish a join link instead.
+    pub hide_endpoint: bool,
+    /// Publish every connected player as `"Player"` instead of their username.
+    pub hide_player_names: bool,
+    /// Raise this number to make the masterlist issue a fresh join ID (and retire the old link).
+    pub join_id_epoch: u32,
+}
+
+impl ServerPrivacy {
+    /// Returns `true` when every field is at its default (no privacy section in the digest).
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Public server listing served by `GET /v1/servers` on `americasm-masterlist`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ServerListing {
@@ -120,6 +152,12 @@ pub struct SignedHeartbeat {
     pub description: Option<String>,
     pub website: Option<String>,
     pub discord: Option<String>,
+    /// `sv_privacy`: hide the real endpoint from public listings.
+    pub privacy: bool,
+    /// `sv_privacy_player`: publish player names as `"Player"`.
+    pub privacy_players: bool,
+    /// `sv_privacy_join_epoch`: raising it regenerates the server's join ID.
+    pub join_id_epoch: u32,
     pub signature_hex: String,
 }
 
@@ -203,6 +241,39 @@ impl SignedHeartbeat {
         metadata: ServerMetadata,
         timestamp_unix: u64,
     ) -> Self {
+        Self::sign_with_privacy(
+            identity,
+            name,
+            endpoint,
+            profile,
+            players,
+            max_players,
+            tags,
+            whitelisted,
+            metadata,
+            ServerPrivacy::default(),
+            timestamp_unix,
+        )
+    }
+
+    /// Builds and signs a heartbeat including showcase metadata and [`ServerPrivacy`] settings.
+    ///
+    /// With default privacy the digest is byte-for-byte identical to [`Self::sign_with_metadata`],
+    /// so servers that never set `sv_privacy*` stay compatible with older masterlists.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_privacy(
+        identity: &PlayerIdentity,
+        name: impl Into<String>,
+        endpoint: impl Into<String>,
+        profile: ServerProfile,
+        players: u16,
+        max_players: u16,
+        tags: Vec<String>,
+        whitelisted: bool,
+        metadata: ServerMetadata,
+        privacy: ServerPrivacy,
+        timestamp_unix: u64,
+    ) -> Self {
         let pubkey = identity.verifying_key_bytes();
         let server_id = identity.id().as_str().to_owned();
         let ed25519_pub_hex = encode_hex(&pubkey);
@@ -219,6 +290,7 @@ impl SignedHeartbeat {
             &tags,
             whitelisted,
             &metadata,
+            privacy,
             timestamp_unix,
         );
         let sig = identity.sign(&digest);
@@ -238,7 +310,19 @@ impl SignedHeartbeat {
             description: metadata.description,
             website: metadata.website,
             discord: metadata.discord,
+            privacy: privacy.hide_endpoint,
+            privacy_players: privacy.hide_player_names,
+            join_id_epoch: privacy.join_id_epoch,
             signature_hex: encode_hex(&sig),
+        }
+    }
+
+    /// The signed [`ServerPrivacy`] settings carried by this heartbeat.
+    pub fn privacy_settings(&self) -> ServerPrivacy {
+        ServerPrivacy {
+            hide_endpoint: self.privacy,
+            hide_player_names: self.privacy_players,
+            join_id_epoch: self.join_id_epoch,
         }
     }
 
@@ -282,6 +366,7 @@ impl SignedHeartbeat {
             &self.tags,
             self.whitelisted,
             &metadata,
+            self.privacy_settings(),
             self.timestamp_unix,
         );
         if !verify_ed25519_strict(&pubkey, &digest, &sig) {
@@ -363,6 +448,16 @@ impl SignedHeartbeat {
         if let Some(ref v) = self.discord {
             push_kv_str(&mut out, "discord", v, false);
         }
+        // Privacy fields are only emitted when set, so default heartbeats stay byte-identical.
+        if self.privacy {
+            out.push_str(",\"privacy\":true");
+        }
+        if self.privacy_players {
+            out.push_str(",\"privacy_players\":true");
+        }
+        if self.join_id_epoch != 0 {
+            out.push_str(&format!(",\"join_id_epoch\":{}", self.join_id_epoch));
+        }
         push_kv_str(&mut out, "signature_hex", &self.signature_hex, false);
         out.push('}');
         out
@@ -388,6 +483,9 @@ impl SignedHeartbeat {
         let mut description = None;
         let mut website = None;
         let mut discord = None;
+        let mut privacy = false;
+        let mut privacy_players = false;
+        let mut join_id_epoch = 0u32;
         let mut signature_hex = String::new();
 
         p.skip_ws();
@@ -423,6 +521,12 @@ impl SignedHeartbeat {
                     "description" => description = p.read_optional_string()?,
                     "website" => website = p.read_optional_string()?,
                     "discord" => discord = p.read_optional_string()?,
+                    "privacy" => privacy = p.read_bool()?,
+                    "privacy_players" => privacy_players = p.read_bool()?,
+                    "join_id_epoch" => {
+                        join_id_epoch = u32::try_from(p.read_u64()?)
+                            .map_err(|_| "join_id_epoch exceeds u32::MAX".to_owned())?;
+                    }
                     "signature_hex" => signature_hex = p.read_string()?,
                     _ => p.skip_value()?,
                 }
@@ -451,6 +555,9 @@ impl SignedHeartbeat {
             description,
             website,
             discord,
+            privacy,
+            privacy_players,
+            join_id_epoch,
             signature_hex,
         })
     }
@@ -467,6 +574,22 @@ pub fn encode_server_listings_json(servers: &[ServerListing]) -> String {
 pub fn encode_server_listings_json_verified(
     servers: &[ServerListing],
     is_verified: &dyn Fn(&ServerListing) -> bool,
+) -> String {
+    encode_server_listings_json_with(servers, &|s| {
+        if is_verified(s) {
+            ",\"verified\":true".to_owned()
+        } else {
+            String::new()
+        }
+    })
+}
+
+/// Like [`encode_server_listings_json`], appending `extra_fields(listing)` to each object.
+/// The closure must return either an empty string or already-escaped JSON members that start
+/// with `,` (for example `,"verified":true`). The directory uses this for fields only it can set.
+pub fn encode_server_listings_json_with(
+    servers: &[ServerListing],
+    extra_fields: &dyn Fn(&ServerListing) -> String,
 ) -> String {
     let mut out = String::from("[");
     for (idx, s) in servers.iter().enumerate() {
@@ -508,9 +631,7 @@ pub fn encode_server_listings_json_verified(
         if let Some(ref v) = s.discord {
             push_kv_str(&mut out, "discord", v, false);
         }
-        if is_verified(s) {
-            out.push_str(",\"verified\":true");
-        }
+        out.push_str(&extra_fields(s));
         out.push('}');
     }
     out.push(']');
@@ -1021,6 +1142,7 @@ fn heartbeat_digest(
     tags: &[String],
     whitelisted: bool,
     metadata: &ServerMetadata,
+    privacy: ServerPrivacy,
     timestamp_unix: u64,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -1063,10 +1185,19 @@ fn heartbeat_digest(
             }
         }
     }
+    // Same rule for privacy: absent (all default) leaves the 1.x / 2.0 digest untouched.
+    if !privacy.is_default() {
+        h.update(b"LMP2-masterlist-privacy-v1");
+        h.update(&[
+            u8::from(privacy.hide_endpoint),
+            u8::from(privacy.hide_player_names),
+        ]);
+        h.update(&privacy.join_id_epoch.to_le_bytes());
+    }
     *h.finalize().as_bytes()
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -1076,7 +1207,7 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_hex_fixed<const N: usize>(s: &str) -> Option<[u8; N]> {
+pub(crate) fn decode_hex_fixed<const N: usize>(s: &str) -> Option<[u8; N]> {
     if s.len() != N * 2 {
         return None;
     }
@@ -1100,7 +1231,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn push_kv_str(out: &mut String, key: &str, val: &str, first: bool) {
+pub(crate) fn push_kv_str(out: &mut String, key: &str, val: &str, first: bool) {
     if !first {
         out.push(',');
     }
@@ -1109,7 +1240,7 @@ fn push_kv_str(out: &mut String, key: &str, val: &str, first: bool) {
     push_json_str(out, val);
 }
 
-fn push_json_str(out: &mut String, s: &str) {
+pub(crate) fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -1125,30 +1256,30 @@ fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-struct JsonReader<'a> {
+pub(crate) struct JsonReader<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> JsonReader<'a> {
-    fn new(s: &'a str) -> Self {
+    pub(crate) fn new(s: &'a str) -> Self {
         Self {
             bytes: s.trim_start_matches('\u{FEFF}').as_bytes(),
             pos: 0,
         }
     }
 
-    fn peek(&self) -> Option<char> {
+    pub(crate) fn peek(&self) -> Option<char> {
         self.bytes.get(self.pos).map(|&b| b as char)
     }
 
-    fn advance(&mut self) {
+    pub(crate) fn advance(&mut self) {
         if self.pos < self.bytes.len() {
             self.pos += 1;
         }
     }
 
-    fn skip_ws(&mut self) {
+    pub(crate) fn skip_ws(&mut self) {
         while let Some(c) = self.peek() {
             if c.is_ascii_whitespace() {
                 self.advance();
@@ -1158,7 +1289,7 @@ impl<'a> JsonReader<'a> {
         }
     }
 
-    fn expect(&mut self, expected: char) -> Result<(), String> {
+    pub(crate) fn expect(&mut self, expected: char) -> Result<(), String> {
         match self.peek() {
             Some(c) if c == expected => {
                 self.advance();
@@ -1168,7 +1299,7 @@ impl<'a> JsonReader<'a> {
         }
     }
 
-    fn read_bool(&mut self) -> Result<bool, String> {
+    pub(crate) fn read_bool(&mut self) -> Result<bool, String> {
         self.skip_ws();
         let rest = &self.bytes[self.pos..];
         if rest.starts_with(b"true") {
@@ -1191,7 +1322,7 @@ impl<'a> JsonReader<'a> {
         self.read_string().map(Some)
     }
 
-    fn read_string(&mut self) -> Result<String, String> {
+    pub(crate) fn read_string(&mut self) -> Result<String, String> {
         const MAX_JSON_STRING_BYTES: usize = 4096;
         self.expect('"')?;
         let mut out = String::new();
@@ -1279,7 +1410,7 @@ impl<'a> JsonReader<'a> {
         Ok(h)
     }
 
-    fn read_u64(&mut self) -> Result<u64, String> {
+    pub(crate) fn read_u64(&mut self) -> Result<u64, String> {
         let start = self.pos;
         while let Some(c) = self.peek() {
             if c.is_ascii_digit() {
@@ -1322,7 +1453,7 @@ impl<'a> JsonReader<'a> {
         Ok(items)
     }
 
-    fn skip_value(&mut self) -> Result<(), String> {
+    pub(crate) fn skip_value(&mut self) -> Result<(), String> {
         self.skip_ws();
         match self.peek() {
             Some('"') => {

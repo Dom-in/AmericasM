@@ -28,6 +28,7 @@ pub mod presentation;
 pub mod quant;
 pub mod reliability;
 pub mod script_audio;
+pub mod server_info;
 pub mod shared_npc;
 pub mod staff;
 pub mod state_bag;
@@ -57,8 +58,9 @@ pub use asi_sign::{
 pub use browser::{
     DEFAULT_MASTERLIST_PORT, HEARTBEAT_MAX_SKEW_SECS, LanServerEntry, MAX_SERVER_DESCRIPTION_CHARS,
     MAX_SERVER_DISCORD_URL_LEN, MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN,
-    ServerListing, ServerMetadata, SignedHeartbeat, discover_lan_servers,
-    encode_server_listings_json, encode_server_listings_json_verified, parse_server_listings_json,
+    ServerListing, ServerMetadata, ServerPrivacy, SignedHeartbeat, discover_lan_servers,
+    encode_server_listings_json, encode_server_listings_json_verified,
+    encode_server_listings_json_with, parse_server_listings_json,
     parse_verified_endpoints_json, sanitize_discord_invite_url,
     sanitize_https_public_url, sanitize_server_description,
 };
@@ -178,6 +180,11 @@ pub use reliability::{
 pub use script_audio::{
     EVENT_SCRIPT_AUDIO, EVENT_SERVER_PED_DAMAGE, MAX_SCRIPT_AUDIO_FADE_SECS, MAX_SCRIPT_AUDIO_STR,
     ScriptAudioCmd,
+};
+pub use server_info::{
+    MAX_SERVER_INFO_PLAYER_NAME_LEN, MAX_SERVER_INFO_PLAYERS, MAX_SERVER_INFO_RESOURCE_NAME_LEN,
+    MAX_SERVER_INFO_RESOURCES, ReportedResource, SERVER_INFO_MIN_INTERVAL_SECS,
+    SERVER_INFO_REFRESH_SECS, ServerInfoReport, is_valid_resource_name,
 };
 pub use shared_npc::{
     EVENT_LMP3_NPC_ASSIGN, EVENT_LMP3_NPC_DAMAGE, EVENT_LMP3_NPC_DESPAWN, LocalNpcBatch,
