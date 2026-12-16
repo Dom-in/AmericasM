@@ -22,9 +22,12 @@ pub struct PanelRect {
 }
 
 const MARGIN: i32 = 16;
-/// The cash box and the weapon and ammo box take the top right corner down to here.
+/// The cash box, page badges (such as the inbox) and the weapon box take the top right corner down
+/// to here.
 const BELOW_WEAPON_BOX: i32 = 148;
-/// The health bar and the `netgraph` strip take the bottom right corner up to here.
+/// The health bar and the voice badge take the bottom right corner up to here.
+const HEALTH_AND_VOICE: i32 = 92;
+/// The same plus the `netgraph` strip.
 const ABOVE_HEALTH_BAR: i32 = 230;
 const LINE_H: i32 = 17;
 const FONT_PX: u16 = 12;
@@ -77,6 +80,17 @@ pub fn netgraph_traffic_line(stats: &DevStats) -> String {
     )
 }
 
+/// Where the `netgraph` strip of this width goes: bottom right, above the health bar.
+pub fn netgraph_strip_rect(canvas_w: i32, canvas_h: i32, strip_w: i32) -> PanelRect {
+    let h = 28;
+    PanelRect {
+        x: (canvas_w - strip_w - 20).max(20),
+        y: (canvas_h - h - HEALTH_AND_VOICE).max(20),
+        w: strip_w,
+        h,
+    }
+}
+
 fn panel(canvas: &mut OverlayCanvas, rect: PanelRect, title: &str, accent: [u8; 4]) {
     canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, COL_BG_APP);
     canvas.stroke_rect(rect.x, rect.y, rect.w, rect.h, 1, COL_CONSOLE_BORDER);
@@ -108,7 +122,7 @@ fn lines(canvas: &mut OverlayCanvas, rect: PanelRect, first_y: i32, rows: &[(Str
     }
 }
 
-/// `cl_drawfps`: the frame rate in the top right corner.
+/// `cl_drawfps`: the frame rate on the right, below the weapon box.
 pub fn draw_fps(canvas: &mut OverlayCanvas, fps: u32) -> Option<PanelRect> {
     let w = canvas.width as i32;
     if w < 200 || canvas.height < 100 {
@@ -118,7 +132,7 @@ pub fn draw_fps(canvas: &mut OverlayCanvas, fps: u32) -> Option<PanelRect> {
     let (tw, th) = OverlayCanvas::measure_text(&text, OverlayFont::Consolas, 14, 700);
     let rect = PanelRect {
         x: w - tw - 20 - MARGIN,
-        y: MARGIN,
+        y: BELOW_WEAPON_BOX,
         w: tw + 20,
         h: th + 10,
     };
@@ -409,8 +423,12 @@ mod tests {
         let perf = draw_perf(&mut c, &stats, fps.y + fps.h + 6).unwrap();
         let objects = draw_net_objects(&mut c, &stats).unwrap();
         let stream = draw_stream_debug(&mut c, &stats).unwrap();
-        // Top right: weapon and ammo box (y 91..138). Bottom right: health bar (y 994..).
-        assert!(fps.y + fps.h <= 91 && perf.y >= 138);
+        let strip = netgraph_strip_rect(1920, 1080, 900);
+        // Top right: cash box, page badges (inbox) and weapon box, down to y 138. Pages draw above
+        // the overlay, so a panel there would be hidden. Bottom right: health and voice (y 994..).
+        assert!(fps.y >= 138 && perf.y >= fps.y + fps.h);
+        assert!(strip.y + strip.h <= 994, "{strip:?}");
+        assert!(stream.y + stream.h <= strip.y, "{stream:?} {strip:?}");
         assert!(perf.y + perf.h <= objects.y, "{perf:?} {objects:?}");
         assert!(objects.y + objects.h <= stream.y, "{objects:?} {stream:?}");
         assert!(stream.y + stream.h <= 994);

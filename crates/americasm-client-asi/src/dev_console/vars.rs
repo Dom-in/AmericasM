@@ -51,7 +51,7 @@ pub const BUILTIN_VARS: &[VarSpec] = &[
         default: "false",
         kind: VarKind::Bool,
         dev_only: false,
-        help: "Show the frame rate in the top right corner",
+        help: "Show the frame rate on the right of the screen",
     },
     VarSpec {
         name: VAR_DRAW_PERF,

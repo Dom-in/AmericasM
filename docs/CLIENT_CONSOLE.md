@@ -86,7 +86,7 @@ typed alone switches. Values: `true`/`false`, `1`/`0` or `on`/`off`.
 
 | Variable | Default | What it does |
 | :--- | :--- | :--- |
-| `cl_drawfps` | `false` | Frame rate in the top right corner. |
+| `cl_drawfps` | `false` | Frame rate on the right of the screen. |
 | `cl_drawperf` | `false` | FPS, frame time, ping, packet loss and the game process's CPU use. GPU load is not measured. |
 | `netgraph` | `false` | Ping, loss, server tick, and packets and bytes in and out per second. |
 | `resmon` | `false` | Developer. Script CPU time and memory per client resource. `resmon sort cpu\|p99\|mem\|name` and `resmon reset` change it. |

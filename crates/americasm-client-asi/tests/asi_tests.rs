@@ -4538,8 +4538,8 @@ fn v2_polish_steps_2_4_5_6_loading_reconnect_netgraph_browser_and_redacted_diag(
     assert_eq!(ui.execute_console_command("netgraph on"), None);
     assert!(ui.netgraph_open);
     ui.render(&mut canvas, &hud);
-    // Bottom-right corner strip must paint opaque Flat Industrial pixels.
-    let ng_idx = (((720 - 30) * 1280) + (1280 - 40)) * 4;
+    // The strip above the health bar must paint opaque Flat Industrial pixels.
+    let ng_idx = (((720 - 100) * 1280) + (1280 - 40)) * 4;
     assert_eq!(canvas.pixels[ng_idx + 3], 0xFF);
     assert_eq!(ui.execute_console_command("netgraph off"), None);
     assert!(!ui.netgraph_open);

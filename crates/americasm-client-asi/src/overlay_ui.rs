@@ -6612,9 +6612,8 @@ impl StandaloneOverlayUi {
         );
         let (tw, th) = OverlayCanvas::measure_text(&line, OverlayFont::Consolas, 12, 600);
         let strip_w = (tw + 24).clamp(320, (w - 40).max(320));
-        let strip_h = 28;
-        let sx = (w - strip_w - 20).max(20);
-        let sy = (h - strip_h - 20).max(20);
+        let strip = crate::dev_console::overlays::netgraph_strip_rect(w, h, strip_w);
+        let (sx, sy, strip_h) = (strip.x, strip.y, strip.h);
 
         canvas.fill_rect(sx, sy, strip_w, strip_h, COL_BG_APP);
         canvas.stroke_rect(sx, sy, strip_w, strip_h, 1, COL_CONSOLE_BORDER);
