@@ -114,6 +114,8 @@ pub fn invoke(
     if result.is_ok() {
         // A script turning a car's lights on or off: the driver's light state follows it.
         crate::vehicle_lights::note_script_call(hash, &packed);
+        // A script tuning a car: the driver shares its new look.
+        crate::vehicle_look::note_script_call(hash, &packed);
     }
     result
 }

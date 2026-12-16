@@ -4098,14 +4098,19 @@ impl StandaloneWorldSync {
                 Some(BagValue::Bytes(b)) => Some(b.as_slice()),
                 _ => None,
             };
-            if look::decode_look(existing.unwrap_or_default()).is_some() {
+            // A client script tuned the car we drive: its new look is shared again.
+            let tuned = local_drives
+                && id == local_veh_net_id
+                // SAFETY: live car the local player drives, on the script thread.
+                && unsafe { entity_ptr_to_native_guid(base, cv, ptr) }.is_some_and(look::take_tuned);
+            if !tuned && look::decode_look(existing.unwrap_or_default()).is_some() {
                 // Already described: our car is a copy like any other below.
                 continue;
             }
             let Some(read) = (unsafe { read_vehicle_appearance_state(base, cv, ptr) }) else {
                 continue;
             };
-            if look::should_publish(existing, &read) {
+            if look::should_publish(existing, &read, tuned) {
                 let bytes = look::encode_look(&read);
                 if transport
                     .set_state_bag(
