@@ -715,3 +715,63 @@ fn oversized_manifests_are_rejected_before_parsing() {
     assert!(americasm_resources::convert_fxmanifest_dir(&dir, "big").is_err());
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The server's file cache: a restart hashes no unchanged file, an edited one is hashed again.
+#[test]
+fn file_cache_skips_unchanged_files_across_restarts() {
+    use americasm_resources::file_hash_cache::FileHashCache;
+    use std::time::{Duration, SystemTime};
+
+    fn age(path: &std::path::Path) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    }
+
+    let root = unique_temp_dir("file_cache");
+    let resources = root.join("resources");
+    let res_dir = resources.join("cached-res");
+    fs::create_dir_all(res_dir.join("client")).unwrap();
+    fs::create_dir_all(res_dir.join("stream")).unwrap();
+    fs::write(
+        res_dir.join("resource.toml"),
+        "[resource]\nname = \"cached-res\"\nversion = \"1.0.0\"\n\n[scripts]\nclient = [\"client/a.lua\"]\n\n[stream]\nassets = [\"stream/car.yft\"]\n",
+    )
+    .unwrap();
+    fs::write(res_dir.join("client/a.lua"), "print('v1')\n").unwrap();
+    fs::write(res_dir.join("stream/car.yft"), vec![7u8; 256 * 1024]).unwrap();
+    for f in ["resource.toml", "client/a.lua", "stream/car.yft"] {
+        age(&res_dir.join(f));
+    }
+    let store = root.join("cache").join("files").join("hashes.tsv");
+
+    let mut first = ResourceCatalog::new(&resources);
+    first.set_file_hash_cache(FileHashCache::open(&store));
+    let (count, errs) = first.refresh();
+    assert_eq!((count, errs.len()), (1, 0), "{errs:?}");
+    assert_eq!(first.file_hash_cache().unwrap().counts(), (0, 3));
+    assert!(store.is_file(), "the cache is saved after a refresh");
+
+    // A restart: a new catalog reads the saved cache.
+    let mut second = ResourceCatalog::new(&resources);
+    second.set_file_hash_cache(FileHashCache::open(&store));
+    second.refresh();
+    assert_eq!(second.file_hash_cache().unwrap().counts(), (3, 0));
+    let before = second.discovered()["cached-res"].files["client/a.lua"].blake3_hex.clone();
+
+    // An owner edits one script: only it is hashed again, and the new hash is served.
+    fs::write(res_dir.join("client/a.lua"), "print('v22')\n").unwrap();
+    age(&res_dir.join("client/a.lua"));
+    let mut third = ResourceCatalog::new(&resources);
+    third.set_file_hash_cache(FileHashCache::open(&store));
+    third.refresh();
+    let after = third.discovered()["cached-res"].files["client/a.lua"].blake3_hex.clone();
+    let counts = third.file_hash_cache().unwrap().counts();
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(counts, (2, 1));
+    assert_ne!(before, after);
+    assert_eq!(after, blake3::hash(b"print('v22')\n").to_hex().to_string());
+}

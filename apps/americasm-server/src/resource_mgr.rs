@@ -215,7 +215,23 @@ pub struct ResourceManager {
     unloaded_resources: Vec<String>,
 }
 
+/// The server's file cache next to its resources folder: `<server>\cache\files\hashes.tsv`.
+pub fn file_hash_cache_path(resources_dir: &Path) -> PathBuf {
+    resources_dir
+        .parent()
+        .unwrap_or(resources_dir)
+        .join("cache")
+        .join("files")
+        .join("hashes.tsv")
+}
+
 impl ResourceManager {
+    /// Keeps resource file hashes in `cache` between runs (see
+    /// [`americasm_resources::file_hash_cache`]).
+    pub fn set_file_hash_cache(&mut self, cache: americasm_resources::file_hash_cache::FileHashCache) {
+        self.catalog.set_file_hash_cache(cache);
+    }
+
     pub fn new(resources_dir: impl Into<PathBuf>, sandbox: LuaSandboxConfig) -> Self {
         let host = InMemoryHostApi::new();
         host.watch_player_flags(&RESPAWN_FLAGS);

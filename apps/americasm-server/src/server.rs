@@ -3748,6 +3748,10 @@ impl Server {
         ));
         let mut resource_mgr =
             ResourceManager::new(&config.resources_dir, config.lua_sandbox);
+        // The server's file cache: hashes of unchanged resource files survive restarts.
+        resource_mgr.set_file_hash_cache(americasm_resources::file_hash_cache::FileHashCache::open(
+            crate::resource_mgr::file_hash_cache_path(&config.resources_dir),
+        ));
         resource_mgr.set_signed_resource_policy(
             config.require_signed_resources,
             &config.resource_signing_pubkeys,
