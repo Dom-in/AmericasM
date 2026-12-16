@@ -251,6 +251,17 @@ impl Shared {
             _ => return None,
         };
         match kind.as_str() {
+            "exit" => {
+                // The script ended its process. Closing stdin lets the exit finish (see the
+                // bootstrap) and nobody waits on the process any more.
+                self.dead.store(true, Ordering::Relaxed);
+                locked(&self.io).stdin.take();
+                let code = msg.get("code").and_then(J::as_i64).unwrap_or(0);
+                self.push_stderr(format!(
+                    "the Node process exited (code {code}); restart the resource to run it again"
+                ));
+                None
+            }
             "inv" | "ref" => {
                 let id = msg.get("id").and_then(J::as_i64).unwrap_or(0);
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -351,19 +362,25 @@ impl Shared {
                         }
                         self.stash(id, m);
                     }
+                    if self.dead.load(Ordering::Relaxed) {
+                        return Err(self.stopped());
+                    }
                 }
                 Got::Timeout => {}
-                Got::Gone => {
-                    let mut why = self.drain_stderr();
-                    why.retain(|l| !l.trim().is_empty());
-                    let tail = why.len().saturating_sub(8);
-                    return Err(if why.is_empty() {
-                        "the Node process stopped".into()
-                    } else {
-                        format!("the Node process stopped: {}", why[tail..].join(" | "))
-                    });
-                }
+                Got::Gone => return Err(self.stopped()),
             }
+        }
+    }
+
+    /// Why a wait ended with the process gone, from the end of its error output.
+    fn stopped(&self) -> String {
+        let mut why = self.drain_stderr();
+        why.retain(|l| !l.trim().is_empty());
+        let tail = why.len().saturating_sub(8);
+        if why.is_empty() {
+            "the Node process stopped".into()
+        } else {
+            format!("the Node process stopped: {}", why[tail..].join(" | "))
         }
     }
 

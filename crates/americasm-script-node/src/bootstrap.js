@@ -205,6 +205,12 @@ console.warn = (...a) => print('[warn]', ...a);
 console.error = (...a) => print('[error]', ...a);
 process.on('uncaughtException', (e) => console.error((e && e.stack) || e));
 process.on('unhandledRejection', (e) => console.error((e && e.stack) || e));
+// `process.exit()` does not finish while the stdin reader is blocked in a read, so a script that
+// exits would leave the server waiting on it. Saying so first lets the server close stdin (which
+// ends the read, and the process) and stop waiting at once.
+process.on('exit', (code) => {
+  try { send({ t: 'exit', code }); } catch (_) { /* the server has gone */ }
+});
 
 function defineApi(names) {
   for (const name of names) {
