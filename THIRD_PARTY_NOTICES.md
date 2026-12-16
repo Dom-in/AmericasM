@@ -42,7 +42,7 @@ SOFTWARE.
 
 - **Repository:** https://github.com/letilav0/VISE
 - **License:** MIT License
-- **Used for:** the fuel-tank layout and native behaviour described in VISE's `docs/re-deep/vehicle-physics-controls-1.0.2.1.md` (the getter sums every tank; the fraction setter rejects values outside 0..1; the minimum-fraction setter clamps and 1.0 keeps the tank full), which set the parameter types and the percent clamping of `GetVehicleFuelLevel`, `SetVehicleFuelLevel` and `SetVehicleMinFuelLevel`. No code from VISE is included.
+- **Used for:** the fuel-tank layout and native behaviour described in VISE's `docs/re-deep/vehicle-physics-controls-1.0.2.1.md` (the getter sums every tank; the fraction setter rejects values outside 0..1; the minimum-fraction setter clamps and 1.0 keeps the tank full), which set the parameter types and the percent clamping of `GetVehicleFuelLevel`, `SetVehicleFuelLevel` and `SetVehicleMinFuelLevel`. Also the names, hashes and argument layouts of the car radio natives in `crates/americasm-client-asi/src/vehicle_radio.rs` (VISE's `docs/re-deep/explosions-radio-weapons-1.0.2.1.md`: stations are 32-bit name hashes, and `"OFF"` names a radio that is off). No code from VISE is included.
 
 ```text
 MIT License

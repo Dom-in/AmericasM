@@ -11734,6 +11734,17 @@ fn run_script_tick_inner(paused: bool) {
                     &mut rt_ref.transport,
                     now,
                 );
+                // Streamer Mode keeps the car radio quiet on purpose: neither share nor follow.
+                if !rt_ref.car_radio_suppressor.is_suppressed() {
+                    rt_ref.world_sync.sync_vehicle_radio(
+                        title,
+                        local_veh_ptr,
+                        local_drives,
+                        lp.veh_net_id,
+                        &mut rt_ref.transport,
+                        now,
+                    );
+                }
                 rt_ref
                     .world_sync
                     .sync_explosions(lp.pos, &mut rt_ref.transport, now);

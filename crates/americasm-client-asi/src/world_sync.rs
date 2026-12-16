@@ -3476,6 +3476,8 @@ pub struct StandaloneWorldSync {
     /// Car look sync: when each car's look is next checked, and the copy it was planned for.
     look_next_check: HashMap<NetEntityId, (u64, u32)>,
     look_tracker: VehicleAppearanceSyncTracker,
+    /// Car radio sync for the car the local player sits in (issue #163).
+    radio: crate::vehicle_radio::RadioSync,
     /// Explosions seen here lately (ours reported, others' shown).
     explosions_seen: americasm_proto::explosion_sync::SeenExplosions,
     /// Explosions other players saw, to show next frame.
@@ -4186,6 +4188,105 @@ impl StandaloneWorldSync {
                     diff.items_to_remove.len()
                 ),
             );
+        }
+    }
+
+    /// Car radio sync (issue #163): the driver shares the car radio as the `entity:radio` state
+    /// bag; everyone else in the car, and a new driver at first, puts it on their copy.
+    ///
+    /// # Safety
+    /// Main script thread only, while `title` is valid and `local_veh_ptr` is live or `None`.
+    pub unsafe fn sync_vehicle_radio(
+        &mut self,
+        title: DiscoveredTitle,
+        local_veh_ptr: Option<usize>,
+        local_drives: bool,
+        local_veh_net_id: NetEntityId,
+        transport: &mut americasm_proto::ClientTransport,
+        now: Instant,
+    ) {
+        use crate::vehicle_radio::{self as radio, RadioAction, RadioState, RadioTick};
+
+        if !radio::enabled() {
+            return;
+        }
+        let now_ms = self.sync_ms(now);
+        let base = title.base;
+        let cv = &title.combat_veh_sync;
+        let car = local_veh_ptr
+            .filter(|&ptr| ptr != 0 && local_veh_net_id.is_valid())
+            .and_then(|ptr| Some((ptr, read_u32_safe(ptr + ENTITY_HANDLE_OFF)?)));
+        if !self.radio.due(
+            now_ms,
+            car.map(|(_, h)| (local_veh_net_id, h)),
+            local_drives,
+        ) {
+            return;
+        }
+        let guid = car.and_then(|(ptr, _)| unsafe { entity_ptr_to_native_guid(base, cv, ptr) });
+        let shared = match transport
+            .get_state_bag(BagTarget::Entity(local_veh_net_id), radio::RADIO_BAG_KEY)
+        {
+            Some(value) if car.is_some() => RadioState::from_bag(value),
+            _ => None,
+        };
+        let heard = guid.and_then(|g| unsafe { radio::read(g) });
+        let action = self.radio.step(RadioTick {
+            now_ms,
+            car: car
+                .filter(|_| guid.is_some())
+                .map(|(_, h)| (local_veh_net_id, h)),
+            drives: local_drives,
+            shared,
+            heard,
+        });
+        let (Some(action), Some(guid)) = (action, guid) else {
+            return;
+        };
+        let vid = local_veh_net_id.raw();
+        match action {
+            RadioAction::Publish(state) => {
+                let sent = transport
+                    .set_state_bag(
+                        BagTarget::Entity(local_veh_net_id),
+                        radio::RADIO_BAG_KEY,
+                        state.to_bag(),
+                        true,
+                    )
+                    .is_ok();
+                crate::diag_log::log(
+                    "veh_radio_publish",
+                    &format!(
+                        "vid={vid} state={} sent={sent}",
+                        radio::describe(Some(state))
+                    ),
+                );
+            }
+            RadioAction::Apply { state, attempt } => {
+                let calls = unsafe { radio::apply(guid, state, attempt) };
+                crate::diag_log::log(
+                    "veh_radio_apply",
+                    &format!(
+                        "vid={vid} drives={local_drives} want={} heard={} attempt={attempt} calls={calls}",
+                        radio::describe(Some(state)),
+                        radio::describe(heard)
+                    ),
+                );
+            }
+            RadioAction::ReleaseOverride => {
+                let ok = unsafe { radio::release_override(guid) };
+                crate::diag_log::log("veh_radio_release", &format!("vid={vid} ok={ok}"));
+            }
+            RadioAction::GiveUp(state) => {
+                crate::diag_log::log(
+                    "veh_radio_give_up",
+                    &format!(
+                        "vid={vid} drives={local_drives} want={} heard={}",
+                        radio::describe(Some(state)),
+                        radio::describe(heard)
+                    ),
+                );
+            }
         }
     }
 

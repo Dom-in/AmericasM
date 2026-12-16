@@ -1,0 +1,677 @@
+//! Car radio sync (issue #163): everyone in a car hears the same game radio, on or off and on
+//! the same station.
+//!
+//! The car's driver is its server owner, so the driver alone may write the `entity:radio` state
+//! bag on the car. The driver's client reads its car radio and writes the bag when the driver
+//! turns the radio on or off or changes the station. Every other occupant's client puts that
+//! state on its own copy of the car. A player who gets into a car with a shared state adopts it:
+//! a passenger at once, a new driver during the first seconds at the wheel. After that the new
+//! driver's own changes are shared.
+//!
+//! The bag holds an integer: `0` when the radio is off, otherwise the station's 32-bit name hash
+//! (the value `GET_RADIO_STATION_NAME` returns for a wheel slot).
+//!
+//! The radio natives were named and their arguments read by VISE (MIT, see
+//! `THIRD_PARTY_NOTICES.md`); every hash below is in `docs/game/native-catalog.tsv` with the
+//! handler RVA VISE lists for it. Whether `_CHANGE_ENTITY_RADIO_STATION` tunes a car to a station
+//! hash is not settled, so each apply is read back and retried a few times, and the outcome goes
+//! to the diagnostics log.
+//!
+//! `AMERICASM_VEH_RADIO=0` turns the sync off, to compare in game.
+
+use std::sync::OnceLock;
+
+use americasm_proto::state_bag::BagValue;
+use americasm_proto::types::NetEntityId;
+
+use crate::native_invoker::{NativeCallArgs, NativeGuid};
+
+/// Entity state bag key holding a car's shared radio state.
+pub const RADIO_BAG_KEY: &str = "entity:radio";
+
+/// How often the car radio is read, in milliseconds.
+pub const CHECK_INTERVAL_MS: u64 = 500;
+/// How long a new driver's own radio is not shared, in milliseconds. The game switches a car
+/// radio on by itself when a player gets in; the shared state is put on the car meanwhile.
+pub const DRIVER_SETTLE_MS: u64 = 2_000;
+/// How long an apply gets to land before it is read back, in milliseconds (a retune takes a
+/// moment).
+pub const APPLY_SETTLE_MS: u64 = 1_500;
+/// Applies of one state before giving up on it until the state or the car changes.
+pub const MAX_APPLY_TRIES: u8 = 4;
+
+/// `joaat("OFF")`: the station name the game uses for a radio that is off.
+pub const OFF_STATION_HASH: u32 = 0x077E_9145;
+/// `_GET_VEHICLE_RADIO_STATION_INDEX` result for a car whose radio is off.
+pub const INDEX_RADIO_OFF: i32 = 255;
+
+/// `_GET_VEHICLE_RADIO_STATION_INDEX(vehicle) -> int`: wheel index, 255 when off, negative
+/// without radio audio.
+pub const GET_VEHICLE_RADIO_STATION_INDEX: u64 = 0x33D8_038E_C542_9B60;
+/// `_GET_ENTITY_RADIO_STATION(entity) -> u32`: name hash of the station the radio plays, or 0.
+pub const GET_ENTITY_RADIO_STATION: u64 = 0x3834_62BD_52AD_0E50;
+/// `_TURN_ENTITY_RADIO_ON(entity, bool) -> bool`.
+pub const TURN_ENTITY_RADIO_ON: u64 = 0x31B0_1D2D_A84E_FE7B;
+/// `_TURN_ENTITY_RADIO_OFF(entity, bool) -> bool`.
+pub const TURN_ENTITY_RADIO_OFF: u64 = 0xE762_788D_9217_7600;
+/// `_CHANGE_ENTITY_RADIO_STATION(entity, station hash, bool, bool) -> bool`.
+pub const CHANGE_ENTITY_RADIO_STATION: u64 = 0xBB47_85FF_35F1_69D8;
+/// `_REMOVE_ENTITY_RADIO_STATE_OVERRIDE(entity) -> bool`: drops the on/off entry the two
+/// `_TURN_ENTITY_RADIO_*` natives pushed.
+pub const REMOVE_ENTITY_RADIO_STATE_OVERRIDE: u64 = 0x4ED9_D3B8_5094_E07B;
+
+/// Whether the sync is on (`AMERICASM_VEH_RADIO=0` turns it off).
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("AMERICASM_VEH_RADIO").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// A car radio: off, or on and tuned to a station (its 32-bit name hash).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum RadioState {
+    Off,
+    Station(u32),
+}
+
+impl RadioState {
+    /// The state bag value: `0` for off, otherwise the station hash.
+    pub fn to_bag(self) -> BagValue {
+        match self {
+            Self::Off => BagValue::Int(0),
+            Self::Station(hash) => BagValue::Int(i64::from(hash)),
+        }
+    }
+
+    /// Reads a state bag value written by [`Self::to_bag`]. `None` for anything else.
+    pub fn from_bag(value: &BagValue) -> Option<Self> {
+        let BagValue::Int(raw) = *value else {
+            return None;
+        };
+        match u32::try_from(raw).ok()? {
+            0 | OFF_STATION_HASH => Some(Self::Off),
+            hash => Some(Self::Station(hash)),
+        }
+    }
+
+    /// The state from a car's radio natives: the wheel index and the playing station's hash.
+    /// `None` while the car has no radio audio or the station cannot be read yet.
+    pub fn from_reading(index: i32, station: u32) -> Option<Self> {
+        if index == INDEX_RADIO_OFF {
+            return Some(Self::Off);
+        }
+        if index < 0 {
+            return None;
+        }
+        match station {
+            0 => None,
+            OFF_STATION_HASH => Some(Self::Off),
+            hash => Some(Self::Station(hash)),
+        }
+    }
+}
+
+/// One radio check of the car the local player sits in.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct RadioTick {
+    pub now_ms: u64,
+    /// The car (its network id and local engine handle), `None` on foot.
+    pub car: Option<(NetEntityId, u32)>,
+    /// The local player drives the car.
+    pub drives: bool,
+    /// The car's shared state.
+    pub shared: Option<RadioState>,
+    /// What the local copy of the car plays.
+    pub heard: Option<RadioState>,
+}
+
+/// What the caller does for one tick.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum RadioAction {
+    /// Write this state into the car's `entity:radio` bag.
+    Publish(RadioState),
+    /// Put this state on the local copy of the car. `attempt` counts from 0.
+    Apply { state: RadioState, attempt: u8 },
+    /// Drop the on/off override the applies left on the car, now that we drive it.
+    ReleaseOverride,
+    /// The state did not land after [`MAX_APPLY_TRIES`] applies.
+    GiveUp(RadioState),
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct Seat {
+    id: NetEntityId,
+    handle: u32,
+    drives: bool,
+    since_ms: u64,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct Applying {
+    state: RadioState,
+    tries: u8,
+    at_ms: u64,
+}
+
+/// Decides, per tick, what the local player shares or adopts for the car they sit in.
+#[derive(Clone, Debug, Default)]
+pub struct RadioSync {
+    seat: Option<Seat>,
+    next_check_ms: u64,
+    /// The last state this client wrote for the current car.
+    published: Option<RadioState>,
+    applying: Option<Applying>,
+    gave_up: Option<RadioState>,
+    /// An apply may have left an on/off override on the current car.
+    overridden: bool,
+}
+
+impl RadioSync {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether a check is due at `now_ms`, so the caller can skip the native reads.
+    pub fn due(&self, now_ms: u64, car: Option<(NetEntityId, u32)>, drives: bool) -> bool {
+        match (self.seat, car) {
+            (None, None) => false,
+            (Some(s), Some((id, handle)))
+                if s.id == id && s.handle == handle && s.drives == drives =>
+            {
+                now_ms >= self.next_check_ms
+            }
+            _ => true,
+        }
+    }
+
+    /// One tick. Returns at most one action.
+    pub fn step(&mut self, tick: RadioTick) -> Option<RadioAction> {
+        let Some((id, handle)) = tick.car.filter(|(id, _)| id.is_valid()) else {
+            *self = Self::default();
+            return None;
+        };
+        match self.seat {
+            Some(s) if s.id == id && s.handle == handle => {
+                if s.drives != tick.drives {
+                    // Moved to or from the wheel of the same car: the role starts over, and an
+                    // override left by earlier applies stays to release.
+                    self.seat = Some(Seat {
+                        drives: tick.drives,
+                        since_ms: tick.now_ms,
+                        ..s
+                    });
+                    self.reset_role();
+                }
+            }
+            _ => {
+                *self = Self {
+                    seat: Some(Seat {
+                        id,
+                        handle,
+                        drives: tick.drives,
+                        since_ms: tick.now_ms,
+                    }),
+                    ..Self::default()
+                };
+            }
+        }
+        if tick.now_ms < self.next_check_ms {
+            return None;
+        }
+        self.next_check_ms = tick.now_ms + CHECK_INTERVAL_MS;
+        let seat = self.seat?;
+        let heard = tick.heard?;
+
+        if !seat.drives {
+            let shared = tick.shared?;
+            return self.follow(shared, heard, tick.now_ms);
+        }
+        if tick.now_ms.saturating_sub(seat.since_ms) < DRIVER_SETTLE_MS {
+            // A new driver adopts the car's shared state before sharing their own.
+            return tick
+                .shared
+                .and_then(|shared| self.follow(shared, heard, tick.now_ms));
+        }
+        if self.overridden {
+            self.overridden = false;
+            return Some(RadioAction::ReleaseOverride);
+        }
+        if Some(heard) != tick.shared && Some(heard) != self.published {
+            self.published = Some(heard);
+            return Some(RadioAction::Publish(heard));
+        }
+        None
+    }
+
+    fn reset_role(&mut self) {
+        self.published = None;
+        self.applying = None;
+        self.gave_up = None;
+        self.next_check_ms = 0;
+    }
+
+    fn follow(
+        &mut self,
+        shared: RadioState,
+        heard: RadioState,
+        now_ms: u64,
+    ) -> Option<RadioAction> {
+        if heard == shared {
+            self.applying = None;
+            self.gave_up = None;
+            return None;
+        }
+        if self.gave_up == Some(shared) {
+            return None;
+        }
+        let tries = match self.applying {
+            Some(a) if a.state == shared => {
+                if now_ms.saturating_sub(a.at_ms) < APPLY_SETTLE_MS {
+                    return None;
+                }
+                a.tries
+            }
+            _ => 0,
+        };
+        if tries >= MAX_APPLY_TRIES {
+            self.applying = None;
+            self.gave_up = Some(shared);
+            return Some(RadioAction::GiveUp(shared));
+        }
+        self.applying = Some(Applying {
+            state: shared,
+            tries: tries + 1,
+            at_ms: now_ms,
+        });
+        self.overridden = true;
+        Some(RadioAction::Apply {
+            state: shared,
+            attempt: tries,
+        })
+    }
+}
+
+/// The native calls that put `state` on a car, in order. Odd attempts also tune by name for an
+/// off radio, in case one of the two ways does not take on this build.
+pub fn apply_calls(veh: NativeGuid, state: RadioState, attempt: u8) -> Vec<(u64, NativeCallArgs)> {
+    let entity_bool = |hash: u64| {
+        let mut a = NativeCallArgs::with_returns(1);
+        a.push_guid(veh).push_bool(true);
+        (hash, a)
+    };
+    let tune = |station: u32| {
+        let mut a = NativeCallArgs::with_returns(1);
+        a.push_guid(veh)
+            .push_u32(station)
+            .push_bool(true)
+            .push_bool(false);
+        (CHANGE_ENTITY_RADIO_STATION, a)
+    };
+    match state {
+        RadioState::Off => {
+            let mut calls = vec![entity_bool(TURN_ENTITY_RADIO_OFF)];
+            if attempt % 2 == 1 {
+                calls.push(tune(OFF_STATION_HASH));
+            }
+            calls
+        }
+        RadioState::Station(hash) => vec![entity_bool(TURN_ENTITY_RADIO_ON), tune(hash)],
+    }
+}
+
+/// Reads what a car's radio plays.
+///
+/// # Safety
+/// Main script thread only, with `veh` naming a live vehicle.
+pub unsafe fn read(veh: NativeGuid) -> Option<RadioState> {
+    use crate::native_invoker::invoke_sync_optional;
+
+    let mut index_args = NativeCallArgs::with_returns(1);
+    index_args.push_guid(veh);
+    let index =
+        unsafe { invoke_sync_optional(GET_VEHICLE_RADIO_STATION_INDEX, &mut index_args) }?.as_i32();
+    if index == INDEX_RADIO_OFF || index < 0 {
+        return RadioState::from_reading(index, 0);
+    }
+    let mut station_args = NativeCallArgs::with_returns(1);
+    station_args.push_guid(veh);
+    let station =
+        unsafe { invoke_sync_optional(GET_ENTITY_RADIO_STATION, &mut station_args) }?.as_u32();
+    RadioState::from_reading(index, station)
+}
+
+/// Puts `state` on a car. Returns how many calls the game took.
+///
+/// # Safety
+/// Main script thread only, with `veh` naming a live vehicle.
+pub unsafe fn apply(veh: NativeGuid, state: RadioState, attempt: u8) -> usize {
+    use crate::native_invoker::invoke_sync_optional;
+
+    apply_calls(veh, state, attempt)
+        .into_iter()
+        .filter_map(|(hash, mut args)| unsafe { invoke_sync_optional(hash, &mut args) })
+        .count()
+}
+
+/// Drops the on/off override earlier applies left on a car.
+///
+/// # Safety
+/// Main script thread only, with `veh` naming a live vehicle.
+pub unsafe fn release_override(veh: NativeGuid) -> bool {
+    use crate::native_invoker::invoke_sync_optional;
+
+    let mut args = NativeCallArgs::with_returns(1);
+    args.push_guid(veh);
+    unsafe { invoke_sync_optional(REMOVE_ENTITY_RADIO_STATE_OVERRIDE, &mut args) }.is_some()
+}
+
+/// Human-readable state for the diagnostics log.
+pub fn describe(state: Option<RadioState>) -> String {
+    match state {
+        None => "unknown".to_owned(),
+        Some(RadioState::Off) => "off".to_owned(),
+        Some(RadioState::Station(hash)) => format!("0x{hash:08x}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CAR: NetEntityId = NetEntityId(41);
+    const HANDLE: u32 = 0x1234;
+    const ROCK: RadioState = RadioState::Station(0xAAAA_0001);
+    const JAZZ: RadioState = RadioState::Station(0xBBBB_0002);
+
+    fn tick(
+        now_ms: u64,
+        drives: bool,
+        shared: Option<RadioState>,
+        heard: Option<RadioState>,
+    ) -> RadioTick {
+        RadioTick {
+            now_ms,
+            car: Some((CAR, HANDLE)),
+            drives,
+            shared,
+            heard,
+        }
+    }
+
+    #[test]
+    fn the_bag_value_round_trips_and_rejects_other_values() {
+        for state in [RadioState::Off, ROCK, RadioState::Station(u32::MAX)] {
+            assert_eq!(RadioState::from_bag(&state.to_bag()), Some(state));
+        }
+        assert_eq!(
+            RadioState::from_bag(&BagValue::Int(i64::from(OFF_STATION_HASH))),
+            Some(RadioState::Off)
+        );
+        assert_eq!(RadioState::from_bag(&BagValue::Int(-1)), None);
+        assert_eq!(RadioState::from_bag(&BagValue::Int(1 << 40)), None);
+        assert_eq!(RadioState::from_bag(&BagValue::Bool(true)), None);
+        assert_eq!(RadioState::from_bag(&BagValue::Null), None);
+    }
+
+    #[test]
+    fn readings_map_off_unknown_and_stations() {
+        assert_eq!(RadioState::from_reading(255, 0), Some(RadioState::Off));
+        assert_eq!(
+            RadioState::from_reading(255, 0xAAAA_0001),
+            Some(RadioState::Off)
+        );
+        assert_eq!(RadioState::from_reading(-1, 0xAAAA_0001), None);
+        assert_eq!(RadioState::from_reading(3, 0), None);
+        assert_eq!(
+            RadioState::from_reading(3, OFF_STATION_HASH),
+            Some(RadioState::Off)
+        );
+        assert_eq!(RadioState::from_reading(3, 0xAAAA_0001), Some(ROCK));
+    }
+
+    #[test]
+    fn a_passenger_turns_their_radio_off_when_the_driver_has_it_off() {
+        // Issue #163: the driver's radio is off, the passenger's game starts its own station.
+        let mut sync = RadioSync::new();
+        assert_eq!(
+            sync.step(tick(0, false, Some(RadioState::Off), Some(ROCK))),
+            Some(RadioAction::Apply {
+                state: RadioState::Off,
+                attempt: 0
+            })
+        );
+        // Landed: nothing more to do.
+        assert_eq!(
+            sync.step(tick(
+                2_000,
+                false,
+                Some(RadioState::Off),
+                Some(RadioState::Off)
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn a_passenger_follows_the_drivers_station_changes() {
+        let mut sync = RadioSync::new();
+        assert_eq!(sync.step(tick(0, false, Some(ROCK), Some(ROCK))), None);
+        assert_eq!(
+            sync.step(tick(600, false, Some(JAZZ), Some(ROCK))),
+            Some(RadioAction::Apply {
+                state: JAZZ,
+                attempt: 0
+            })
+        );
+        assert_eq!(sync.step(tick(1_200, false, Some(JAZZ), Some(JAZZ))), None);
+    }
+
+    #[test]
+    fn a_passenger_never_shares_their_own_radio() {
+        let mut sync = RadioSync::new();
+        assert_eq!(sync.step(tick(0, false, None, Some(ROCK))), None);
+        assert_eq!(sync.step(tick(10_000, false, None, Some(JAZZ))), None);
+    }
+
+    #[test]
+    fn an_apply_is_read_back_retried_and_given_up() {
+        let mut sync = RadioSync::new();
+        let mut now = 0;
+        for attempt in 0..MAX_APPLY_TRIES {
+            assert_eq!(
+                sync.step(tick(now, false, Some(JAZZ), Some(ROCK))),
+                Some(RadioAction::Apply {
+                    state: JAZZ,
+                    attempt
+                })
+            );
+            // Not read back before the retune had its time.
+            assert_eq!(
+                sync.step(tick(now + CHECK_INTERVAL_MS, false, Some(JAZZ), Some(ROCK))),
+                None
+            );
+            now += APPLY_SETTLE_MS;
+        }
+        assert_eq!(
+            sync.step(tick(now, false, Some(JAZZ), Some(ROCK))),
+            Some(RadioAction::GiveUp(JAZZ))
+        );
+        assert_eq!(
+            sync.step(tick(now + 5_000, false, Some(JAZZ), Some(ROCK))),
+            None
+        );
+        // A new shared state is tried again.
+        assert_eq!(
+            sync.step(tick(now + 10_000, false, Some(RadioState::Off), Some(ROCK))),
+            Some(RadioAction::Apply {
+                state: RadioState::Off,
+                attempt: 0
+            })
+        );
+    }
+
+    #[test]
+    fn a_driver_shares_their_radio_after_settling_and_only_on_change() {
+        let mut sync = RadioSync::new();
+        // No shared state yet: nothing during the first seconds at the wheel.
+        assert_eq!(sync.step(tick(0, true, None, Some(ROCK))), None);
+        assert_eq!(sync.step(tick(1_000, true, None, Some(ROCK))), None);
+        assert_eq!(
+            sync.step(tick(DRIVER_SETTLE_MS, true, None, Some(ROCK))),
+            Some(RadioAction::Publish(ROCK))
+        );
+        // Waiting for the server's echo: not written twice.
+        assert_eq!(
+            sync.step(tick(DRIVER_SETTLE_MS + 500, true, None, Some(ROCK))),
+            None
+        );
+        assert_eq!(
+            sync.step(tick(DRIVER_SETTLE_MS + 1_000, true, Some(ROCK), Some(ROCK))),
+            None
+        );
+        assert_eq!(
+            sync.step(tick(
+                DRIVER_SETTLE_MS + 1_500,
+                true,
+                Some(ROCK),
+                Some(RadioState::Off)
+            )),
+            Some(RadioAction::Publish(RadioState::Off))
+        );
+    }
+
+    #[test]
+    fn a_new_driver_adopts_the_cars_radio_then_releases_the_override_before_sharing() {
+        let mut sync = RadioSync::new();
+        assert_eq!(
+            sync.step(tick(0, true, Some(RadioState::Off), Some(ROCK))),
+            Some(RadioAction::Apply {
+                state: RadioState::Off,
+                attempt: 0
+            })
+        );
+        assert_eq!(
+            sync.step(tick(
+                1_500,
+                true,
+                Some(RadioState::Off),
+                Some(RadioState::Off)
+            )),
+            None
+        );
+        assert_eq!(
+            sync.step(tick(
+                DRIVER_SETTLE_MS,
+                true,
+                Some(RadioState::Off),
+                Some(RadioState::Off)
+            )),
+            Some(RadioAction::ReleaseOverride)
+        );
+        // Same as the car's state: nothing to share.
+        assert_eq!(
+            sync.step(tick(
+                DRIVER_SETTLE_MS + 500,
+                true,
+                Some(RadioState::Off),
+                Some(RadioState::Off)
+            )),
+            None
+        );
+        // The driver's own change is shared.
+        assert_eq!(
+            sync.step(tick(
+                DRIVER_SETTLE_MS + 1_000,
+                true,
+                Some(RadioState::Off),
+                Some(JAZZ)
+            )),
+            Some(RadioAction::Publish(JAZZ))
+        );
+    }
+
+    #[test]
+    fn a_passenger_who_takes_the_wheel_starts_a_new_settle_and_releases_their_override() {
+        let mut sync = RadioSync::new();
+        assert!(matches!(
+            sync.step(tick(0, false, Some(ROCK), Some(JAZZ))),
+            Some(RadioAction::Apply { .. })
+        ));
+        assert_eq!(sync.step(tick(2_000, false, Some(ROCK), Some(ROCK))), None);
+        // Now at the wheel of the same car.
+        assert_eq!(sync.step(tick(3_000, true, Some(ROCK), Some(ROCK))), None);
+        assert_eq!(
+            sync.step(tick(3_000 + DRIVER_SETTLE_MS, true, Some(ROCK), Some(ROCK))),
+            Some(RadioAction::ReleaseOverride)
+        );
+    }
+
+    #[test]
+    fn another_car_or_getting_out_starts_over() {
+        let mut sync = RadioSync::new();
+        assert_eq!(sync.step(tick(0, true, None, Some(ROCK))), None);
+        assert_eq!(
+            sync.step(RadioTick {
+                car: None,
+                ..tick(500, true, None, None)
+            }),
+            None
+        );
+        assert!(!sync.due(600, None, false));
+        // Back at the wheel: the settle runs again before sharing.
+        assert!(sync.due(700, Some((CAR, HANDLE)), true));
+        assert_eq!(sync.step(tick(700, true, None, Some(ROCK))), None);
+        assert_eq!(
+            sync.step(tick(700 + DRIVER_SETTLE_MS, true, None, Some(ROCK))),
+            Some(RadioAction::Publish(ROCK))
+        );
+        // A different car (another engine handle) is a new car too.
+        assert!(sync.due(700 + DRIVER_SETTLE_MS + 1, Some((CAR, HANDLE + 1)), true));
+    }
+
+    #[test]
+    fn unreadable_radios_do_nothing() {
+        let mut sync = RadioSync::new();
+        assert_eq!(sync.step(tick(0, false, Some(ROCK), None)), None);
+        assert_eq!(sync.step(tick(10_000, true, None, None)), None);
+    }
+
+    #[test]
+    fn checks_are_paced() {
+        let mut sync = RadioSync::new();
+        assert!(sync.due(0, Some((CAR, HANDLE)), false));
+        assert_eq!(sync.step(tick(0, false, Some(ROCK), Some(ROCK))), None);
+        assert!(!sync.due(CHECK_INTERVAL_MS - 1, Some((CAR, HANDLE)), false));
+        assert!(sync.due(CHECK_INTERVAL_MS, Some((CAR, HANDLE)), false));
+        // A seat change is checked at once.
+        assert!(sync.due(1, Some((CAR, HANDLE)), true));
+    }
+
+    #[test]
+    fn applies_turn_the_radio_on_and_tune_or_turn_it_off() {
+        let veh = NativeGuid::new(7, 9);
+        let hashes = |state, attempt| -> Vec<u64> {
+            apply_calls(veh, state, attempt)
+                .iter()
+                .map(|(h, _)| *h)
+                .collect()
+        };
+        assert_eq!(
+            hashes(JAZZ, 0),
+            vec![TURN_ENTITY_RADIO_ON, CHANGE_ENTITY_RADIO_STATION]
+        );
+        assert_eq!(hashes(RadioState::Off, 0), vec![TURN_ENTITY_RADIO_OFF]);
+        assert_eq!(
+            hashes(RadioState::Off, 1),
+            vec![TURN_ENTITY_RADIO_OFF, CHANGE_ENTITY_RADIO_STATION]
+        );
+        let calls = apply_calls(veh, JAZZ, 0);
+        // Entity (two cells), station hash, then the two flags.
+        assert_eq!(calls[1].1.as_slice(), &[7, 9, 0xBBBB_0002, 1, 0]);
+        assert_eq!(calls[0].1.as_slice(), &[7, 9, 1]);
+        let off = apply_calls(veh, RadioState::Off, 1);
+        assert_eq!(
+            off[1].1.as_slice(),
+            &[7, 9, u64::from(OFF_STATION_HASH), 1, 0]
+        );
+    }
+}

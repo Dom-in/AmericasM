@@ -22012,6 +22012,7 @@ pub fn is_client_writable_entity_bag_key(key: &str) -> bool {
     key == "entity:anim"
         || key == "entity:lights"
         || key == "entity:look"
+        || key == "entity:radio"
         || key
             .strip_prefix("entity:custom:")
             .is_some_and(|s| !s.is_empty())
@@ -28543,6 +28544,17 @@ mod tests {
             .unwrap();
         server.flush_script_outputs(Instant::now());
         assert_eq!(server.voice_router.radio_freq(bob), 0);
+    }
+
+    #[test]
+    fn a_driver_may_share_the_car_radio_but_not_on_a_player_bag() {
+        // Issue #163: the car's owner (its driver) writes the radio state on the car.
+        assert!(is_client_writable_entity_bag_key("entity:radio"));
+        assert!(!is_client_writable_player_bag_key("entity:radio"));
+        assert_eq!(
+            client_bag_value_limit("entity:radio"),
+            MAX_CLIENT_BAG_VALUE_BYTES
+        );
     }
 
     #[test]
