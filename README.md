@@ -179,6 +179,7 @@ The [race example](examples/example-race/) shows client/server checkpoint sync. 
 | [Typed events & scheduler](docs/TYPED_EVENTS_AND_SCHEDULER.md) | Schema-validated events (`F12`) & restartable tasks (`F13`) |
 | [Admin approvals & shifts](docs/ADMIN_APPROVAL_AND_TEMP_STAFF.md) | Two-person approvals (`F18`), webhooks (`F19`), & temp shifts (`F20`) |
 | [Conflict detector & blocking](docs/RESOURCE_CONFLICT_DETECTOR.md) | `americasm-cli conflicts` (`F15`) & [player blocking](docs/PLAYER_BLOCKING.md) (`F06`) |
+| [Client console (F8)](docs/CLIENT_CONSOLE.md) | Console commands, variables, binds, developer mode and overlays |
 | [Host integration](docs/HOST_INTEGRATION.md) | How the client hooks into the game runtime |
 | [Game reference](docs/game/README.md) | Engine facts, natives, vehicles, and weapons on the supported build |
 | [Design system](DESIGN.md) | Colors, typography, and interface conventions |

@@ -785,6 +785,19 @@ where
                         command: Some(OverlayCommand::SetPtt(true)),
                     };
                 }
+                // F8 console binds (`bind keyboard <key> "<command>"`): once per press, not on
+                // key repeat. The game still sees the key.
+                let is_repeat = (lparam as usize) & (1 << 30) != 0;
+                if !is_repeat
+                    && !tracker.ctrl_held
+                    && !tracker.shift_held
+                    && let Some(command) = ui.fire_console_binds(vk)
+                {
+                    return InputDispatchResult {
+                        consumed: false,
+                        command,
+                    };
+                }
             }
             InputDispatchResult::default()
         }
@@ -2112,5 +2125,46 @@ mod qa_fix_tests {
         );
         assert!(ui.console_open, "typing 'k' inside console must not close console");
         assert_eq!(ui.console_input, "k");
+    }
+
+    #[test]
+    fn console_binds_fire_once_per_press_and_never_while_typing_or_in_a_page() {
+        let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
+        ui.enter_world();
+        ui.execute_console_command(r#"bind keyboard G "say hi""#);
+        let mut tracker = InputTracker::default();
+        let press = |ui: &mut StandaloneOverlayUi, tracker: &mut InputTracker, nui, lparam| {
+            process_window_message_with_nui(
+                ui,
+                tracker,
+                nui,
+                WM_KEYDOWN,
+                b'G' as usize,
+                lparam,
+                Some((1280, 720)),
+                (1280, 720),
+                Instant::now(),
+                || None,
+            )
+        };
+        let idle = NuiInputGate::default();
+        let hi = Some(OverlayCommand::SendChat("hi".to_owned()));
+        let first = press(&mut ui, &mut tracker, idle, 0);
+        assert_eq!(first.command, hi);
+        assert!(!first.consumed, "the game still gets the key");
+        // Held down: Windows repeats the message with the previous-state bit set.
+        assert_eq!(press(&mut ui, &mut tracker, idle, 1 << 30).command, None);
+        ui.console_open = true;
+        assert_eq!(press(&mut ui, &mut tracker, idle, 0).command, None);
+        ui.console_open = false;
+        ui.chat_open = true;
+        assert_eq!(press(&mut ui, &mut tracker, idle, 0).command, None);
+        ui.chat_open = false;
+        let page = NuiInputGate {
+            has_focus: true,
+            ..NuiInputGate::default()
+        };
+        assert_eq!(press(&mut ui, &mut tracker, page, 0).command, None);
+        assert_eq!(press(&mut ui, &mut tracker, idle, 0).command, hi);
     }
 }

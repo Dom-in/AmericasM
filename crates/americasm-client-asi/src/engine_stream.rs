@@ -366,6 +366,11 @@ impl EngineStreamState {
         self.registered.len()
     }
 
+    /// `(engine path, streaming index)` of every registered file (F8 `strlist`).
+    pub fn registered_entries(&self) -> Vec<(String, u32)> {
+        self.registered.iter().map(|(p, &i)| (p.clone(), i)).collect()
+    }
+
     /// Mounts `staged.folder` (once per process) and registers every staged file.
     ///
     /// # Safety

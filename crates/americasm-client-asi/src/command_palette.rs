@@ -1086,6 +1086,11 @@ impl CommandCatalog {
         self.entries.get(&CommandKey::new(resource, name))
     }
 
+    /// Every registered command, ordered by resource then name (for the `F8` `cmdlist`).
+    pub fn entries(&self) -> impl Iterator<Item = &CommandEntry> {
+        self.entries.values()
+    }
+
     /// Returns whether more than one resource currently registers `name`.
     pub fn has_duplicate_name(&self, name: &str) -> bool {
         let norm = normalize_command_name(name);

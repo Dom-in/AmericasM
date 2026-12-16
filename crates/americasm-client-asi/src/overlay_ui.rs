@@ -140,6 +140,7 @@ pub const COL_TRANSPARENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 /// Maximum characters stored in Direct Connect input.
 pub const MAX_DIRECT_CONNECT_LEN: usize = 128;
 mod chat;
+mod console_cmds;
 pub mod hud_editor;
 pub mod notifications;
 pub mod palette;
@@ -153,7 +154,7 @@ pub const MAX_CONSOLE_INPUT_LEN: usize = 200;
 pub(crate) const MAX_CHAT_HISTORY: usize = 12;
 pub(crate) const MAX_TOASTS: usize = 5;
 /// Maximum log lines retained in the F8 drop-down console.
-const MAX_CONSOLE_LOGS: usize = 256;
+const MAX_CONSOLE_LOGS: usize = 1024;
 /// Maximum command history entries retained in the F8 drop-down console.
 const MAX_CONSOLE_HISTORY: usize = 64;
 
@@ -1114,6 +1115,17 @@ pub enum OverlayCommand {
     AnswerStreamContent(bool),
     Disconnect,
     Quit,
+    /// F8 `quit [reason]`: leaves the server with `reason`, then closes the game.
+    QuitWithReason(String),
+    /// F8 `storymode`: leaves the server and restarts the game in story mode.
+    StoryMode,
+    /// F8 `nui_devtools`: opens the WebView2 dev tools of the page browser.
+    NuiDevTools,
+    /// F8 `strlist [filter]` (`by_size == false`) and `strmem [filter]` (`by_size == true`).
+    StreamingReport {
+        by_size: bool,
+        filter: String,
+    },
     SendChat(String),
     RefreshDirectory,
     SetPtt(bool),
@@ -3146,6 +3158,8 @@ pub struct StandaloneOverlayUi {
     pub console_history: Vec<String>,
     pub console_history_idx: Option<usize>,
     pub console_scroll: usize,
+    /// The console's commands, variables, binds and developer mode (`crate::dev_console`).
+    pub dev: crate::dev_console::DevConsole,
     pub cached_status_summary: String,
     pub resmon_hud_open: bool,
     pub resmon_state: crate::resmon_hud::ResmonState,
@@ -3274,6 +3288,7 @@ impl StandaloneOverlayUi {
             console_history: Vec::new(),
             console_history_idx: None,
             console_scroll: 0,
+            dev: crate::dev_console::DevConsole::new(crate::dev_console::local_dev_flag_from_env()),
             cached_status_summary: "STATUS: DISCONNECTED | PING: 0 MS | ID: 0 | VOICE: OFF"
                 .to_owned(),
             resmon_hud_open: false,
@@ -3365,6 +3380,7 @@ impl StandaloneOverlayUi {
     pub fn configure_ui_storage_dir(&mut self, data_mp_dir: &Path) {
         self.hud_layout.configure_storage_dir(data_mp_dir);
         self.configure_palette_storage_dir(data_mp_dir);
+        self.configure_console_storage(data_mp_dir);
     }
 
     /// Loads `<data-mp>\command_palette.json` and records the storage directory for future
@@ -3690,7 +3706,15 @@ impl StandaloneOverlayUi {
         self.console_scroll = 0;
         self.push_console_log(format!("> {trimmed}"));
         crate::diag_log::log("console_cmd", trimmed);
+        self.run_console_line(trimmed)
+    }
 
+    /// Runs one console command (no `;` sequence): the console's own commands and variables
+    /// first ([`console_cmds`]), then the built-in ones below, then resource commands.
+    fn run_console_single(&mut self, trimmed: &str) -> Option<OverlayCommand> {
+        if let Some(handled) = self.run_dev_console_command(trimmed) {
+            return handled;
+        }
         let (verb, rest) = match trimmed.split_once(char::is_whitespace) {
             Some((v, r)) => (v, r.trim()),
             None => (trimmed, ""),
@@ -3719,23 +3743,9 @@ impl StandaloneOverlayUi {
                 self.return_to_browser(Some("Disconnected via console.".to_owned()));
                 Some(OverlayCommand::Disconnect)
             }
-            "quit" | "exit" => {
-                self.push_console_log("SHUTTING DOWN CLIENT...");
-                Some(OverlayCommand::Quit)
-            }
             "status" => {
                 let line = self.cached_status_summary.clone();
                 self.push_console_log(line);
-                None
-            }
-            "netgraph" => {
-                match rest.to_ascii_lowercase().as_str() {
-                    "on" | "1" | "show" => self.netgraph_open = true,
-                    "off" | "0" | "hide" => self.netgraph_open = false,
-                    _ => self.netgraph_open = !self.netgraph_open,
-                }
-                let state_str = if self.netgraph_open { "ON" } else { "OFF" };
-                self.push_console_log(format!("NETGRAPH TELEMETRY: {state_str}"));
                 None
             }
             "devhud" => {
@@ -3760,7 +3770,6 @@ impl StandaloneOverlayUi {
                 };
                 Some(OverlayCommand::NetdumpControl(mode))
             }
-            "binds" => Some(OverlayCommand::ListKeybinds),
             "photo" | "photomode" => Some(OverlayCommand::PhotoMode),
             "capture" | "netcapture" => Some(OverlayCommand::NetCapture),
             "hudhide" => {
@@ -3794,17 +3803,6 @@ impl StandaloneOverlayUi {
             "streamproof" => Some(OverlayCommand::StreamProof(
                 (!rest.trim().is_empty()).then(|| rest.trim().to_owned()),
             )),
-            "bind" => {
-                let mut parts = rest.split_whitespace();
-                let (Some(action), Some(key)) = (parts.next(), parts.next()) else {
-                    self.push_console_log("USAGE: BIND <ACTION> <KEY>");
-                    return None;
-                };
-                Some(OverlayCommand::BindKey {
-                    action: action.to_owned(),
-                    key: key.to_owned(),
-                })
-            }
             "voice_vol" => {
                 let mut parts = rest.split_whitespace();
                 let (Some(pid_str), Some(vol_str)) = (parts.next(), parts.next()) else {
@@ -3859,47 +3857,6 @@ impl StandaloneOverlayUi {
                 self.push_console_log("EXPORTING REDACTED DIAGNOSTICS REPORT...");
                 Some(OverlayCommand::ExportDiagnostics)
             }
-            "resmon" => {
-                self.resmon_state.visible = self.resmon_hud_open;
-                let full_cmd = if rest.trim().is_empty() {
-                    "resmon".to_owned()
-                } else {
-                    format!("resmon {}", rest.trim())
-                };
-                if let Some(outcome) = self.resmon_state.apply_command(&full_cmd) {
-                    self.resmon_hud_open = self.resmon_state.visible;
-                    if outcome.reset_collector {
-                        self.resmon_collector.clear();
-                        self.resmon_last_sample = None;
-                        self.resmon_last_entries_hash = 0;
-                    }
-                    let state_str = if self.resmon_hud_open { "ON" } else { "OFF" };
-                    let sort_str = self.resmon_state.sort.label();
-                    let total_us: u64 = self.cached_resmon_entries.iter().map(|e| e.avg_us).sum();
-                    let total_kb: u32 = self.cached_resmon_entries.iter().map(|e| e.memory_kb).sum();
-                    let total_handles: u32 =
-                        self.cached_resmon_entries.iter().map(|e| e.handles).sum();
-                    self.push_console_log(format!(
-                        "RESMON HUD: {state_str} (SORT: {sort_str}) | {} | CLIENT VMs: {} | CPU: {total_us} / 480 US | RAM: {total_kb} KIB | HANDLES: {total_handles}",
-                        outcome.message.to_ascii_uppercase(),
-                        self.cached_resmon_entries.len()
-                    ));
-                    if self.resmon_hud_open {
-                        let snapshot = self.cached_resmon_entries.clone();
-                        for entry in snapshot.iter().take(12) {
-                            self.push_console_log(format!(
-                                "  {:<26} avg={:>4}us peak={:>4}us mem={:>5}KiB handles={}",
-                                entry.name,
-                                entry.avg_us,
-                                entry.peak_us,
-                                entry.memory_kb,
-                                entry.handles
-                            ));
-                        }
-                    }
-                }
-                None
-            }
             "clear" => {
                 self.console_logs.clear();
                 self.console_scroll = 0;
@@ -3921,16 +3878,10 @@ impl StandaloneOverlayUi {
                     Some(OverlayCommand::SendChat(rest.to_owned()))
                 }
             }
-            "help" => {
-                self.push_console_log(
-                    "COMMANDS: CONNECT <HOST> | DISCONNECT | STATUS | NETGRAPH | DEVHUD | NETDUMP [START|STOP] | RESMON | DIAG | BINDS | BIND <ACT> <KEY> | PHOTO | CAPTURE | GADGET <ROD|BINOCULARS|FLASHLIGHT|OFF> | VOICE_VOL <PID> <0..2> | VOICE_MUTE <PID> | VOICE_VAD [ON|OFF] | VOICE_TEST | BLOCK <PID|NAME> [VOICE|TEXT|BOTH] | UNBLOCK <PID|NAME|BLK:...> | BLOCKS [CLEAR] | SAY <MSG> | CLEAR | QUIT",
-                );
-                self.push_console_log(
-                    "ANY OTHER LINE GOES TO RESOURCES AND THE SERVER AS /<LINE> (HELD WHILE JOINING)",
-                );
-                None
-            }
             _ => {
+                if self.run_known_var(verb, rest) {
+                    return None;
+                }
                 // Not a client console command: pass it on as a slash command. The runtime tries
                 // client resource commands first, then the server (held while a join is in progress).
                 let line = if trimmed.starts_with('/') {
@@ -6043,6 +5994,15 @@ impl StandaloneOverlayUi {
                     h.u16(hud.server_tick_hz);
                     h.bool(hud.netdump_active);
                     h.u64(hud.lmp3_caps);
+                    let net = self.dev.stats.net;
+                    for v in [net.in_packets, net.out_packets, net.in_bytes, net.out_bytes] {
+                        h.u32(v.to_bits());
+                    }
+                }
+                let dev_key = self.dev.render_key();
+                h.u64(dev_key);
+                if dev_key != 0 {
+                    h.u32(hud.fps);
                 }
                 if self.netgraph_open || self.devhud_open {
                     h.u32(hud.active_remote_peds);
@@ -6345,7 +6305,7 @@ impl StandaloneOverlayUi {
             14,
             6,
             (w - 28).max(0),
-            "AmericasM Console [F8]  -  Up/Down History  |  Wheel Scroll  |  Ctrl+V Paste",
+            "AmericasM Console [F8]  -  cmdlist: all commands  |  Up/Down History  |  Wheel Scroll  |  Ctrl+V Paste",
             OverlayFont::Consolas,
             14,
             700,
@@ -6360,22 +6320,40 @@ impl StandaloneOverlayUi {
         let total = self.console_logs.len();
         let end = total.saturating_sub(self.console_scroll);
         let start = end.saturating_sub(max_lines);
+        // Each line: a level tag (INFO / WARN / ERROR), the source resource in brackets, the text.
+        let tag_w = 54;
         for (i, line) in self.console_logs[start..end].iter().enumerate() {
-            let color = if line.starts_with("> ") {
-                COL_ACCENT_BLUE
-            } else if line.starts_with("UNKNOWN")
-                || line.starts_with("USAGE:")
-                || line.starts_with("CONNECT ERROR:")
-            {
-                COL_STATUS_WARN
-            } else {
-                COL_TEXT_PRIMARY
+            let style = crate::dev_console::classify_line(line);
+            let y = log_area_y + (i as i32) * line_h;
+            let (tag_color, color) = match style.level {
+                _ if style.is_input => (COL_ACCENT_BLUE, COL_ACCENT_BLUE),
+                crate::dev_console::LogLevel::Info => (COL_TEXT_MUTED, COL_TEXT_PRIMARY),
+                crate::dev_console::LogLevel::Warning => (COL_STATUS_WARN, COL_STATUS_WARN),
+                crate::dev_console::LogLevel::Error => (COL_DANGER, COL_DANGER),
             };
-            let shown_line = self.display_redacted_text(line);
+            let tag = if style.is_input { ">" } else { style.level.tag() };
+            canvas.draw_text_clipped(14, y, tag_w - 6, tag, OverlayFont::Consolas, 12, 700, tag_color);
+            let mut x = 14 + tag_w;
+            if !style.source.is_empty() {
+                let source = format!("[{}]", style.source);
+                let (sw, _) = OverlayCanvas::measure_text(&source, OverlayFont::Consolas, 14, 600);
+                canvas.draw_text_clipped(
+                    x,
+                    y,
+                    (w - 14 - x).max(0),
+                    &source,
+                    OverlayFont::Consolas,
+                    14,
+                    600,
+                    COL_ACCENT_BLUE,
+                );
+                x += sw + 8;
+            }
+            let shown_line = self.display_redacted_text(style.body);
             canvas.draw_text_clipped(
-                14,
-                log_area_y + (i as i32) * line_h,
-                (w - 28).max(0),
+                x,
+                y,
+                (w - 14 - x).max(0),
                 &shown_line,
                 OverlayFont::Consolas,
                 14,
@@ -6620,11 +6598,12 @@ impl StandaloneOverlayUi {
         };
         let netdump_tag = if hud.netdump_active { " | REC" } else { "" };
         let line = format!(
-            "NET {} | PING {}ms | LOSS {:.1}% | TICK {}Hz | P:{} V:{} O:{} | FPS {}{}",
+            "NET {} | PING {}ms | LOSS {:.1}% | TICK {}Hz | {} | P:{} V:{} O:{} | FPS {}{}",
             hud.protocol_mode_label(),
             hud.rtt_ms,
             loss,
             hud.server_tick_hz,
+            crate::dev_console::overlays::netgraph_traffic_line(&self.dev.stats),
             hud.active_remote_peds,
             hud.active_remote_vehicles,
             hud.active_remote_props,
@@ -6633,9 +6612,8 @@ impl StandaloneOverlayUi {
         );
         let (tw, th) = OverlayCanvas::measure_text(&line, OverlayFont::Consolas, 12, 600);
         let strip_w = (tw + 24).clamp(320, (w - 40).max(320));
-        let strip_h = 28;
-        let sx = (w - strip_w - 20).max(20);
-        let sy = (h - strip_h - 20).max(20);
+        let strip = crate::dev_console::overlays::netgraph_strip_rect(w, h, strip_w);
+        let (sx, sy, strip_h) = (strip.x, strip.y, strip.h);
 
         canvas.fill_rect(sx, sy, strip_w, strip_h, COL_BG_APP);
         canvas.stroke_rect(sx, sy, strip_w, strip_h, 1, COL_CONSOLE_BORDER);
@@ -7023,6 +7001,9 @@ impl StandaloneOverlayUi {
         if self.devhud_open {
             self.render_devhud_strip(canvas, hud);
         }
+
+        // 0d2. The console's own overlays (`cl_drawfps`, `cl_drawperf`, `netobjviewer`, `strdbg`).
+        self.render_dev_console_overlays(canvas, hud.fps);
 
         // 0e. Native DX12 Proton/Wine NUI fallback render commands (when Edge WebView2 is absent).
         if !hud.proton_fallback_commands.is_empty() {
@@ -12631,6 +12612,15 @@ mod hud_ammo_tests {
         ui.render(&mut off_canvas, &hud);
         assert!(!ui.resmon_hud_open);
         assert!(ui.resmon_collector.is_empty());
+
+        // `resmon` needs developer mode: refused without it.
+        let _ = ui.execute_console_command("resmon 1");
+        assert!(!ui.resmon_hud_open);
+        assert_eq!(
+            ui.console_logs.last().map(String::as_str),
+            Some("Access denied: resmon needs developer mode")
+        );
+        ui.dev.set_local_dev_flag(true);
 
         // `resmon 1` via F8 console enables live native HUD & collector.
         let _ = ui.execute_console_command("resmon 1");

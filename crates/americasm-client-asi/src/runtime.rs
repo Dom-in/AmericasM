@@ -885,6 +885,14 @@ fn process_engine_stream(rt: &mut AsiRuntime, title: &DiscoveredTitle) {
         // SAFETY: main script thread, live discovered title.
         let report = unsafe { rt.engine_stream.apply(title, &staged) };
         crate::diag_log::log("stream_registered", &report.summary());
+        if crate::dev_console::flags() & crate::dev_console::FLAG_STREAM_DEBUG != 0 {
+            crate::overlay_d3d12::push_console_log(format!("[stream] {}", report.summary()));
+            for (name, err) in &report.failed {
+                crate::overlay_d3d12::push_console_log(format!(
+                    "[stream] ERROR: {name} could not be registered: {err}"
+                ));
+            }
+        }
         for (name, err) in &report.failed {
             crate::diag_log::log(
                 "stream_register_failed",
@@ -2799,6 +2807,8 @@ pub struct AsiRuntime {
     keybinds: KeybindRegistry,
     script_keys: crate::script_keybinds::ScriptKeyDispatcher,
     engine_stream: crate::engine_stream::EngineStreamState,
+    /// Network rates, CPU sampler and `net_statsFile` CSV for the F8 console.
+    dev_feed: crate::dev_console::netstats::RuntimeFeed,
     stream_proof_requested: Option<Option<String>>,
     stream_signatures_warned: bool,
     /// Photo mode session (free camera, frozen ped, HUD hidden) while active.
@@ -3489,6 +3499,8 @@ impl AsiRuntime {
     /// script tick through `pending_despawn_all`. Callable from any thread: no engine calls.
     fn end_session_state(&mut self) {
         self.reset_foot_motion();
+        // The server's variables (developer mode included) end with the session.
+        crate::overlay_d3d12::reset_dev_stats();
         self.voice_ptt = false;
         self.voice = None;
         // The next server sets its own channel; never carry a radio channel across sessions.
@@ -3808,6 +3820,7 @@ impl AsiRuntime {
             keybinds: KeybindRegistry::new(),
             script_keys: crate::script_keybinds::ScriptKeyDispatcher::new(),
             engine_stream: crate::engine_stream::EngineStreamState::new(),
+            dev_feed: crate::dev_console::netstats::RuntimeFeed::default(),
             stream_proof_requested: None,
             stream_signatures_warned: false,
             photo: None,
@@ -5755,6 +5768,43 @@ fn drain_overlay_commands(in_script_tick: bool) {
                 detach();
                 std::process::exit(0);
             }
+            OverlayCommand::QuitWithReason(reason) => {
+                let _ = disconnect(&reason);
+                detach();
+                std::process::exit(0);
+            }
+            OverlayCommand::StoryMode => match crate::dev_console::story::spawn_story_mode_relaunch() {
+                Ok(()) => {
+                    crate::diag_log::log("storymode", "restarting the game in story mode");
+                    let _ = disconnect("left for story mode");
+                    detach();
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    crate::overlay_d3d12::push_console_log(format!("ERROR: storymode: {e}"));
+                }
+            },
+            OverlayCommand::NuiDevTools => {
+                if let Ok(mut rt) = runtime_lock().lock()
+                    && !rt.resources.nui_mut().open_dev_tools()
+                {
+                    crate::overlay_d3d12::push_console_log(
+                        "WARNING: nui_devtools: the page browser (WebView2) is not running"
+                            .to_owned(),
+                    );
+                }
+            }
+            OverlayCommand::StreamingReport { by_size, filter } => {
+                let lines = runtime_lock().lock().ok().map(|rt| {
+                    crate::dev_console::stream::streaming_report(
+                        &rt.resources.vfs_streaming_manifest().entries,
+                        &rt.engine_stream.registered_entries(),
+                        by_size,
+                        &filter,
+                    )
+                });
+                crate::overlay_d3d12::push_console_report(lines.unwrap_or_default());
+            }
             OverlayCommand::SendChat(text) => {
                 if !in_script_tick && text.trim_start().starts_with('/') {
                     requeue_overlay_command(OverlayCommand::SendChat(text));
@@ -6394,8 +6444,18 @@ fn show_script_lines(lines: Vec<(String, String)>) {
             let one_line = text.replace('\n', " | ");
             crate::diag_log::log("script", &format!("[{resource}] {one_line}"));
         }
-        for line in text.lines() {
-            crate::overlay_d3d12::push_console_log(format!("[{resource}] {line}"));
+        // Every line of a longer error (its stack trace) keeps the level of the first.
+        let mut level = crate::dev_console::LogLevel::Info;
+        for (i, line) in text.lines().enumerate() {
+            let shown = if i == 0 {
+                format!("[{resource}] {line}")
+            } else {
+                crate::dev_console::format_line(level, &resource, line)
+            };
+            if i == 0 {
+                level = crate::dev_console::classify_line(&shown).level;
+            }
+            crate::overlay_d3d12::push_console_log(shown);
         }
     }
 }
@@ -6428,11 +6488,163 @@ fn report_script_event_pacing(rt: &mut AsiRuntime) {
     }
 }
 
+/// F8 `netEventLog`: one console line per script network event (at most 40 a second).
+fn note_net_event(rt: &mut AsiRuntime, outgoing: bool, name: &str, size: usize) {
+    if crate::dev_console::flags() & crate::dev_console::FLAG_NET_EVENT_LOG == 0 {
+        return;
+    }
+    let (show, dropped) = rt.dev_feed.event_lines.admit(Instant::now(), 40);
+    if dropped > 0 {
+        crate::overlay_d3d12::push_console_log(format!(
+            "[net] WARNING: {dropped} more event(s) were not shown (over 40 a second)"
+        ));
+    }
+    if show {
+        crate::overlay_d3d12::push_console_log(crate::dev_console::netstats::net_event_line(
+            outgoing, name, size,
+        ));
+    }
+}
+
+/// Feeds the F8 console a few times a second: network rates (and the `net_statsFile` CSV once
+/// a second), client CPU, synced objects, streaming, running resources and the server's
+/// replicated variables. What only an overlay shows is read only while that overlay is on.
+fn publish_dev_stats(rt: &mut AsiRuntime, local_pos: [f32; 3], now: Instant) {
+    use crate::dev_console::{self as dc, netstats};
+    let counters = netstats::NetCounters {
+        rx_bytes: rt.transport.rx_wire_bytes(),
+        rx_packets: rt.transport.rx_wire_packets(),
+        tx_bytes: rt.transport.tx_wire_bytes(),
+        tx_packets: rt.transport.tx_wire_packets(),
+    };
+    let window = rt.dev_feed.rates.sample(now, counters);
+    if let Some(rates) = window
+        && rt.dev_feed.csv_name().is_some()
+    {
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let row = netstats::StatsRow {
+            unix_ms,
+            ping_ms: rt.transport.rtt_ms(),
+            loss_pct: rt.transport.packet_loss_pct(),
+            rates,
+            fps: crate::overlay_d3d12::current_fps(),
+        };
+        rt.dev_feed.write_csv(&row);
+    }
+    if rt
+        .dev_feed
+        .last_publish
+        .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(250))
+    {
+        return;
+    }
+    rt.dev_feed.last_publish = Some(now);
+    let wanted = dc::stats_file();
+    if wanted.as_deref() != rt.dev_feed.csv_name() {
+        let data_mp = rt.data_mp_dir();
+        if let Some(line) = rt.dev_feed.sync_csv(wanted.as_deref(), &data_mp) {
+            crate::overlay_d3d12::push_console_log(line);
+        }
+    }
+    let flags = dc::flags();
+    let cpu_pct = if flags & dc::FLAG_PERF != 0 {
+        rt.dev_feed.cpu.sample(now)
+    } else {
+        None
+    };
+    let dist = |p: [f32; 3]| {
+        let d = [p[0] - local_pos[0], p[1] - local_pos[1], p[2] - local_pos[2]];
+        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+    };
+    let mut net_objects = Vec::new();
+    if flags & dc::FLAG_NET_OBJECTS != 0 {
+        for (pid, st) in &rt.scratch_remote_peds {
+            let label = rt
+                .transport
+                .remote_player(*pid)
+                .map_or_else(String::new, |p| p.nickname.clone());
+            net_objects.push(dc::NetObjectRow {
+                kind: "player",
+                id: u32::from(pid.raw()),
+                owner: pid.raw(),
+                label,
+                dist_m: dist(st.pos),
+            });
+        }
+        for (id, v) in &rt.scratch_remote_vehs {
+            net_objects.push(dc::NetObjectRow {
+                kind: "vehicle",
+                id: id.raw(),
+                owner: v.owner.raw(),
+                label: format!("model {:#x}", v.model),
+                dist_m: dist(v.pos),
+            });
+        }
+        for (id, n) in rt.transport.shared_npcs() {
+            net_objects.push(dc::NetObjectRow {
+                kind: "npc",
+                id: id.raw(),
+                owner: n.owner.raw(),
+                label: format!("model {:#x}", n.model),
+                dist_m: dist(n.pos),
+            });
+        }
+        net_objects.sort_by(|a, b| a.dist_m.total_cmp(&b.dist_m));
+        net_objects.truncate(64);
+    }
+    let stream = if flags & dc::FLAG_STREAM_DEBUG != 0 {
+        let manifest = rt.resources.vfs_streaming_manifest();
+        dc::StreamDebug {
+            vfs_entries: manifest.entries.len(),
+            vfs_bytes: manifest.entries.iter().map(|e| e.size_bytes).sum(),
+            engine_mounts: rt.engine_stream.mounted_count(),
+            engine_registered: rt.engine_stream.registered_count(),
+            engine_pending: rt.engine_stream.has_pending(),
+        }
+    } else {
+        dc::StreamDebug::default()
+    };
+    let mut replicated = Vec::new();
+    for (key, value) in rt.transport.state_bags().target_entries(BagTarget::Global) {
+        let BagValue::Str(val) = value else {
+            continue;
+        };
+        if let Some(name) = key
+            .strip_prefix(americasm_scripting::convars::CONVAR_STATE_BAG_PREFIX)
+            .or_else(|| key.strip_prefix("convar:"))
+            && !replicated.iter().any(|(k, _): &(String, String)| k == name)
+        {
+            replicated.push((name.to_owned(), val.clone()));
+        }
+    }
+    replicated.sort();
+    let stats = dc::DevStats {
+        connected: rt.transport.status() == ConnectionStatus::Connected,
+        fps: crate::overlay_d3d12::current_fps(),
+        ping_ms: rt.transport.rtt_ms(),
+        loss_pct: rt.transport.packet_loss_pct(),
+        cpu_pct,
+        net: rt.dev_feed.rates.rates(),
+        net_players: rt.scratch_remote_peds.len(),
+        net_vehicles: rt.scratch_remote_vehs.len(),
+        net_npcs: rt.transport.shared_npcs().len(),
+        net_objects,
+        stream,
+        running_resources: rt.resmon_entries.iter().map(|e| e.name.clone()).collect(),
+        replicated,
+        stats_file: rt.dev_feed.csv_name().map(str::to_owned),
+    };
+    crate::overlay_d3d12::update_dev_stats(stats);
+}
+
 fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
     if !flush.logs.is_empty() {
         show_script_lines(flush.logs);
     }
     for (name, payload) in flush.server_events {
+        note_net_event(rt, true, &name, payload.len());
         let _ = rt.transport.send_script_event(&name, &payload);
     }
     report_script_event_pacing(rt);
@@ -6760,6 +6972,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 name,
                 payload,
             } => {
+                note_net_event(rt, false, &name, payload.len());
                 if sender_id == PlayerId::SERVER && name == EVENT_LMP3_ACK {
                     if let Some(neg) = apply_lmp3_ack(client_lmp3_caps(), &payload) {
                         rt.negotiated_lmp3_caps = neg.active_caps;
@@ -11140,6 +11353,7 @@ fn run_script_tick_inner(paused: bool) {
                     proton_fallback_commands: Vec::new(),
                     pause_logo_slot_active: crate::pause_ui::is_pause_logo_slot_active(),
                 });
+                publish_dev_stats(rt_ref, lp.pos, now);
             }
 
             // Poll edge-triggered gameplay controls (`E`, `G`, `L`, `Tab`, `I`, `M`, `Alt`) for

@@ -4286,6 +4286,15 @@ fn v2_4_client_hot_reload_vfs_blocklist_server_ped_mirror_and_f8_resmon() {
     };
     ui.render(&mut canvas, &hud);
     assert!(!ui.resmon_hud_open);
+    // `resmon` needs developer mode (server `sv_devMode` or the launch flag).
+    assert_eq!(ui.execute_console_command("resmon"), None);
+    assert!(!ui.resmon_hud_open);
+    assert!(
+        ui.console_logs
+            .iter()
+            .any(|l| l == "Access denied: resmon needs developer mode")
+    );
+    ui.dev.set_local_dev_flag(true);
     assert_eq!(ui.execute_console_command("resmon"), None);
     assert!(ui.resmon_hud_open);
     assert!(
@@ -4529,8 +4538,8 @@ fn v2_polish_steps_2_4_5_6_loading_reconnect_netgraph_browser_and_redacted_diag(
     assert_eq!(ui.execute_console_command("netgraph on"), None);
     assert!(ui.netgraph_open);
     ui.render(&mut canvas, &hud);
-    // Bottom-right corner strip must paint opaque Flat Industrial pixels.
-    let ng_idx = (((720 - 30) * 1280) + (1280 - 40)) * 4;
+    // The strip above the health bar must paint opaque Flat Industrial pixels.
+    let ng_idx = (((720 - 100) * 1280) + (1280 - 40)) * 4;
     assert_eq!(canvas.pixels[ng_idx + 3], 0xFF);
     assert_eq!(ui.execute_console_command("netgraph off"), None);
     assert!(!ui.netgraph_open);
