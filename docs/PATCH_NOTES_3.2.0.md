@@ -32,6 +32,7 @@
 - **`setTimeout`, `setInterval` and `setImmediate`** for JavaScript resources, and **`os.date` and `os.difftime`** in Lua.
 - **Per-event rate limits.** `SetNetEventRateLimit(name, count, windowMs)` caps how often one player can send a network event, for example a purchase. Extra events are dropped before any handler runs, and `onNetEventRateLimited` tells the script.
 - **Private player data.** `SetPlayerStatePrivate(player, key)` keeps a key of a player's State Bag on that player's own client only.
+- **Async exports across Lua and Node.** Calling a Node export that returns a Promise waits up to 5 ms for the answer, otherwise it returns `nil`; use an event for slow work. A failed export call now names the export and the resource.
 
 ## Server owners
 
@@ -41,6 +42,7 @@
 - **Connect page.** `connect_page = false` turns the browser connect page on the game port off.
 - **Web API for server lists, on by default.** The game port and the asset port answer `/info.json`, `/players.json` and `/dynamic.json` for server lists and status bots. Only public settings are shown, and player names only with `webapi_players_token`. Turn each one off with `webapi_info = false`, `webapi_players = false` or `webapi_dynamic = false`.
 - **Whitelist switch.** `sv_whitelist true|false` in `server.cfg`, the server console, RCON or the panel console turns whitelist-only access on or off while the server runs. It is saved to `server.toml`, and players already in the server stay.
+- **Richer server list entry.** The server now sends its resource list, player count, icon, banner, description and links to the server list, every 30 seconds. The resource list is public. Player names are only shown if you set `sv_privacy_player false`. The `sv_privacy` settings need the updated server list to take effect.
 - **Faster restarts.** The server keeps the file hashes of its resources in `cache/`, so a restart doesn't read big game files again.
 - **Node.js resources.** TypeScript files and `import` work in Node resources, and a Node resource whose script has exited no longer holds up the server.
 - **Security.** On Linux, new `server.toml` files, databases and backups can be read by their owner only. Behind a trusted reverse proxy, the panel counts wrong logins per visitor instead of locking everyone out (`AMERICASM_WEBPANEL_TRUSTED_PROXIES`). Installing from the Scripts page uses one fixed commit, so files can't change between review and install.
