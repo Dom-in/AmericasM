@@ -393,7 +393,7 @@ fn parse_rules_accept_payload(payload: &[u8]) -> Option<(u64, String)> {
     Some((version, content_hash))
 }
 
-const MASTERLIST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+const MASTERLIST_HEARTBEAT_INTERVAL: Duration = crate::masterlist::HEARTBEAT_INTERVAL;
 
 /// Console / admin commands handled by [`Server::execute_command`].
 #[derive(Clone, Debug, PartialEq)]
@@ -3218,9 +3218,17 @@ pub struct Server {
     admin_http: Option<AdminHttpServer>,
     web_panel: Option<AdminHttpServer>,
     rcon: Option<RconServer>,
-    heartbeat_tx: Option<SyncSender<SignedHeartbeat>>,
+    heartbeat_tx: Option<SyncSender<MasterlistJob>>,
     /// Outcomes of masterlist deliveries reported by the heartbeat worker.
-    heartbeat_result_rx: Option<mpsc::Receiver<Result<u16, String>>>,
+    heartbeat_result_rx: Option<mpsc::Receiver<MasterlistOutcome>>,
+    /// Heartbeat timestamps, never going backwards (the masterlist refuses older ones).
+    heartbeat_clock: crate::masterlist::MonotonicUnix,
+    /// Server-info report timestamps, always newer than the previous report.
+    server_info_clock: crate::masterlist::MonotonicUnix,
+    /// When the next `POST /v1/server-info` goes out.
+    server_info: crate::masterlist::ServerInfoScheduler,
+    /// The join link the masterlist returned for `sv_privacy`, printed once per new link.
+    masterlist_join_url: Option<String>,
     /// When the masterlist last answered a heartbeat with a 2xx status.
     masterlist_last_accepted: Option<Instant>,
     /// The last masterlist delivery failure (connect, unsupported URL, non-2xx status).
@@ -4271,6 +4279,10 @@ impl Server {
             heartbeat_result_rx,
             masterlist_last_accepted: None,
             masterlist_last_error,
+            heartbeat_clock: Default::default(),
+            server_info_clock: Default::default(),
+            server_info: Default::default(),
+            masterlist_join_url: None,
             last_heartbeat_sent: None,
             heartbeat_v2_seq: 0,
             last_heartbeat_v2: None,
@@ -8457,7 +8469,7 @@ impl Server {
         {
             tags.push("whitelist-apps".to_owned());
         }
-        SignedHeartbeat::sign_with_metadata(
+        SignedHeartbeat::sign_with_privacy(
             &self.server_identity,
             self.config.name.clone(),
             endpoint,
@@ -8467,8 +8479,125 @@ impl Server {
             tags,
             self.config.whitelist_only,
             self.config.server_metadata(),
-            BanList::now_unix_secs(),
+            self.config.server_privacy(),
+            self.heartbeat_clock.next(BanList::now_unix_secs()),
         )
+    }
+
+    /// Every resource the server knows (started and stopped) and every connected player's name,
+    /// trimmed to what `POST /v1/server-info` accepts.
+    fn server_info_contents(&self) -> (Vec<americasm_proto::ReportedResource>, Vec<String>) {
+        let catalog = self.resource_mgr.catalog();
+        let resources = catalog
+            .discovered()
+            .keys()
+            .chain(catalog.running().keys())
+            .map(|name| (name.clone(), catalog.is_running(name)));
+        let players = self
+            .clients
+            .values()
+            .map(|c| c.nickname.clone())
+            .chain(self.bots.values().map(|b| b.nickname.clone()));
+        crate::masterlist::prepare_server_info(resources, players)
+    }
+
+    /// Builds the signed `POST /v1/server-info` report for the current resources and players.
+    pub fn build_server_info_report(&self) -> americasm_proto::ServerInfoReport {
+        let (resources, players) = self.server_info_contents();
+        americasm_proto::ServerInfoReport::sign(
+            &self.server_identity,
+            resources,
+            players,
+            self.server_info_clock.next_strict(BanList::now_unix_secs()),
+        )
+    }
+
+    /// The join link the masterlist returned for `sv_privacy`, if any.
+    pub fn masterlist_join_url(&self) -> Option<&str> {
+        self.masterlist_join_url.as_deref()
+    }
+
+    /// Applies what the masterlist worker reported: heartbeat answers (join link, errors) and
+    /// server-info answers (store, retry, back off, or heartbeat first).
+    fn poll_masterlist_outcomes(&mut self, now: Instant) {
+        use crate::masterlist::{ReportOutcome, SchedulerAction};
+        let Some(rx) = &self.heartbeat_result_rx else {
+            return;
+        };
+        let outcomes: Vec<MasterlistOutcome> = rx.try_iter().collect();
+        for outcome in outcomes {
+            match outcome {
+                MasterlistOutcome::Heartbeat(Ok(resp)) => {
+                    self.masterlist_last_accepted = Some(now);
+                    self.masterlist_last_error = None;
+                    self.server_info.on_heartbeat_accepted();
+                    if let Some(url) = resp.join_url()
+                        && self.masterlist_join_url.as_deref() != Some(url.as_str())
+                    {
+                        tracing::info!("server list join link (sv_privacy): {url}");
+                        self.masterlist_join_url = Some(url);
+                    }
+                }
+                MasterlistOutcome::Heartbeat(Err(err)) => self.masterlist_last_error = Some(err),
+                MasterlistOutcome::ServerInfo(result) => {
+                    let outcome = ReportOutcome::classify(result.as_ref().map_err(String::as_str));
+                    match &outcome {
+                        ReportOutcome::Stored => {}
+                        ReportOutcome::Failed(err) => {
+                            tracing::warn!(%err, "masterlist server-info report failed")
+                        }
+                        other => tracing::debug!(?other, "masterlist server-info report deferred"),
+                    }
+                    if self.server_info.on_outcome(now, &outcome) == SchedulerAction::SendHeartbeat
+                    {
+                        // The listing expired: heartbeat now, the report follows its 200.
+                        self.last_heartbeat_sent = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends `POST /v1/server-info` after the first accepted heartbeat when resources or
+    /// players changed (coalesced, at most one report per 2 s) and at least once a minute.
+    fn send_server_info_if_due(&mut self, now: Instant) {
+        let Some(tx) = &self.heartbeat_tx else {
+            return;
+        };
+        if !self.server_info.check_due(now) {
+            return;
+        }
+        let (resources, players) = self.server_info_contents();
+        let fingerprint = crate::masterlist::server_info_fingerprint(&resources, &players);
+        if !self.server_info.wants(now, fingerprint) {
+            return;
+        }
+        let report = americasm_proto::ServerInfoReport::sign(
+            &self.server_identity,
+            resources,
+            players,
+            self.server_info_clock.next_strict(BanList::now_unix_secs()),
+        );
+        let body = report.to_json();
+        if body.len() > crate::masterlist::MAX_MASTERLIST_BODY_BYTES {
+            tracing::warn!(bytes = body.len(), "server-info report too large; not sent");
+            self.server_info.mark_sent(now, fingerprint);
+            let too_big = crate::masterlist::ReportOutcome::Failed("report too large".to_owned());
+            self.server_info.on_outcome(now, &too_big);
+            return;
+        }
+        let endpoint = self
+            .config
+            .public_endpoint
+            .clone()
+            .unwrap_or_else(|| self.local_addr.to_string());
+        self.server_info.mark_sent(now, fingerprint);
+        if tx
+            .try_send(MasterlistJob::ServerInfo { body, endpoint })
+            .is_err()
+        {
+            self.server_info.mark_not_sent();
+        }
     }
 
     /// Builds an Ed25519-signed Masterlist v2 [`SignedServerHeartbeat`] reflecting current server state
@@ -10104,17 +10233,7 @@ impl Server {
 
         phases[4] = take_lap_us(&mut lap);
         // 6. Periodic signed heartbeat to configured resource-based masterlist (non-blocking).
-        if let Some(rx) = &self.heartbeat_result_rx {
-            while let Ok(outcome) = rx.try_recv() {
-                match outcome {
-                    Ok(_) => {
-                        self.masterlist_last_accepted = Some(now);
-                        self.masterlist_last_error = None;
-                    }
-                    Err(err) => self.masterlist_last_error = Some(err),
-                }
-            }
-        }
+        self.poll_masterlist_outcomes(now);
         if let Some(tx) = &self.heartbeat_tx {
             let due = self
                 .last_heartbeat_sent
@@ -10122,7 +10241,7 @@ impl Server {
             if due {
                 self.last_heartbeat_sent = Some(now);
                 let hb = self.build_signed_heartbeat();
-                let _ = tx.try_send(hb);
+                let _ = tx.try_send(MasterlistJob::Heartbeat(Box::new(hb)));
                 if self.config.masterlist_v2_enabled
                     && let Err(err) = self.build_signed_heartbeat_v2()
                 {
@@ -10140,6 +10259,7 @@ impl Server {
                 }
             }
         }
+        self.send_server_info_if_due(now);
 
         // 7. Periodic telemetry log.
         if !self.clients.is_empty()
@@ -21352,24 +21472,50 @@ fn escape_json_str(s: &str) -> String {
     out
 }
 
-/// Spawns a single bounded background worker that delivers signed heartbeats to `masterlist_url`
-/// without ever blocking the UDP server tick loop. Exits automatically when `Server` drops.
+/// One request for the masterlist worker thread.
+enum MasterlistJob {
+    Heartbeat(Box<SignedHeartbeat>),
+    /// A signed `ServerInfoReport` as JSON, and the advertised endpoint (picks the IP family).
+    ServerInfo {
+        body: String,
+        endpoint: String,
+    },
+}
+
+/// What the worker thread got back for one [`MasterlistJob`].
+enum MasterlistOutcome {
+    /// `Ok` only for a 2xx answer; any other answer is an `Err` carrying status and body.
+    Heartbeat(Result<crate::masterlist::MasterlistResponse, String>),
+    /// Any answer (the tick classifies it), or the transport error.
+    ServerInfo(Result<crate::masterlist::MasterlistResponse, String>),
+}
+
+/// Spawns a single bounded background worker that delivers signed heartbeats and server-info
+/// reports to `masterlist_url` without ever blocking the UDP server tick loop. Exits
+/// automatically when `Server` drops.
 fn spawn_heartbeat_worker(
     base_url: String,
-) -> (
-    SyncSender<SignedHeartbeat>,
-    mpsc::Receiver<Result<u16, String>>,
-) {
-    let (tx, rx) = mpsc::sync_channel::<SignedHeartbeat>(2);
-    let (result_tx, result_rx) = mpsc::sync_channel::<Result<u16, String>>(8);
+) -> (SyncSender<MasterlistJob>, mpsc::Receiver<MasterlistOutcome>) {
+    let (tx, rx) = mpsc::sync_channel::<MasterlistJob>(4);
+    let (result_tx, result_rx) = mpsc::sync_channel::<MasterlistOutcome>(8);
     let _ = thread::Builder::new()
         .name("americasm-server-masterlist".to_owned())
         .spawn(move || {
-            while let Ok(hb) = rx.recv() {
-                let outcome = post_signed_heartbeat_http(&base_url, &hb).map_err(|err| {
-                    tracing::warn!(url = %base_url, %err, "masterlist heartbeat delivery failed");
-                    err.to_string()
-                });
+            while let Ok(job) = rx.recv() {
+                let outcome = match job {
+                    MasterlistJob::Heartbeat(hb) => {
+                        let result = post_signed_heartbeat_http(&base_url, &hb);
+                        if let Err(err) = &result {
+                            tracing::warn!(url = %base_url, %err, "masterlist heartbeat failed");
+                        }
+                        MasterlistOutcome::Heartbeat(result.map_err(|err| err.to_string()))
+                    }
+                    MasterlistJob::ServerInfo { body, endpoint } => {
+                        let path = "/v1/server-info";
+                        let result = post_masterlist_json(&base_url, path, &body, &endpoint);
+                        MasterlistOutcome::ServerInfo(result.map_err(|err| err.to_string()))
+                    }
+                };
                 let _ = result_tx.try_send(outcome);
             }
         });
@@ -21390,24 +21536,39 @@ fn masterlist_http_target(base_url: &str) -> io::Result<americasm_browser::Maste
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
 }
 
-fn heartbeat_socket(host: &str, port: u16, endpoint: &str) -> io::Result<TcpStream> {
-    // Match the advertised address family on dual-stack hosts to avoid an IPv6
-    // heartbeat for an IPv4 game endpoint (or vice versa).
-    let mut addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
-    if let Ok(game) = endpoint.parse::<SocketAddr>() {
-        addrs.sort_by_key(|addr| addr.is_ipv4() != game.ip().to_canonical().is_ipv4());
+/// Masterlist addresses to try, in order. An IPv4 game endpoint only goes out over IPv4 (and
+/// IPv6 over IPv6): the masterlist answers `403 endpoint_ip_mismatch` when the heartbeat comes
+/// from another address family than the advertised endpoint. An unspecified (`0.0.0.0`) or
+/// host-name endpoint prefers IPv4 and may fall back to IPv6.
+fn heartbeat_addrs(mut addrs: Vec<SocketAddr>, endpoint: &str) -> Vec<SocketAddr> {
+    match endpoint
+        .parse::<SocketAddr>()
+        .map(|e| e.ip().to_canonical())
+    {
+        Ok(ip) if !ip.is_unspecified() => addrs.retain(|a| a.is_ipv4() == ip.is_ipv4()),
+        Ok(ip) => addrs.sort_by_key(|a| a.is_ipv4() != ip.is_ipv4()),
+        Err(_) => addrs.sort_by_key(|a| !a.is_ipv4()),
     }
-    let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, host.to_owned());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    addrs
+}
+
+fn heartbeat_socket(host: &str, port: u16, endpoint: &str) -> io::Result<TcpStream> {
+    let addrs = heartbeat_addrs((host, port).to_socket_addrs()?.collect(), endpoint);
+    let timeout = crate::masterlist::MASTERLIST_IO_TIMEOUT;
+    let mut last = io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        format!("{host} has no address in the advertised endpoint's IP family ({endpoint})"),
+    );
+    let deadline = Instant::now() + timeout * 2;
     for addr in addrs {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        match TcpStream::connect_timeout(&addr, remaining.min(Duration::from_secs(2))) {
+        match TcpStream::connect_timeout(&addr, remaining.min(timeout)) {
             Ok(stream) => {
-                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                stream.set_read_timeout(Some(timeout))?;
+                stream.set_write_timeout(Some(timeout))?;
                 return Ok(stream);
             }
             Err(err) => last = err,
@@ -21416,12 +21577,34 @@ fn heartbeat_socket(host: &str, port: u16, endpoint: &str) -> io::Result<TcpStre
     Err(last)
 }
 
-/// Posts one heartbeat. Never replay a signed request over a redirect or downgrade TLS.
-fn post_signed_heartbeat_http(base_url: &str, hb: &SignedHeartbeat) -> io::Result<u16> {
+/// Posts one heartbeat; anything but a 2xx answer is an error carrying status and body.
+fn post_signed_heartbeat_http(
+    base_url: &str,
+    hb: &SignedHeartbeat,
+) -> io::Result<crate::masterlist::MasterlistResponse> {
+    let resp = post_masterlist_json(base_url, "/v1/heartbeat", &hb.to_json(), &hb.endpoint)?;
+    if (200..300).contains(&resp.status) {
+        Ok(resp)
+    } else {
+        Err(io::Error::other(format!(
+            "masterlist rejected the heartbeat with HTTP {}: {}",
+            resp.status,
+            resp.body_for_log()
+        )))
+    }
+}
+
+/// Posts a signed JSON body. Never replay a signed request over a redirect or downgrade TLS.
+fn post_masterlist_json(
+    base_url: &str,
+    path: &str,
+    body: &str,
+    endpoint: &str,
+) -> io::Result<crate::masterlist::MasterlistResponse> {
     let target = masterlist_http_target(base_url)?;
-    let socket = heartbeat_socket(&target.host, target.port, &hb.endpoint)?;
+    let socket = heartbeat_socket(&target.host, target.port, endpoint)?;
     if !target.https {
-        return send_heartbeat(socket, &target, hb);
+        return send_masterlist_json(socket, &target, path, body);
     }
     let name = rustls::pki_types::ServerName::try_from(target.host.clone())
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
@@ -21437,17 +21620,27 @@ fn post_signed_heartbeat_http(base_url: &str, hb: &SignedHeartbeat) -> io::Resul
     .with_root_certificates(roots)
     .with_no_client_auth();
     let tls = rustls::ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
-    send_heartbeat(rustls::StreamOwned::new(tls, socket), &target, hb)
+    send_masterlist_json(rustls::StreamOwned::new(tls, socket), &target, path, body)
 }
 
-fn send_heartbeat(
+fn send_masterlist_json(
     mut stream: impl Read + Write,
     target: &americasm_browser::MasterlistEndpoint,
-    hb: &SignedHeartbeat,
-) -> io::Result<u16> {
+    path: &str,
+    body: &str,
+) -> io::Result<crate::masterlist::MasterlistResponse> {
+    use crate::masterlist::MAX_MASTERLIST_BODY_BYTES;
+    if body.len() > MAX_MASTERLIST_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "masterlist request body is {} bytes, the limit is 256 KiB",
+                body.len()
+            ),
+        ));
+    }
     let host_port = target.host_port();
-    let path = format!("{}/v1/heartbeat", target.base_path.trim_end_matches('/'));
-    let body = hb.to_json();
+    let path = format!("{}{path}", target.base_path.trim_end_matches('/'));
     let req = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {host_port}\r\n\
@@ -21458,32 +21651,28 @@ fn send_heartbeat(
         body.len()
     );
     stream.write_all(req.as_bytes())?;
-    let mut head = [0u8; 256];
-    let mut len = 0usize;
-    while len < head.len() && !head[..len].contains(&b'\n') {
-        match stream.read(&mut head[len..])? {
-            0 => break,
-            n => len += n,
+    // Headers plus the largest body the masterlist may send.
+    let limit = MAX_MASTERLIST_BODY_BYTES + 16 * 1024;
+    let mut raw = Vec::with_capacity(1024);
+    let mut buf = [0u8; 4096];
+    while raw.len() < limit {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n.min(limit - raw.len())]);
+                if crate::masterlist::http_response_complete(&raw) {
+                    break;
+                }
+            }
+            // A TLS peer that closes without close_notify, or a reset after the full answer.
+            Err(err) if !raw.is_empty() && raw.windows(4).any(|w| w == b"\r\n\r\n") => {
+                tracing::debug!(%err, "masterlist connection ended without a clean close");
+                break;
+            }
+            Err(err) => return Err(err),
         }
     }
-    let status = std::str::from_utf8(&head[..len])
-        .ok()
-        .and_then(|s| s.strip_prefix("HTTP/1."))
-        .and_then(|s| s.get(2..5))
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "masterlist sent no HTTP status line",
-            )
-        })?;
-    if (200..300).contains(&status) {
-        Ok(status)
-    } else {
-        Err(io::Error::other(format!(
-            "masterlist rejected the heartbeat with HTTP {status}"
-        )))
-    }
+    crate::masterlist::parse_http_response(&raw)
 }
 
 /// Explicit strict allowlist of State Bag keys a non-admin player may write on their own `Player(id)` bag.
@@ -27580,7 +27769,8 @@ mod tests {
         let hb = server.build_signed_heartbeat();
         assert_eq!(
             post_signed_heartbeat_http(&servernet_fake_masterlist("HTTP/1.1 204 No Content"), &hb)
-                .unwrap(),
+                .unwrap()
+                .status,
             204
         );
         let rejected =
@@ -27621,6 +27811,148 @@ mod tests {
         })
         .unwrap();
         assert!(bad.masterlist_last_error().unwrap().contains("ftp"));
+    }
+
+    #[test]
+    fn servernet_masterlist_heartbeat_ip_family_follows_the_endpoint() {
+        let v4: SocketAddr = "198.51.100.7:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::7]:443".parse().unwrap();
+        let both = vec![v6, v4];
+        assert_eq!(heartbeat_addrs(both.clone(), "203.0.113.10:30120"), [v4]);
+        assert_eq!(heartbeat_addrs(both.clone(), "[2001:db8::1]:30120"), [v6]);
+        assert_eq!(heartbeat_addrs(both.clone(), "0.0.0.0:30120"), [v4, v6]);
+        assert_eq!(
+            heartbeat_addrs(both.clone(), "play.example.com:30120"),
+            [v4, v6]
+        );
+        assert!(heartbeat_addrs(vec![v6], "203.0.113.10:30120").is_empty());
+        let err = heartbeat_socket("::1", 1, "127.0.0.1:30120").unwrap_err();
+        assert!(err.to_string().contains("IP family"), "{err}");
+    }
+
+    #[test]
+    fn servernet_masterlist_heartbeat_carries_signed_privacy() {
+        let server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            privacy: true,
+            privacy_player: true,
+            privacy_join_epoch: 4,
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let hb = server.build_signed_heartbeat();
+        assert_eq!(
+            hb.privacy_settings(),
+            americasm_proto::ServerPrivacy {
+                hide_endpoint: true,
+                hide_player_names: true,
+                join_id_epoch: 4
+            }
+        );
+        let parsed = SignedHeartbeat::parse_json(&hb.to_json()).unwrap();
+        parsed.verify(BanList::now_unix_secs()).unwrap();
+        // A later heartbeat never carries an older timestamp.
+        assert!(server.build_signed_heartbeat().timestamp_unix >= hb.timestamp_unix);
+        let plain = review_server().build_signed_heartbeat();
+        assert!(plain.privacy_settings().is_default());
+        assert!(!plain.to_json().contains("privacy"));
+    }
+
+    #[test]
+    fn servernet_masterlist_server_info_report_verifies() {
+        let mut server = review_server();
+        let (_alice, _ca) = review_connect(&mut server);
+        let first = server.build_server_info_report();
+        let parsed = americasm_proto::ServerInfoReport::parse_json(&first.to_json()).unwrap();
+        parsed.verify(BanList::now_unix_secs()).unwrap();
+        assert_eq!(parsed.server_id, server.server_identity.id().as_str());
+        assert_eq!(parsed.players.len(), server.total_player_count());
+        let second = server.build_server_info_report();
+        assert!(second.timestamp_unix > first.timestamp_unix);
+    }
+
+    #[test]
+    fn servernet_masterlist_sends_server_info_after_heartbeat_and_retries_409() {
+        // Heartbeat 200 (with a join link), then the first report gets 409 send_heartbeat_first:
+        // the server heartbeats again and re-sends the report.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel::<(String, String)>();
+        thread::spawn(move || {
+            let mut reports = 0;
+            for stream in listener.incoming().take(8) {
+                let Ok(mut s) = stream else { continue };
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                while !crate::masterlist::http_response_complete(&raw) {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let path = text.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
+                let reply = if path == "/v1/heartbeat" {
+                    r#"{"status":"ok","join_url":"https://americasm.tech/join/abcdefgh12345678"}"#
+                        .to_owned()
+                } else {
+                    reports += 1;
+                    if reports == 1 {
+                        r#"{"error":"send_heartbeat_first"}"#.to_owned()
+                    } else {
+                        "{}".to_owned()
+                    }
+                };
+                let status = if reply.contains("send_heartbeat_first") {
+                    "409 Conflict"
+                } else {
+                    "200 OK"
+                };
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", reply.len());
+                let _ = s.write_all(format!("{head}{reply}").as_bytes());
+                let _ = seen_tx.send((path, body));
+            }
+        });
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            masterlist_url: Some(format!("http://{addr}")),
+            privacy: true,
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while seen.iter().filter(|(p, _)| p == "/v1/server-info").count() < 2
+            && Instant::now() < deadline
+        {
+            server.step(Instant::now());
+            seen.extend(seen_rx.try_iter());
+            thread::sleep(Duration::from_millis(10));
+        }
+        let paths: Vec<&str> = seen.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/v1/heartbeat",
+                "/v1/server-info",
+                "/v1/heartbeat",
+                "/v1/server-info"
+            ]
+        );
+        assert_eq!(
+            server.masterlist_join_url(),
+            Some("https://americasm.tech/join/abcdefgh12345678")
+        );
+        let report = americasm_proto::ServerInfoReport::parse_json(&seen[3].1).unwrap();
+        report.verify(BanList::now_unix_secs()).unwrap();
+        let first = americasm_proto::ServerInfoReport::parse_json(&seen[1].1).unwrap();
+        assert!(report.timestamp_unix > first.timestamp_unix);
     }
 
     #[test]
