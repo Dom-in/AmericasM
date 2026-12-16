@@ -10,7 +10,7 @@
 //! [`MoveKeeper`] looks at the player's position once a tick: a jump no player makes on foot,
 //! to a place the client did not send them, is undone before the server hears of it.
 
-use std::cell::RefCell;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// A step across the ground longer than this in one tick is looked at.
@@ -31,12 +31,12 @@ struct OwnMove {
     at: Instant,
 }
 
-const OWN_MOVES: usize = 8;
+const OWN_MOVES: usize = 32;
 
-thread_local! {
-    /// The client's last moves of the player, newest first. Script thread only.
-    static OWN: RefCell<[Option<OwnMove>; OWN_MOVES]> = const { RefCell::new([None; OWN_MOVES]) };
-}
+/// The client's last moves of the player, newest first. Shared by every thread: the tick does
+/// not always run on the same one, and a per-thread list missed the client's own teleports (a
+/// new character's landing after the Creator was undone as a story move).
+static OWN: Mutex<[Option<OwnMove>; OWN_MOVES]> = Mutex::new([None; OWN_MOVES]);
 
 /// Notes a move the client makes itself (a teleport of its own, a server script's call):
 /// `to` is where it puts the player, when the call says.
@@ -45,25 +45,21 @@ pub fn note_own_move(to: Option<[f32; 3]>) {
 }
 
 fn note_own_move_at(to: Option<[f32; 3]>, at: Instant) {
-    OWN.with(|own| {
-        if let Ok(mut own) = own.try_borrow_mut() {
-            own.rotate_right(1);
-            own[0] = Some(OwnMove { to, at });
-        }
-    });
+    if let Ok(mut own) = OWN.lock() {
+        own.rotate_right(1);
+        own[0] = Some(OwnMove { to, at });
+    }
 }
 
 /// True when a jump that ends at `pos` is a move the client made itself a moment ago.
 pub fn own_move_to(pos: [f32; 3], now: Instant) -> bool {
-    OWN.with(|own| {
-        let Ok(own) = own.try_borrow() else {
-            return true;
-        };
-        own.iter().flatten().any(|m| {
-            now.saturating_duration_since(m.at) <= OWN_MOVE_FOR
-                && m.to
-                    .is_none_or(|to| ground_dist(to, pos) <= OWN_MOVE_NEAR_M)
-        })
+    let Ok(own) = OWN.lock() else {
+        return true;
+    };
+    own.iter().flatten().any(|m| {
+        now.saturating_duration_since(m.at) <= OWN_MOVE_FOR
+            && m.to
+                .is_none_or(|to| ground_dist(to, pos) <= OWN_MOVE_NEAR_M)
     })
 }
 

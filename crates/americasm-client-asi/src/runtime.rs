@@ -9281,6 +9281,7 @@ fn run_script_tick_inner(paused: bool) {
                 ),
             );
             if ok && driven.is_none() {
+                rt.move_keeper.accept(tp.pos, false, now);
                 start_landing_guard(&mut rt, title, tp.pos, tp.heading, now);
                 rt.last_server_placement = Some((tp.pos, tp.heading));
             }
@@ -9910,6 +9911,8 @@ fn run_script_tick_inner(paused: bool) {
                         // The landing spot may not have streamed in yet: hold the player there
                         // until the ground has loaded, as for a server teleport.
                         if ok {
+                            // The client's own move: the story-move keeper must not undo it.
+                            rt.move_keeper.accept(pos, false, now);
                             start_landing_guard(&mut rt, title, pos, heading, now);
                             // A spot next to the base can push the player up onto a roof: then
                             // they go to the base spot, which is proven clear.
