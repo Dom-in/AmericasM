@@ -134,6 +134,14 @@ const WORLD_READY_SETTLE: Duration = Duration::from_secs(5);
 /// (#162, #189).
 const STORY_INTRO_HOLD: Duration = Duration::from_secs(50);
 
+/// How long the question about a server's own game files waits before the join goes on without
+/// them (#189).
+const STREAM_CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn stream_consent_timed_out(asked_since: Option<Instant>, now: Instant) -> bool {
+    asked_since.is_some_and(|t| now.saturating_duration_since(t) >= STREAM_CONSENT_TIMEOUT)
+}
+
 /// Whether the player's first character swap waits, because the story's boot intro that started
 /// at `world_ready_at` may still be running. Only the first swap of the game's run waits: the
 /// Creator (its auto-swap and previews) and the death fixes recreate the ped at once.
@@ -2798,6 +2806,8 @@ pub struct AsiRuntime {
     last_loading_theme: Option<LoadingScreenTheme>,
     world_ready: bool,
     world_ready_since: Option<Instant>,
+    /// Since when the question about the server's own game files waits for an answer.
+    stream_prompt_since: Option<Instant>,
     /// When the world became ready (the `world_ready` log line); `world_ready_since` starts at
     /// the beginning of the settle before it.
     world_ready_at: Option<Instant>,
@@ -3826,6 +3836,7 @@ impl AsiRuntime {
             last_loading_theme: None,
             world_ready: false,
             world_ready_since: None,
+            stream_prompt_since: None,
             world_ready_at: None,
             first_local_swap_done: false,
             intro_hold_told: false,
@@ -6911,6 +6922,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 rt.last_connected_server_name = server_info.name.clone();
                 rt.stream_answer = None;
                 rt.stream_prompt_shown = None;
+                rt.stream_prompt_since = None;
                 rt.stream_verified_checked = false;
                 rt.stream_restart_shown = None;
                 rt.entered_world_notified = false;
@@ -7907,12 +7919,31 @@ fn update_join_progress(rt: &mut AsiRuntime, world_cap: Duration) -> bool {
     }
 
     // A server that sends its own game files waits for the player's answer before the world.
-    let asking = if step == JoinStep::ResourceList || restart.is_some() {
+    let mut asking = if step == JoinStep::ResourceList || restart.is_some() {
         None
     } else {
         let prompt = rt.resources.stream_prompt();
         (prompt.files > 0 && rt.stream_answer_for_session().is_none()).then_some(prompt)
     };
+    // A player who never answers (missed the box, no cursor) would wait forever at 94% (#189):
+    // after a while the join goes on without the files, for this join only (nothing is saved).
+    rt.stream_prompt_since = asking.as_ref().map(|_| rt.stream_prompt_since.unwrap_or(now));
+    if stream_consent_timed_out(rt.stream_prompt_since, now) {
+        rt.stream_answer = Some(crate::stream_consent::Choice::Skip);
+        rt.stream_prompt_since = None;
+        asking = None;
+        crate::diag_log::log(
+            "stream_consent_timeout",
+            &format!(
+                "server={} no answer; joining without its game files",
+                rt.last_connected_endpoint
+            ),
+        );
+        crate::overlay_d3d12::push_toast(
+            "Joined without this server's own game files. You will be asked again next time."
+                .into(),
+        );
+    }
     if asking != rt.stream_prompt_shown {
         if let Some(p) = &asking {
             crate::diag_log::log(
@@ -15325,6 +15356,14 @@ mod tests {
             assert!(!rt.active_speakers.contains_key(&pid));
             assert!(rt.active_speakers.contains_key(&other));
         }
+    }
+
+    #[test]
+    fn an_unanswered_stream_question_lets_the_join_go_on() {
+        let asked = Instant::now();
+        assert!(!stream_consent_timed_out(None, asked + STREAM_CONSENT_TIMEOUT));
+        assert!(!stream_consent_timed_out(Some(asked), asked + Duration::from_secs(59)));
+        assert!(stream_consent_timed_out(Some(asked), asked + STREAM_CONSENT_TIMEOUT));
     }
 
     #[test]
