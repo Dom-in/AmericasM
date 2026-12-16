@@ -6,6 +6,18 @@ const fs = require("fs");
 const path = require("path");
 const zlib = require("zlib");
 
+const check = process.argv.includes("--check");
+function output(file, contents) {
+  if (!check) {
+    fs.writeFileSync(file, contents);
+    return;
+  }
+  const matches = typeof contents === "string"
+    ? fs.readFileSync(file, "utf8").replaceAll("\r\n", "\n") === contents
+    : fs.readFileSync(file).equals(contents);
+  if (!matches) throw new Error(`${file} differs from the locked rebuild`);
+}
+
 const modules = path.join(__dirname, "node_modules");
 const files = {};
 const tsLib = path.join(modules, "typescript", "lib");
@@ -21,7 +33,7 @@ for (const name of fs.readdirSync(luaLib)) {
 const extensions = "@typescript-to-lua/language-extensions/index.d.ts";
 files["/lib/lua-language.d.ts"] = fs.readFileSync(path.join(modules, extensions), "utf8");
 // Editors need the same file.
-fs.writeFileSync(
+output(
   path.join(__dirname, "../../../sdk/typescript/lua.d.ts"),
   "// From @typescript-to-lua/language-extensions (MIT; see THIRD_PARTY_NOTICES.md).\n" +
     files["/lib/lua-language.d.ts"].replaceAll("\r\n", "\n"),
@@ -69,6 +81,6 @@ esbuild
   .then((result) => {
     const packed = zlib.gzipSync(result.outputFiles[0].contents, { level: 9 });
     packed[9] = 255; // The operating system byte, so every machine writes the same file.
-    fs.writeFileSync(path.join(__dirname, "..", "compiler.js.gz"), packed);
+    output(path.join(__dirname, "..", "compiler.js.gz"), packed);
     console.log(`${versions}: ${result.outputFiles[0].contents.length} bytes, ${packed.length} packed`);
   });
