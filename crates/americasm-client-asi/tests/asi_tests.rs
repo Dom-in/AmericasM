@@ -2361,6 +2361,7 @@ end)
     players.insert(PlayerId(1), [100.0, 200.0, 30.0]);
     let mut bags = StateBagStore::new();
     let local_inside = LocalPlayerNativeState {
+        player_id: None,
         pos: [100.0, 200.0, 30.0],
         heading_deg: 90.0,
         health: 87.0,
@@ -2423,6 +2424,7 @@ end)
 
     // Advance one more tick while moving outside zone so onExit fires too.
     let local_outside = LocalPlayerNativeState {
+        player_id: None,
         pos: [500.0, 500.0, 30.0],
         heading_deg: 90.0,
         health: 87.0,

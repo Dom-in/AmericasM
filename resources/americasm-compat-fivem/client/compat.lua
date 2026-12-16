@@ -308,11 +308,18 @@ function Compat.Callback.await(name, timeoutMs, ...)
     return false, "rpc unavailable"
 end
 
---- Returns true if the given entity handle is dead (delegates to native `IsEntityDead` if
---- available, falling back to `GetEntityHealth` / local or entity state bag `isDead`).
+-- Host-provided death checks, taken before Compat.InstallGlobals puts these shims (or the raw
+-- named natives, whose GTA V hashes don't exist in this game: calling one stopped the resource)
+-- into the globals. Delegating to the globals afterwards would call the shim itself.
+local hostIsEntityDead = rawget(_G, "IsEntityDead")
+local hostIsPedDeadOrDying = rawget(_G, "IsPedDeadOrDying")
+local hostIsPlayerDead = rawget(_G, "IsPlayerDead")
+
+--- Returns true if the given entity handle is dead (a host `IsEntityDead` if there is one,
+--- else the local player's health / local or entity state bag `isDead`).
 function Compat.IsEntityDead(entity)
-    if type(IsEntityDead) == "function" then
-        return IsEntityDead(entity) == true
+    if type(hostIsEntityDead) == "function" then
+        return hostIsEntityDead(entity) == true
     end
     local eid = tonumber(entity)
     if not eid or eid <= 0 then
@@ -336,16 +343,16 @@ end
 
 --- Returns true if the given ped handle is dead or dying (FiveM `IsPedDeadOrDying` parity).
 function Compat.IsPedDeadOrDying(ped, _checkMelee)
-    if type(IsPedDeadOrDying) == "function" then
-        return IsPedDeadOrDying(ped, _checkMelee) == true
+    if type(hostIsPedDeadOrDying) == "function" then
+        return hostIsPedDeadOrDying(ped, _checkMelee) == true
     end
     return Compat.IsEntityDead(ped)
 end
 
 --- Returns true if the specified player (omitted or -1 = local player) is currently dead.
 function Compat.IsPlayerDead(playerId)
-    if type(IsPlayerDead) == "function" then
-        return IsPlayerDead(playerId) == true
+    if type(hostIsPlayerDead) == "function" then
+        return hostIsPlayerDead(playerId) == true
     end
     if playerId == nil or playerId == -1 then
         return Compat.IsEntityDead(Compat.LocalServerId())
@@ -1176,6 +1183,10 @@ Compat._registerSideInstaller(function(installIfMissing)
         { "GetEntityCoords", Compat.GetEntityCoordsVec },
         { "GetEntityHeading", Compat.GetEntityHeading },
         { "GetEntityHealth", Compat.GetEntityHealth },
+        { "IsEntityDead", Compat.IsEntityDead },
+        { "IsPedDeadOrDying", Compat.IsPedDeadOrDying },
+        { "IsPedFatallyInjured", Compat.IsPedDeadOrDying },
+        { "IsPlayerDead", Compat.IsPlayerDead },
         { "GetEntityMaxHealth", function() return 200 end },
         { "GetGroundZFor_3dCoord", Compat.GetGroundZFor_3dCoord },
         { "IsPedInAnyVehicle", Compat.IsPedInAnyVehicle },

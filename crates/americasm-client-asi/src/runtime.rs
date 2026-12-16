@@ -11096,6 +11096,7 @@ fn run_script_tick_inner(paused: bool) {
                 script_lp.veh_net_id = nid;
             }
             let native_snap = LocalPlayerNativeState {
+                player_id: rt_ref.transport.local_player_id(),
                 pos: lp.pos,
                 heading_deg: lp.heading.to_degrees(),
                 health: rt_ref.local_health,

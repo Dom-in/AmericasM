@@ -1456,6 +1456,11 @@ function Compat.SelfTest()
     check(Compat.GetEntityFromStateBagName("entity:40") == 40, "GetEntityFromStateBagName")
     check(Compat.GetPlayerFromStateBagName("global") == 0, "GetPlayerFromStateBagName on non-player bag")
     check(Compat.IsDuplicityVersion() == (Compat.IS_SERVER == true), "IsDuplicityVersion matches side")
+    if Compat.IS_SERVER ~= true and rawget(_G, "IsEntityDead") ~= nil then
+        -- The raw named native (a GTA V hash) stopped any resource that called it.
+        check(IsEntityDead == Compat.IsEntityDead, "IsEntityDead is the compat check, not a raw native")
+        check(IsEntityDead(PlayerPedId()) == false, "the local player is alive")
+    end
     check(type(Compat.GetGameTimer()) == "number", "GetGameTimer")
     check(Compat.SanitizePlate("ab-12 c!d") == "AB-12 CD", "SanitizePlate keeps letters, digits, space and dash")
     check(Compat.SanitizePlate("123456789") == "12345678", "SanitizePlate keeps 8 characters")

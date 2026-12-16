@@ -1726,10 +1726,13 @@ pub const MAX_PENDING_MODEL_REQUESTS: usize = 16;
 /// Maximum valid world coordinate magnitude accepted from network state (`20 km`).
 pub const MAX_WORLD_COORD_ABS: f32 = 20_000.0;
 
-/// Test setting `AMERICASM_PED_WALK`: comma-separated switches for how a moving remote walker is
-/// driven, to compare in game (unset = the normal way):
+/// How a moving remote walker is driven. Default: `free`. Test setting `AMERICASM_PED_WALK`
+/// takes comma-separated switches instead (`classic` = none of them, the pre-3.3 way):
 /// - `free`: while its engine body is within [`PED_FREE_WALK_DRIFT_M`] of where it should be
-///   shown, don't place it; the walk task carries it, so the legs move the body.
+///   shown, don't place it; the walk task carries it, so the legs move the body. Placing every
+///   frame (classic) slid players along with their legs barely moving; in game (2026-12-16)
+///   `free` placed the body on 8-17 % of moving frames instead of 100 %, and the engine's own
+///   walking speed rose from ~70 % to ~85 % of the network speed.
 /// - `nowarp`: placing a walker never passes the engine's last flag (portal rescan / warp) unless
 ///   it really warps.
 /// - `novel`: don't write the walker's velocity.
@@ -1779,12 +1782,14 @@ impl PedWalkMode {
     fn get() -> Self {
         static MODE: std::sync::OnceLock<PedWalkMode> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| {
-            let m = std::env::var("AMERICASM_PED_WALK")
-                .map(|v| Self::parse(&v))
-                .unwrap_or_default();
-            if m != Self::default() {
-                crate::diag_log::log("ped_walk_mode", &format!("{m:?}"));
-            }
+            let m = std::env::var("AMERICASM_PED_WALK").map_or(
+                Self {
+                    free: true,
+                    ..Self::default()
+                },
+                |v| Self::parse(&v),
+            );
+            crate::diag_log::log("ped_walk_mode", &format!("{m:?}"));
             m
         })
     }

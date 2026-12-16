@@ -60,6 +60,9 @@ const MAX_LOCAL_EVENT_ROUNDS: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct LocalPlayerNativeState {
+    /// The local player's server id. The players map handed to the tick also holds remote
+    /// players, so its first key is the local player only when it has the lowest id.
+    pub player_id: Option<PlayerId>,
     pub pos: [f32; 3],
     pub heading_deg: f32,
     pub health: f32,
@@ -80,6 +83,7 @@ pub struct LocalPlayerNativeState {
 impl Default for LocalPlayerNativeState {
     fn default() -> Self {
         Self {
+            player_id: None,
             pos: [0.0; 3],
             heading_deg: 0.0,
             health: 200.0,
@@ -2118,7 +2122,10 @@ impl ClientResourceManager {
         shop_zones: &[ShopZone],
         local_native: Option<&LocalPlayerNativeState>,
     ) {
-        let local_pid = players.keys().next().copied().unwrap_or(PlayerId::SERVER);
+        let local_pid = local_native
+            .and_then(|l| l.player_id)
+            .or_else(|| players.keys().next().copied())
+            .unwrap_or(PlayerId::SERVER);
         let player_map: HashMap<PlayerId, [f32; 3]> =
             players.iter().map(|(&id, &p)| (id, p)).collect();
         self.host.set_player_snapshot(players);
@@ -5037,6 +5044,23 @@ mod script_vehicle_tests {
             americasm_scripting::ScriptHostApi::world_env(&mgr.host).is_none(),
             "sync_host_snapshot with world_env=None must clear stale world_env"
         );
+    }
+
+    #[test]
+    fn local_snapshot_uses_the_local_id_not_the_lowest_player_id() {
+        // A remote player with a lower id than ours: scripts must still see us as local
+        // (GetVehiclePedIsIn was 0 for the second player in a car).
+        let mgr = ClientResourceManager::new();
+        let mut players = BTreeMap::new();
+        players.insert(PlayerId(1), [0.0; 3]);
+        players.insert(PlayerId(2), [5.0; 3]);
+        let lp = LocalPlayerNativeState {
+            player_id: Some(PlayerId(2)),
+            ..LocalPlayerNativeState::default()
+        };
+        mgr.sync_host_snapshot(players, &StateBagStore::new(), &[], Some(&lp));
+        let snap = americasm_scripting::ScriptHostApi::local_player_snapshot(&mgr.host).unwrap();
+        assert_eq!(snap.player_id, PlayerId(2));
     }
 }
 
