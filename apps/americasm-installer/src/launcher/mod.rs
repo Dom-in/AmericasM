@@ -125,6 +125,16 @@ pub enum Page {
     Settings,
 }
 
+/// The page the launcher opens on: the server list, or Home until the setup checklist there has
+/// been finished or dismissed.
+fn start_page(onboarding_dismissed: bool) -> Page {
+    if onboarding_dismissed {
+        Page::Servers
+    } else {
+        Page::Home
+    }
+}
+
 /// Category / mode filter chips on the Servers page.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ServerFilterKind {
@@ -620,7 +630,7 @@ impl State {
             whitelist_base_override: None,
             #[cfg(test)]
             prefetch_allow_loopback_test: false,
-            page: Page::Home,
+            page: start_page(onboarding_dismissed),
             page_t: 0.0,
             detail: None,
             inspector: None,
@@ -4150,6 +4160,13 @@ mod render_tests {
         assert!(st.hits.iter().any(|h| h.id == Id::ShowSetupGuide));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_launcher_opens_on_the_server_list_once_setup_is_done() {
+        assert_eq!(start_page(true), Page::Servers);
+        // The setup checklist is on Home.
+        assert_eq!(start_page(false), Page::Home);
     }
 
     #[test]
