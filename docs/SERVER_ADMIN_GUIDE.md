@@ -37,6 +37,8 @@ cargo build --locked --release -p americasm-server
 ./target/release/americasm-server
 ```
 
+To run the standalone staff panel on Linux or macOS, create a private token file with `openssl rand -hex 32 > admin_token.txt && chmod 600 admin_token.txt` and start `./target/release/americasm-webpanel --api-token-file admin_token.txt` (the server reads the same file with `--admin-api-token-file admin_token.txt`).
+
 ### 3. Check your setup and connect
 
 Run `americasm-cli doctor` to verify your UDP port is free, `resources/` is present, every listed resource validates, any configured database is reachable, and your Windows Firewall rule is ready:
