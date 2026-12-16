@@ -3132,6 +3132,9 @@ pub struct StandaloneOverlayUi {
     pub loading_failures: Vec<(String, String)>,
     /// When the current step began, for "taking longer than usual".
     pub loading_stage_since: Option<Instant>,
+    /// The join step the popup shows and since when: it moves one step at a time, so a fast
+    /// join still shows each step for a moment.
+    pub join_pace: Option<(LoadingStage, Instant)>,
     pub loading_theme: Option<LoadingScreenTheme>,
     pub disconnect_card: Option<DisconnectCard>,
     /// The join check over the browser, while one is open.
@@ -3258,6 +3261,7 @@ impl StandaloneOverlayUi {
             loading_download: None,
             loading_failures: Vec::new(),
             loading_stage_since: None,
+            join_pace: None,
             loading_theme: None,
             disconnect_card: None,
             join_check: None,
@@ -4305,6 +4309,7 @@ impl StandaloneOverlayUi {
             self.loading_stage = LoadingStage::Resolving;
             self.loading_started_at = Some(Instant::now());
             self.loading_stage_since = self.loading_started_at;
+            self.join_pace = self.loading_started_at.map(|t| (LoadingStage::Resolving, t));
             self.loading_resource_synced = 0;
             self.loading_resource_total = 0;
             self.loading_download = None;
@@ -6233,6 +6238,7 @@ impl StandaloneOverlayUi {
 
     /// Paints the active Design #2 flat screen into `canvas` and rebuilds `self.hit_rects`.
     pub fn render(&mut self, canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
+        self.advance_join_pace();
         self.track_hover();
         self.hit_rects.clear();
         let status_label = if hud.connection_status.is_empty() {
@@ -11299,6 +11305,8 @@ mod browser_perf_tests {
         ui.begin_loading("127.0.0.1:30120", "Fallback Server");
         // The full loading screen (and its theme) shows once the world loads.
         ui.set_loading_stage(LoadingStage::LoadingWorld);
+        // No step pacing here: the popup steps are covered in join_check's tests.
+        ui.join_pace = None;
         assert!(ui.render_if_dirty(&mut canvas, &hud, false));
         assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
 

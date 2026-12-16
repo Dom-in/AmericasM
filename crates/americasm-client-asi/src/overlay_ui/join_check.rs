@@ -16,6 +16,8 @@ use super::browser_shell::{
 use super::*;
 
 const FONT: OverlayFont = OverlayFont::Outfit;
+/// The shortest time the join popup shows each step.
+const JOIN_STEP_MIN: Duration = Duration::from_millis(550);
 
 /// A running or finished join check.
 pub struct JoinCheckPopup {
@@ -176,18 +178,77 @@ impl StandaloneOverlayUi {
     /// loading screen takes over once the world loads.
     pub(super) fn joining_in_popup(&self) -> bool {
         self.screen == OverlayScreen::Loading
-            && self.loading_stage.step_index() < LoadingStage::LoadingWorld.step_index()
+            && self.shown_join_stage().step_index() < LoadingStage::LoadingWorld.step_index()
+    }
+
+    /// The step the popup shows: never ahead of the join, at most one step a moment behind it.
+    fn shown_join_stage(&self) -> LoadingStage {
+        match self.join_pace {
+            Some((shown, _)) if shown.step_index() < self.loading_stage.step_index() => shown,
+            _ => self.loading_stage,
+        }
+    }
+
+    /// Moves the popup one step on once the shown step had its moment. Failed resources show
+    /// at once.
+    pub(super) fn advance_join_pace(&mut self) {
+        if self.screen != OverlayScreen::Loading || !self.loading_failures.is_empty() {
+            self.join_pace = None;
+            return;
+        }
+        let Some((shown, since)) = self.join_pace else {
+            return;
+        };
+        if shown.step_index() < self.loading_stage.step_index() && since.elapsed() >= JOIN_STEP_MIN {
+            let next = LoadingStage::ALL[usize::from(shown.step_index())];
+            self.join_pace = Some((next, Instant::now()));
+        }
+    }
+
+    /// Done and total for the resources step: files while downloading, else resources.
+    fn joining_counts(&self) -> Option<(usize, usize)> {
+        let (done, total) = match &self.loading_download {
+            Some(d) if d.files_total > 0 => (d.files_done.min(d.files_total), d.files_total),
+            _ if self.loading_resource_total > 0 => (
+                self.loading_resource_synced.min(self.loading_resource_total),
+                self.loading_resource_total,
+            ),
+            _ => return None,
+        };
+        // The join went past the resources while the popup still shows them: all are in.
+        if self.loading_stage.step_index() > LoadingStage::SyncingResources.step_index() {
+            return Some((total, total));
+        }
+        Some((done, total))
+    }
+
+    /// How full the popup's bar is, in percent: the steps before the resources take the first
+    /// 30, the resources the rest by the same count the popup shows.
+    fn joining_bar_pct(&self) -> u32 {
+        match self.shown_join_stage() {
+            LoadingStage::Resolving => 6,
+            LoadingStage::Connecting => 16,
+            LoadingStage::Authenticating => 26,
+            _ => match self.joining_counts() {
+                Some((done, total)) => 30 + (done * 70 / total.max(1)) as u32,
+                None => 30,
+            },
+        }
     }
 
     /// The line under the steps: what the join does now.
     fn joining_status(&self) -> String {
-        match self.loading_stage {
+        match self.shown_join_stage() {
             LoadingStage::Resolving => "Finding the server...".to_owned(),
             LoadingStage::Connecting => "Connecting to the server...".to_owned(),
             LoadingStage::Authenticating => "Signing in...".to_owned(),
             _ => match &self.loading_download {
-                Some(d) if d.files_total > 0 => {
-                    let mut line = format!("Downloading resources {}/{}", d.files_done, d.files_total);
+                Some(d)
+                    if d.files_total > 0
+                        && self.loading_stage == LoadingStage::SyncingResources =>
+                {
+                    let (done, total) = self.joining_counts().unwrap_or((0, d.files_total));
+                    let mut line = format!("Downloading resources {done}/{total}");
                     if d.bytes_total > 0 {
                         line.push_str(&format!(
                             ", {:.1}/{:.1} MB",
@@ -197,12 +258,10 @@ impl StandaloneOverlayUi {
                     }
                     line
                 }
-                _ if self.loading_resource_total > 0 => format!(
-                    "Checking resources {}/{}",
-                    self.loading_resource_synced.min(self.loading_resource_total),
-                    self.loading_resource_total
-                ),
-                _ => "Checking resources...".to_owned(),
+                _ => match self.joining_counts() {
+                    Some((done, total)) => format!("Checking resources {done}/{total}"),
+                    None => "Checking resources...".to_owned(),
+                },
             },
         }
     }
@@ -216,7 +275,9 @@ impl StandaloneOverlayUi {
         .to_owned();
         let endpoint = self.display_server_endpoint(&self.loading_endpoint).into_owned();
         let stage_ms = self
-            .loading_stage_since
+            .join_pace
+            .map(|(_, t)| t)
+            .or(self.loading_stage_since)
             .or(self.loading_started_at)
             .map_or(0, |t| t.elapsed().as_millis());
         let dot_tick = stage_ms / 400;
@@ -277,7 +338,7 @@ impl StandaloneOverlayUi {
         canvas.draw_text_styled(text_x, cy + 44, &endpoint, FONT, 12, 500, COL_TEXT_SECONDARY);
 
         // Steps: Resolve > Connect > Auth > Resources.
-        let cur = self.loading_stage.step_index();
+        let cur = self.shown_join_stage().step_index();
         let secs = (stage_ms / 1000) as u64;
         let step = |s: LoadingStage, label: &'static str| -> (&'static str, String, StepState) {
             let idx = s.step_index();
@@ -299,13 +360,9 @@ impl StandaloneOverlayUi {
         ];
         if cur == LoadingStage::SyncingResources.step_index()
             && !failing
-            && self.loading_resource_total > 0
+            && let Some((done, total)) = self.joining_counts()
         {
-            steps[3].1 = format!(
-                "{}/{}",
-                self.loading_resource_synced.min(self.loading_resource_total),
-                self.loading_resource_total
-            );
+            steps[3].1 = format!("{done}/{total}");
         }
         draw_step_row(canvas, cx + 24, inner, cy + 76 + 8, &steps, accent, dot_tick);
 
@@ -341,8 +398,7 @@ impl StandaloneOverlayUi {
             let status = self.joining_status();
             canvas.draw_text_clipped(cx + 24, y, inner, &status, FONT, 14, 600, COL_TEXT_CRISP);
             y += 22 + 8;
-            // The bar fills up to the resources (80% of the whole join).
-            let pct = u32::from(self.loading_progress_pct()).min(80) * 100 / 80;
+            let pct = self.joining_bar_pct().min(100);
             canvas.round_rect(cx + 24, y, inner, 6, 3, Some(COL_BG_INSET), None);
             let fill = (inner as u32 * pct / 100) as i32;
             if fill > 0 {
@@ -350,6 +406,7 @@ impl StandaloneOverlayUi {
             }
             y += 6 + 8;
             if let Some(d) = &self.loading_download
+                && self.loading_stage == LoadingStage::SyncingResources
                 && !d.current.is_empty()
             {
                 canvas.draw_text_clipped(cx + 24, y, inner, &d.current, FONT, 12, 400, COL_TEXT_MUTED);
@@ -376,6 +433,11 @@ impl StandaloneOverlayUi {
         if self.joining_in_popup() {
             // The waiting dots move every 400 ms; the rest is in the loading fingerprint.
             h.bool(true);
+            h.u8(self.shown_join_stage().step_index());
+            if let Some((done, total)) = self.joining_counts() {
+                h.usize(done);
+                h.usize(total);
+            }
             let since = self.loading_stage_since.or(self.loading_started_at);
             h.u64(since.map_or(0, |t| (t.elapsed().as_millis() / 400) as u64));
             return;
@@ -737,6 +799,7 @@ mod tests {
             LoadingStage::SyncingResources,
         ] {
             ui.set_loading_stage(stage);
+            ui.join_pace = None;
             assert!(ui.joining_in_popup(), "{stage:?}");
             ui.render(&mut canvas, &hud);
             let actions: Vec<HitAction> = ui.hit_rects.iter().map(|&(_, a)| a).collect();
@@ -744,6 +807,18 @@ mod tests {
         }
         ui.set_loading_resource_progress(3, 29);
         assert_eq!(ui.joining_status(), "Checking resources 3/29");
+        // While files download, the step, the line and the bar all count files.
+        ui.set_loading_download(Some(crate::join_gate::LoadingDownload {
+            files_done: 40,
+            files_total: 150,
+            bytes_done: 9 << 20,
+            bytes_total: 10 << 20,
+            ..Default::default()
+        }));
+        assert_eq!(ui.joining_counts(), Some((40, 150)));
+        assert!(ui.joining_status().starts_with("Downloading resources 40/150"));
+        assert_eq!(ui.joining_bar_pct(), 30 + 40 * 70 / 150);
+        ui.set_loading_download(None);
         let before = ui.compute_ui_fingerprint(1920, 1080, &hud);
         ui.set_loading_resource_progress(4, 29);
         assert_ne!(before, ui.compute_ui_fingerprint(1920, 1080, &hud));
@@ -759,10 +834,46 @@ mod tests {
             assert!(actions.contains(&a), "{a:?} missing from {actions:?}");
         }
 
+        ui.set_loading_failures(vec![]);
         ui.set_loading_stage(LoadingStage::LoadingWorld);
+        ui.join_pace = None;
         assert!(!ui.joining_in_popup(), "the world loads on the full loading screen");
         ui.render(&mut canvas, &hud);
         assert_eq!(ui.screen, OverlayScreen::Loading);
+    }
+
+    #[test]
+    fn a_fast_join_still_shows_each_step_for_a_moment() {
+        let mut ui = ui_checking("127.0.0.1:30120");
+        let _ = ui.answer_join_check(Ok(ServerAnswer { rtt_ms: 5, status: None }));
+        ui.set_loading_resource_progress(150, 150);
+        ui.set_loading_stage(LoadingStage::LoadingWorld);
+        assert!(ui.joining_in_popup(), "the popup has not shown the steps yet");
+        assert_eq!(ui.shown_join_stage(), LoadingStage::Resolving);
+        ui.advance_join_pace();
+        assert_eq!(ui.shown_join_stage(), LoadingStage::Resolving, "a step stays a moment");
+        let mut shown = vec![ui.shown_join_stage()];
+        for _ in 0..4 {
+            let (stage, _) = ui.join_pace.unwrap();
+            ui.join_pace = Some((stage, Instant::now() - JOIN_STEP_MIN));
+            ui.advance_join_pace();
+            shown.push(ui.shown_join_stage());
+        }
+        assert_eq!(
+            shown,
+            vec![
+                LoadingStage::Resolving,
+                LoadingStage::Connecting,
+                LoadingStage::Authenticating,
+                LoadingStage::SyncingResources,
+                LoadingStage::LoadingWorld,
+            ]
+        );
+        assert!(!ui.joining_in_popup());
+        // Resources already past show as all in, not 0 of them.
+        ui.join_pace = Some((LoadingStage::SyncingResources, Instant::now()));
+        ui.set_loading_resource_progress(0, 150);
+        assert_eq!(ui.joining_counts(), Some((150, 150)));
     }
 }
 
