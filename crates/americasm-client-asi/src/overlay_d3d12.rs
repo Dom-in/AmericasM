@@ -801,6 +801,14 @@ pub fn notify_stream_consent(prompt: Option<crate::stream_consent::Prompt>) {
     }
 }
 
+/// Shows (`Some(other server)`) or clears the Loading screen's "restart the game" notice.
+pub fn notify_stream_restart(other_server: Option<String>) {
+    if let Ok(mut st) = overlay_state_lock().lock() {
+        st.ui.set_loading_stream_restart(other_server);
+        sync_overlay_ui_flags(&st.ui);
+    }
+}
+
 /// Shows (non-empty) or clears the Loading screen's "resources did not load" panel.
 pub fn notify_loading_failures(failures: Vec<(String, String)>) {
     if let Ok(mut st) = overlay_state_lock().lock() {

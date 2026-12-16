@@ -39,6 +39,14 @@ pub fn server_key(endpoint: &str) -> String {
     endpoint.trim().to_ascii_lowercase()
 }
 
+/// The server whose own game files are mounted in this game process, if it is not `endpoint`.
+/// The engine cannot unload them, so joining another server needs a game restart first.
+pub fn restart_needed_for<'a>(mounted_from: Option<&'a (String, String)>, endpoint: &str) -> Option<&'a str> {
+    mounted_from
+        .filter(|(key, _)| *key != server_key(endpoint))
+        .map(|(_, name)| name.as_str())
+}
+
 /// True when `endpoint` is one of the servers the directory owner verified (`verified`, as the
 /// server list names them). Such servers load their files without the question.
 pub fn is_verified(endpoint: &str, verified: &[String]) -> bool {
@@ -200,5 +208,14 @@ mod tests {
         assert_eq!(store.get("1.2.3.4:1"), None);
         assert_eq!(store.get("5.6.7.8:9"), Some(Choice::Allow));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_server_needs_a_restart_once_files_are_mounted() {
+        let mounted = (server_key("1.2.3.4:30120"), "Server A".to_owned());
+        assert_eq!(restart_needed_for(None, "5.6.7.8:30120"), None);
+        assert_eq!(restart_needed_for(Some(&mounted), "1.2.3.4:30120"), None);
+        assert_eq!(restart_needed_for(Some(&mounted), " 1.2.3.4:30120 "), None);
+        assert_eq!(restart_needed_for(Some(&mounted), "5.6.7.8:30120"), Some("Server A"));
     }
 }

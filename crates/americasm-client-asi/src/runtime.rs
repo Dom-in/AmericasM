@@ -803,9 +803,20 @@ fn poll_gameplay_control_edges(prev_mask: &mut u16, suppressed: bool) -> BTreeSe
 /// Stages, mounts and registers queued resource stream files, and runs the F8 `streamproof`
 /// check. Main script thread only.
 fn process_engine_stream(rt: &mut AsiRuntime, title: &DiscoveredTitle) {
+    let other_server_mounted = crate::stream_consent::restart_needed_for(
+        rt.stream_mounted_from.as_ref(),
+        &rt.last_connected_endpoint,
+    )
+    .is_some();
     for plan in rt.resources.take_stream_plans() {
-        // Nothing is handed to the game's loader unless the player allowed it for this server.
-        if rt.stream_answer_for_session() == Some(crate::stream_consent::Choice::Allow) {
+        // Nothing is handed to the game's loader unless the player allowed it for this server,
+        // and never on top of another server's files.
+        if other_server_mounted {
+            crate::diag_log::log(
+                "stream_skipped",
+                &format!("resource={} (another server's files are loaded; restart needed)", plan.resource),
+            );
+        } else if rt.stream_answer_for_session() == Some(crate::stream_consent::Choice::Allow) {
             rt.engine_stream.queue(plan);
         } else {
             crate::diag_log::log(
@@ -879,6 +890,17 @@ fn process_engine_stream(rt: &mut AsiRuntime, title: &DiscoveredTitle) {
                 "stream_register_failed",
                 &format!("resource={} file={name} err={err}", report.resource),
             );
+        }
+        if !report.registered.is_empty() && rt.stream_mounted_from.is_none() {
+            let name = if rt.last_connected_server_name.is_empty() {
+                rt.last_connected_endpoint.clone()
+            } else {
+                rt.last_connected_server_name.clone()
+            };
+            rt.stream_mounted_from = Some((
+                crate::stream_consent::server_key(&rt.last_connected_endpoint),
+                name,
+            ));
         }
         if !report.registered.is_empty() || !report.failed.is_empty() {
             crate::overlay_d3d12::push_console_log(format!(
@@ -2740,6 +2762,11 @@ pub struct AsiRuntime {
     stream_prompt_shown: Option<crate::stream_consent::Prompt>,
     /// The saved server list was already checked for this connection's server.
     stream_verified_checked: bool,
+    /// `(server key, name)` of the server whose own game files are mounted in this process. The
+    /// engine cannot unload them, so another server needs a game restart first.
+    stream_mounted_from: Option<(String, String)>,
+    /// The restart notice the loading screen shows right now (the other server's name).
+    stream_restart_shown: Option<String>,
     last_loading_theme: Option<LoadingScreenTheme>,
     world_ready: bool,
     world_ready_since: Option<Instant>,
@@ -3753,6 +3780,8 @@ impl AsiRuntime {
             join_failures_shown: Vec::new(),
             stream_consent: None,
             stream_answer: None,
+            stream_mounted_from: None,
+            stream_restart_shown: None,
             stream_prompt_shown: None,
             stream_verified_checked: false,
             last_loading_theme: None,
@@ -6631,6 +6660,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                 rt.stream_answer = None;
                 rt.stream_prompt_shown = None;
                 rt.stream_verified_checked = false;
+                rt.stream_restart_shown = None;
                 rt.entered_world_notified = false;
                 rt.join.reset(Instant::now());
                 rt.join_ready = false;
@@ -7606,8 +7636,25 @@ fn update_join_progress(rt: &mut AsiRuntime, world_cap: Duration) -> bool {
         rt.join_failures_shown = failures;
     }
 
+    // Another server's own game files are still mounted: this server needs a game restart.
+    let restart = crate::stream_consent::restart_needed_for(
+        rt.stream_mounted_from.as_ref(),
+        &rt.last_connected_endpoint,
+    )
+    .map(str::to_owned);
+    if restart != rt.stream_restart_shown {
+        if let Some(other) = &restart {
+            crate::diag_log::log(
+                "stream_restart_needed",
+                &format!("server={} still loaded from={other}", rt.last_connected_endpoint),
+            );
+        }
+        crate::overlay_d3d12::notify_stream_restart(restart.clone());
+        rt.stream_restart_shown = restart.clone();
+    }
+
     // A server that sends its own game files waits for the player's answer before the world.
-    let asking = if step == JoinStep::ResourceList {
+    let asking = if step == JoinStep::ResourceList || restart.is_some() {
         None
     } else {
         let prompt = rt.resources.stream_prompt();
@@ -7654,7 +7701,7 @@ fn update_join_progress(rt: &mut AsiRuntime, world_cap: Duration) -> bool {
             stalled_secs,
         }));
     }
-    step == JoinStep::Enter && asking.is_none()
+    step == JoinStep::Enter && asking.is_none() && restart.is_none()
 }
 
 /// Hands the session's native blips to the next script tick, which removes them from the

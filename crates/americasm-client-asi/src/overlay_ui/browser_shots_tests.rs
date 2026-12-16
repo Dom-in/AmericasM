@@ -437,6 +437,21 @@ fn render_browser_shots() {
     .expect("write loading_stream_consent.png");
     ui.set_loading_stream_consent(None);
 
+    // 6. loading_stream_restart.png (another server's own files are still loaded)
+    ui.set_loading_stream_restart(Some("Harbor City Roleplay".to_owned()));
+    ui.set_loading_stream_consent(Some(crate::stream_consent::Prompt { files: 3, bytes: 1024 }));
+    ui.render(&mut canvas, &hud);
+    assert!(plain != canvas.pixels, "the restart notice must be drawn");
+    write_rgba_png(
+        &out_dir.join("loading_stream_restart.png"),
+        1920,
+        1080,
+        &canvas.pixels,
+    )
+    .expect("write loading_stream_restart.png");
+    ui.set_loading_stream_restart(None);
+    ui.set_loading_stream_consent(None);
+
     eprintln!(
         "OVERLAY_SHOTS rendered to {} (home_cold={home_cold_ms:.2}ms home_warm={home_ms:.2}ms servers={srv_ms:.2}ms direct={dc_ms:.2}ms load_cold={load_cold_ms:.2}ms load_warm={load_ms:.2}ms)",
         out_dir.display()

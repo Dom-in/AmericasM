@@ -2716,7 +2716,10 @@ impl StandaloneOverlayUi {
         // ---- Bottom Cinematic 2-Column Panel ----
         let failing = !self.loading_failures.is_empty();
         // The question about the server's own game files uses the failure panel's place.
-        let asking = (!failing)
+        let restart = (!failing)
+            .then(|| self.loading_stream_restart.clone())
+            .flatten();
+        let asking = (!failing && restart.is_none())
             .then(|| self.loading_stream_consent.clone())
             .flatten();
         let split_two_col = panel_w >= 840;
@@ -2747,7 +2750,7 @@ impl StandaloneOverlayUi {
                 text_box_height(canvas, FONT, &t.subtitle, left_w, 2 * sub_line, 14, 400)
             });
         let grow = (title_room - title_line) + (sub_room - sub_line).max(0);
-        let fail_room = if failing || asking.is_some() { 40 } else { 0 };
+        let fail_room = if failing || asking.is_some() || restart.is_some() { 40 } else { 0 };
         // The right column needs room for every rule at 12 px, the tip and the links.
         let right_need = if split_two_col {
             let rw = panel_w - 56 - left_w - col_gap;
@@ -2916,7 +2919,7 @@ impl StandaloneOverlayUi {
 
         // Failure panel OR Horizontal 6-Step Milestone Bar.
         let steps_y = (py + panel_h
-            - if failing || asking.is_some() {
+            - if failing || asking.is_some() || restart.is_some() {
                 166
             } else {
                 78
@@ -2990,6 +2993,58 @@ impl StandaloneOverlayUi {
                 12,
                 400,
                 COL_TEXT_MUTED,
+            );
+        } else if let Some(other) = restart {
+            let fh = (py + panel_h - steps_y - 18).max(90);
+            canvas.round_rect(
+                left_x,
+                steps_y,
+                left_w,
+                fh,
+                3,
+                Some(COL_BG_INSET),
+                Some(COL_BORDER),
+            );
+            canvas.draw_text_clipped(
+                left_x + 14,
+                steps_y + 10,
+                left_w - 28,
+                "Restart the game to join this server",
+                FONT,
+                14,
+                700,
+                COL_TEXT_PRIMARY,
+            );
+            let body = format!(
+                "Cars, maps or models from {other} are still loaded, and the game can't unload \
+                 them. Restart AmericasM, then join this server again."
+            );
+            let rows = ((fh - 78) / 17).max(1) as usize;
+            draw_wrapped_lines(
+                canvas,
+                left_x + 14,
+                steps_y + 32,
+                left_w - 28,
+                &body,
+                12,
+                400,
+                COL_TEXT_MUTED,
+                rows,
+            );
+            let act_y = steps_y + fh - 40;
+            self.action_button(
+                canvas,
+                HitRect::new(left_x + 14, act_y, 150, 32),
+                "Back to servers",
+                false,
+                HitAction::ClickCancelLoading,
+            );
+            self.action_button(
+                canvas,
+                HitRect::new(left_x + 174, act_y, 130, 32),
+                "Quit game",
+                false,
+                HitAction::ClickQuit,
             );
         } else if let Some(prompt) = asking {
             let fh = (py + panel_h - steps_y - 18).max(90);

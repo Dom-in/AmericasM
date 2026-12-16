@@ -3128,6 +3128,8 @@ pub struct StandaloneOverlayUi {
     pub loading_failures: Vec<(String, String)>,
     /// Set while the loading screen asks whether to load the server's own game files.
     pub loading_stream_consent: Option<crate::stream_consent::Prompt>,
+    /// Another server's own game files are loaded: this one needs a game restart (its name).
+    pub loading_stream_restart: Option<String>,
     /// When the current step began, for "taking longer than usual".
     pub loading_stage_since: Option<Instant>,
     pub loading_theme: Option<LoadingScreenTheme>,
@@ -3254,6 +3256,7 @@ impl StandaloneOverlayUi {
             loading_download: None,
             loading_failures: Vec::new(),
             loading_stream_consent: None,
+            loading_stream_restart: None,
             loading_stage_since: None,
             loading_theme: None,
             disconnect_card: None,
@@ -4306,6 +4309,7 @@ impl StandaloneOverlayUi {
             self.loading_download = None;
             self.loading_failures.clear();
             self.loading_stream_consent = None;
+            self.loading_stream_restart = None;
             self.loading_theme = None;
             self.anim.loading_pct_from = 0;
             self.anim.loading_pct_to = LoadingStage::Resolving.progress_pct();
@@ -4353,6 +4357,11 @@ impl StandaloneOverlayUi {
     /// Shows (`Some`) or clears the question about the server's own game files.
     pub fn set_loading_stream_consent(&mut self, prompt: Option<crate::stream_consent::Prompt>) {
         self.loading_stream_consent = prompt;
+    }
+
+    /// Shows (`Some`) or clears the notice that another server's files need a game restart.
+    pub fn set_loading_stream_restart(&mut self, other_server: Option<String>) {
+        self.loading_stream_restart = other_server;
     }
 
     /// Resources that did not load; a non-empty list shows Retry / Join anyway.
@@ -5958,6 +5967,10 @@ impl StandaloneOverlayUi {
                 if let Some(p) = &self.loading_stream_consent {
                     h.usize(p.files + 1);
                     h.u64(p.bytes);
+                }
+                if let Some(other) = &self.loading_stream_restart {
+                    h.bool(true);
+                    h.str(other);
                 }
                 let elapsed_secs = self.loading_started_at.map_or(0, |t| t.elapsed().as_secs());
                 h.u64(elapsed_secs);
