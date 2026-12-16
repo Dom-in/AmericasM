@@ -1,0 +1,10 @@
+{
+  "name": "americasm-typescript-bundle",
+  "private": true,
+  "description": "Builds ../compiler.js.gz, the TypeScript to Lua compiler the server embeds. Only needed to update the compiler.",
+  "scripts": { "build": "node build.js" },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript-to-lua": "1.37.5"
+  }
+}

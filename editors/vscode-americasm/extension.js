@@ -1,5 +1,5 @@
 // AmericasM editor support: points the Lua language server at the bundled AmericasM stubs and
-// can drop the TypeScript declarations into a resource folder.
+// sets up TypeScript (types and tsconfig.json) for a resource with .ts scripts.
 "use strict";
 
 const vscode = require("vscode");
@@ -57,11 +57,44 @@ async function setupLua(context, quiet) {
   }
 }
 
-/** Copies americasm.d.ts into types/ of the chosen folder so TypeScript picks it up. */
+const TYPES_DIR = path.join(".americasm", "types");
+const MARK = "// Written by AmericasM for editors. Delete this line to keep your own changes.";
+
+/** The script lists of a resource.toml, by side. */
+function readScripts(manifest) {
+  const scripts = { shared: [], server: [], client: [] };
+  let section = "";
+  let pending = null;
+  for (const raw of fs.readFileSync(manifest, "utf8").split(/\r?\n/)) {
+    const line = raw.replace(/#.*$/, "").trim();
+    if (pending) {
+      pending.text += " " + line;
+      if (!line.includes("]")) continue;
+    } else {
+      const header = /^\[([^\]]+)\]$/.exec(line);
+      if (header) {
+        section = header[1].trim().toLowerCase();
+        continue;
+      }
+      const kv = /^(shared|server|client)\s*=\s*(.*)$/.exec(line);
+      if (section !== "scripts" || !kv) continue;
+      pending = { side: kv[1], text: kv[2] };
+      if (!kv[2].includes("]")) continue;
+    }
+    scripts[pending.side] = [...pending.text.matchAll(/"([^"]+)"|'([^']+)'/g)].map((m) => m[1] || m[2]);
+    pending = null;
+  }
+  return scripts;
+}
+
+/**
+ * Gives a resource with .ts scripts the game's types and a tsconfig.json per side. The server
+ * writes the same files when it starts the resource; this is for before that.
+ */
 async function setupTypeScript(context, uri) {
   let folder = uri && uri.fsPath;
   if (!folder) {
-    const ws = await vscode.window.showWorkspaceFolderPick({ placeHolder: "Resource folder for the TypeScript types" });
+    const ws = await vscode.window.showWorkspaceFolderPick({ placeHolder: "Resource folder" });
     if (!ws) {
       return;
     }
@@ -70,11 +103,70 @@ async function setupTypeScript(context, uri) {
   if (fs.existsSync(folder) && fs.statSync(folder).isFile()) {
     folder = path.dirname(folder);
   }
-  const dest = path.join(folder, "types", "americasm.d.ts");
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.copyFileSync(path.join(sdkDir(context), "americasm.d.ts"), dest);
+  while (!fs.existsSync(path.join(folder, "resource.toml"))) {
+    const up = path.dirname(folder);
+    if (up === folder) {
+      vscode.window.showWarningMessage("AmericasM: no resource.toml in this folder or above it.");
+      return;
+    }
+    folder = up;
+  }
+  const isTs = (rel) => /\.tsx?$/i.test(rel) && !/\.d\.tsx?$/i.test(rel);
+  const scripts = readScripts(path.join(folder, "resource.toml"));
+  const types = path.join(folder, TYPES_DIR);
+  fs.mkdirSync(types, { recursive: true });
+  const from = path.join(sdkDir(context), "typescript");
+  for (const name of fs.readdirSync(from)) {
+    fs.copyFileSync(path.join(from, name), path.join(types, name));
+  }
+  const top = (rel) => (rel.includes("/") ? rel.split("/")[0] : "");
+  const written = [];
+  const sides = ["shared", "server", "client"].filter((s) => scripts[s].some(isTs));
+  const dirs = sides.map((s) => {
+    const own = scripts[s].filter(isTs).map(top);
+    return own.every((d) => d === own[0]) ? own[0] : "";
+  });
+  const together = dirs.some((d, i) => d === "" || dirs.indexOf(d) !== i);
+  const plan = together
+    ? [{ side: sides.includes("client") ? "client" : sides[0], dir: "" }]
+    : sides.map((side, i) => ({ side, dir: dirs[i] }));
+  const sharedDirs = together ? [] : plan.filter((p) => p.side === "shared").map((p) => p.dir);
+  for (const { side, dir } of plan) {
+    const config = path.join(folder, dir, "tsconfig.json");
+    if (fs.existsSync(config) && !fs.readFileSync(config, "utf8").startsWith(MARK)) continue;
+    const up = dir ? "../" : "";
+    const files = ["lua.d.ts", "shared.d.ts"];
+    if (side !== "shared") files.push(side + ".d.ts");
+    files.push("lib.d.ts");
+    if (side === "server") files.push("mysql.d.ts");
+    const include = [dir ? "./**/*" : "**/*"];
+    if (side !== "shared") include.push(...sharedDirs.map((d) => `${up}${d}/**/*`));
+    const tsconfig = {
+      compilerOptions: {
+        target: "ESNext",
+        lib: ["ESNext"],
+        module: "ESNext",
+        moduleResolution: "Bundler",
+        allowImportingTsExtensions: true,
+        resolveJsonModule: true,
+        jsx: "react",
+        jsxFactory: "h",
+        strict: true,
+        noEmit: true,
+        skipLibCheck: true,
+        types: [],
+      },
+      include,
+      exclude: ["node_modules"],
+      files: files.map((f) => `${up}.americasm/types/${f}`),
+    };
+    fs.writeFileSync(config, MARK + "\n" + JSON.stringify(tsconfig, null, 2) + "\n");
+    written.push(path.relative(folder, config));
+  }
   vscode.window.showInformationMessage(
-    `AmericasM: wrote ${path.relative(folder, dest)}. Keep it inside the folders your tsconfig.json includes.`
+    written.length
+      ? `AmericasM: TypeScript types are set up (${written.join(", ")}).`
+      : "AmericasM: the types are updated; your own tsconfig.json files were left as they are."
   );
 }
 

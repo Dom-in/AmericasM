@@ -3213,6 +3213,7 @@ fn run_sync_job(
                     },
                     exports: decl.exports,
                     events: decl.events,
+                    typescript: decl.typescript,
                 }
             } else {
                 ResourceManifest {
@@ -3251,6 +3252,7 @@ fn run_sync_job(
                     },
                     exports: ExportsManifest::default(),
                     events: Default::default(),
+                    typescript: Default::default(),
                 }
             };
             result.bundles.push(ResourceBundle {
@@ -3258,6 +3260,7 @@ fn run_sync_job(
                 manifest,
                 files,
                 resolved_imports,
+                compiled: None,
             });
         }
     }

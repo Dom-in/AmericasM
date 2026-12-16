@@ -203,6 +203,29 @@
         }
       }
     },
+    "typescript": {
+      "type": "object",
+      "description": "How the .ts and .tsx scripts compile to Lua. Every key is optional.",
+      "additionalProperties": false,
+      "properties": {
+        "check": {
+          "type": "string",
+          "enum": ["warn", "error", "off"],
+          "default": "warn",
+          "description": "Type errors: print them and start (warn), refuse to start (error), or do not look (off). Syntax errors always stop the resource."
+        },
+        "strict": {
+          "type": "boolean",
+          "default": true,
+          "description": "TypeScript's strict option."
+        },
+        "jsx_factory": {
+          "type": "string",
+          "default": "h",
+          "description": "The function a JSX element in a .tsx script calls."
+        }
+      }
+    },
     "exports": {
       "type": "object",
       "description": "Typed export signatures consumed by americasm-api-docgen for LuaLS and TypeScript .d.ts generation.",

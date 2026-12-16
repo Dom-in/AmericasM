@@ -12,9 +12,11 @@ Completion, types and checks for AmericasM resources in Lua and TypeScript.
   **AmericasM: Set up Lua completion in this workspace** by hand.
 - **Typed events:** `AddEventHandler("playerDropped", function(src, reason) ... end)` knows
   `src` is an integer and `reason` a string. The same goes for TypeScript.
-- **TypeScript:** right-click a resource folder and pick **AmericasM: Add TypeScript types to a
-  resource** to drop `types/americasm.d.ts` into it. The same file ships as the npm package in
-  [`sdk/`](../../sdk/README.md).
+- **TypeScript:** list `.ts` files in `resource.toml` and the server compiles them to Lua; when it
+  starts the resource it also writes the game's types (`.americasm/types/`) and a `tsconfig.json`
+  per side, so completion, hover help and error marks know client, server and shared functions
+  and other resources' exports. Before the first start, right-click the resource folder and pick
+  **AmericasM: Set up TypeScript for a resource** to write the same files.
 - **`resource.toml` validation** (with Even Better TOML) and snippets for events, callbacks,
   zones, threads, exports and ACE checks.
 

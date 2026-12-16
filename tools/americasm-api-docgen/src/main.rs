@@ -5,7 +5,7 @@
 use std::io;
 use std::path::PathBuf;
 
-use americasm_api_docgen::{HtmlSiteConfig, generate_docs, generate_html_site};
+use americasm_api_docgen::{HtmlSiteConfig, TYPESCRIPT_DIR, generate_docs, generate_html_site};
 use clap::Parser;
 
 #[derive(Debug, Parser)]
@@ -96,6 +96,15 @@ fn main() -> io::Result<()> {
                     }
                 }
             }
+            if let Some(sdk) = &cli.sdk_dir {
+                for entry in std::fs::read_dir(tmp.join(TYPESCRIPT_DIR))? {
+                    let entry = entry?;
+                    let committed = sdk.join(TYPESCRIPT_DIR).join(entry.file_name());
+                    if std::fs::read(&committed).unwrap_or_default() != std::fs::read(entry.path())? {
+                        stale.push(committed.display().to_string());
+                    }
+                }
+            }
             let _ = std::fs::remove_dir_all(&tmp);
             if stale.is_empty() {
                 println!("Generated API files are up to date.");
@@ -115,6 +124,12 @@ fn main() -> io::Result<()> {
                 if from.is_file() {
                     std::fs::copy(&from, sdk.join(name))?;
                 }
+            }
+            let types = sdk.join(TYPESCRIPT_DIR);
+            std::fs::create_dir_all(&types)?;
+            for entry in std::fs::read_dir(out_dir.join(TYPESCRIPT_DIR))? {
+                let entry = entry?;
+                std::fs::copy(entry.path(), types.join(entry.file_name()))?;
             }
         }
         println!(

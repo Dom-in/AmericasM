@@ -310,7 +310,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "GetPlayers",
         category: "Players",
         side: "shared",
-        summary: "Returns the connected player IDs as an ascending array of strings (FiveM-style; use tonumber on each).",
+        summary: "Returns the connected player IDs as an ascending array of strings (use tonumber on each).",
         params: &[],
         returns: "string[]",
         example: "for _, id in ipairs(GetPlayers()) do print(tonumber(id)) end",
@@ -403,7 +403,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "GetPlayerIdentifier",
         category: "Players",
         side: "server",
-        summary: "Returns one identifier of a connected player, or nil. Without `index` it is the verified persistent Ed25519 `cta:<hex>` identity; with it, entry `index` (from 0, as in FiveM) of `GetPlayerIdentifiers`.",
+        summary: "Returns one identifier of a connected player, or nil. Without `index` it is the verified persistent Ed25519 `cta:<hex>` identity; with it, entry `index` (from 0) of `GetPlayerIdentifiers`.",
         params: &[
             ApiParamDoc {
                 name: "playerId",
@@ -572,7 +572,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             ApiParamDoc {
                 name: "label?",
                 lua_type: "string",
-                description: "Name on the map (<= 64 bytes); FiveM scripts use BeginTextCommandSetBlipName.",
+                description: "Name on the map (<= 64 bytes). `BeginTextCommandSetBlipName` sets it too.",
             },
         ],
         returns: "integer",
@@ -582,7 +582,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "RemoveBlip",
         category: "Blips",
         side: "client",
-        summary: "Removes a blip this resource made. FiveM passes the blip by reference; Lua passes the id.",
+        summary: "Removes a blip this resource made. Pass the id itself.",
         params: &[ApiParamDoc {
             name: "blipId",
             lua_type: "integer",
@@ -595,7 +595,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "AddBlipForEntity",
         category: "Blips",
         side: "client",
-        summary: "Creates a blip that follows a player's ped. Ped handles are player server ids in AmericasM's FiveM model (`PlayerPedId()`, `GetPlayerPed(id)`). Returns the blip id, or 0.",
+        summary: "Creates a blip that follows a player's ped. Ped handles are player server ids (`PlayerPedId()`, `GetPlayerPed(id)`). Returns the blip id, or 0.",
         params: &[ApiParamDoc {
             name: "entity",
             lua_type: "integer",
@@ -647,13 +647,13 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "SetBlipSprite",
         category: "Blips",
         side: "client",
-        summary: "Sets the icon from a FiveM sprite id. Common ids map to the closest style of this game (1 plain, 8 waypoint, 40 safehouse, 50/357 garage, 52 shop, 72 car mod, 73 clothes, 75 tattoo, 93 bar, 108 bank, 109 golf, 110 gun shop, 225 car, 280 friend, 315 race, 361 gas, 446 spray shop); other ids pass through raw and leave the icon as it is. A style hash or `BLIP_STYLE_*` name works too.",
+        summary: "Sets the icon from a sprite id. Common ids map to the closest style of this game (1 plain, 8 waypoint, 40 safehouse, 50/357 garage, 52 shop, 72 car mod, 73 clothes, 75 tattoo, 93 bar, 108 bank, 109 golf, 110 gun shop, 225 car, 280 friend, 315 race, 361 gas, 446 spray shop); other ids pass through raw and leave the icon as it is. A style hash or `BLIP_STYLE_*` name works too.",
         params: &[
             BLIP_PARAM,
             ApiParamDoc {
                 name: "sprite",
                 lua_type: "integer|string",
-                description: "FiveM sprite id, style hash or style name.",
+                description: "Sprite id, style hash or style name.",
             },
         ],
         returns: "boolean",
@@ -679,7 +679,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "GetBlipSprite",
         category: "Blips",
         side: "client",
-        summary: "The FiveM sprite id of a blip's style where one is mapped, else the style hash.",
+        summary: "The sprite id of a blip's style where one is mapped, else the style hash.",
         params: &[BLIP_PARAM],
         returns: "integer",
         example: "print(GetBlipSprite(blip))",
@@ -688,13 +688,13 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "SetBlipColour",
         category: "Blips",
         side: "client",
-        summary: "Sets the icon colour from a FiveM colour id (0..85). Values above 255 are 0xRRGGBB. `SetBlipColor` is the same.",
+        summary: "Sets the icon colour from a colour id (0..85). Values above 255 are 0xRRGGBB. `SetBlipColor` is the same.",
         params: &[
             BLIP_PARAM,
             ApiParamDoc {
                 name: "colour",
                 lua_type: "integer",
-                description: "FiveM colour id, or 0xRRGGBB.",
+                description: "Colour id, or 0xRRGGBB.",
             },
         ],
         returns: "boolean",
@@ -745,7 +745,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "SetBlipDisplay",
         category: "Blips",
         side: "client",
-        summary: "FiveM display mode. 0 and 1 hide the blip; every other mode shows it (pause map and minimap are not told apart yet).",
+        summary: "Display mode. 0 and 1 hide the blip; every other mode shows it (pause map and minimap are not told apart yet).",
         params: &[
             BLIP_PARAM,
             ApiParamDoc {
@@ -761,7 +761,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "SetBlipCategory",
         category: "Blips",
         side: "client",
-        summary: "FiveM blip category. Kept only: the game has no list it changes yet.",
+        summary: "Blip category. Kept only: the game has no list it changes yet.",
         params: &[
             BLIP_PARAM,
             ApiParamDoc {
@@ -802,7 +802,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "SetBlipRoute",
         category: "Blips",
         side: "client",
-        summary: "FiveM GPS route to the blip. Kept only: no GPS route call is known in this build yet, so no route line is drawn.",
+        summary: "GPS route to the blip. Kept only: no GPS route call is known in this build yet, so no route line is drawn.",
         params: &[
             BLIP_PARAM,
             ApiParamDoc {
@@ -818,13 +818,13 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "SetBlipRouteColour",
         category: "Blips",
         side: "client",
-        summary: "FiveM route colour. Kept only, like `SetBlipRoute`. `SetBlipRouteColor` is the same.",
+        summary: "Route colour. Kept only, like `SetBlipRoute`. `SetBlipRouteColor` is the same.",
         params: &[
             BLIP_PARAM,
             ApiParamDoc {
                 name: "colour",
                 lua_type: "integer",
-                description: "FiveM colour id.",
+                description: "Colour id.",
             },
         ],
         returns: "boolean",
@@ -917,7 +917,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "Notify",
         category: "HUD",
         side: "client",
-        summary: "Shows a notification: a text, or a table as ox_lib's `lib.notify` takes it. An `info` notice goes to the game's own notification feed (the ticker) as `title: description`; a coloured one, or any when the feed is not available or AMERICASM_NATIVE_NOTIFY=0, is an overlay toast above the minimap. `type` colours the toast (`info`/`inform`, `success`, `warning`, `error`); `duration` is 1000-30000 ms (default 6000). The body is cut to 256 bytes and the title to 64. ESX's and QBCore's notifications and the FiveM feed natives (`BeginTextCommandThefeedPost`...) show through it in the compat resources.",
+        summary: "Shows a notification: a text, or a table as ox_lib's `lib.notify` takes it. An `info` notice goes to the game's own notification feed (the ticker) as `title: description`; a coloured one, or any when the feed is not available or AMERICASM_NATIVE_NOTIFY=0, is an overlay toast above the minimap. `type` colours the toast (`info`/`inform`, `success`, `warning`, `error`); `duration` is 1000-30000 ms (default 6000). The body is cut to 256 bytes and the title to 64. ESX's and QBCore's notifications and the feed natives (`BeginTextCommandThefeedPost`...) show through it in the compat resources.",
         params: &[ApiParamDoc {
             name: "notice",
             lua_type: "string|table",
@@ -1613,7 +1613,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "MySqlExecute",
         category: "Database",
         side: "server",
-        summary: "Runs one MySQL-dialect statement (as FiveM resources write them) on the server database in the shared `res_mysql__*` tables. Used by `@americasm-mysql/lib/MySQL.lua`, which gives converted resources `MySQL.query` / `MySQL.Async` / `exports.oxmysql`. Needs the `db` capability.",
+        summary: "Runs one MySQL-dialect statement on the server database in the shared `res_mysql__*` tables. Used by `@americasm-mysql/lib/MySQL.lua`, which gives converted resources `MySQL.query` / `MySQL.Async` / `exports.oxmysql`. Needs the `db` capability.",
         params: &[
             ApiParamDoc {
                 name: "sql",
@@ -1717,7 +1717,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "PerformHttpRequest",
         category: "Webhooks",
         side: "server",
-        summary: "Two forms. With a callback (FiveM form `PerformHttpRequest(url, cb, method, data, headers)`) it sends one request off the tick and later calls `cb(status, body, headers, errorData)` with the status code, the response body (max 1 MiB) and the response headers; it returns a request id, or nil and an error. `status` is 0 and `errorData` says why when no answer arrived; `errorData` is `'HTTP <code>'` for 4xx/5xx. Without a callback (`PerformHttpRequest(url, method, body, headers)`) it queues a reliable webhook with retries and returns `ok, message`. Both need the http capability (`allow_http_resources`) and a host in `webhook_allowed_hosts` (ports 80/443, or a `host:port` entry); private, loopback and metadata addresses are blocked after DNS. The callback form may also reach an exact `host:port` in `private_backend_hosts` (e.g. `127.0.0.1:3000`); metadata and link-local addresses stay blocked. Max 16 KiB request body, 16 headers, 8 requests in flight per resource, 15 s timeout, no redirects.",
+        summary: "Two forms. With a callback (`PerformHttpRequest(url, cb, method, data, headers)`) it sends one request off the tick and later calls `cb(status, body, headers, errorData)` with the status code, the response body (max 1 MiB) and the response headers; it returns a request id, or nil and an error. `status` is 0 and `errorData` says why when no answer arrived; `errorData` is `'HTTP <code>'` for 4xx/5xx. Without a callback (`PerformHttpRequest(url, method, body, headers)`) it queues a reliable webhook with retries and returns `ok, message`. Both need the http capability (`allow_http_resources`) and a host in `webhook_allowed_hosts` (ports 80/443, or a `host:port` entry); private, loopback and metadata addresses are blocked after DNS. The callback form may also reach an exact `host:port` in `private_backend_hosts` (e.g. `127.0.0.1:3000`); metadata and link-local addresses stay blocked. Max 16 KiB request body, 16 headers, 8 requests in flight per resource, 15 s timeout, no redirects.",
         params: &[
             ApiParamDoc {
                 name: "url",
@@ -2693,7 +2693,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "IsControlJustPressed",
         category: "Controls",
         side: "client",
-        summary: "FiveM form `IsControlJustPressed(group, control)`: true on the script tick after the control (an `INPUT_*` index, see docs/FIVEM_CONTROLS.md) went down, once per press, even for a tap shorter than a tick; false while disabled. The older form `IsControlJustPressed(keyName)` (`'E'`, `'G'`, `'Tab'`, `'Alt'`, letters, digits, `'F1'`..`'F12'`) still works. Both are suppressed whenever chat, the F8 console or a focused NUI is active.",
+        summary: "`IsControlJustPressed(group, control)`: true on the script tick after the control (an `INPUT_*` index) went down, once per press, even for a tap shorter than a tick; false while disabled. The older form `IsControlJustPressed(keyName)` (`'E'`, `'G'`, `'Tab'`, `'Alt'`, letters, digits, `'F1'`..`'F12'`) still works. Both are suppressed whenever chat, the F8 console or a focused NUI is active.",
         params: &[
             ApiParamDoc {
                 name: "groupOrKeyName",
@@ -3125,7 +3125,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "IsControlPressed",
         category: "Controls",
         side: "client",
-        summary: "FiveM-style: true while the control (an `INPUT_*` index, see docs/FIVEM_CONTROLS.md) is held on keyboard, mouse or pad, or was pressed since the last script tick. False while the control is disabled this tick, and while chat, the F8 console or a focused NUI owns the input. The group is accepted and ignored.",
+        summary: "True while the control (an `INPUT_*` index) is held on keyboard, mouse or pad, or was pressed since the last script tick. False while the control is disabled this tick, and while chat, the F8 console or a focused NUI owns the input. The group is accepted and ignored.",
         params: &[
             ApiParamDoc {
                 name: "group",
@@ -3285,7 +3285,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "DisableControlAction",
         category: "Controls",
         side: "client",
-        summary: "Disables a control for the current script tick when `disable` is true or omitted (call it every tick, as in FiveM); passing `false` re-enables it instead. Scripts then read it as up (except the `IsDisabledControl*` reads), and its keys, mouse buttons and pad buttons are hidden from the game too. A key shared with an enabled control is hidden as well; mouse look is never hidden.",
+        summary: "Disables a control for the current script tick when `disable` is true or omitted (call it every tick); passing `false` re-enables it instead. Scripts then read it as up (except the `IsDisabledControl*` reads), and its keys, mouse buttons and pad buttons are hidden from the game too. A key shared with an enabled control is hidden as well; mouse look is never hidden.",
         params: &[
             ApiParamDoc {
                 name: "group",
@@ -3348,7 +3348,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "IsUsingKeyboard",
         category: "Controls",
         side: "client",
-        summary: "True when the last input came from keyboard or mouse, false after pad input. `IsInputDisabled(2)` returns the same (FiveM's idiom for keyboard and mouse).",
+        summary: "True when the last input came from keyboard or mouse, false after pad input. `IsInputDisabled(2)` returns the same (a common check for keyboard and mouse).",
         params: &[ApiParamDoc {
             name: "padIndex",
             lua_type: "integer",
