@@ -120,7 +120,7 @@ public static class ServerNatives
     /// <param name="playerId">Target PlayerId.</param>
     public static long GetPlayerRoutingBucket(long playerId) => Natives.Call<long>("GetPlayerRoutingBucket", playerId)!;
 
-    /// <summary>Returns the connected player IDs as an ascending array of strings (FiveM-style; use tonumber on each).</summary>
+    /// <summary>Returns the connected player IDs as an ascending array of strings (use tonumber on each).</summary>
     public static object? GetPlayers() => Natives.Call<object>("GetPlayers");
 
     /// <summary>Returns the number of currently connected players in the session.</summary>

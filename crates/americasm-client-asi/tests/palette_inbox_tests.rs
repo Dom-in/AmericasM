@@ -832,6 +832,7 @@ fn f01_client_lua_palette_bridge_loads_and_tracks_lifecycle_in_real_lua_vm() {
         },
         files,
         resolved_imports: BTreeMap::new(),
+        compiled: None,
     };
 
     let host = InMemoryHostApi::new();

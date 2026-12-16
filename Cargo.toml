@@ -13,6 +13,7 @@ members = [
     "crates/americasm-script-node",
     "crates/americasm-script-js",
     "crates/americasm-script-wasm",
+    "crates/americasm-typescript",
     "crates/americasm-vfs",
     "crates/americasm-voice",
     "crates/americasm-nui",
@@ -29,7 +30,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.2.0"
+version = "3.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "AGPL-3.0-or-later"
@@ -50,6 +51,7 @@ americasm-script-cs = { path = "crates/americasm-script-cs" }
 americasm-script-node = { path = "crates/americasm-script-node" }
 americasm-script-js = { path = "crates/americasm-script-js" }
 americasm-script-wasm = { path = "crates/americasm-script-wasm" }
+americasm-typescript = { path = "crates/americasm-typescript" }
 americasm-vfs = { path = "crates/americasm-vfs" }
 americasm-voice = { path = "crates/americasm-voice" }
 
@@ -59,12 +61,16 @@ blake3 = "1.8.7"
 chacha20poly1305 = "0.11.0"
 clap = { version = "4.6.9", features = ["derive"] }
 ed25519-dalek = "2.1.1"
-getrandom = "0.3.2"
+flate2 = "1.1"
+getrandom = "0.4.4"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 lewton = "0.10.2"
 memchr = "2.8.3"
 mlua = { version = "0.10.5", features = ["lua54", "vendored", "serialize", "send"] }
 opus-pure = "0.2.4"
+rquickjs = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # Audio stream decoding (MP3, AAC): pure Rust, the same in the game under Windows, Wine and Proton.
 symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "aac", "isomp4"] }
 # Radio wheel icons from resources (PNG): pure Rust, the same under Windows, Wine and Proton.

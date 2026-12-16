@@ -706,6 +706,11 @@ impl ClientResourceManager {
         self.vfs.streaming_manifest()
     }
 
+    /// The size of the `stream/` files each resource has mounted.
+    pub fn stream_bytes_by_resource(&self) -> BTreeMap<String, u64> {
+        self.vfs.stream_bytes_by_resource()
+    }
+
     /// Returns live per-resource client Lua metrics `(name, metrics, owned_handles)` for `F8 resmon`.
     pub fn resource_metrics_snapshot(&self) -> Vec<(String, ResourceMetrics, usize)> {
         let mut names: Vec<String> = self.active_bundles.keys().cloned().collect();
@@ -3248,6 +3253,7 @@ fn run_sync_job(
                     },
                     exports: decl.exports,
                     events: decl.events,
+                    typescript: decl.typescript,
                 }
             } else {
                 ResourceManifest {
@@ -3286,6 +3292,7 @@ fn run_sync_job(
                     },
                     exports: ExportsManifest::default(),
                     events: Default::default(),
+                    typescript: Default::default(),
                 }
             };
             result.bundles.push(ResourceBundle {
@@ -3293,6 +3300,7 @@ fn run_sync_job(
                 manifest,
                 files,
                 resolved_imports,
+                compiled: None,
             });
         }
     }

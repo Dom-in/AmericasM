@@ -210,6 +210,23 @@ pub fn validate_path_with_wasm_max_pages(
             }
         };
 
+        // TypeScript compiles as the server would compile it; its Lua is checked below.
+        let typescript = runtime_kind == Some(ScriptRuntimeKind::Lua)
+            && !bundle.typescript_scripts().is_empty();
+        if typescript {
+            let compiler = americasm_typescript::ResourceCompiler::new(
+                std::env::temp_dir().join("americasm-cli-typescript"),
+                true,
+            );
+            let mut compiled = check_bundle.clone();
+            match compiler.compile(&mut compiled, &bundles_by_name, false) {
+                Ok(done) => report
+                    .warnings
+                    .extend(done.warnings.iter().map(|w| format!("[{res_name}] {w}"))),
+                Err(err) => report.errors.push(format!("[{res_name}] {err}")),
+            }
+        }
+
         if let Some(runtime_kind) = runtime_kind {
             let mut checked_scripts = BTreeSet::new();
             for rel in bundle
@@ -220,7 +237,9 @@ pub fn validate_path_with_wasm_max_pages(
                 .chain(bundle.manifest.scripts.server.iter())
                 .chain(bundle.manifest.scripts.client.iter())
             {
-                if !checked_scripts.insert(rel.clone()) {
+                if !checked_scripts.insert(rel.clone())
+                    || (typescript && americasm_resources::is_typescript(rel))
+                {
                     continue;
                 }
                 let full_path = bundle.root_dir.join(rel);

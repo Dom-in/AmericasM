@@ -135,6 +135,90 @@ fn detect_resource_runtime(
     Ok(ResourceRuntimeKind::Lua)
 }
 
+/// Where compiled TypeScript is kept: `cache/typescript` next to the resources folder.
+pub fn typescript_cache_dir(resources_dir: &Path) -> PathBuf {
+    let dir = std::path::absolute(resources_dir).unwrap_or_else(|_| resources_dir.to_path_buf());
+    dir.parent()
+        .unwrap_or(&dir)
+        .join("cache")
+        .join("typescript")
+}
+
+/// Compiles a resource's `.ts` and `.tsx` scripts to Lua as it starts (a catalog step), and
+/// writes the files editors need next to them.
+#[derive(Clone)]
+struct TypeScriptStep {
+    compiler: Arc<americasm_typescript::ResourceCompiler>,
+    /// `allow_node_resources`: their server scripts stay TypeScript, for Node.
+    node: Arc<std::sync::RwLock<BTreeSet<String>>>,
+    /// The resources the last start saw, for [`Self::prewarm`].
+    others: Arc<Mutex<BTreeMap<String, ResourceBundle>>>,
+}
+
+impl TypeScriptStep {
+    fn new(dir: PathBuf, reuse: bool, node: Arc<std::sync::RwLock<BTreeSet<String>>>) -> Self {
+        Self {
+            compiler: Arc::new(americasm_typescript::ResourceCompiler::new(dir, reuse)),
+            node,
+            others: Arc::default(),
+        }
+    }
+
+    fn compile(
+        &self,
+        bundle: &mut ResourceBundle,
+        others: &BTreeMap<String, ResourceBundle>,
+        starting: bool,
+    ) -> Result<Option<americasm_typescript::Report>, americasm_resources::ResourceError> {
+        let node = self.node.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if bundle.typescript_scripts().is_empty()
+            || !matches!(
+                detect_resource_runtime(bundle, &node),
+                Ok(ResourceRuntimeKind::Lua)
+            )
+        {
+            return Ok(None);
+        }
+        if starting {
+            // A failed start still needs the same export types when the watcher retries.
+            *self.others.lock().unwrap_or_else(|e| e.into_inner()) = others.clone();
+            if let Err(err) = americasm_typescript::write_editor_files(bundle, others) {
+                tracing::warn!(resource = %bundle.name(), %err, "could not write the TypeScript editor files");
+            }
+        }
+        let server_runs_node = node.contains(bundle.name());
+        self.compiler
+            .compile(bundle, others, server_runs_node)
+            .map(Some)
+    }
+
+    fn catalog_step(self) -> americasm_resources::PrepareBundle {
+        Box::new(move |bundle, others| {
+            if let Some(report) = self.compile(bundle, others, true)? {
+                let name = bundle.name();
+                for d in &report.warnings {
+                    tracing::warn!("{name}/{d}");
+                }
+                for line in report.lines(name).into_iter().skip(report.warnings.len()) {
+                    tracing::info!("{line}");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Compiles the resource in `root` off the game loop, so that restarting it right after finds
+    /// its Lua ready instead of compiling during a tick.
+    fn prewarm(&self, root: &Path) {
+        let Ok(mut bundle) = ResourceBundle::load_from_dir(root) else {
+            return;
+        };
+        let others = self.others.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Errors are reported by the restart itself.
+        let _ = self.compile(&mut bundle, &others, false);
+    }
+}
+
 /// Name a Lua export sees as `GetInvokingResource()` for a cross-runtime call: the calling
 /// JS/WASM resource, or the runtime tag (`@js` / `@wasm`) if the runtime did not name one.
 fn bridge_invoker<'a>(caller: &'a str, runtime_tag: &'a str) -> &'a str {
@@ -201,6 +285,9 @@ pub struct ResourceManager {
     wasm_runtime: WasmScriptRuntime,
     /// Resources whose JavaScript runs with Node.js (`allow_node_resources`).
     node_resources: BTreeSet<String>,
+    /// The same, for the TypeScript compile step, which runs inside the catalog.
+    node_for_typescript: Arc<std::sync::RwLock<BTreeSet<String>>>,
+    typescript: TypeScriptStep,
     resource_runtimes: HashMap<String, ResourceRuntimeKind>,
     host: InMemoryHostApi,
     require_signed_resources: bool,
@@ -235,13 +322,24 @@ impl ResourceManager {
     pub fn new(resources_dir: impl Into<PathBuf>, sandbox: LuaSandboxConfig) -> Self {
         let host = InMemoryHostApi::new();
         host.watch_player_flags(&RESPAWN_FLAGS);
+        let resources_dir: PathBuf = resources_dir.into();
+        let node_for_typescript = Arc::default();
+        let typescript = TypeScriptStep::new(
+            typescript_cache_dir(&resources_dir),
+            true,
+            Arc::clone(&node_for_typescript),
+        );
+        let mut catalog = ResourceCatalog::new(&resources_dir);
+        catalog.set_prepare(typescript.clone().catalog_step());
         Self {
-            catalog: ResourceCatalog::new(resources_dir),
+            catalog,
             runtime: LuaScriptRuntime::new(ScriptSide::Server, sandbox),
             script_ms_remainder: 0,
             js_runtime: JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default()),
             wasm_runtime: WasmScriptRuntime::new(ScriptSide::Server, WasmSandboxConfig::default()),
             node_resources: BTreeSet::new(),
+            node_for_typescript,
+            typescript,
             resource_runtimes: HashMap::new(),
             host,
             require_signed_resources: false,
@@ -520,6 +618,21 @@ impl ResourceManager {
             .collect();
     }
 
+    /// Compiles TypeScript again on every start, never reusing Lua from an earlier run. For servers
+    /// that only run signed resources.
+    pub fn set_typescript_cache(&mut self, dir: PathBuf, reuse: bool) {
+        self.typescript = TypeScriptStep::new(dir, reuse, Arc::clone(&self.node_for_typescript));
+        self.catalog
+            .set_prepare(self.typescript.clone().catalog_step());
+    }
+
+    /// Compiles the TypeScript of the resource in a folder, for a thread other than the game
+    /// loop: a restart right after reuses the Lua.
+    pub fn typescript_prewarm(&self) -> crate::hot_reload::Prewarm {
+        let step = self.typescript.clone();
+        Arc::new(move |root: &Path| step.prewarm(root))
+    }
+
     /// Verifies a resource bundle's full canonical BLAKE3 file tree (`resource.toml` plus every
     /// script, NUI, and stream file in `root_dir`) against its detached Ed25519
     /// `resource.toml.sig.json` sidecar when `require_signed_resources` is enabled.
@@ -587,11 +700,20 @@ impl ResourceManager {
                     .to_owned(),
             ));
         }
-        for (rel, file) in &bundle.files {
+        // Compiled TypeScript is checked by its sources, and by every file the compiler read.
+        let compiled = bundle.compiled.as_ref();
+        let sources = bundle.files.iter().map(|(rel, file)| {
+            let source = compiled.and_then(|c| c.sources.get(rel)).unwrap_or(file);
+            (rel, source.blake3_hex.as_str())
+        });
+        let inputs = compiled
+            .into_iter()
+            .flat_map(|c| c.inputs.iter().map(|(rel, hex)| (rel, hex.as_str())));
+        for (rel, hex) in sources.chain(inputs) {
             let signed_hex = entries
                 .get(rel)
                 .map(|digest| blake3::Hash::from(*digest).to_hex());
-            if signed_hex.as_ref().map(|h| h.as_str()) != Some(file.blake3_hex.as_str()) {
+            if signed_hex.as_ref().map(|h| h.as_str()) != Some(hex) {
                 return Err(fail(format!(
                     "'{rel}' changed after it was indexed and no longer matches the signed bundle; run refresh and start it again"
                 )));
@@ -713,6 +835,10 @@ impl ResourceManager {
     /// empty = `node` on the PATH); an empty list runs none.
     pub fn set_node_resources(&mut self, allowed: &[String], node_path: &str) {
         self.node_resources = allowed.iter().cloned().collect();
+        *self
+            .node_for_typescript
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = self.node_resources.clone();
         let loader = Arc::new(NodeAllowList {
             allowed: self.node_resources.clone(),
             loader: americasm_script_node::NodeLoader {
@@ -1670,6 +1796,36 @@ mod tests {
         std::fs::write(dir.join("resource.toml"), toml).unwrap();
         std::fs::write(dir.join("server/main.lua"), server_lua).unwrap();
         dir
+    }
+
+    #[test]
+    fn typescript_prewarm_skips_catalog_copy_for_plain_lua() {
+        let root = make_temp_bundle_root("no_ts_snapshot");
+        let mut bundle = ResourceBundle::load_from_dir(&root.join("signed_demo")).unwrap();
+        let others = BTreeMap::from([(bundle.name().to_owned(), bundle.clone())]);
+        let step = TypeScriptStep::new(root.join("cache"), true, Arc::default());
+        step.clone().catalog_step()(&mut bundle, &others).unwrap();
+        assert!(step.others.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn typescript_prewarm_keeps_the_catalog_after_a_failed_start() {
+        let root = make_temp_bundle_root("failed_ts_snapshot");
+        let dir = root.join("signed_demo");
+        std::fs::write(
+            dir.join("resource.toml"),
+            "[resource]\nname = \"signed_demo\"\n[scripts]\nserver = [\"server/main.ts\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("server/main.ts"), "const value = ;").unwrap();
+        let mut bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+        let others = BTreeMap::from([(bundle.name().to_owned(), bundle.clone())]);
+        let step = TypeScriptStep::new(root.join("cache"), true, Arc::default());
+        let err = step.clone().catalog_step()(&mut bundle, &others).unwrap_err();
+        assert!(err.to_string().contains("server/main.ts"), "{err}");
+        assert!(step.others.lock().unwrap().contains_key("signed_demo"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

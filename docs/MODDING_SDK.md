@@ -185,7 +185,7 @@ runtime = "node"        # optional; "js" resources in allow_node_resources run o
 
 [scripts]
 server = ["server/main.lua", "server/main.js"]
-client = ["client/main.lua"]   # clients run Lua only
+client = ["client/main.lua"]   # clients run Lua or TypeScript compiled to Lua
 ```
 
 The script API follows FiveM's server JavaScript:
@@ -209,15 +209,15 @@ setTick(async () => { await Wait(1000); });
 - `on`/`AddEventHandler`, `onNet`/`RegisterNetEvent`, `emit`/`TriggerEvent`, `emitNet`/`TriggerClientEvent`, `exports`, `setTick`/`clearTick`, `Wait`/`Delay` and the global `source` work as in FiveM. Every other server function from the [Lua API](./AMERICASM_LUA_API.md) is a global with the same name (`GetPlayerName`, `DropPlayer`, `PerformHttpRequest`, ...). A Lua function with several results gives an array.
 - npm: put a `package.json` in the resource folder. On first start the server runs `npm ci` (or `npm install`) with `--omit=dev` if `node_modules` is missing. `require` resolves from the resource folder.
 - Each Node resource runs in its own `node` process, which stops when the resource stops. Files in one resource share one global scope, as in FiveM. `.mjs` files load as ES modules.
-- TypeScript: see [TypeScript](#typescript) below.
+- TypeScript: see [TypeScript on Node](#typescript-on-node) below.
 - `console.log` writes to the server console with the resource name. Uncaught errors are logged and do not stop the server.
 - Calls into the server from a timer, an HTTP reply or a promise are answered on the resource's next tick, so a burst of calls costs one tick. Calls inside an event handler or export are answered at once.
 - To use `exports.oxmysql` from JavaScript, add `server = ["@americasm-mysql/lib/MySQL.lua"]` under `[imports]` and `db = true` under `[capabilities]`, then use the callback forms (`exports.oxmysql.query(sql, params, cb)`).
 - Only the resource's script files are checked against the manifest's hashes. Node loads the rest (npm packages, files it `require`s) from disk as they are.
 
-### TypeScript
+### TypeScript on Node
 
-List `.ts`, `.mts` or `.cts` files as you would `.js`, `.mjs` and `.cjs`. There is no build step: Node strips the types when the resource loads, so you ship the `.ts` files themselves.
+In a resource listed in `allow_node_resources`, `.ts`, `.mts` and `.cts` server scripts run on Node, like `.js`. There is no build step: Node strips the types when the resource loads. Client and shared `.ts` scripts of such a resource still compile to Lua, as described in [TypeScript](#6-typescript).
 
 ```toml
 [scripts]
@@ -232,7 +232,57 @@ on('shop:buy', (price: number) => console.log(`fee ${fee(price)}`));
 
 - A listed `.ts` file without `import` or `export` runs in the resource's shared global scope like a `.js` file. One with `import` or `export` loads as an ES module; the globals (`on`, `emitNet`, `exports`, ...) work there too.
 - Imports between TypeScript files may leave out the extension (`./bank`), use the `.js` name `tsc` would emit (`./bank.js`), name the `.ts` file, or name a folder with an `index.ts`.
-- Types are replaced with blanks, so an error's file, line and column point into the `.ts` file; no source maps are involved. A syntax error stops the resource with the file and line, for example `server/main.ts:2`.
-- Nothing is type checked: run `tsc --noEmit` yourself. Only erasable syntax works: no `enum`, `namespace` or constructor parameter properties, and no `.tsx`.
+- Types are replaced with blanks, so an error's file, line and column point into the `.ts` file. A syntax error stops the resource with the file and line, for example `server/main.ts:2`.
+- Node does not type check and takes only erasable syntax: no `enum`, `namespace` or constructor parameter properties, and no `.tsx`.
 - A listed `.ts` file needs Node 22.13 or newer. `.mts`, `.cts`, `.ts` files with `import` or `export`, `.ts` files you `require` and the import forms above need Node 22.18 or newer. `.d.ts` files in the list are skipped.
-- Client scripts are Lua, so TypeScript is for server (and shared) scripts on Node only.
+
+---
+
+## 6. TypeScript
+
+Client, server and shared scripts can be TypeScript. List `.ts` (or `.tsx`) files in `resource.toml` where you would list `.lua` files. The server compiles them to Lua when the resource starts, and they run in the same Lua sandbox, with the same functions, events and exports. Nothing needs installing: no Node.js, no npm, no type package, no build step.
+
+```toml
+[resource]
+name = "shop"
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
+
+[scripts]
+shared = ["shared/config.ts"]
+server = ["server/main.ts", "server/legacy.lua"]   # Lua and TypeScript side by side
+client = ["client/main.ts"]
+
+[typescript]            # optional
+check = "warn"          # type errors: "warn" (default), "error" (refuse to start) or "off"
+strict = true           # TypeScript's strict option (default true)
+jsx_factory = "h"       # the function a JSX element in a .tsx script calls
+```
+
+```ts
+// server/main.ts
+import { price } from "./prices";
+
+RegisterNetEvent("shop:buy", (item: string) => {
+  const player = source;
+  TriggerClientEvent("shop:bought", player, item, price(item));
+});
+
+AddEventHandler("playerDropped", (src, reason) => print(`${src} left: ${reason}`));
+exports("price", price);                       // Lua: exports.shop:price(item)
+const balance = exports.bank.balance(1);       // typed when bank lists it under [exports]
+```
+
+**Editors.** When the server starts a resource with TypeScript, it writes the game's types to `.americasm/types/` in the resource and a `tsconfig.json` for each side (`client/`, `server/`, `shared/`, or one at the root when the sides share a folder). Any editor that understands TypeScript then completes every function and event of that side, shows their descriptions and parameters, marks wrong calls, and knows the exports other resources list under `[exports]`. A resource that imports a compatibility resource also gets its functions and the named game natives; one that imports `@americasm-lib` gets `lib`, and a server that imports `@americasm-mysql` gets `MySQL`. A `tsconfig.json` you wrote yourself is never overwritten (ours start with a `// Written by AmericasM` line). Before the first start, `americasm-cli new <name> --template ts` writes the same files, and so does **AmericasM: Set up TypeScript for a resource** in the VS Code extension.
+
+**How it runs.**
+
+- Each listed script becomes one Lua chunk under its own name (players download `client/main.ts`, which holds Lua). Files it imports go inside it; listed scripts of a resource share what they imported, so a module loads once per resource. A client script cannot import a server file (types only, with `import type`, are fine).
+- Globals of the resource's other scripts on the same side are known to the type checker, so `shared/config.ts` can declare `const Config` for the others, as in Lua.
+- Lines match: a runtime error names the TypeScript file and line, for example `shop/server/main.ts:7`. For an imported file, the server log lists the line where it starts inside the script.
+- A syntax error stops the resource and names the file, line and column. Type errors are printed as warnings and the resource starts, unless `check = "error"`.
+- The compiled Lua is kept in `cache/typescript/` next to the resources folder, so an unchanged resource starts at once. Compiling takes about a second per script. Hot reload compiles a changed resource in the background before it restarts it; a `restart` that has to compile holds the server for that long. On a server with `require_signed_resources`, the TypeScript is what is signed and checked, and it is compiled fresh on every start.
+- Lua rules apply: numbers are Lua numbers, `undefined` and `null` are `nil` (so an array cannot hold holes), and arrays count from 0 in TypeScript as usual. A function returning several values is typed `LuaMultiReturn<[...]>`; destructure it (`const [ok, x, y] = World3dToScreen2d(...)`). `Promise` and `async`/`await` work; use `Wait` inside `CreateThread` as in Lua.
+- `.d.ts` files in the resource are read for types. `.json` files can be imported. Folders with their own `package.json` (a web page's project, say) and `node_modules` are not read.
+

@@ -65,7 +65,7 @@
       },
       {
         "command": "americasm.setupTypeScript",
-        "title": "AmericasM: Add TypeScript types to a resource"
+        "title": "AmericasM: Set up TypeScript for a resource"
       }
     ],
     "menus": {

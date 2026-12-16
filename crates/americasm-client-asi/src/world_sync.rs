@@ -2028,6 +2028,8 @@ struct RemoteAvatar {
     downed: bool,
     /// Last applied `(pvp_enabled, downed)` pair so `engine_apply_remote_ped_pvp` runs change-only.
     pvp_applied: Option<(bool, bool)>,
+    /// Since when the engine here has had this copy dead while the server has the player alive.
+    dead_here_since: Option<Instant>,
 }
 
 impl RemoteAvatar {
@@ -7784,6 +7786,7 @@ impl StandaloneWorldSync {
                             face_at: None,
                             downed: false,
                             pvp_applied: None,
+                            dead_here_since: None,
                         },
                     );
                     crate::diag_log::log(
@@ -8037,6 +8040,24 @@ impl StandaloneWorldSync {
                     let _ = unsafe { engine_revive_ped(base, ext, cv, av.ped_ptr) };
                 }
                 av.downed = is_dead;
+            }
+            // The server owns a player's life. A copy the engine killed here (a bump with no
+            // health above its dead line, a local bullet) lay on the floor on this screen only,
+            // while the player walked on (issue #161): it gets up once the server has kept the
+            // player alive past a short wait, so a real death arriving just after still plays.
+            let dead_here = !is_dead
+                && desired_seat.is_none()
+                && unsafe {
+                    engine_is_ped_dead_or_fatal_with_ecs(base, ext, cv, av.ped_ptr, Some(av.handle))
+                };
+            let revive;
+            (av.dead_here_since, revive) = revive_dead_copy_due(av.dead_here_since, dead_here, now);
+            if revive {
+                let ok = unsafe { engine_revive_ped(base, ext, cv, av.ped_ptr) };
+                crate::diag_log::log(
+                    "remote_dead_here_revived",
+                    &format!("player={} ok={ok}", pid.raw()),
+                );
             }
             if av.downed && desired_seat.is_none() {
                 av.loco.reset_after_snap();
@@ -14946,6 +14967,24 @@ pub fn health_band_is_zero(max: f32, dead_threshold: f32) -> bool {
     max - dead_threshold <= HEALTH_BAND_ZERO_M
 }
 
+/// How long a remote player's copy may lie dead here while the server has the player alive.
+const DEAD_HERE_REVIVE_AFTER: Duration = Duration::from_millis(1500);
+
+/// When a dead copy of a living remote player is due to get up: returns the new "dead here
+/// since" time and whether to revive now. Each revive starts the wait again.
+fn revive_dead_copy_due(
+    since: Option<Instant>,
+    dead_here: bool,
+    now: Instant,
+) -> (Option<Instant>, bool) {
+    match since {
+        _ if !dead_here => (None, false),
+        None => (Some(now), false),
+        Some(at) if now.saturating_duration_since(at) >= DEAD_HERE_REVIVE_AFTER => (None, true),
+        kept => (kept, false),
+    }
+}
+
 /// Enters or exits MP downed state cleanly: toggles `entity_set_invincible` (suppressing SP
 /// Wasted flow while downed) and invokes optional `ped_set_ragdoll` when AOB-resolved.
 ///
@@ -18154,6 +18193,22 @@ mod layout_tests {
     }
 
     #[test]
+    fn a_living_players_copy_killed_here_gets_up_after_the_wait() {
+        let t0 = Instant::now();
+        let wait = DEAD_HERE_REVIVE_AFTER;
+        assert_eq!(revive_dead_copy_due(None, false, t0), (None, false));
+        // Killed here: the wait starts, nothing yet.
+        let (since, revive) = revive_dead_copy_due(None, true, t0);
+        assert_eq!((since, revive), (Some(t0), false));
+        let half = t0 + wait / 2;
+        assert_eq!(revive_dead_copy_due(since, true, half), (Some(t0), false));
+        // Still dead after the wait: up, and the wait starts again.
+        assert_eq!(revive_dead_copy_due(since, true, t0 + wait), (None, true));
+        // Up again, or the server's death came in (no longer "dead here"): the wait is dropped.
+        assert_eq!(revive_dead_copy_due(since, false, half), (None, false));
+    }
+
+    #[test]
     fn a_shot_over_the_head_is_no_hit_as_on_the_server() {
         let bob = PlayerId(2);
         let remote = vec![(
@@ -19200,6 +19255,7 @@ mod layout_tests {
             face_at: None,
             downed: false,
             pvp_applied: None,
+            dead_here_since: None,
         }
     }
 

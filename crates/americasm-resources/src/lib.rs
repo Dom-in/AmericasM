@@ -41,14 +41,16 @@ pub use fxmanifest::MAX_MANIFEST_BYTES as MAX_FXMANIFEST_BYTES;
 pub use graph::resolve_start_order;
 pub use manifest::MAX_MANIFEST_BYTES as MAX_RESOURCE_TOML_BYTES;
 pub use index::{
-    FileKind, IndexedFile, ManifestDiff, ResourceBundle, ResourceCatalog, is_category_dir_name,
+    is_typescript,
+    CompiledScripts, FileKind, IndexedFile, ManifestDiff, PrepareBundle, ResourceBundle,
+    ResourceCatalog, is_category_dir_name,
 };
 pub use manifest::{
     CURRENT_API_VERSION, CapabilitiesManifest, DEFAULT_API_VERSION, DependencySpec,
     ExportSignatureDoc, ExportsManifest, ImportsManifest, NuiLayer, NuiManifest,
     ResourceCapability, ResourceManifest, ResourceMeta, ScriptsManifest, Semver, SemverComparator,
-    SemverOp, SemverReq, StreamManifest, parse_import_spec, parse_resource_toml,
-    resolve_confined_path, validate_relative_path, validate_resource_name,
+    SemverOp, SemverReq, StreamManifest, TypeCheck, TypeScriptManifest, parse_import_spec,
+    parse_resource_toml, resolve_confined_path, validate_relative_path, validate_resource_name,
 };
 pub use typed_events::{
     DEFAULT_TYPED_EVENT_MAX_COLLECTION_LEN, DEFAULT_TYPED_EVENT_MAX_PAYLOAD_BYTES,
@@ -99,4 +101,7 @@ pub enum ResourceError {
         import: String,
         reason: String,
     },
+    /// A script did not compile; the message names the file and line.
+    #[error("resource '{resource}' did not compile: {message}")]
+    Compile { resource: String, message: String },
 }

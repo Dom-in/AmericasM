@@ -84,6 +84,12 @@ pub fn is_type_declaration(rel: &str) -> bool {
     [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| l.ends_with(e))
 }
 
+/// Whether a script path names TypeScript that compiles to Lua (`.ts`, `.tsx`).
+pub fn is_typescript(rel: &str) -> bool {
+    let l = rel.to_ascii_lowercase();
+    !is_type_declaration(rel) && (l.ends_with(".ts") || l.ends_with(".tsx"))
+}
+
 /// Complete indexed resource bundle ready for Lua VM loading and BLAKE3 asset serving.
 #[derive(Clone, Debug)]
 pub struct ResourceBundle {
@@ -93,6 +99,20 @@ pub struct ResourceBundle {
     /// Verified static `@<dep>/<rel_path>` imported files resolved strictly from declared
     /// dependencies' allowlisted scripts.
     pub resolved_imports: BTreeMap<String, IndexedFile>,
+    /// Set when this bundle's TypeScript was compiled to Lua.
+    pub compiled: Option<CompiledScripts>,
+}
+
+/// What [`ResourceBundle::use_compiled`] replaced.
+#[derive(Clone, Debug, Default)]
+pub struct CompiledScripts {
+    /// The TypeScript files as indexed. [`ResourceBundle::files`] has their Lua, under the same
+    /// name.
+    pub sources: BTreeMap<String, IndexedFile>,
+    /// BLAKE3 of every file the compiler read, which includes files that only an import names.
+    pub inputs: BTreeMap<String, String>,
+    /// The server's `.ts` scripts run with Node.js from their sources; only clients get the Lua.
+    pub server_runs_node: bool,
 }
 
 impl ResourceBundle {
@@ -157,7 +177,79 @@ impl ResourceBundle {
             manifest,
             files,
             resolved_imports: BTreeMap::new(),
+            compiled: None,
         })
+    }
+
+    /// The scripts that compile to Lua, with the side each runs on, in load order.
+    pub fn typescript_scripts(&self) -> Vec<(String, FileKind)> {
+        let s = &self.manifest.scripts;
+        [
+            (&s.shared, FileKind::SharedScript),
+            (&s.server, FileKind::ServerScript),
+            (&s.client, FileKind::ClientScript),
+        ]
+        .into_iter()
+        .flat_map(|(list, kind)| list.iter().map(move |rel| (rel.clone(), kind)))
+        .filter(|(rel, _)| is_typescript(rel))
+        .collect()
+    }
+
+    /// Puts compiled Lua in place of TypeScript scripts: `lua` maps a script to the file on disk
+    /// that holds its Lua. `inputs` and `server_runs_node` are kept as in [`CompiledScripts`].
+    pub fn use_compiled(
+        &mut self,
+        lua: BTreeMap<String, PathBuf>,
+        inputs: BTreeMap<String, String>,
+        server_runs_node: bool,
+    ) -> Result<(), ResourceError> {
+        let mut sources = BTreeMap::new();
+        for (rel, disk_path) in lua {
+            let entry = self
+                .files
+                .get_mut(&rel)
+                .ok_or_else(|| ResourceError::UnsafePath(rel.clone()))?;
+            let (blake3_hex, size_bytes) =
+                hash_file_streaming(&disk_path).map_err(|source| ResourceError::Io {
+                    path: disk_path.display().to_string(),
+                    source,
+                })?;
+            let compiled = IndexedFile {
+                rel_path: rel.clone(),
+                blake3_hex,
+                size_bytes,
+                kind: entry.kind,
+                disk_path,
+            };
+            sources.insert(rel, std::mem::replace(entry, compiled));
+        }
+        self.compiled = Some(CompiledScripts {
+            sources,
+            inputs,
+            server_runs_node,
+        });
+        Ok(())
+    }
+
+    /// Undoes [`Self::use_compiled`].
+    pub fn restore_sources(&mut self) {
+        if let Some(compiled) = self.compiled.take() {
+            self.files.extend(compiled.sources);
+        }
+    }
+
+    /// The TypeScript behind a compiled script.
+    fn typescript_source(&self, rel: &str) -> Option<&IndexedFile> {
+        self.compiled.as_ref()?.sources.get(rel)
+    }
+
+    /// Whether the server hands this script to Node.js.
+    fn runs_on_node(&self, rel: &str) -> bool {
+        is_node_script(rel)
+            && self
+                .compiled
+                .as_ref()
+                .is_none_or(|c| c.server_runs_node || !c.sources.contains_key(rel))
     }
 
     pub fn name(&self) -> &str {
@@ -314,6 +406,10 @@ impl ResourceBundle {
             .files
             .get(&norm)
             .ok_or_else(|| ResourceError::UnsafePath(rel.to_owned()))?;
+        self.read_indexed(entry, &norm)
+    }
+
+    fn read_indexed(&self, entry: &IndexedFile, norm: &str) -> Result<Vec<u8>, ResourceError> {
         let bytes = crate::private_cache::read(&entry.disk_path).map_err(|source| ResourceError::Io {
             path: entry.disk_path.display().to_string(),
             source,
@@ -357,7 +453,9 @@ impl ResourceBundle {
             .shared
             .iter()
             .chain(self.manifest.scripts.server.iter())
-            .filter(|rel| !is_assembly(rel) && !is_node_script(rel) && !is_type_declaration(rel))
+            .filter(|rel| {
+                !is_assembly(rel) && !self.runs_on_node(rel) && !is_type_declaration(rel)
+            })
         {
             let bytes = self.read_verified_file(rel)?;
             let src = String::from_utf8(bytes).map_err(|_| {
@@ -393,10 +491,13 @@ impl ResourceBundle {
             .shared
             .iter()
             .chain(scripts.server.iter())
-            .filter(|r| is_node_script(r))
+            .filter(|r| self.runs_on_node(r))
         {
-            self.read_verified_file(rel)?;
-            let (_, disk_path) = resolve_confined_path(&self.root_dir, rel)?;
+            let (norm, disk_path) = resolve_confined_path(&self.root_dir, rel)?;
+            match self.typescript_source(&norm) {
+                Some(source) => self.read_indexed(source, &norm)?,
+                None => self.read_verified_file(rel)?,
+            };
             out.push(disk_path);
         }
         Ok(out)
@@ -558,7 +659,17 @@ pub struct ResourceCatalog {
     import_fxmanifest: bool,
     /// The server's file cache, when enabled ([`Self::set_file_hash_cache`]).
     hash_cache: Option<Arc<FileHashCache>>,
+    prepare: Option<PrepareBundle>,
 }
+
+/// Called with a bundle that is about to start, and with every resource on this server by name.
+pub type PrepareBundle = Box<
+    dyn Fn(
+            &mut ResourceBundle,
+            &BTreeMap<String, ResourceBundle>,
+        ) -> Result<(), ResourceError>
+        + Send,
+>;
 
 /// File extensions never streamed from a `[stream].dirs` folder (shaders, executables, scripts);
 /// clients reject these anyway, so skipping them keeps one stray file from failing the resource.
@@ -687,6 +798,7 @@ impl ResourceCatalog {
             client_asset_by_hash: HashMap::new(),
             import_fxmanifest: true,
             hash_cache: None,
+            prepare: None,
         }
     }
 
@@ -705,6 +817,19 @@ impl ResourceCatalog {
     fn save_file_hash_cache(&self) {
         if let Some(cache) = &self.hash_cache {
             let _ = cache.save();
+        }
+    }
+
+    /// Runs `prepare` on every bundle that starts or reloads, before other resources import from
+    /// it. An error keeps the resource from starting.
+    pub fn set_prepare(&mut self, prepare: PrepareBundle) {
+        self.prepare = Some(prepare);
+    }
+
+    fn prepare(&self, bundle: &mut ResourceBundle) -> Result<(), ResourceError> {
+        match &self.prepare {
+            Some(prepare) => prepare(bundle, &self.discovered),
+            None => Ok(()),
         }
     }
 
@@ -849,6 +974,7 @@ impl ResourceCatalog {
                 .get(&res_name)
                 .cloned()
                 .ok_or_else(|| ResourceError::MissingResource(res_name.clone()))?;
+            self.prepare(&mut bundle)?;
             bundle.resolve_imports_from(&available)?;
             available.insert(res_name, bundle.clone());
             staged.push(bundle);
@@ -937,6 +1063,7 @@ impl ResourceCatalog {
                 }
             }
         }
+        self.prepare(&mut new_bundle)?;
         new_bundle.resolve_imports_from(&self.running)?;
         let diff = match self.running.get(name) {
             Some(old) => new_bundle.diff_from(old),

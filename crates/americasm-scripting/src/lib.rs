@@ -27,6 +27,7 @@ pub mod player_blocks_api;
 pub mod presentation_api;
 pub mod settings_tabs;
 pub mod shot_events;
+pub mod ts_types;
 pub mod typed_events_runtime;
 pub mod value;
 

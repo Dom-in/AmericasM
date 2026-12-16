@@ -3801,6 +3801,13 @@ impl Server {
         {
             resource_mgr.set_signed_version_floor_file(db_path.with_extension("signed_floor"));
         }
+        if config.require_signed_resources {
+            // Lua in the cache folder is not covered by any signature.
+            resource_mgr.set_typescript_cache(
+                crate::resource_mgr::typescript_cache_dir(&config.resources_dir),
+                false,
+            );
+        }
         if let Some(server_db) = &db {
             let db_handle = Arc::new(server_db.handle());
             resource_mgr.set_db_bridge(Some(db_handle.clone()));
@@ -3851,6 +3858,7 @@ impl Server {
             americasm_script_cs::default_runtime_dir(),
         );
         resource_mgr.set_node_resources(&config.allow_node_resources, &config.node_path);
+        hot_reload.set_prewarm(resource_mgr.typescript_prewarm());
         if !config.allow_node_resources.is_empty() {
             tracing::warn!(
                 resources = ?config.allow_node_resources,

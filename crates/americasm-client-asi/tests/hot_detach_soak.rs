@@ -17,7 +17,9 @@ use americasm::engine_stream::{
     v3_virtual_path,
 };
 use americasm::overlay_ui::OverlayCanvas;
-use americasm::resmon_hud::{ResmonCollector, ResmonSort, ResmonState, draw_resmon_hud};
+use americasm::resmon_hud::{
+    ResmonCollector, ResmonSort, ResmonState, ResmonWindow, draw_resmon_window,
+};
 use americasm::sig_cache::{CacheValidationOutcome, SigCache, SigCacheKey};
 use americasm_aob::{PeImageIdentity, SignatureTier};
 use americasm_hook::{HookCriticality, HookRegistry};
@@ -175,7 +177,13 @@ fn fifty_cycle_atomic_hot_detach_and_server_switch_soak() {
         let snap = resmon_collector.snapshot(resmon_state.sort);
         assert_eq!(snap.rows.len(), 1);
         assert_eq!(snap.rows[0].name, resource_name);
-        let rect = draw_resmon_hud(&mut canvas, &resmon_state, &snap);
+        let rect = draw_resmon_window(
+            &mut canvas,
+            &resmon_state,
+            &ResmonWindow::default(),
+            &snap,
+            16_667.0,
+        );
         assert!(rect.is_some(), "cycle {cycle}: resmon HUD must render");
 
         // 5. Atomic Hot-Detach & Teardown before switching to the next server!

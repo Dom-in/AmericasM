@@ -456,23 +456,10 @@ impl StandaloneOverlayUi {
         let arg = rest.trim();
         if arg.is_empty() || parse_bool(arg).is_some() {
             self.run_var_command(vars::VAR_RESMON, arg);
-            let state_str = if self.resmon_hud_open { "ON" } else { "OFF" };
-            let total_us: u64 = self.cached_resmon_entries.iter().map(|e| e.avg_us).sum();
-            let total_kb: u32 = self.cached_resmon_entries.iter().map(|e| e.memory_kb).sum();
-            let total_handles: u32 = self.cached_resmon_entries.iter().map(|e| e.handles).sum();
-            self.push_console_log(format!(
-                "RESMON HUD: {state_str} (SORT: {}) | CLIENT VMs: {} | CPU: {total_us} / 480 US | RAM: {total_kb} KIB | HANDLES: {total_handles}",
-                self.resmon_state.sort.label(),
-                self.cached_resmon_entries.len()
-            ));
             if self.resmon_hud_open {
-                let snapshot = self.cached_resmon_entries.clone();
-                for entry in snapshot.iter().take(12) {
-                    self.push_console_log(format!(
-                        "  {:<26} avg={:>4}us peak={:>4}us mem={:>5}KiB handles={}",
-                        entry.name, entry.avg_us, entry.peak_us, entry.memory_kb, entry.handles
-                    ));
-                }
+                self.push_console_log(
+                    "Resource monitor: click a column title to sort, drag the title bar to move it",
+                );
             }
             return;
         }
@@ -561,6 +548,7 @@ impl StandaloneOverlayUi {
                 );
                 Some(OverlayCommand::StoryMode)
             }
+            "openlog" => Some(OverlayCommand::OpenLog),
             "strmem" => Some(OverlayCommand::StreamingReport {
                 by_size: true,
                 filter: rest.to_owned(),

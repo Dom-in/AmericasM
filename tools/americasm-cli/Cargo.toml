@@ -20,6 +20,7 @@ americasm-script-js.workspace = true
 americasm-script-lua.workspace = true
 americasm-script-wasm.workspace = true
 americasm-scripting.workspace = true
+americasm-typescript.workspace = true
 americasm-vfs.workspace = true
 blake3.workspace = true
 clap.workspace = true
