@@ -321,12 +321,13 @@ mod tests {
             let dir = root.join(name);
             fs::create_dir_all(&dir).unwrap();
             fs::write(
-            dir.join("resource.toml"),
-            format!(
-                "[resource]\nname = \"{name}\"\nversion = \"1.0.0\"\nruntime = \"js\"\n[scripts]\nserver = [\"main.js\"]\n"
-            ),
-        )
-        .unwrap();
+                dir.join("resource.toml"),
+                format!(
+                    "[resource]\nname = \"{name}\"\nversion = \"1.0.0\"\nruntime = \"js\"\n\
+                     [scripts]\nserver = [\"main.js\"]\n"
+                ),
+            )
+            .unwrap();
             fs::write(
                 dir.join("main.js"),
                 r#"
