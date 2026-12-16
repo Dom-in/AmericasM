@@ -535,9 +535,15 @@ pub fn set_local_player_slot(addr: usize) {
     LOCAL_PLAYER_SLOT.store(addr, Ordering::Relaxed);
 }
 
-/// Tells the guard the local player's character was just swapped for a new one.
+/// Tells the guard the local player's character was just swapped for a new one. The new one
+/// often takes the old one's address but has a new reference, so the reference is read again:
+/// with the old one kept, story calls on the new character were taken for calls on someone else
+/// and ran.
 pub fn note_local_swap() {
     LAST_LOCAL_SWAP_MS.store(guard_ms().max(1), Ordering::Relaxed);
+    if let Ok(mut r) = LOCAL_REF.lock() {
+        *r = (0, [0; 2]);
+    }
 }
 
 /// True when the player's character changed in the last few seconds.
@@ -1031,6 +1037,15 @@ mod tests {
         // Just after a model swap: the game already has a new character the tick hasn't seen.
         assert!(!story_call_spares_player(name, &at, 7, 9, (7, me), false));
         assert!(!story_call_spares_player(name, &at, 7, 0, (7, me), false));
+    }
+
+    #[test]
+    fn a_model_swap_forgets_the_players_reference_even_at_the_same_address() {
+        let me = [0x484f_5492_247d_b6ee, 0x2_002b_6b22_b157];
+        set_local_ref(0x2_6268_86c0, me);
+        assert!(!local_ref_needed(0x2_6268_86c0));
+        note_local_swap();
+        assert!(local_ref_needed(0x2_6268_86c0));
     }
 
     #[test]
