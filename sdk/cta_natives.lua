@@ -1200,7 +1200,7 @@ function SetNuiFocus(hasFocus, hasCursor) end
 ---@param keepInput boolean True to pass game controls through while NUI is focused.
 function SetNuiFocusKeepInput(keepInput) end
 
---- [client] Registers a client Lua handler invoked when this resource's sandboxed NUI page posts a callback (drained <= 8/tick inside the 480 us watchdog budget; auto-disposed on stop/restart).
+--- [client] Registers a client Lua handler invoked when this resource's sandboxed NUI page posts a callback (drained <= 8/tick inside the client tick watchdog budget; auto-disposed on stop/restart).
 ---@param name string Callback identifier (`[a-zA-Z0-9_:-]`, 1..=64 bytes).
 ---@param handler fun(data: table, cb: fun(reply: any)) Lua handler receiving parsed JSON payload and reply callback `cb(table)`.
 ---@return boolean

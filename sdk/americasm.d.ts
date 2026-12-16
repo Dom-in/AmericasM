@@ -1720,7 +1720,7 @@ declare function SetNuiFocus(hasFocus: boolean, hasCursor: boolean): void;
 declare function SetNuiFocusKeepInput(keepInput: boolean): void;
 
 /**
- * [client] Registers a client Lua handler invoked when this resource's sandboxed NUI page posts a callback (drained <= 8/tick inside the 480 us watchdog budget; auto-disposed on stop/restart).
+ * [client] Registers a client Lua handler invoked when this resource's sandboxed NUI page posts a callback (drained <= 8/tick inside the client tick watchdog budget; auto-disposed on stop/restart).
  * @param name Callback identifier (`[a-zA-Z0-9_:-]`, 1..=64 bytes).
  * @param handler Lua handler receiving parsed JSON payload and reply callback `cb(table)`.
  */
