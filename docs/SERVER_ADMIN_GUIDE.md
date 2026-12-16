@@ -30,7 +30,7 @@ Open PowerShell (or a terminal) in your server folder and run the server:
 
 On first launch with no config file, the server writes a commented default `server.cfg` (`AmericasM 3.0 Official Server`, safe defaults and the bundled resources), generates `admin_token.txt` (keep this file private), prints the join address and listening UDP port, and stays running. `server.example.cfg` in the repository is the same file. A folder that already has a `server.toml` keeps using it, see [The config file](#the-config-file).
 
-On Linux or macOS, build from the repository root with Rust 1.88 or later and run from the same directory so it finds `resources/`:
+On Linux or macOS, build from the repository root with Rust 1.89 or later and run from the same directory so it finds `resources/`:
 
 ```sh
 cargo build --locked --release -p americasm-server
