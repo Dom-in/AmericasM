@@ -422,27 +422,15 @@ fn rail(st: &mut State, g: &mut Gfx, h: f32, rw: f32) {
     let ay = st.anim.to(&Id::Nav(Page::Home), 9, target_y, 18.0);
     let active_r = R::new(pad_x, ay, rw - pad_x * 2.0, item_h);
     g.round(active_r, 10.0, BG_SURFACE);
-    g.gradient(
-        active_r,
-        10.0,
-        (active_r.x, active_r.y),
-        (active_r.right(), active_r.y),
-        &[(0.0, GREEN.a(0.22)), (0.7, GREEN.a(0.03)), (1.0, GREEN.a(0.0))],
-    );
+    g.round(active_r, 10.0, GREEN.a(0.14));
     g.round_stroke(active_r, 10.0, BORDER, 1.0);
     g.fill(
         R::new(active_r.x + 10.0, active_r.y + 1.0, (active_r.w - 20.0).max(0.0), 1.0),
         TOP_HIGHLIGHT,
     );
-    // Crisp #5B8E1C -> #73B324 vertical active indicator bar.
+    // Flat #73B324 active indicator bar.
     let bar_r = R::new(active_r.x + 2.0, active_r.y + 9.0, 3.5, active_r.h - 18.0);
-    g.gradient(
-        bar_r,
-        1.75,
-        (bar_r.x, bar_r.y),
-        (bar_r.x, bar_r.bottom()),
-        &[(0.0, GREEN_HI), (1.0, GREEN)],
-    );
+    g.round(bar_r, 1.75, GREEN_HI);
 
     let (srv_count, _) = st.online_counts();
     for (i, (page, label, ic)) in items.iter().enumerate() {
@@ -1013,59 +1001,22 @@ fn hero(st: &mut State, g: &mut Gfx, r: R) {
         let zoom = 1.05 - 0.05 * e;
         g.image_cover(img, r, 0.58, 0.56, zoom, 1.0);
     }
-    let eased = |n: usize, f: &dyn Fn(f32) -> C| -> Vec<(f32, C)> {
-        (0..=n)
-            .map(|i| {
-                let t = i as f32 / n as f32;
-                (t, f(t))
-            })
-            .collect()
-    };
-    // Balanced cinematic scrim: dark left editorial zone + clean bottom blend into #1B222C.
+    // Flat scrim: dark left editorial zone with a darker top and bottom band into #1B222C.
     g.fill(r, BG_RAIL.a(0.28));
     let top_h = 130.0f32.min(r.h * 0.36);
-    let stops = eased(10, &|t| BG_RAIL.a(0.75 * (1.0 - t) * (1.0 - t)));
-    g.gradient(
-        R::new(r.x, r.y, r.w, top_h),
-        0.0,
-        (0.0, r.y),
-        (0.0, r.y + top_h),
-        &stops,
-    );
+    g.fill(R::new(r.x, r.y, r.w, top_h), BG_RAIL.a(0.34));
     let left_w = r.w * 0.72;
-    let stops = eased(14, &|t| {
-        let k = 1.0 - t;
-        BG_RAIL.a(0.84 * k * k * (3.0 - 2.0 * k))
-    });
-    g.gradient(
-        R::new(r.x, r.y, left_w, r.h),
-        0.0,
-        (r.x, 0.0),
-        (r.x + left_w, 0.0),
-        &stops,
-    );
+    g.fill(R::new(r.x, r.y, left_w, r.h), BG_RAIL.a(0.46));
     let bot_h = r.h * 0.44;
-    let stops = eased(14, &|t| BG_CANVAS.a(t * t * (3.0 - 2.0 * t)));
-    g.gradient(
+    g.fill(
         R::new(r.x, r.bottom() - bot_h, r.w, bot_h + 1.0),
-        0.0,
-        (0.0, r.bottom() - bot_h),
-        (0.0, r.bottom()),
-        &stops,
+        BG_CANVAS.a(0.55),
     );
     g.dither(r, 1.0);
     // Subtle logo-green bottom edge accent bar across the hero seam.
-    g.gradient(
+    g.fill(
         R::new(r.x, r.bottom() - 2.0, r.w, 2.0),
-        0.0,
-        (r.x, 0.0),
-        (r.right(), 0.0),
-        &[
-            (0.0, GREEN_DEEP.a(0.9)),
-            (0.28, GREEN.a(0.95)),
-            (0.52, GREEN_HI.a(0.75)),
-            (1.0, BORDER.a(0.35)),
-        ],
+        GREEN.a(0.85),
     );
     g.pop_clip();
 
@@ -1217,13 +1168,7 @@ fn hero(st: &mut State, g: &mut Gfx, r: R) {
         g.round(cr, 14.0, BG_TOPBAR.a(0.90));
         g.round_stroke(cr, 14.0, BORDER, 1.0);
         // Subtle 2px logo-green top bar inside the Continue Playing card.
-        g.gradient(
-            R::new(cr.x + 14.0, cr.y + 1.0, cr.w - 28.0, 2.0),
-            1.0,
-            (cr.x, cr.y),
-            (cr.right(), cr.y),
-            &[(0.0, GREEN), (0.65, GREEN_HI), (1.0, GREEN_DEEP)],
-        );
+        g.round(R::new(cr.x + 14.0, cr.y + 1.0, cr.w - 28.0, 2.0), 1.0, GREEN);
 
         let pad = 18.0;
         icon(g, Icon::Clock, cr.x + pad, cr.y + 16.0, 14.0, GREEN_HI);
@@ -1371,27 +1316,12 @@ fn featured_servers(st: &mut State, g: &mut Gfx, x: f32, y: f32, w: f32) -> f32 
                 g.image_cover(img, br, 0.5, 0.45, 1.0 + 0.04 * hv, 1.0);
                 if banner.is_none() {
                     g.fill(br, BG_RAIL.a(0.55));
-                    g.gradient(
-                        br,
-                        0.0,
-                        (br.x, br.y),
-                        (br.right(), br.bottom()),
-                        &[(0.0, tint.a(0.32)), (1.0, GREEN_DEEP.a(0.18))],
-                    );
+                    g.fill(br, tint.a(0.16));
                 }
             } else {
                 g.fill(br, BG_SIDEBAR);
             }
-            g.gradient(
-                br,
-                0.0,
-                (0.0, br.y + 18.0),
-                (0.0, br.bottom()),
-                &[
-                    (0.0, BG_SURFACE.a(0.0)),
-                    (1.0, BG_SURFACE.mix(BG_SURFACE_HI, hv * 0.45)),
-                ],
-            );
+            g.fill(br, BG_SURFACE.a(0.28));
             g.pop_layer();
         }
         g.round_stroke(cr, 14.0, BORDER.mix(GREEN_HI.a(0.7), hv), 1.0);
@@ -1820,13 +1750,7 @@ fn servers(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         let ax = st.anim.to(&Id::Filter(0), 9, sel.x, 18.0);
         let aw = st.anim.to(&Id::Filter(0), 8, sel.w, 18.0);
         let active_pill = R::new(ax, sel.y, aw, sel.h);
-        g.gradient(
-            active_pill,
-            8.0,
-            (active_pill.x, active_pill.y),
-            (active_pill.x, active_pill.bottom()),
-            &[(0.0, GREEN), (1.0, GREEN_DEEP)],
-        );
+        g.round(active_pill, 8.0, GREEN);
         g.round_stroke(active_pill, 8.0, GREEN_HI.a(0.45), 1.0);
         for (i, rr, text) in &filter_rects {
             let id = Id::Filter(*i as u8);
@@ -2013,16 +1937,9 @@ fn skeleton_row(st: &mut State, g: &mut Gfx, r: R) {
     g.round(r, 14.0, BG_SURFACE.a(0.6));
     let shim_x = r.x - 300.0 + (r.w + 600.0) * t;
     if g.push_round_clip(r, 14.0) {
-        g.gradient(
+        g.fill(
             R::new(shim_x - 200.0, r.y, 400.0, r.h),
-            0.0,
-            (shim_x - 200.0, 0.0),
-            (shim_x + 200.0, 0.0),
-            &[
-                (0.0, C::rgb(255, 255, 255).a(0.0)),
-                (0.5, C::rgb(255, 255, 255).a(0.05)),
-                (1.0, C::rgb(255, 255, 255).a(0.0)),
-            ],
+            C::rgb(255, 255, 255).a(0.04),
         );
         g.pop_layer();
     }
@@ -2687,45 +2604,18 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     };
     let f = detail_frame(st.view, x, w, y0);
 
-    // Banner: the server's own image, else a dark gradient band; fades into the page.
+    // Banner: the server's own image, else a flat dark band.
     let br = f.banner;
     let m = monogram_for_server(&e.name, &e.endpoint);
     let tint = C::from_colorref(m.fg_color);
     match sc.banner_url.as_deref().and_then(|u| st.media_image(u)) {
         Some(img) => g.image_cover(img, br, 0.5, 0.5, 1.0, 1.0),
         None => {
-            g.gradient(
-                br,
-                0.0,
-                (br.x, br.y),
-                (br.right(), br.bottom()),
-                &[
-                    (0.0, ui::hex(0x1A2A3C)),
-                    (0.55, ui::hex(0x203042)),
-                    (1.0, ui::hex(0x1F3A22)),
-                ],
-            );
-            g.gradient(
-                br,
-                0.0,
-                (br.x, br.y),
-                (br.right(), br.y),
-                &[(0.0, tint.a(0.0)), (1.0, tint.a(0.14))],
-            );
+            g.fill(br, ui::hex(0x1E2E3A));
+            g.fill(br, tint.a(0.10));
         }
     }
-    g.gradient(
-        br,
-        0.0,
-        (0.0, br.y),
-        (0.0, br.bottom()),
-        &[
-            (0.0, BG_CANVAS.a(0.55)),
-            (0.3, BG_CANVAS.a(0.0)),
-            (0.5, BG_CANVAS.a(0.0)),
-            (1.0, BG_CANVAS),
-        ],
-    );
+    g.fill(br, BG_CANVAS.a(0.35));
 
     // Back pill and breadcrumb over the banner.
     let back_t = T::new(14.0, Weight::Semi);
@@ -3607,12 +3497,10 @@ fn direct(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
     let cr = R::new(x, y, w, 198.0);
     card(g, cr);
     // Subtle 2px logo-green accent seam along the top of the primary connect card.
-    g.gradient(
+    g.round(
         R::new(cr.x + 16.0, cr.y + 1.0, (cr.w - 32.0).max(0.0), 2.0),
         1.0,
-        (cr.x, cr.y),
-        (cr.right(), cr.y),
-        &[(0.0, GREEN), (0.65, GREEN_HI), (1.0, GREEN_DEEP)],
+        GREEN,
     );
     let pad = 24.0;
     let btn_w = 152.0;

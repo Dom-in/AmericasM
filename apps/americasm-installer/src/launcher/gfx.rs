@@ -11,16 +11,16 @@ use std::mem::ManuallyDrop;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_CAP_STYLE_ROUND,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_PRESENT_OPTIONS_NONE,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
     D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapBrush, ID2D1DeviceContext, ID2D1Factory,
@@ -298,7 +298,7 @@ pub struct Gfx {
     formats: HashMap<(u32, Weight, bool), IDWriteTextFormat>,
     layouts: HashMap<LayoutKey, CachedLayout>,
     images: Vec<Image>,
-    /// Tiled blue-ish noise that breaks up 8-bit banding in large dark gradients.
+    /// Tiled blue-ish noise that breaks up 8-bit banding in large dark fills.
     noise: Option<ImageId>,
     noise_brush: Option<ID2D1BitmapBrush>,
     frame: u64,
@@ -723,58 +723,6 @@ impl Gfx {
                     None::<&windows::Win32::Graphics::Direct2D::ID2D1Brush>,
                 )
             };
-        }
-    }
-
-    /// Fills `r` with a linear gradient from `(x0,y0)` to `(x1,y1)` through `stops`.
-    pub fn gradient(
-        &mut self,
-        r: R,
-        radius: f32,
-        from: (f32, f32),
-        to: (f32, f32),
-        stops: &[(f32, C)],
-    ) {
-        let Some(rt) = &self.rt else { return };
-        let alpha = self.alpha;
-        let stops: Vec<D2D1_GRADIENT_STOP> = stops
-            .iter()
-            .map(|(p, c)| D2D1_GRADIENT_STOP {
-                position: *p,
-                color: c.d2d(alpha),
-            })
-            .collect();
-        unsafe {
-            let Ok(coll) =
-                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            else {
-                return;
-            };
-            let Ok(brush) = rt.CreateLinearGradientBrush(
-                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2 {
-                        X: from.0,
-                        Y: from.1,
-                    },
-                    endPoint: Vector2 { X: to.0, Y: to.1 },
-                },
-                None,
-                &coll,
-            ) else {
-                return;
-            };
-            if radius > 0.0 {
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: r.d2d(),
-                        radiusX: radius,
-                        radiusY: radius,
-                    },
-                    &brush,
-                );
-            } else {
-                rt.FillRectangle(&r.d2d(), &brush);
-            }
         }
     }
 
