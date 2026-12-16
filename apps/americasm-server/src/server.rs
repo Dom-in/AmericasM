@@ -6,6 +6,7 @@ pub(crate) mod history;
 pub mod maintenance;
 mod moderation;
 mod script_peds_audio;
+mod vehicle_fire;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::f32::consts::TAU;
@@ -3305,6 +3306,7 @@ pub struct Server {
     pending_vehicle_removals: Vec<NetEntityId>,
     /// Authoritative change-only extended vehicle damage/appearance state (`V3_VEHICLE_EXTENDED`).
     vehicle_extended: HashMap<NetEntityId, VehicleExtendedState>,
+    vehicle_fire_deadlines: HashMap<NetEntityId, Instant>,
     /// Per-shooter rate of hits on cars (`EVENT_LMP3_VEHICLE_SHOT`).
     vehicle_shot_rates: HashMap<PlayerId, americasm_proto::vehicle_shot::ShotRate>,
     /// Checks explosion reports before they are passed on (`explosion_sync`).
@@ -4416,6 +4418,7 @@ impl Server {
             vehicle_relay_stamps: HashMap::new(),
             pending_vehicle_removals: Vec::new(),
             vehicle_extended: HashMap::new(),
+            vehicle_fire_deadlines: HashMap::new(),
             vehicle_shot_rates: HashMap::new(),
             explosion_guard: Default::default(),
             allowed_livery_hashes: BTreeSet::new(),
@@ -7862,6 +7865,7 @@ impl Server {
         self.vehicle_relay_stamps.remove(&net_id);
         self.last_broadcast_vehicles.remove(&net_id);
         self.vehicle_extended.remove(&net_id);
+        self.vehicle_fire_deadlines.remove(&net_id);
         for client in self.clients.values_mut() {
             client.spawned_entities.remove(&net_id);
             if client.latest_state.veh_net_id == net_id {
@@ -10367,6 +10371,7 @@ impl Server {
         }
 
         phases[0] = take_lap_us(&mut lap);
+        self.tick_vehicle_fires(now);
         // 2. Evict timed-out clients, expired connecting deferrals, & stale pending handshake sessions.
         self.evict_timed_out(now);
         self.evict_timed_out_connecting(now);
@@ -10412,6 +10417,7 @@ impl Server {
                 self.world_vehicles_dirty = true;
             }
             for net_id in evicted {
+                self.vehicle_fire_deadlines.remove(&net_id);
                 self.vehicles.remove(&net_id);
                 self.ephemeral_vehicles.remove(&net_id);
                 self.provisional_unverified_vehicles.remove(&net_id);
@@ -16233,7 +16239,15 @@ impl Server {
         }
     }
 
-    fn handle_state_bag_write(&mut self, sender_id: PlayerId, delta: StateBagDelta, _now: Instant) {
+    fn handle_state_bag_write(&mut self, sender_id: PlayerId, delta: StateBagDelta, now: Instant) {
+        if delta.key == "veh:burning"
+            && let BagTarget::Entity(id) = delta.target
+        {
+            if let BagValue::Bool(burning) = delta.value {
+                self.report_vehicle_fire(sender_id, id, burning, now);
+            }
+            return;
+        }
         let Some((identity_id, src_ip)) = self
             .clients
             .get(&sender_id)
@@ -23414,6 +23428,68 @@ mod tests {
         server.flush_script_outputs(Instant::now());
         assert!(!server.script_owns_respawn(id));
         assert_eq!(server.lag_comp.health(id), 51.0);
+    }
+
+    #[test]
+    fn vehicle_fire_is_driver_authorized_and_the_server_finishes_the_countdown() {
+        let mut server = review_server();
+        let (driver, _driver) = review_connect(&mut server);
+        let (passenger, _passenger) = review_connect(&mut server);
+        let id = server
+            .entity_authority
+            .spawn_server_vehicle(
+                NetEntityId(42),
+                0x1234,
+                [1., 0., 30.],
+                0.,
+                0,
+                0,
+                &mut server.next_vehicle_id,
+            )
+            .unwrap();
+        server.entity_authority.try_reserve_seat(driver, id, 0).unwrap();
+        server.entity_authority.try_reserve_seat(passenger, id, 1).unwrap();
+        let target = BagTarget::Entity(id);
+        let request = |burning| StateBagDelta {
+            target,
+            key: "veh:burning".into(),
+            value: BagValue::Bool(burning),
+            replicated: true,
+            revision: 0,
+        };
+        let now = Instant::now() - Duration::from_secs(10);
+        server.handle_state_bag_write(passenger, request(true), now);
+        assert_eq!(server.state_bags.get(target, "veh:burning"), None);
+        server.clients.get_mut(&driver).unwrap().routing_bucket = 1;
+        server.handle_state_bag_write(driver, request(true), now);
+        assert_eq!(server.state_bags.get(target, "veh:burning"), None);
+        server.clients.get_mut(&driver).unwrap().routing_bucket = 0;
+        server.handle_state_bag_write(driver, request(true), now);
+        assert_eq!(server.state_bags.get(target, "veh:burning"), Some(&BagValue::Bool(true)));
+        server.handle_state_bag_write(driver, request(false), now);
+        let later = now + Duration::from_secs(10);
+        server.step(later);
+        assert!(server.vehicle_extended_state(id).is_none());
+        server.handle_state_bag_write(driver, request(true), later);
+        server.handle_state_bag_write(driver, request(true), later + Duration::from_secs(4));
+        server.step(later + Duration::from_secs(4));
+        assert!(server.vehicle_extended_state(id).is_none());
+        // Received in the expiry tick, before step has processed its timers.
+        server.handle_state_bag_write(driver, request(false), later + Duration::from_secs(5));
+        server.step(later + Duration::from_secs(5));
+        let snapshot = server
+            .vehicle_extended_state(id)
+            .expect("expiry records a wreck even when a cancellation arrives in that tick")
+            .to_non_default_delta()
+            .unwrap();
+        assert_ne!(
+            snapshot.status & americasm_proto::vehicle_ext::veh_status::WRECKED,
+            0
+        );
+        assert_eq!(
+            server.state_bags.get(target, "veh:burning"),
+            Some(&BagValue::Bool(false))
+        );
     }
 
     #[test]
