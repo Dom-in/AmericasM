@@ -42,6 +42,32 @@ fn roomy_config() -> LuaSandboxConfig {
     }
 }
 #[test]
+fn citizen_invoke_native_shares_the_client_binding_only() {
+    let (dir, bundle) = make_resource(
+        "citizen_native",
+        "citizen-native",
+        "assert(Citizen.InvokeNative == nil and InvokeNative == nil)",
+    );
+    let host = InMemoryHostApi::new();
+    LuaScriptRuntime::new(ScriptSide::Server, roomy_config())
+        .load_resource(&bundle, &host)
+        .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"citizen-native\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client.lua\"]\n",
+    ).unwrap();
+    fs::write(
+        dir.join("client.lua"),
+        "assert(type(Citizen.InvokeNative) == 'function' and Citizen.InvokeNative == InvokeNative)",
+    ).unwrap();
+    let client = ResourceBundle::load_from_dir(&dir).unwrap();
+    LuaScriptRuntime::new(ScriptSide::Client, roomy_config())
+        .load_resource(&client, &host)
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn sandbox_blocks_os_execute_io_debug_loadfile_dofile_and_package() {
     let (dir, bundle) = make_resource(
         "sandbox",

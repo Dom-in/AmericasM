@@ -3774,7 +3774,10 @@ impl LuaScriptRuntime {
             };
             globals.set("SetTimeout", set_timeout_fn.clone())?;
 
-            let citizen_tbl = lua.create_table_with_capacity(0, 3)?;
+            let citizen_tbl = lua.create_table_with_capacity(0, 4)?;
+            if self.side == ScriptSide::Client {
+                citizen_tbl.set("InvokeNative", globals.get::<Function>("InvokeNative")?)?;
+            }
             citizen_tbl.set("CreateThread", create_thread_fn)?;
             citizen_tbl.set("Wait", wait_fn)?;
             citizen_tbl.set("SetTimeout", set_timeout_fn)?;
