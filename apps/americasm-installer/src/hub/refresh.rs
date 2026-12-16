@@ -179,7 +179,8 @@ impl RefreshTracker {
     }
 }
 
-fn masterlist_url() -> String {
+/// The masterlist base URL: `AMERICASM_MASTERLIST_URL`, else the public directory.
+pub fn masterlist_url() -> String {
     std::env::var("AMERICASM_MASTERLIST_URL")
         .or_else(|_| std::env::var("CTA_MASTERLIST_URL"))
         .ok()

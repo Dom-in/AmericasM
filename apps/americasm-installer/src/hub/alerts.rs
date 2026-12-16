@@ -1954,7 +1954,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 // --- Minimal zero-dependency recursive JSON parser (bounded depth, safe Rust) ---
 
 #[derive(Debug)]
-enum JsonValue {
+pub(crate) enum JsonValue {
     Null,
     Bool(bool),
     U64(u64),
@@ -1964,26 +1964,37 @@ enum JsonValue {
 }
 
 impl JsonValue {
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
-    fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             Self::U64(n) => Some(*n),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
             _ => None,
         }
     }
+}
+
+/// Parses one bounded JSON document with the parser below; trailing bytes are an error.
+pub(crate) fn parse_json_value(raw: &str) -> Result<JsonValue, String> {
+    let mut parser = JsonCursor::new(raw);
+    let root = parser.parse_value()?;
+    parser.skip_ws();
+    if !parser.is_eof() {
+        return Err("unexpected trailing characters after JSON value".to_owned());
+    }
+    Ok(root)
 }
 
 struct JsonCursor<'a> {
