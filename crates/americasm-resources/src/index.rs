@@ -662,11 +662,12 @@ pub struct ResourceCatalog {
     prepare: Option<PrepareBundle>,
 }
 
-/// Called with a bundle that is about to start, and with every resource on this server by name.
+/// Called with the bundle, resources by name, and whether this is a staged reload.
 pub type PrepareBundle = Box<
     dyn Fn(
             &mut ResourceBundle,
             &BTreeMap<String, ResourceBundle>,
+            bool,
         ) -> Result<(), ResourceError>
         + Send,
 >;
@@ -826,9 +827,9 @@ impl ResourceCatalog {
         self.prepare = Some(prepare);
     }
 
-    fn prepare(&self, bundle: &mut ResourceBundle) -> Result<(), ResourceError> {
+    fn prepare(&self, bundle: &mut ResourceBundle, reload: bool) -> Result<(), ResourceError> {
         match &self.prepare {
-            Some(prepare) => prepare(bundle, &self.discovered),
+            Some(prepare) => prepare(bundle, &self.discovered, reload),
             None => Ok(()),
         }
     }
@@ -974,7 +975,7 @@ impl ResourceCatalog {
                 .get(&res_name)
                 .cloned()
                 .ok_or_else(|| ResourceError::MissingResource(res_name.clone()))?;
-            self.prepare(&mut bundle)?;
+            self.prepare(&mut bundle, false)?;
             bundle.resolve_imports_from(&available)?;
             available.insert(res_name, bundle.clone());
             staged.push(bundle);
@@ -1063,7 +1064,7 @@ impl ResourceCatalog {
                 }
             }
         }
-        self.prepare(&mut new_bundle)?;
+        self.prepare(&mut new_bundle, true)?;
         new_bundle.resolve_imports_from(&self.running)?;
         let diff = match self.running.get(name) {
             Some(old) => new_bundle.diff_from(old),
