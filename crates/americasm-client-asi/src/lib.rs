@@ -12,6 +12,7 @@ pub mod client_resources;
 pub mod command_palette;
 pub mod crash;
 pub mod crash_bundle;
+pub mod dev_console;
 pub mod diag_log;
 pub mod discord_ipc;
 pub mod discovery;

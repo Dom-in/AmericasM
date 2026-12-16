@@ -442,6 +442,8 @@ pub enum NuiHostCmd {
     SetAudioMuted {
         muted: bool,
     },
+    /// Opens the browser's dev tools window (the client's F8 `nui_devtools`).
+    OpenDevTools,
     Shutdown,
 }
 
@@ -567,7 +569,10 @@ pub fn encode_host_cmd_json(cmd: &NuiHostCmd) -> Option<String> {
             r#"{{"type":"__host:setDuiHidden","id":{id},"hidden":{}}}"#,
             if *hidden { "true" } else { "false" }
         )),
-        NuiHostCmd::Resize { .. } | NuiHostCmd::SetAudioMuted { .. } | NuiHostCmd::Shutdown => None,
+        NuiHostCmd::Resize { .. }
+        | NuiHostCmd::SetAudioMuted { .. }
+        | NuiHostCmd::OpenDevTools
+        | NuiHostCmd::Shutdown => None,
     }
 }
 
@@ -1464,7 +1469,7 @@ mod win_impl {
         get_document_title: *const c_void,
         add_host_object_to_script: *const c_void,
         remove_host_object_from_script: *const c_void,
-        open_dev_tools_window: *const c_void,
+        open_dev_tools_window: unsafe extern "system" fn(*mut c_void) -> HResult,
         add_contains_full_screen_element_changed: *const c_void,
         remove_contains_full_screen_element_changed: *const c_void,
         get_contains_full_screen_element: *const c_void,
@@ -2305,6 +2310,25 @@ mod win_impl {
             }
         }
 
+        /// Allows the dev tools (off unless `AMERICASM_NUI_DEVTOOLS=1`) and opens their window.
+        fn open_dev_tools(&self) {
+            if self.webview.is_null() {
+                return;
+            }
+            unsafe {
+                let vtbl = *(self.webview as *const *const ICoreWebView2Vtbl);
+                let mut settings: *mut c_void = ptr::null_mut();
+                if ((*vtbl).get_settings)(self.webview, &mut settings) == S_OK
+                    && !settings.is_null()
+                {
+                    let s_vtbl = *(settings as *const *const ICoreWebView2SettingsVtbl);
+                    let _ = ((*s_vtbl).put_are_dev_tools_enabled)(settings, 1);
+                    com_release(settings);
+                }
+                let _ = ((*vtbl).open_dev_tools_window)(self.webview);
+            }
+        }
+
         fn post_json(&self, json: &str) {
             if self.webview.is_null() {
                 return;
@@ -2416,6 +2440,10 @@ mod win_impl {
                 NuiHostCmd::SetAudioMuted { muted } => {
                     self.audio_muted = *muted;
                     self.apply_audio_muted();
+                    return true;
+                }
+                NuiHostCmd::OpenDevTools => {
+                    self.open_dev_tools();
                     return true;
                 }
                 NuiHostCmd::SetFocus { has_focus, .. } => {
@@ -3633,7 +3661,10 @@ fn estimate_host_cmd_bytes(cmd: &NuiHostCmd) -> usize {
         NuiHostCmd::UnmountDui { .. } | NuiHostCmd::SetDuiHidden { .. } => 24,
         NuiHostCmd::PostDuiMessage { json, .. } => 40 + json.len(),
         NuiHostCmd::PlaceDui { matrix, .. } => 32 + matrix.as_deref().map_or(0, str::len),
-        NuiHostCmd::Resize { .. } | NuiHostCmd::SetAudioMuted { .. } | NuiHostCmd::Shutdown => 16,
+        NuiHostCmd::Resize { .. }
+        | NuiHostCmd::SetAudioMuted { .. }
+        | NuiHostCmd::OpenDevTools
+        | NuiHostCmd::Shutdown => 16,
     }
 }
 

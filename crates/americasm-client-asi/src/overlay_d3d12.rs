@@ -993,6 +993,31 @@ pub fn unregister_resource_hud_widgets(resource: &str) {
     ));
 }
 
+/// Hands the F8 console the runtime's latest numbers (dropped while the overlay is busy; the
+/// next ones come a quarter second later).
+pub fn update_dev_stats(stats: crate::dev_console::DevStats) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.apply_dev_stats(stats);
+    }
+}
+
+/// The session ended: the server's console variables (developer mode included) go away.
+pub fn reset_dev_stats() {
+    if let Ok(mut st) = overlay_state_lock().lock() {
+        st.ui.apply_dev_stats(crate::dev_console::DevStats::default());
+    }
+}
+
+/// Appends a whole report the player asked for to the `F8` console. Waits for the overlay, so no
+/// line is missing; not for a caller that holds the overlay.
+pub fn push_console_report(lines: Vec<String>) {
+    if let Ok(mut st) = overlay_state_lock().lock() {
+        for line in lines {
+            st.ui.push_console_log(line);
+        }
+    }
+}
+
 /// Appends a line to the `F8` client console log buffer.
 pub fn push_console_log(line: String) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
@@ -2288,6 +2313,9 @@ mod d3d12_backend {
                 };
                 st.drain_messages();
                 st.ui.poll_directory_results();
+                // F8 console: sequences whose `wait` ended and commands binds produced.
+                let console_cmds = st.ui.tick_dev_console(std::time::Instant::now());
+                st.pending_commands.extend(console_cmds);
                 let ui = &mut st.ui;
                 let passive_inworld_throttled = !need_initial_upload
                     && ui.screen == crate::overlay_ui::OverlayScreen::InWorld

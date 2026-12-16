@@ -648,6 +648,10 @@ pub struct ClientTransport {
     rx_window_packets: u32,
     rx_packets_per_sec: u32,
     rx_wire_bytes: u64,
+    /// Encrypted packets received, and wire bytes and packets sent, this session (F8 `netgraph`).
+    rx_wire_packets: u64,
+    tx_wire_bytes: u64,
+    tx_wire_packets: u64,
     replay_window_drops: u64,
 
     /// Client script events to the server waiting for the pacing budget, oldest first.
@@ -772,6 +776,9 @@ impl ClientTransport {
             rx_window_packets: 0,
             rx_packets_per_sec: 0,
             rx_wire_bytes: 0,
+            rx_wire_packets: 0,
+            tx_wire_bytes: 0,
+            tx_wire_packets: 0,
             replay_window_drops: 0,
             script_backlog: VecDeque::new(),
             script_backlog_bytes: 0,
@@ -815,6 +822,21 @@ impl ClientTransport {
     /// Returns the total encrypted wire bytes received during this session.
     pub fn rx_wire_bytes(&self) -> u64 {
         self.rx_wire_bytes
+    }
+
+    /// Returns the number of encrypted packets received during this session.
+    pub fn rx_wire_packets(&self) -> u64 {
+        self.rx_wire_packets
+    }
+
+    /// Returns the wire bytes sent during this session.
+    pub fn tx_wire_bytes(&self) -> u64 {
+        self.tx_wire_bytes
+    }
+
+    /// Returns the packets sent during this session.
+    pub fn tx_wire_packets(&self) -> u64 {
+        self.tx_wire_packets
     }
 
     /// Returns the number of encrypted packets rejected by `ReplayWindow` during this session.
@@ -1065,6 +1087,9 @@ impl ClientTransport {
         self.pending_script_audio.clear();
         self.pending_npc_ownership_transfers.clear();
         self.rx_wire_bytes = 0;
+        self.rx_wire_packets = 0;
+        self.tx_wire_bytes = 0;
+        self.tx_wire_packets = 0;
         self.replay_window_drops = 0;
         self.doors.clear();
         self.world_env = WorldEnvState::default();
@@ -2676,6 +2701,7 @@ impl ClientTransport {
             }
             Lmp2Frame::EncryptedData { .. } => {
                 self.rx_wire_bytes = self.rx_wire_bytes.saturating_add(raw.len() as u64);
+                self.rx_wire_packets = self.rx_wire_packets.saturating_add(1);
                 let HandshakeState::Established(cipher) = &mut self.handshake else {
                     return;
                 };
@@ -3798,6 +3824,10 @@ impl ClientTransport {
             return Err(TransportError::NotConnected);
         };
         socket.send_to(&self.wire_tx_buf, addr, Instant::now())?;
+        self.tx_wire_bytes = self
+            .tx_wire_bytes
+            .saturating_add(self.wire_tx_buf.len() as u64);
+        self.tx_wire_packets = self.tx_wire_packets.saturating_add(1);
         Ok(())
     }
 
@@ -3806,7 +3836,11 @@ impl ClientTransport {
             return Err(TransportError::NotConnected);
         };
         match socket.send_to(bytes, addr, Instant::now()) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.tx_wire_bytes = self.tx_wire_bytes.saturating_add(bytes.len() as u64);
+                self.tx_wire_packets = self.tx_wire_packets.saturating_add(1);
+                Ok(())
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
             Err(e) => Err(TransportError::Io(e)),
         }
@@ -4068,6 +4102,9 @@ impl ClientTransport {
         self.pending_script_audio.clear();
         self.pending_npc_ownership_transfers.clear();
         self.rx_wire_bytes = 0;
+        self.rx_wire_packets = 0;
+        self.tx_wire_bytes = 0;
+        self.tx_wire_packets = 0;
         self.replay_window_drops = 0;
         self.doors.clear();
         self.world_env = WorldEnvState::default();
@@ -5312,6 +5349,23 @@ mod tests {
         c.handle_packet(timed_rider(102, 4080), now, 4080, &mut Vec::new());
         let _ = c.poll();
         assert_eq!(c.vehicle_server_time_ms(id), Some(4080));
+    }
+
+    #[test]
+    fn wire_counters_count_sent_packets_and_start_again_after_a_disconnect() {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut c = connected_client_with_peers(&[]);
+        c.socket = Some(ClientSocket::Raw(UdpSocket::bind("127.0.0.1:0").unwrap()));
+        c.server_addr = Some(peer.local_addr().unwrap());
+        c.handshake =
+            HandshakeState::Established(Box::new(SessionCipher::from_keys(10, [1; 32], [2; 32])));
+        let (bytes, packets) = (c.tx_wire_bytes(), c.tx_wire_packets());
+        c.send_wire_bytes(&[0; 100]).unwrap();
+        assert_eq!((c.tx_wire_bytes(), c.tx_wire_packets()), (bytes + 100, packets + 1));
+        c.send_chat("hi").unwrap();
+        assert!(c.tx_wire_packets() >= packets + 2, "encrypted packets count too");
+        c.reset_disconnected(None);
+        assert_eq!((c.tx_wire_bytes(), c.tx_wire_packets(), c.rx_wire_packets()), (0, 0, 0));
     }
 
     #[test]

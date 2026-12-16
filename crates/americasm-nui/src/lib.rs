@@ -525,6 +525,17 @@ impl NuiManager {
         &self.hidden_frames
     }
 
+    /// Opens the browser's dev tools window. `false` without a live WebView2 browser.
+    pub fn open_dev_tools(&mut self) -> bool {
+        match &self.bridge {
+            Some(bridge) => {
+                bridge.send(NuiHostCmd::OpenDevTools);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Triggers a cache-busted hot-reload of an already-mounted resource frame.
     pub fn reload_frame(&mut self, resource: &str) -> Option<u64> {
         let frame = self.mounted_frames.get_mut(resource)?;
