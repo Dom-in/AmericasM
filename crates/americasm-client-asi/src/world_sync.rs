@@ -2030,6 +2030,10 @@ struct RemoteAvatar {
     pvp_applied: Option<(bool, bool)>,
     /// Since when the engine here has had this copy dead while the server has the player alive.
     dead_here_since: Option<Instant>,
+    /// Since when the player's knocked-down bit has been on (a short ragdoll here).
+    knocked_since: Option<Instant>,
+    /// Last reload-bit edge played here.
+    reloading: bool,
 }
 
 impl RemoteAvatar {
@@ -7643,6 +7647,8 @@ impl StandaloneWorldSync {
                             downed: false,
                             pvp_applied: None,
                             dead_here_since: None,
+                            knocked_since: None,
+                            reloading: false,
                         },
                     );
                     crate::diag_log::log(
@@ -7928,6 +7934,30 @@ impl StandaloneWorldSync {
                 av.last_update = now;
                 continue;
             }
+            // Knocked over (a hit, a fall, a car bump) on the player's screen: the same short
+            // ragdoll here, held still until the player gets up.
+            use crate::ped_action_bits::{KNOCKED_RAGDOLL_MS, Knock, knock_step};
+            let knocked = st.flags & player_flags::KNOCKED_DOWN != 0 && desired_seat.is_none();
+            let renew = (self.tick_counter.wrapping_add(u64::from(pid.raw()))).is_multiple_of(30);
+            let knock = knock_step(&mut av.knocked_since, knocked, renew, now);
+            if knock != Knock::None {
+                if knock == Knock::Ragdoll {
+                    let ms = KNOCKED_RAGDOLL_MS;
+                    // SAFETY: live tracked ped on the main script thread.
+                    let _ = unsafe { engine_request_ped_ragdoll(base, cv, av.handle, ms, ms, 0) };
+                }
+                av.loco.reset_after_snap();
+                av.height = PedHeightFollow::default();
+                av.last_update = now;
+                continue;
+            }
+            // A reload on the player's screen plays here too, once per reload.
+            let reloading = st.flags & player_flags::RELOADING != 0 && desired_seat.is_none();
+            if reloading && !av.reloading {
+                // SAFETY: live tracked ped on the main script thread.
+                unsafe { make_ped_reload(base, cv, av.ped_ptr) };
+            }
+            av.reloading = reloading;
 
             // Run exit checks on any previous car and process death first. A missing
             // destination is never a request to walk, even after a long model load.
@@ -14818,6 +14848,24 @@ pub unsafe fn engine_set_ped_invincible(
     true
 }
 
+/// Plays a reload of the weapon in hand on another player's copy (`MakePedReload`). A copy with
+/// no script handle yet, or a build without the native, does nothing.
+///
+/// # Safety
+/// Main script tick with a live ped.
+unsafe fn make_ped_reload(base: usize, cv: &ResolvedCombatVehicleSync, ped: usize) {
+    // SAFETY: see the function's contract.
+    let Some(guid) = (unsafe { entity_ptr_to_native_guid(base, cv, ped) }) else {
+        return;
+    };
+    let mut args = crate::native_invoker::NativeCallArgs::with_returns(1);
+    args.push_guid(guid);
+    // SAFETY: as above.
+    let _ = unsafe {
+        crate::native_invoker::invoke_sync_optional(crate::native_hashes::MAKE_PED_RELOAD, &mut args)
+    };
+}
+
 /// Whether the engine's health leaves no room above the dead line (`max - dead_threshold`), so
 /// any damage it does kills.
 pub fn health_band_is_zero(max: f32, dead_threshold: f32) -> bool {
@@ -19123,6 +19171,8 @@ mod layout_tests {
             downed: false,
             pvp_applied: None,
             dead_here_since: None,
+            knocked_since: None,
+            reloading: false,
         }
     }
 

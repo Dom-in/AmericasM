@@ -57,6 +57,7 @@ pub mod pad_input;
 pub mod pause_mouse;
 pub mod pause_trim;
 pub mod pause_ui;
+pub mod ped_action_bits;
 pub mod pending_commands;
 pub mod perf_stats;
 pub mod photo_mode;

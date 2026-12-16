@@ -130,6 +130,11 @@ pub mod player_flags {
     pub const STAFF_HIDDEN: u32 = 1 << 10;
     /// Bits that keep a player out of everyone else's world.
     pub const HIDDEN: u32 = LOADING | STAFF_HIDDEN;
+    /// Reloading the weapon in hand. Older clients ignore the bit.
+    pub const RELOADING: u32 = 1 << 11;
+    /// Knocked over (a hit, a fall, a car bump) and lying in a ragdoll, while not down or dead.
+    /// Older clients ignore the bit.
+    pub const KNOCKED_DOWN: u32 = 1 << 12;
 }
 
 /// Whether other players leave this player out of their world: still loading in, staff noclip

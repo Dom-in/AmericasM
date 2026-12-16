@@ -12949,6 +12949,13 @@ fn read_local_player_state_with_vehicle(
         !in_vehicle && !(local_downed || engine_dead),
         Instant::now(),
     );
+    // Reloading and knocked over, for other players' copies.
+    // SAFETY: main script tick thread; the local ped's live pointer.
+    let ped_guid = unsafe { crate::world_sync::entity_ptr_to_native_guid(base, cv, ped) };
+    // SAFETY: main script tick thread; `ped_guid` is the local ped's live handle.
+    state.flags |= unsafe {
+        crate::ped_action_bits::local_bits(ped_guid, !in_vehicle && !(local_downed || engine_dead))
+    };
     (Some(state), veh_ptr_out)
 }
 
