@@ -7,14 +7,20 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use americasm_resources::ResourceBundle;
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_script_node::NodeLoader;
 use americasm_scripting::{
-    InMemoryHostApi, OutboundEvent, ScriptEvent, ScriptRuntime, ScriptSide, ScriptValue,
+    DbBridge, DbRow, DbValue, InMemoryHostApi, OutboundEvent, ScriptEvent, ScriptRuntime,
+    ScriptSide, ScriptValue,
 };
+
+/// Far above the few milliseconds an export may be awaited, even on a busy test machine, and far
+/// below the 10 s a call to Node may take in all.
+const FROZEN: Duration = Duration::from_secs(2);
 
 fn node_or_skip() -> Option<PathBuf> {
     let node =
@@ -117,8 +123,8 @@ end)
 const JS: &str = r#"
 let last = null;
 exports('double', (v) => ({ v: v * 2, arr: [1, 2.5, null, 'x'], obj: { deep: { n: 1 } }, none: undefined }));
-exports('later', async (v) => { await new Promise((r) => setTimeout(r, 20)); return v + 1; });
-exports('rejects', async () => { await Wait(1); throw new Error('async js says no'); });
+exports('later', async (v) => { await null; return v + 1; });
+exports('rejects', async () => { await null; throw new Error('async js says no'); });
 exports('explode', () => { throw new Error('js says no'); });
 exports('applyTwice', (f, x) => f(f(x)));
 exports('fromLua', () => exports.bank.nested());
@@ -127,7 +133,7 @@ exports('luaFails', () => {
   try { exports.bank.fail(); return 'no error'; } catch (e) { return String(e.message); }
 });
 exports('passCb', () => exports.bank.withCb((x) => x * 2));
-exports('laterLua', async (v) => { await Wait(5); return exports.bank.echo(v); });
+exports('laterLua', async (v) => { await null; return exports.bank.echo(v); });
 exports('viaLuaAsync', () => exports.bank.callJsAsync(1));
 exports('viaOwnLua', () => OwnLater(1));
 exports('last', () => last);
@@ -238,12 +244,17 @@ fn lua_and_node_resources_call_each_other() {
     let e = err(call("bank", "callJsRejects", vec![]));
     assert!(e.contains("export 'shop:rejects' failed"), "{e}");
     assert!(e.contains("async js says no"), "{e}");
-    // A call back into a resource that is waiting on the server cannot be awaited: through
-    // another Lua resource it is a cycle, through the resource's own Lua it is refused.
+    // A call back into a resource that is waiting on the server: through another Lua resource
+    // it is a cycle; through the resource's own Lua the promise cannot settle, so the caller
+    // gets nil when the short wait runs out.
     let e = err(call("shop", "viaLuaAsync", vec![]));
     assert!(e.contains("cycle calling 'shop:later'"), "{e}");
-    let e = err(call("shop", "viaOwnLua", vec![]));
-    assert!(e.contains("cannot be awaited"), "{e}");
+    let started = Instant::now();
+    assert_eq!(
+        call("shop", "viaOwnLua", vec![]).unwrap(),
+        ScriptValue::Null
+    );
+    assert!(started.elapsed() < FROZEN, "{:?}", started.elapsed());
 
     // Errors name the export that failed, in both directions.
     let e = err(call("bank", "callJsThrow", vec![]));
@@ -302,5 +313,118 @@ fn lua_and_node_resources_call_each_other() {
     );
 
     rt.unload_resource_with_host("shop", &host).unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A database with one row, for the real `MySQL` library.
+struct OneRowDb;
+
+impl DbBridge for OneRowDb {
+    fn query(&self, _: &str, _: &str, _: &[DbValue]) -> Result<Vec<DbRow>, String> {
+        Ok(vec![vec![(
+            "name".to_owned(),
+            DbValue::Text("Medkit".to_owned()),
+        )]])
+    }
+
+    fn execute(&self, _: &str, _: &str, _: &[DbValue]) -> Result<u64, String> {
+        Ok(1)
+    }
+}
+
+#[test]
+fn an_export_awaiting_a_mysql_callback_does_not_freeze_the_server() {
+    let Some(node) = node_or_skip() else { return };
+    let root = std::env::temp_dir().join(format!("americasm_node_mysql_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let mysql = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../resources/americasm-mysql/lib/MySQL.lua"
+    );
+    let mysql = fs::read_to_string(mysql).unwrap();
+    let items = make_resource(
+        &root.join("items"),
+        "items",
+        &[
+            ("lib/MySQL.lua", &mysql),
+            (
+                "server/own.lua",
+                "function QueryItems(cb) MySQL.query('SELECT name FROM items', {}, cb) end",
+            ),
+            (
+                "server/main.js",
+                r#"
+let loaded = null;
+exports('load', async () => {
+  loaded = await new Promise((done) => QueryItems(done));
+  emit('items:loaded', loaded);
+  return loaded;
+});
+exports('loaded', () => loaded);
+exports('lateFail', async () => { await Wait(50); throw new Error('too late'); });
+"#,
+            ),
+        ],
+        &["lib/MySQL.lua", "server/own.lua", "server/main.js"],
+    );
+    let host = InMemoryHostApi::new();
+    host.set_db_bridge(Some(Arc::new(OneRowDb)));
+    let config = LuaSandboxConfig {
+        hard_budget_us: 200_000,
+        ..LuaSandboxConfig::default()
+    };
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, config);
+    rt.set_node_loader(Some(Arc::new(NodeLoader { node })));
+    rt.load_resource(&items, &host)
+        .unwrap_or_else(|e| panic!("load: {e}"));
+    let _ = host.drain_logs();
+
+    // The callback runs on a later tick, so the caller gets nil at once instead of a server
+    // that stands still until the 10 s call limit.
+    for name in ["load", "load", "lateFail"] {
+        let started = Instant::now();
+        let got = rt
+            .call_export("items", name, vec![], &host)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let took = started.elapsed();
+        assert_eq!(got, ScriptValue::Null, "{name}");
+        assert!(took < FROZEN, "{name} held the server for {took:?}");
+        eprintln!("{name}: {took:?}");
+    }
+
+    // The export goes on: the rows arrive over the next ticks, and so does its event.
+    let want = ScriptValue::Array(vec![map(&[("name", s("Medkit"))])]);
+    let mut logs = Vec::new();
+    let mut event = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline
+        && !(event.is_some() && logs.iter().any(|l: &String| l.contains("too late")))
+    {
+        rt.tick(16, &host).unwrap();
+        for ev in host.drain_outbound_events() {
+            if let OutboundEvent::Local { name, args, .. } = ev
+                && name == "items:loaded"
+            {
+                event = Some(args);
+            }
+        }
+        logs.extend(host.drain_logs().into_iter().map(|(_, m)| m));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(event, Some(vec![want.clone()]));
+    assert_eq!(
+        rt.call_export("items", "loaded", vec![], &host).unwrap(),
+        want
+    );
+    // The console says why the caller got nil, once per export, and a late error is not lost.
+    let warned = |name: &str| {
+        logs.iter()
+            .filter(|l| l.contains(&format!("export '{name}' returned a Promise")))
+            .count()
+    };
+    assert_eq!((warned("load"), warned("lateFail")), (1, 1), "{logs:?}");
+    assert!(logs.iter().any(|l| l.contains("too late")), "{logs:?}");
+
+    rt.unload_resource_with_host("items", &host).unwrap();
     let _ = fs::remove_dir_all(&root);
 }

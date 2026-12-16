@@ -78,7 +78,17 @@ Errors and results:
 - An export that fails raises an error in the caller. `pcall` catches it in Lua and `try`/`catch` catches it in Node. The message names the resource and export, then gives the original error, for example `export 'shop:buy' failed: ... Error: out of stock`. Nested calls show each export in the chain.
 - A missing export gives `export 'res:fn' not found`, and a resource that is not running gives `export target resource 'res' is not loaded`.
 - A call cannot come back into a resource that is still waiting for that call. For example, Lua `a` calls Node `b`, which calls `a` again. That gives a `re-entrant cross-resource export cycle` error.
-- A Node export may be `async` or return a Promise. The caller gets the value it resolves to, or an error if it rejects. The server waits for it on the simulation thread, for at most 10 seconds, so keep async exports short. For slow work such as HTTP or a database, reply with an event instead. An async export reached by a call that came back into its own resource while that resource waits on the server cannot be awaited and fails with `cannot be awaited`. Event handlers are not awaited: an `async` handler runs in the background.
+- A Node export may be `async` or return a Promise. If it settles within 5 ms, the caller gets the value it resolves to, or an error if it rejects. After 5 ms the caller gets `nil`, the export keeps running, and the console names the export once. The server does nothing else while it waits, so anything that answers on a later server tick (the `MySQL` callback forms, a client's reply, an event) never settles in time. The same goes for HTTP, timers and an async export that calls back into its own waiting resource. For such work, trigger an event with the result:
+
+  ```js
+  // Node resource "shop": the caller passes an id and gets the result as an event.
+  exports('loadItems', async (requestId) => {
+    const items = await loadFromDatabase();
+    emit('shop:itemsLoaded', requestId, items);
+  });
+  ```
+
+- Event handlers are not awaited: an `async` handler runs in the background.
 
 ---
 
