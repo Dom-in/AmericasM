@@ -5272,6 +5272,15 @@ impl StandaloneWorldSync {
             return false;
         }
 
+        // Step 2b: Wait while swaps are held (the story's boot intro is still running). The wait
+        // does not count against the timeouts below, so a player who sits in a car meanwhile
+        // still gets the swap once on foot.
+        if self.local_swaps_held {
+            swap.started = now;
+            self.pending_local_swap = Some(swap);
+            return false;
+        }
+
         // Step 3: Wait until on foot so we never destroy a seated driver.
         if in_vehicle {
             if now.saturating_duration_since(swap.started) >= MODEL_REQ_TIMEOUT {
@@ -5282,9 +5291,8 @@ impl StandaloneWorldSync {
             return false;
         }
 
-        // Step 3b: Enforce 1500 ms minimum cooldown between consecutive destroy+recreate swaps,
-        // and wait while swaps are held (the story's boot intro is still running).
-        if self.local_swaps_held || is_local_model_swap_cooling_down(self.last_local_swap_at, now) {
+        // Step 3b: Enforce 1500 ms minimum cooldown between consecutive destroy+recreate swaps.
+        if is_local_model_swap_cooling_down(self.last_local_swap_at, now) {
             self.pending_local_swap = Some(swap);
             return false;
         }
@@ -7404,7 +7412,8 @@ impl StandaloneWorldSync {
 
         let world_gate = PassengerRedirectWorldGate {
             creator_lit: self.env.creator_lit,
-            pending_local_swap: self.pending_local_swap.is_some(),
+            // A swap held for the story's boot intro waits on foot anyway (step 3 above).
+            pending_local_swap: self.pending_local_swap.is_some() && !self.local_swaps_held,
             own_veh_place: self.own_veh_place.is_some(),
             game_paused: crate::overlay_d3d12::is_game_paused(),
         };

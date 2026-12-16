@@ -129,14 +129,25 @@ const WORLD_READY_MIN_PEDS: u32 = 4;
 /// `camGameplayDirector` u32: milliseconds since the last input (the idle zoom starts past a limit).
 const GAMEPLAY_DIR_IDLE_MS_OFF: usize = 0xA7C;
 const WORLD_READY_SETTLE: Duration = Duration::from_secs(5);
-/// How long after the world is ready the story's boot intro may still run. A swap 48 s in
-/// left the story alone; one at 1 s made it play the player's death (#162, #189).
+/// How long after the world is ready (the `world_ready` log line) the story's boot intro may
+/// still run. A swap 48 s in left the story alone; one at 1 s made it play the player's death
+/// (#162, #189).
 const STORY_INTRO_HOLD: Duration = Duration::from_secs(50);
 
-/// Whether the player's character may not be swapped yet, because the story's boot intro that
-/// started at `world_ready_since` may still be running.
-fn story_intro_holds_swaps(world_ready_since: Option<Instant>, now: Instant) -> bool {
-    world_ready_since.is_some_and(|t| now.saturating_duration_since(t) < STORY_INTRO_HOLD)
+/// Whether the player's first character swap waits, because the story's boot intro that started
+/// at `world_ready_at` may still be running. Only the first swap of the game's run waits: the
+/// Creator (its auto-swap and previews) and the death fixes recreate the ped at once.
+fn story_intro_holds_swap(
+    world_ready_at: Option<Instant>,
+    first_swap_done: bool,
+    creator_open: bool,
+    death_fix_pending: bool,
+    now: Instant,
+) -> bool {
+    !first_swap_done
+        && !creator_open
+        && !death_fix_pending
+        && world_ready_at.is_some_and(|t| now.saturating_duration_since(t) < STORY_INTRO_HOLD)
 }
 
 /// How often the ragdoll holding a downed player on the floor is renewed; shorter than
@@ -2787,6 +2798,11 @@ pub struct AsiRuntime {
     last_loading_theme: Option<LoadingScreenTheme>,
     world_ready: bool,
     world_ready_since: Option<Instant>,
+    /// When the world became ready (the `world_ready` log line); `world_ready_since` starts at
+    /// the beginning of the settle before it.
+    world_ready_at: Option<Instant>,
+    /// A local character swap finished in this run of the game.
+    first_local_swap_done: bool,
     /// The player was told their character waits for the story's boot intro.
     intro_hold_told: bool,
     character_locked: bool,
@@ -3810,6 +3826,8 @@ impl AsiRuntime {
             last_loading_theme: None,
             world_ready: false,
             world_ready_since: None,
+            world_ready_at: None,
+            first_local_swap_done: false,
             intro_hold_told: false,
             character_locked: false,
             last_error: None,
@@ -5498,6 +5516,9 @@ pub fn detach() {
         rt.waiting_for_scripts_logged = false;
         rt.world_ready = false;
         rt.world_ready_since = None;
+        rt.world_ready_at = None;
+        rt.first_local_swap_done = false;
+        rt.intro_hold_told = false;
         rt.pending_despawn_all = false;
         rt.pending_local_session_reset = false;
         rt.pending_respawn = None;
@@ -8185,6 +8206,7 @@ fn run_script_tick_inner(paused: bool) {
                 crate::boot_guard::mark(crate::boot_guard::Stage::InWorld);
             }
             let _ = rt.world_ready_since.get_or_insert(now);
+            rt.world_ready_at = Some(now);
             crate::diag_log::log(
                 "world_ready",
                 &format!(
@@ -10044,7 +10066,13 @@ fn run_script_tick_inner(paused: bool) {
             // The story's boot intro decides the player died ("WASTED", a fade, a hospital move)
             // when the player's character is swapped while it runs (issues #162 and #189), so
             // swaps wait until it is over. The player hears why once.
-            let intro_hold = story_intro_holds_swaps(rt.world_ready_since, now);
+            let intro_hold = story_intro_holds_swap(
+                rt.world_ready_at,
+                rt.first_local_swap_done,
+                creator_open,
+                rt.death_loop_fix.is_some(),
+                now,
+            );
             if intro_hold && rt.world_sync.has_pending_local_model_swap() && !rt.intro_hold_told
             {
                 rt.intro_hold_told = true;
@@ -10057,6 +10085,7 @@ fn run_script_tick_inner(paused: bool) {
                     .step_local_model_swap(title, lp.pos, swap_heading, in_veh, now)
             } {
                 // `LOCAL_PLAYER` was recreated this tick; re-freeze & re-apply preview next tick.
+                rt.first_local_swap_done = true;
                 rt.complete_local_model_swap(now);
                 rt.creator_frozen_ped = 0;
                 rt.creator_preview_dirty = true;
@@ -15299,12 +15328,18 @@ mod tests {
     }
 
     #[test]
-    fn character_swaps_wait_for_the_story_intro_after_the_world_is_ready() {
+    fn only_the_first_character_swap_waits_for_the_story_intro() {
         let ready = Instant::now();
-        assert!(!story_intro_holds_swaps(None, ready));
-        assert!(story_intro_holds_swaps(Some(ready), ready));
-        assert!(story_intro_holds_swaps(Some(ready), ready + Duration::from_secs(49)));
-        assert!(!story_intro_holds_swaps(Some(ready), ready + STORY_INTRO_HOLD));
+        let later = ready + Duration::from_secs(49);
+        assert!(!story_intro_holds_swap(None, false, false, false, ready));
+        assert!(story_intro_holds_swap(Some(ready), false, false, false, ready));
+        assert!(story_intro_holds_swap(Some(ready), false, false, false, later));
+        let after = ready + STORY_INTRO_HOLD;
+        assert!(!story_intro_holds_swap(Some(ready), false, false, false, after));
+        // A later swap, the Creator and the death fixes never wait.
+        assert!(!story_intro_holds_swap(Some(ready), true, false, false, later));
+        assert!(!story_intro_holds_swap(Some(ready), false, true, false, later));
+        assert!(!story_intro_holds_swap(Some(ready), false, false, true, later));
     }
 
     #[test]
