@@ -261,7 +261,7 @@ pub fn apply_recipe(path: Option<&Path>, resources_dir: &Path, recipe: Recipe) -
     let mut backup_name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     backup_name.push(".before-recipe");
     let backup = path.with_file_name(backup_name);
-    if fs::write(&backup, &existing).is_err() {
+    if crate::config::write_private_file(&backup, existing.as_bytes()).is_err() {
         return json_err(500, "Could not save a backup of the config file. Nothing was changed.");
     }
     if write_config_atomically(path, &next).is_err() {

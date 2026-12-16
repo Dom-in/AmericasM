@@ -17,7 +17,7 @@
 //! `sv_database_url` stops startup, because falling back to the local database would hide it.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -1003,7 +1003,11 @@ pub fn render_first_run_server_cfg(resources_dir: Option<&Path>) -> String {
 /// Creates the first-launch `server.cfg` at `path` unless a file is already there.
 /// Returns `Ok(true)` if it wrote one.
 pub fn write_first_run_server_cfg(path: &Path, resources_dir: Option<&Path>) -> io::Result<bool> {
-    match OpenOptions::new().write(true).create_new(true).open(path) {
+    // Owner-only on Unix, like every other file that can hold passwords or tokens.
+    match crate::config::private_file_options()
+        .create_new(true)
+        .open(path)
+    {
         Ok(mut file) => {
             file.write_all(render_first_run_server_cfg(resources_dir).as_bytes())?;
             file.flush()?;

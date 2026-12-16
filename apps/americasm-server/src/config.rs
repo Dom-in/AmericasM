@@ -1083,6 +1083,14 @@ pub fn private_file_options() -> OpenOptions {
     options
 }
 
+/// Writes `bytes` to `path`, replacing it, as an owner-only file on Unix (a new file; an existing
+/// one keeps its mode). For copies of config files, which can hold passwords or tokens.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = private_file_options().truncate(true).open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
+}
+
 /// Creates an empty owner-only file at `path` before SQLite opens it, so a new database (and the
 /// WAL and journal files SQLite gives the same mode) is not readable by other users of a shared
 /// Linux host. Does nothing for an existing file, an in-memory path, or on Windows.
@@ -4142,6 +4150,12 @@ mod tests {
         let default = dir.join("default.toml");
         assert!(write_default_server_toml(&default).unwrap());
         assert_eq!(mode(&default), 0o600);
+        let first_cfg = dir.join("server.cfg");
+        assert!(crate::server_cfg::write_first_run_server_cfg(&first_cfg, None).unwrap());
+        assert_eq!(mode(&first_cfg), 0o600);
+        let backup = dir.join("server.cfg.before-recipe");
+        write_private_file(&backup, b"sv_hostname \"a\"\n").unwrap();
+        assert_eq!(mode(&backup), 0o600);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         write_config_atomically(&path, "name = \"b\"\n").unwrap();
         assert_eq!(mode(&path), 0o640);
