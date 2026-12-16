@@ -416,6 +416,9 @@ fn run_server() -> std::result::Result<(), String> {
         ));
     }
 
+    if !cfg.privacy {
+        tracing::warn!("server IP is public in the server list; set sv_privacy = true to hide it");
+    }
     validate_startup_resources(&cfg, &config_label, is_cfg_file)?;
 
     let bind_snapshot = StartupBindSnapshot::from_config(&cfg);
