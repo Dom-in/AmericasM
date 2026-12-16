@@ -296,6 +296,9 @@ impl MyConn {
             return Err(MyError::proto("TLS already started"));
         };
         let tcp = tcp.try_clone()?;
+        // rustls 0.23.49 marks the ring provider deprecated for lacking post-quantum key exchange; it is still
+        // supported and switching to aws-lc-rs would add a C build dependency.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
