@@ -113,7 +113,14 @@ ensure americasm-freeroam-template
 setr map "Harbor City"
 # Police scanner and dispatch chatter for players (off unless you turn it on)
 setr police_chatter false
+# Vehicle fires on remote copies and seconds until a burning vehicle is wrecked
+setr vehicle_fire_copies true
+set vehicle_burn_seconds 5
 ```
+
+Set `vehicle_fire_copies` to `false` with `setr` to skip fire calls on remote copies.
+The driver still reports fires and the server still tracks wrecks. The burn time
+accepts positive whole seconds and defaults to 5. Changes apply to new fires only.
 
 ---
 

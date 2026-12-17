@@ -65,6 +65,14 @@ impl Fire {
     }
 }
 
+fn sync_enabled(driver: bool, setting: Option<&BagValue>) -> bool {
+    driver || match setting {
+        Some(BagValue::Bool(on)) => *on,
+        Some(BagValue::Str(value)) => crate::police_quiet::convar_on(Some(value)),
+        _ => true,
+    }
+}
+
 impl VehicleFires {
     /// # Safety
     /// Called only on the game script thread with this frame's live vehicle GUIDs.
@@ -87,6 +95,10 @@ impl VehicleFires {
             let driver = driven == Some(id);
             let burning = transport.get_state_bag(target, KEY) == Some(&BagValue::Bool(true));
             if !driver && !burning && !self.cars.contains_key(&raw) {
+                continue;
+            }
+            let setting = transport.get_state_bag(BagTarget::Global, "__convar:vehicle_fire_copies");
+            if !sync_enabled(driver, setting) {
                 continue;
             }
             let car = self.cars.entry(raw).or_insert_with(|| Fire {
@@ -149,6 +161,20 @@ impl VehicleFires {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vehicle_fire_switch_disables_only_copies() {
+        assert!(sync_enabled(false, None));
+        assert!(sync_enabled(false, Some(&BagValue::Str("on".into()))));
+        for off in [
+            BagValue::Bool(false),
+            BagValue::Str("0".into()),
+            BagValue::Str("false".into()),
+        ] {
+            assert!(!sync_enabled(false, Some(&off)));
+            assert!(sync_enabled(true, Some(&off)));
+        }
+    }
 
     #[test]
     fn vehicle_fire_reports_edges_and_reconciles_copies() {
