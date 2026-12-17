@@ -26,6 +26,8 @@ pub enum FacetTarget {
     Player(PlayerId),
     Entity(NetEntityId),
     /// A stable hash of a world object (for example model hash and quantised position).
+    /// `World(0)` with an empty payload from the server means: forget every world value of
+    /// that facet (routing bucket or session change).
     World(u64),
 }
 
@@ -110,22 +112,88 @@ pub struct FacetSpec {
 
 /// Dents (`vehicle_deform`): sub = block of 64 cage points.
 pub const FACET_VEH_DEFORM: FacetId = 1;
+/// Broken map props (fences, lamp posts): target `World(prop_key)`, sub 0, payload
+/// [`encode_prop`]. Kept per routing bucket while anyone is in it; a remote break is only
+/// undone by that reset, never by a client.
+pub const FACET_WORLD_PROP: FacetId = 2;
+
+/// Payload size of a `world.prop` value: model hash and position.
+pub const PROP_PAYLOAD: usize = 16;
+/// Largest coordinate a prop position may have, in metres.
+pub const PROP_MAX_COORD: f32 = 20_000.0;
+/// How far from the reporting player a broken prop may be, in metres.
+pub const PROP_REPORT_RADIUS_M: f32 = 250.0;
 
 /// The registry. Ids are stable; append only.
-pub static FACETS: &[FacetSpec] = &[FacetSpec {
-    id: FACET_VEH_DEFORM,
-    name: "veh.deform",
-    target: TargetKind::Entity,
-    kind: FacetKind::State,
-    merge: Merge::Replace,
-    authority: Authority::LeaseOwner,
-    max_bytes: crate::vehicle_deform::MAX_BLOCK_BYTES as u16,
-    max_subs: crate::vehicle_deform::MAX_DEFORM_BLOCKS as u16,
-    min_interval_ms: 400,
-    budget_bps: 4096,
-    reassert: true,
-    validate: crate::vehicle_deform::validate_block,
-}];
+pub static FACETS: &[FacetSpec] = &[
+    FacetSpec {
+        id: FACET_VEH_DEFORM,
+        name: "veh.deform",
+        target: TargetKind::Entity,
+        kind: FacetKind::State,
+        merge: Merge::Replace,
+        authority: Authority::LeaseOwner,
+        max_bytes: crate::vehicle_deform::MAX_BLOCK_BYTES as u16,
+        max_subs: crate::vehicle_deform::MAX_DEFORM_BLOCKS as u16,
+        min_interval_ms: 400,
+        budget_bps: 4096,
+        reassert: true,
+        validate: crate::vehicle_deform::validate_block,
+    },
+    FacetSpec {
+        id: FACET_WORLD_PROP,
+        name: "world.prop",
+        target: TargetKind::World,
+        kind: FacetKind::State,
+        merge: Merge::Replace,
+        authority: Authority::Nearby {
+            radius_m: PROP_REPORT_RADIUS_M,
+        },
+        max_bytes: PROP_PAYLOAD as u16,
+        max_subs: 1,
+        min_interval_ms: 0,
+        budget_bps: 1024,
+        reassert: false,
+        validate: validate_prop,
+    },
+];
+
+/// `world.prop` payload: model hash, then x, y, z (all little endian).
+pub fn encode_prop(model: u32, pos: [f32; 3]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PROP_PAYLOAD);
+    out.extend_from_slice(&model.to_le_bytes());
+    for v in pos {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Model hash and position of a `world.prop` payload, if it is well formed.
+pub fn decode_prop(payload: &[u8]) -> Option<(u32, [f32; 3])> {
+    if payload.len() != PROP_PAYLOAD {
+        return None;
+    }
+    let word = |i: usize| u32::from_le_bytes(payload[i * 4..i * 4 + 4].try_into().unwrap());
+    let pos = [1, 2, 3].map(|i| f32::from_bits(word(i)));
+    (word(0) != 0 && pos.iter().all(|v| v.is_finite() && v.abs() <= PROP_MAX_COORD))
+        .then_some((word(0), pos))
+}
+
+fn validate_prop(sub: u16, payload: &[u8]) -> bool {
+    sub == 0 && decode_prop(payload).is_some()
+}
+
+/// The `World` key of a prop: model hash and its position on a half-metre grid. Never 0.
+/// Two reports of one prop near a grid line can get two keys; clients merge them by distance.
+pub fn prop_key(model: u32, pos: [f32; 3]) -> u64 {
+    let mut h: u32 = 0x811c_9dc5;
+    for v in pos {
+        for b in ((v * 2.0).round() as i32).to_le_bytes() {
+            h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        }
+    }
+    (u64::from(model) << 32 | u64::from(h)).max(1)
+}
 
 /// The row for `id`.
 pub fn spec(id: FacetId) -> Option<&'static FacetSpec> {
@@ -232,6 +300,37 @@ mod tests {
         assert!(!s.accepts(&d));
         d.payload = vec![1, 2, 3];
         assert!(!s.accepts(&d), "value check runs");
+    }
+
+    #[test]
+    fn prop_payload_roundtrips_and_rejects_bad_values() {
+        let s = spec(FACET_WORLD_PROP).unwrap();
+        let pos = [-512.25, 1033.5, 41.0];
+        let payload = encode_prop(0xdead_beef, pos);
+        assert_eq!(decode_prop(&payload), Some((0xdead_beef, pos)));
+        let key = prop_key(0xdead_beef, pos);
+        assert_eq!(key, prop_key(0xdead_beef, [-512.3, 1033.45, 41.1]));
+        assert_ne!(key, prop_key(0xdead_beef, [-510.0, 1033.5, 41.0]));
+        let mut d = FacetDelta {
+            target: FacetTarget::World(key),
+            facet: FACET_WORLD_PROP,
+            sub: 0,
+            epoch: 0,
+            seq: 1,
+            payload,
+        };
+        assert!(s.accepts(&d));
+        d.sub = 1;
+        assert!(!s.accepts(&d));
+        d.sub = 0;
+        d.payload = encode_prop(0, pos);
+        assert!(!s.accepts(&d), "model 0");
+        d.payload = encode_prop(7, [f32::NAN, 0.0, 0.0]);
+        assert!(!s.accepts(&d));
+        d.payload = encode_prop(7, [0.0, 30_000.0, 0.0]);
+        assert!(!s.accepts(&d));
+        d.payload.truncate(12);
+        assert!(!s.accepts(&d));
     }
 
     #[test]

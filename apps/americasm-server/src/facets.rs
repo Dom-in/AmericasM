@@ -89,9 +89,32 @@ impl FacetStore {
 
     /// Every stored change for `target`, for a player who just started seeing it.
     pub fn replay(&self, target: FacetTarget) -> Vec<FacetDelta> {
+        self.replay_where(|t| t == target)
+    }
+
+    /// Every stored change, for a player who just entered this store's routing bucket.
+    pub fn replay_all(&self) -> Vec<FacetDelta> {
+        self.replay_where(|_| true)
+    }
+
+    /// How many targets have a stored value.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Whether `target` has a stored value of `facet`.
+    pub fn contains(&self, target: FacetTarget, facet: FacetId) -> bool {
+        self.values.contains_key(&(target, facet))
+    }
+
+    fn replay_where(&self, keep: impl Fn(FacetTarget) -> bool) -> Vec<FacetDelta> {
         self.values
             .iter()
-            .filter(|((t, _), _)| *t == target)
+            .filter(|((t, _), _)| keep(*t))
             .flat_map(|((t, facet), subs)| {
                 subs.iter().map(|(sub, v)| FacetDelta {
                     target: *t,

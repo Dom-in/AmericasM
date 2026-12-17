@@ -1095,6 +1095,7 @@ impl ClientTransport {
         self.entity_owner_epochs.clear();
         self.vehicle_extended.clear();
         self.facets.clear();
+        self.facet_rev = self.facet_rev.wrapping_add(1);
         self.shared_npcs.clear();
         self.shared_npc_last_tick.clear();
         self.pending_npc_assignments.clear();
@@ -1825,6 +1826,25 @@ impl ClientTransport {
             .unwrap_or_default()
     }
 
+    /// Grows on every facet change here, including resets (`V4_FACETS`).
+    pub fn facets_rev(&self) -> u32 {
+        self.facet_rev
+    }
+
+    /// Every `World` value of `facet` as `(key, payload)` (`V4_FACETS`).
+    pub fn world_facets(&self, facet: crate::facet::FacetId) -> Vec<(u64, &[u8])> {
+        self.facets
+            .iter()
+            .filter_map(|((target, f), slot)| match target {
+                crate::facet::FacetTarget::World(key) if *f == facet => {
+                    slot.subs.get(&0).map(|(_, bytes)| (*key, bytes.as_slice()))
+                }
+                _ => None,
+            })
+            .filter(|(_, bytes)| !bytes.is_empty())
+            .collect()
+    }
+
     /// Sends facet changes this game owns (`V4_FACETS`) and keeps them as the known values, so
     /// the target is not set back to older values once someone else owns it. Epoch and sequence
     /// are filled in here.
@@ -1885,6 +1905,16 @@ impl ClientTransport {
     fn receive_facets(&mut self, deltas: Vec<crate::facet::FacetDelta>) {
         for d in deltas {
             if !crate::facet::spec(d.facet).is_some_and(|spec| spec.accepts(&d)) {
+                continue;
+            }
+            if d.target == crate::facet::FacetTarget::World(0) {
+                // The server's reset: our world values of this facet belonged to the old bucket.
+                if d.payload.is_empty() {
+                    self.facets.retain(|(target, f), _| {
+                        *f != d.facet || !matches!(target, crate::facet::FacetTarget::World(_))
+                    });
+                    self.facet_rev = self.facet_rev.wrapping_add(1);
+                }
                 continue;
             }
             let stale = self
@@ -4234,6 +4264,7 @@ impl ClientTransport {
         self.entity_owner_epochs.clear();
         self.vehicle_extended.clear();
         self.facets.clear();
+        self.facet_rev = self.facet_rev.wrapping_add(1);
         self.shared_npcs.clear();
         self.shared_npc_last_tick.clear();
         self.pending_npc_assignments.clear();

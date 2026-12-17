@@ -3177,6 +3177,8 @@ const ENDED_SESSION_HOLD: Duration = Duration::from_secs(15);
 /// Least time between two notices to one ended session, and the most notices it gets.
 const ENDED_SESSION_RESEND_GAP: Duration = Duration::from_millis(100);
 const ENDED_SESSION_MAX_RESENDS: u8 = 40;
+/// Most broken props kept per routing bucket (`world.prop`); later new ones are not synced.
+const MAX_WORLD_FACETS_PER_BUCKET: usize = 2048;
 
 pub struct Server {
     config: ServerConfig,
@@ -3313,6 +3315,10 @@ pub struct Server {
     vehicle_extended: HashMap<NetEntityId, VehicleExtendedState>,
     /// Synced facet values (`V4_FACETS`), kept for players who see the target later.
     facets: crate::facets::FacetStore,
+    /// World facet values (broken props) per routing bucket, dropped when the bucket empties.
+    world_facets: HashMap<u32, crate::facets::FacetStore>,
+    /// The bucket whose world facets each client was last sent.
+    world_facets_sent: HashMap<PlayerId, u32>,
     /// Per-shooter rate of hits on cars (`EVENT_LMP3_VEHICLE_SHOT`).
     vehicle_shot_rates: HashMap<PlayerId, americasm_proto::vehicle_shot::ShotRate>,
     /// Checks explosion reports before they are passed on (`explosion_sync`).
@@ -4425,6 +4431,8 @@ impl Server {
             pending_vehicle_removals: Vec::new(),
             vehicle_extended: HashMap::new(),
             facets: crate::facets::FacetStore::default(),
+            world_facets: HashMap::new(),
+            world_facets_sent: HashMap::new(),
             vehicle_shot_rates: HashMap::new(),
             explosion_guard: Default::default(),
             allowed_livery_hashes: BTreeSet::new(),
@@ -17435,7 +17443,16 @@ impl Server {
         let mut entered_bag_targets: Vec<BagTarget> = Vec::new();
         let mut left_bag_targets: Vec<BagTarget> = Vec::new();
 
+        if !self.world_facets.is_empty() {
+            let clients = &self.clients;
+            self.world_facets
+                .retain(|bucket, _| clients.values().any(|c| c.routing_bucket == *bucket));
+        }
+
         for (observer, obs_pos, obs_bucket, obs_veh_id, lmp3_caps, has_state) in observers {
+            if lmp3_caps.contains(Lmp3Capabilities::V4_FACETS) {
+                self.send_world_facets(observer, obs_bucket, now);
+            }
             if !has_state {
                 // Freshly connected client before first pose: compute read-only scope around its
                 // initial anchor without mutating `observer_visible` or firing scope deltas yet.
@@ -19421,11 +19438,15 @@ impl Server {
         use americasm_proto::facet::{
             Authority, DISABLED_FACETS_CONVAR, FacetTarget, batches, is_disabled, spec,
         };
-        let Some((bucket, driven)) = self.clients.get(&sender_id).and_then(|c| {
+        let Some((bucket, driven, sender_pos)) = self.clients.get(&sender_id).and_then(|c| {
             c.uses_facets().then(|| {
                 let driving = (c.latest_state.flags & player_flags::IN_VEHICLE) != 0
                     && c.latest_state.seat_idx == 0;
-                (c.routing_bucket, driving.then_some(c.latest_state.veh_net_id))
+                (
+                    c.routing_bucket,
+                    driving.then_some(c.latest_state.veh_net_id),
+                    c.latest_state.pos,
+                )
             })
         }) else {
             return;
@@ -19445,7 +19466,7 @@ impl Server {
                 malformed = true;
                 continue;
             }
-            // ponytail: only LeaseOwner on vehicles has a 4.0 user; other authorities are refused.
+            // ponytail: LeaseOwner on vehicles and Nearby on props have 4.0 users; others are refused.
             let allowed = match (spec.authority, d.target) {
                 (Authority::LeaseOwner, FacetTarget::Entity(net_id)) => {
                     self.entity_authority.vehicle(net_id).is_some()
@@ -19453,9 +19474,32 @@ impl Server {
                         && (self.entity_authority.owner_of(net_id) == Some(sender_id)
                             || driven == Some(net_id))
                 }
+                // A break nearby, keyed by the prop itself; clients never clear one.
+                (Authority::Nearby { radius_m }, FacetTarget::World(key)) => {
+                    americasm_proto::facet::decode_prop(&d.payload).is_some_and(|(model, pos)| {
+                        key == americasm_proto::facet::prop_key(model, pos)
+                            && (0..3)
+                                .map(|i| (pos[i] - sender_pos[i]).powi(2))
+                                .sum::<f32>()
+                                <= radius_m * radius_m
+                    })
+                }
                 _ => false,
             };
-            if allowed && let Ok(out) = self.facets.apply(spec, sender_id, d, now) {
+            if !allowed {
+                continue;
+            }
+            let stored = if matches!(d.target, FacetTarget::World(_)) {
+                let store = self.world_facets.entry(bucket).or_default();
+                if store.len() >= MAX_WORLD_FACETS_PER_BUCKET && !store.contains(d.target, d.facet)
+                {
+                    continue;
+                }
+                store.apply(spec, sender_id, d, now)
+            } else {
+                self.facets.apply(spec, sender_id, d, now)
+            };
+            if let Ok(out) = stored {
                 relay.push(out);
             }
         }
@@ -19476,7 +19520,8 @@ impl Server {
                         FacetTarget::Entity(net_id) => {
                             c.is_bag_target_in_scope(BagTarget::Entity(net_id))
                         }
-                        _ => false,
+                        FacetTarget::World(_) => true,
+                        FacetTarget::Player(_) => false,
                     })
                     .cloned()
                     .collect();
@@ -19490,9 +19535,46 @@ impl Server {
         }
     }
 
+    /// Broken props (`world.prop`) of the client's routing bucket, sent once on join and again
+    /// after a bucket change, behind a reset of what the old bucket had shown.
+    fn send_world_facets(&mut self, client_id: PlayerId, bucket: u32, now: Instant) {
+        use americasm_proto::facet::{
+            DISABLED_FACETS_CONVAR, FACET_WORLD_PROP, FacetDelta, FacetTarget, batches,
+            is_disabled, spec,
+        };
+        let previous = self.world_facets_sent.insert(client_id, bucket);
+        if previous == Some(bucket) {
+            return;
+        }
+        let mut out = Vec::new();
+        if previous.is_some() {
+            out.push(FacetDelta {
+                target: FacetTarget::World(0),
+                facet: FACET_WORLD_PROP,
+                sub: 0,
+                epoch: 0,
+                seq: 0,
+                payload: Vec::new(),
+            });
+        }
+        let disabled = self.get_convar(DISABLED_FACETS_CONVAR).unwrap_or_default();
+        if let Some(store) = self.world_facets.get(&bucket) {
+            out.extend(store.replay_all().into_iter().filter(|d| {
+                spec(d.facet).is_some_and(|spec| !is_disabled(&disabled, spec.name))
+            }));
+        }
+        for batch in batches(out) {
+            self.queue_script_event(client_id, ReliableMsg::Facets(batch), now);
+        }
+    }
+
     fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
         self.explosion_guard.forget_player(client_id.raw());
         self.facets.forget_sender(client_id);
+        self.world_facets_sent.remove(&client_id);
+        for store in self.world_facets.values_mut() {
+            store.forget_sender(client_id);
+        }
         self.server_ped_damage.forget(client_id);
         self.script_sound_windows.remove(&client_id);
         self.vehicle_shot_rates.remove(&client_id);

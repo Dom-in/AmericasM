@@ -1082,6 +1082,80 @@ fn v4_vehicle_deform_relays_from_owner_only_and_catches_up_on_scope_enter() {
 }
 
 #[test]
+fn v4_broken_props_reach_the_bucket_replay_late_and_reset_on_bucket_change() {
+    use americasm_proto::facet::{FACET_WORLD_PROP, FacetDelta, FacetTarget, encode_prop, prop_key};
+
+    let tmp = unique_temp_dir("v4_world_prop");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        onesync_population_mode: OneSyncPopulationMode::Infinity,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+
+    let mut breaker = connect_client(&mut server, addr, "PropBreaker");
+    let mut far = connect_client(&mut server, addr, "PropFar");
+    negotiate_v3(&mut server, &mut breaker);
+    negotiate_v3(&mut server, &mut far);
+    let far_pid = far.local_player_id().expect("far pid");
+    for (c, x) in [(&mut breaker, 0.0), (&mut far, 900.0)] {
+        let _ = c.send_local_state(&PlayerState {
+            pos: [x, 0.0, 10.0],
+            seq: 1,
+            ..PlayerState::default()
+        });
+    }
+    let _ = step_pair(&mut server, &mut [&mut breaker, &mut far], 20, 5);
+
+    let prop = |model: u32, pos: [f32; 3]| FacetDelta {
+        target: FacetTarget::World(prop_key(model, pos)),
+        facet: FACET_WORLD_PROP,
+        sub: 0,
+        epoch: 0,
+        seq: 0,
+        payload: encode_prop(model, pos),
+    };
+    let fence = prop(0x1234_5678, [12.0, 3.0, 10.0]);
+    // Too far from the reporter, and a key that does not match its payload: both refused.
+    let mut wrong_key = prop(0x1234_5678, [14.0, 3.0, 10.0]);
+    wrong_key.target = FacetTarget::World(99);
+    breaker
+        .send_facets(vec![fence.clone(), prop(0x9999, [600.0, 0.0, 10.0]), wrong_key])
+        .expect("send props");
+    let _ = step_pair(&mut server, &mut [&mut breaker, &mut far], 30, 5);
+    let seen = far.world_facets(FACET_WORLD_PROP);
+    assert_eq!(seen.len(), 1, "only the nearby, well-keyed break is relayed: {seen:?}");
+    assert_eq!(seen[0].1, fence.payload.as_slice());
+
+    // A late joiner gets the break that happened before it came.
+    let mut late = connect_client(&mut server, addr, "PropLate");
+    negotiate_v3(&mut server, &mut late);
+    let _ = late.send_local_state(&PlayerState {
+        pos: [400.0, 0.0, 10.0],
+        seq: 1,
+        ..PlayerState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut breaker, &mut far, &mut late], 40, 5);
+    assert_eq!(late.world_facets(FACET_WORLD_PROP).len(), 1, "late joiner catches up");
+
+    // Another bucket has its own world: the old breaks are reset.
+    assert!(server.set_player_routing_bucket(far_pid, 7));
+    let _ = step_pair(&mut server, &mut [&mut breaker, &mut far, &mut late], 40, 5);
+    assert!(
+        far.world_facets(FACET_WORLD_PROP).is_empty(),
+        "a bucket change forgets the old bucket's breaks"
+    );
+    assert_eq!(late.world_facets(FACET_WORLD_PROP).len(), 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn v3_slim_seated_snapshot_hydrates_and_preserves_2_0_crossplay() {
     let tmp = unique_temp_dir("v3_slim_seated");
     let cfg = ServerConfig {

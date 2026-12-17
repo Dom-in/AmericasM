@@ -11808,6 +11808,12 @@ fn run_script_tick_inner(paused: bool) {
                 rt_ref
                     .world_sync
                     .sync_explosions(lp.pos, &mut rt_ref.transport, now);
+                rt_ref.world_sync.sync_world_props(
+                    title.base,
+                    &title.world_3d_sync,
+                    &mut rt_ref.transport,
+                    now,
+                );
                 // Scripts pass these to natives next tick (other players' cars and characters).
                 let handles = rt_ref.world_sync.script_entity_handles(
                     title,
