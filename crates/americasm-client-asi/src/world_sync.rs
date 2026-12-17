@@ -7469,6 +7469,10 @@ impl StandaloneWorldSync {
         cv: &ResolvedCombatVehicleSync,
         rv: &RemoteVehicle,
     ) {
+        // The car condition reader keeps reading the car we drove for a moment after we get
+        // out. Once the car is destroyed its memory can still show the old handle, so stop
+        // that read here or it calls a native on a freed car.
+        forget_driven_condition_read(&mut self.condition_last_driven, rv.veh_ptr);
         let parked = self.seat_fence.park_if_held(DeferredDestroy {
             kind: DeferredKind::Vehicle,
             ptr: rv.veh_ptr,
@@ -12282,6 +12286,13 @@ unsafe fn engine_unseat_ped_now(
         PedSeatState::OnFoot => UnseatOutcome::Unseated,
     };
     (outcome, veh)
+}
+
+/// Drops the "car we drove a moment ago" condition read when that car's memory goes away.
+fn forget_driven_condition_read(slot: &mut Option<(NetEntityId, usize, u32, u64)>, ptr: usize) {
+    if slot.is_some_and(|(_, driven, _, _)| driven == ptr) {
+        *slot = None;
+    }
 }
 
 /// One `remote_veh_despawn` line per remote vehicle that leaves this client, so the time from a
@@ -18331,6 +18342,17 @@ mod netfeel_replay;
 
 #[cfg(test)]
 mod layout_tests {
+
+    #[test]
+    fn a_destroyed_car_is_no_longer_read_for_condition() {
+        let mut slot = Some((NetEntityId(51), 0x1000usize, 7u32, 99u64));
+        forget_driven_condition_read(&mut slot, 0x2000);
+        assert!(slot.is_some(), "another car's destroy keeps the read");
+        forget_driven_condition_read(&mut slot, 0x1000);
+        assert!(slot.is_none(), "the driven car's destroy drops the read");
+        forget_driven_condition_read(&mut slot, 0x1000);
+        assert!(slot.is_none());
+    }
 
     #[test]
     fn only_granted_weapons_are_allowed() {
