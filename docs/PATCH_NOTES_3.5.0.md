@@ -13,7 +13,7 @@
 - **Crashes.** Fixed a crash when a car you were sitting in was deleted (for example with `/dv`).
 - **Quitting.** Fixed a case where closing the server browser or using `quit` or `storymode` in F8 could leave the game running in the background.
 - **Scripts that sometimes failed.** Client scripts now call game functions reliably. Before, many direct game calls from scripts failed without an error after the first few seconds, which made some features work only some of the time.
-- **Anonymous bug reports.** The launcher asks once whether to send anonymous reports when the game or a script breaks. A report holds the error, the last two minutes of the log, the resources in use and basic PC facts, with no name, IP address or server address. Turn it on or off any time in Settings under Help.
+- **Anonymous bug reports.** The launcher asks once whether to send anonymous reports when the game or a script breaks. A report holds the error, the last two minutes of the log, the resources in use and basic PC facts, with no name, IP address or server address. Errors inside in-game menus and other NUI pages are included. Turn it on or off any time in Settings under Help.
 
 ## Server owners
 
@@ -45,7 +45,6 @@
 
 ## Known issues
 
-- **Bug reports from NUI pages.** Errors inside in-game NUI pages are not yet included in bug reports.
 
 - **Startup crashes.** This release includes an attempted fix for a crash while loading the world. Please report it if it happens again.
 - **Armor.** Scripts cannot yet give armor to a player who wears no armor pieces.
