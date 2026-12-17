@@ -1076,6 +1076,95 @@ Stops showing a DUI on its world quad.
 ClearDuiWorldQuad(dui)
 ```
 
+### `SendDuiMouseMove(dui: integer, x: integer, y: integer) -> nil` (`client`)
+
+Moves the mouse over a DUI page of this resource, in the page's own pixels (pointer and mouse move events in the page). The DUI id or its GetDuiHandle string.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+| `x` | `integer` | Page x in CSS pixels. |
+| `y` | `integer` | Page y in CSS pixels. |
+
+```lua
+SendDuiMouseMove(dui, 320, 180)
+```
+
+### `SendDuiMouseDown(dui: integer, button?: string) -> nil` (`client`)
+
+Presses a mouse button over a DUI page of this resource at the last SendDuiMouseMove position.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+| `button?` | `string` | 'left' (default), 'middle' or 'right'. |
+
+```lua
+SendDuiMouseDown(dui, 'left')
+```
+
+### `SendDuiMouseUp(dui: integer, button?: string) -> nil` (`client`)
+
+Releases a mouse button over a DUI page of this resource (a down then up makes a click).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+| `button?` | `string` | 'left' (default), 'middle' or 'right'. |
+
+```lua
+SendDuiMouseUp(dui, 'left')
+```
+
+### `SendDuiMouseWheel(dui: integer, deltaY: integer, deltaX?: integer) -> nil` (`client`)
+
+Scrolls the mouse wheel over a DUI page of this resource, in pixels.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `dui` | `integer` | DUI id from CreateDui. |
+| `deltaY` | `integer` | Vertical scroll in pixels (positive scrolls down). |
+| `deltaX?` | `integer` | Horizontal scroll in pixels. |
+
+```lua
+SendDuiMouseWheel(dui, 120)
+```
+
+### `DrawSpritePoly(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, x3: number, y3: number, z3: number, r: integer, g: integer, b: integer, a: integer, txd: string, name: string, u1: number, v1: number, w1: number, u2: number, v2: number, w2: number, u3: number, v3: number, w3: number) -> nil` (`client`)
+
+Draws one textured world triangle this tick. Only DUI textures for now: two triangles of the same texture whose texture coordinates together reach the four page corners show the page on that quad, projected with the live camera (the page follows the texture coordinates, so a mirrored mesh still reads the right way). Call both triangles every tick (Wait(0) loop). Drawn over the world (no depth test yet).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `x1` | `number` | Vertex 1 world X. |
+| `y1` | `number` | Vertex 1 world Y. |
+| `z1` | `number` | Vertex 1 world Z. |
+| `x2` | `number` | Vertex 2 world X. |
+| `y2` | `number` | Vertex 2 world Y. |
+| `z2` | `number` | Vertex 2 world Z. |
+| `x3` | `number` | Vertex 3 world X. |
+| `y3` | `number` | Vertex 3 world Y. |
+| `z3` | `number` | Vertex 3 world Z. |
+| `r` | `integer` | Red (ignored). |
+| `g` | `integer` | Green (ignored). |
+| `b` | `integer` | Blue (ignored). |
+| `a` | `integer` | Alpha (ignored). |
+| `txd` | `string` | Texture dictionary. |
+| `name` | `string` | Texture name. |
+| `u1` | `number` | Vertex 1 texture U (0..1). |
+| `v1` | `number` | Vertex 1 texture V (0..1). |
+| `w1` | `number` | Vertex 1 texture W (ignored). |
+| `u2` | `number` | Vertex 2 texture U (0..1). |
+| `v2` | `number` | Vertex 2 texture V (0..1). |
+| `w2` | `number` | Vertex 2 texture W (ignored). |
+| `u3` | `number` | Vertex 3 texture U (0..1). |
+| `v3` | `number` | Vertex 3 texture V (0..1). |
+| `w3` | `number` | Vertex 3 texture W (ignored). |
+
+```lua
+DrawSpritePoly(tl.x, tl.y, tl.z, tr.x, tr.y, tr.z, br.x, br.y, br.z, 255, 255, 255, 255, 'my_tv', 'screen', 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+```
+
 ## Database
 
 ### `DbQuery(sql: string, params?: any[]) -> table[]` (`server`)
@@ -1994,7 +2083,7 @@ Registers a client Lua handler invoked when this resource's sandboxed NUI page p
 | Parameter | Type | Description |
 |---|---|---|
 | `name` | `string` | Callback identifier (`[a-zA-Z0-9_:-]`, 1..=64 bytes). |
-| `handler` | `fun(data: table, cb: fun(reply: any))` | Lua handler receiving parsed JSON payload and reply callback `cb(table)`. |
+| `handler` | `fun(data: table, cb: fun(reply: any))` | Lua handler receiving the parsed JSON payload and the reply callback `cb(table)`. Call `cb` once, now or later (for example after a server reply); the page's `fetch` waits for it. If `cb` is never called, the page gets `{}` once `cb` is collected. With callback strict mode on (the default, `[nui] callback_strict_mode`), only this resource's own page can call it; other pages get HTTP 403 with an empty body. |
 
 ```lua
 RegisterNUICallback('ui:close', function(data, cb) SetNuiFocus(false, false); cb({ ok = true }) end)

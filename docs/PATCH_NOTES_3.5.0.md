@@ -25,7 +25,7 @@
 - **Vehicle fires.** A burning car becomes a wreck after five seconds by default. Set `vehicle_burn_seconds` to a positive whole number to change the delay for new fires. Use `setr vehicle_fire_copies false` to turn off flames on other players' screens.
 - **Projectiles.** Nearby players see short-lived markers for thrown or fired items. The markers do no damage. Use `setr sync_projectiles false` to disable them.
 - **New roleplay servers.** `americasm-cli init --template roleplay` now sets `[scripting] watchdog_hard_us = 8000`, so building the database on the first start no longer stops asx-core on a slow machine. If a new roleplay server says asx-core was quarantined on its first start, add that setting to its `server.toml`.
-- **NUI pages.** Players load up to 64 resource NUI pages at once (was 16). Change the limit with `setr nui_max_frames <1-256>`. A resource over the limit shows a warning in F8.
+- **NUI pages.** There is no limit on resource NUI pages any more (was 16). Each page runs on its own origin with its own storage, and a page can load on first use (`[nui] lazy = true`). A server can still set a limit with `setr nui_max_frames <1-256>`. A resource over that limit shows a warning in F8.
 - **Upgrading.** The character changes update the database schema from 11 to 12. Before it upgrades, the server saves a copy of the old database next to it as `americasm.db.before-v12.bak`, and it does not start if it cannot save that copy. Keep your own backups too.
 
 ## Resource developers

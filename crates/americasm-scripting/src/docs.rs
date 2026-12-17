@@ -2479,7 +2479,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             ApiParamDoc {
                 name: "handler",
                 lua_type: "fun(data: table, cb: fun(reply: any))",
-                description: "Lua handler receiving parsed JSON payload and reply callback `cb(table)`.",
+                description: "Lua handler receiving the parsed JSON payload and the reply callback `cb(table)`. Call `cb` once, now or later (for example after a server reply); the page's `fetch` waits for it. If `cb` is never called, the page gets `{}` once `cb` is collected. With callback strict mode on (the default, `[nui] callback_strict_mode`), only this resource's own page can call it; other pages get HTTP 403 with an empty body.",
             },
         ],
         returns: "boolean",
@@ -4146,6 +4146,210 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         params: &[DUI_PARAM],
         returns: "nil",
         example: "ClearDuiWorldQuad(dui)",
+    },
+    ApiDocEntry {
+        name: "SendDuiMouseMove",
+        category: "DUI",
+        side: "client",
+        summary: "Moves the mouse over a DUI page of this resource, in the page's own pixels (pointer and mouse move events in the page). The DUI id or its GetDuiHandle string.",
+        params: &[
+            DUI_PARAM,
+            ApiParamDoc {
+                name: "x",
+                lua_type: "integer",
+                description: "Page x in CSS pixels.",
+            },
+            ApiParamDoc {
+                name: "y",
+                lua_type: "integer",
+                description: "Page y in CSS pixels.",
+            },
+        ],
+        returns: "nil",
+        example: "SendDuiMouseMove(dui, 320, 180)",
+    },
+    ApiDocEntry {
+        name: "SendDuiMouseDown",
+        category: "DUI",
+        side: "client",
+        summary: "Presses a mouse button over a DUI page of this resource at the last SendDuiMouseMove position.",
+        params: &[
+            DUI_PARAM,
+            ApiParamDoc {
+                name: "button?",
+                lua_type: "string",
+                description: "'left' (default), 'middle' or 'right'.",
+            },
+        ],
+        returns: "nil",
+        example: "SendDuiMouseDown(dui, 'left')",
+    },
+    ApiDocEntry {
+        name: "SendDuiMouseUp",
+        category: "DUI",
+        side: "client",
+        summary: "Releases a mouse button over a DUI page of this resource (a down then up makes a click).",
+        params: &[
+            DUI_PARAM,
+            ApiParamDoc {
+                name: "button?",
+                lua_type: "string",
+                description: "'left' (default), 'middle' or 'right'.",
+            },
+        ],
+        returns: "nil",
+        example: "SendDuiMouseUp(dui, 'left')",
+    },
+    ApiDocEntry {
+        name: "SendDuiMouseWheel",
+        category: "DUI",
+        side: "client",
+        summary: "Scrolls the mouse wheel over a DUI page of this resource, in pixels.",
+        params: &[
+            DUI_PARAM,
+            ApiParamDoc {
+                name: "deltaY",
+                lua_type: "integer",
+                description: "Vertical scroll in pixels (positive scrolls down).",
+            },
+            ApiParamDoc {
+                name: "deltaX?",
+                lua_type: "integer",
+                description: "Horizontal scroll in pixels.",
+            },
+        ],
+        returns: "nil",
+        example: "SendDuiMouseWheel(dui, 120)",
+    },
+    ApiDocEntry {
+        name: "DrawSpritePoly",
+        category: "DUI",
+        side: "client",
+        summary: "Draws one textured world triangle this tick. Only DUI textures for now: two triangles of the same texture whose texture coordinates together reach the four page corners show the page on that quad, projected with the live camera (the page follows the texture coordinates, so a mirrored mesh still reads the right way). Call both triangles every tick (Wait(0) loop). Drawn over the world (no depth test yet).",
+        params: &[
+            ApiParamDoc {
+                name: "x1",
+                lua_type: "number",
+                description: "Vertex 1 world X.",
+            },
+            ApiParamDoc {
+                name: "y1",
+                lua_type: "number",
+                description: "Vertex 1 world Y.",
+            },
+            ApiParamDoc {
+                name: "z1",
+                lua_type: "number",
+                description: "Vertex 1 world Z.",
+            },
+            ApiParamDoc {
+                name: "x2",
+                lua_type: "number",
+                description: "Vertex 2 world X.",
+            },
+            ApiParamDoc {
+                name: "y2",
+                lua_type: "number",
+                description: "Vertex 2 world Y.",
+            },
+            ApiParamDoc {
+                name: "z2",
+                lua_type: "number",
+                description: "Vertex 2 world Z.",
+            },
+            ApiParamDoc {
+                name: "x3",
+                lua_type: "number",
+                description: "Vertex 3 world X.",
+            },
+            ApiParamDoc {
+                name: "y3",
+                lua_type: "number",
+                description: "Vertex 3 world Y.",
+            },
+            ApiParamDoc {
+                name: "z3",
+                lua_type: "number",
+                description: "Vertex 3 world Z.",
+            },
+            ApiParamDoc {
+                name: "r",
+                lua_type: "integer",
+                description: "Red (ignored).",
+            },
+            ApiParamDoc {
+                name: "g",
+                lua_type: "integer",
+                description: "Green (ignored).",
+            },
+            ApiParamDoc {
+                name: "b",
+                lua_type: "integer",
+                description: "Blue (ignored).",
+            },
+            ApiParamDoc {
+                name: "a",
+                lua_type: "integer",
+                description: "Alpha (ignored).",
+            },
+            ApiParamDoc {
+                name: "txd",
+                lua_type: "string",
+                description: "Texture dictionary.",
+            },
+            ApiParamDoc {
+                name: "name",
+                lua_type: "string",
+                description: "Texture name.",
+            },
+            ApiParamDoc {
+                name: "u1",
+                lua_type: "number",
+                description: "Vertex 1 texture U (0..1).",
+            },
+            ApiParamDoc {
+                name: "v1",
+                lua_type: "number",
+                description: "Vertex 1 texture V (0..1).",
+            },
+            ApiParamDoc {
+                name: "w1",
+                lua_type: "number",
+                description: "Vertex 1 texture W (ignored).",
+            },
+            ApiParamDoc {
+                name: "u2",
+                lua_type: "number",
+                description: "Vertex 2 texture U (0..1).",
+            },
+            ApiParamDoc {
+                name: "v2",
+                lua_type: "number",
+                description: "Vertex 2 texture V (0..1).",
+            },
+            ApiParamDoc {
+                name: "w2",
+                lua_type: "number",
+                description: "Vertex 2 texture W (ignored).",
+            },
+            ApiParamDoc {
+                name: "u3",
+                lua_type: "number",
+                description: "Vertex 3 texture U (0..1).",
+            },
+            ApiParamDoc {
+                name: "v3",
+                lua_type: "number",
+                description: "Vertex 3 texture V (0..1).",
+            },
+            ApiParamDoc {
+                name: "w3",
+                lua_type: "number",
+                description: "Vertex 3 texture W (ignored).",
+            },
+        ],
+        returns: "nil",
+        example: "DrawSpritePoly(tl.x, tl.y, tl.z, tr.x, tr.y, tr.z, br.x, br.y, br.z, 255, 255, 255, 255, 'my_tv', 'screen', 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0)",
     },
     // ---- Drawing: per-frame HUD text and boxes (client) ----
     ApiDocEntry {
