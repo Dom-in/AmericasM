@@ -1575,6 +1575,7 @@ resolve = "direct"
 offset = 0
 tier = "optional"
 
+# Expected on b99f876b: rva 0x4E258F0.
 [[signatures]]
 name = "entity_frag_inst"
 pattern = "56 48 83 EC 20 0F B6 41 30 48 89 CE 24 FE"
@@ -1582,6 +1583,7 @@ resolve = "direct"
 offset = 0
 tier = "optional"
 
+# Expected on b99f876b: rva 0x2696E20.
 [[signatures]]
 name = "frag_break_all_groups"
 pattern = "41 57 41 56 41 54 56 57 55 53 48 81 EC 80 00 00 00 C5 F8 29 74 24 70 48 BF 00 00 00 00 FF FF FF FF"
