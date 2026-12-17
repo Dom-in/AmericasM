@@ -17620,7 +17620,12 @@ impl Server {
                 }
 
                 // Facets of entities that just came into view (`V4_FACETS`).
+                // Paced through the script backlog: many dented cars at once must not overflow
+                // the viewer's reliable window (a full backlog drops, it never disconnects).
                 if lmp3_caps.contains(Lmp3Capabilities::V4_FACETS) {
+                    let disabled = self
+                        .get_convar(americasm_proto::facet::DISABLED_FACETS_CONVAR)
+                        .unwrap_or_default();
                     let mut replay = Vec::new();
                     for &ent_id in &delta.entered {
                         if (ent_id & PLAYER_SCOPE_TAG) == 0 {
@@ -17629,13 +17634,13 @@ impl Server {
                             ));
                         }
                     }
+                    replay.retain(|d| {
+                        americasm_proto::facet::spec(d.facet).is_some_and(|spec| {
+                            !americasm_proto::facet::is_disabled(&disabled, spec.name)
+                        })
+                    });
                     for batch in americasm_proto::facet::batches(replay) {
-                        let _ = self.queue_client_reliable(
-                            observer,
-                            ReliableLane::StateBags,
-                            ReliableMsg::Facets(batch),
-                            now,
-                        );
+                        self.queue_script_event(observer, ReliableMsg::Facets(batch), now);
                     }
                 }
 
@@ -19480,12 +19485,7 @@ impl Server {
             .collect();
         for (peer_id, deltas) in per_peer {
             for batch in batches(deltas) {
-                let _ = self.queue_client_reliable(
-                    peer_id,
-                    ReliableLane::StateBags,
-                    ReliableMsg::Facets(batch),
-                    now,
-                );
+                self.queue_script_event(peer_id, ReliableMsg::Facets(batch), now);
             }
         }
     }

@@ -4122,7 +4122,10 @@ impl StandaloneWorldSync {
             }
             if due {
                 let want = assemble(transport.facet_subs(target, FACET_VEH_DEFORM));
-                copy.key = unsafe { deform::write_offsets(base, cv, rv.veh_ptr, &want) };
+                // A copy that cannot take the dents (no cage, other size) keeps its current key,
+                // so it is retried only when the engine changes it, not every second.
+                copy.key = unsafe { deform::write_offsets(base, cv, rv.veh_ptr, &want) }
+                    .or_else(|| unsafe { deform::cage_key(base, cv, rv.veh_ptr) });
                 copy.veh_ptr = rv.veh_ptr;
                 copy.rev = rev;
                 copy.next_ms = now_ms + deform::RECHECK_MS;
