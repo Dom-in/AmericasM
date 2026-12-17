@@ -4,7 +4,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_browser::{ApplicationStatus, FormFieldType};
 use americasm_installer::hub::HubServerEntry;
-use americasm_installer::hub::language::{LANGUAGE_FILTERS, language_chip, language_detail};
+use americasm_installer::hub::language::{
+    LANGUAGE_FILTERS, language_chip, language_country, language_detail,
+};
 use americasm_installer::hub::alerts::{
     AlertBannerViewModel, AvailabilityAlertKind, JoinConfirmationViewModel,
 };
@@ -2903,6 +2905,12 @@ fn detail(st: &mut State, g: &mut Gfx, y0: f32) -> f32 {
         }
         None => {}
     }
+    facts.push(sep.clone());
+    facts.push((
+        language_country(e.locale.as_deref()),
+        TEXT_2,
+        Weight::Regular,
+    ));
     if trust.verified_identity {
         facts.push(sep.clone());
         facts.push(("Verified".to_owned(), OK, Weight::Regular));
