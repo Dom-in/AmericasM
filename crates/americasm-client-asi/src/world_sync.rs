@@ -16,6 +16,7 @@ pub(crate) mod local_state;
 pub(crate) mod remote_ped;
 pub(crate) mod server_ped_bodies;
 pub(crate) mod sp_suppression;
+mod task_anim;
 pub(crate) mod vehicle_seats;
 
 pub use self::local_state::{
@@ -3588,6 +3589,7 @@ pub struct StandaloneWorldSync {
     /// building with the player seated in it.
     own_veh_place: Option<OwnVehPlace>,
     emotes: RemoteEmoteTracker,
+    task_anims: task_anim::TaskAnimations,
     applied_appearances: HashMap<PlayerId, String>,
     local_appearance_ped_ptr: usize,
     wardrobe_mgr: crate::metaped_wardrobe::MetaPedWardrobeManager,
@@ -4949,10 +4951,13 @@ impl StandaloneWorldSync {
     /// Queues an inbound or local [`AnimSync`] emote update to apply on the main script tick thread.
     /// Flags of the emote `player` is playing, if any.
     pub fn active_emote_flags(&self, player: PlayerId) -> Option<u32> {
-        self.emotes.active_flags(player)
+        self.task_anims
+            .flags(player)
+            .or_else(|| self.emotes.active_flags(player))
     }
 
     pub fn queue_anim_sync(&mut self, anim: AnimSync) {
+        self.task_anims.interrupt(anim.player_id);
         self.emotes.queue_anim_sync(anim);
     }
 
@@ -4961,10 +4966,12 @@ impl StandaloneWorldSync {
     // the script thread before any replacement clips, even if the
     // bounded play queue fills up in the meantime.
     pub(crate) fn interrupt_emote(&mut self, player_id: PlayerId) {
+        self.task_anims.interrupt(player_id);
         self.emotes.interrupt_emote(player_id);
     }
 
     pub(crate) fn clear_ped_emotes(&mut self, player_id: PlayerId) {
+        self.task_anims.forget(player_id);
         self.emotes.clear_ped_emotes(player_id);
     }
 
@@ -5443,7 +5450,8 @@ impl StandaloneWorldSync {
                 seat_try_some: av.seat_try.is_some(),
                 exit_retry_some: av.exit_retry.is_some(),
                 seat_fence_holds: self.seat_fence.holds(body),
-                emote_active: self.emotes.contains_active(pid),
+                emote_active: self.emotes.contains_active(pid)
+                    || self.task_anims.remote_playing(pid),
                 height_jumping: av.height.is_jumping(),
                 loco_active_move_task: av.loco.active_move_task,
                 loco_gait_idle: av.loco.last_gait == crate::locomotion::GaitTier::Idle,
@@ -6149,8 +6157,6 @@ impl StandaloneWorldSync {
             |pid| Some(pid) == local_player_id || avatars.contains_key(&pid),
             |pid| remote_players.iter().any(|(rpid, _)| *rpid == pid),
         );
-        // Start emote clips whose set streamed in; keep playing ones updated.
-        unsafe { crate::emote_clip::tick(Instant::now()) };
 
         // 7. Reconcile replicated `WorldProp` and `ServerPed` entries strictly for the local
         //    player's authoritative routing bucket so zero solid cross-world ghost props leak (S10).
@@ -7024,6 +7030,7 @@ impl StandaloneWorldSync {
         self.pending_remote_shots.clear();
         self.remote_shot_counts.clear();
         self.emotes.clear();
+        self.task_anims = task_anim::TaskAnimations::default();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.wardrobe_mgr.clear();
@@ -7582,6 +7589,7 @@ impl StandaloneWorldSync {
         self.pending_remote_shots.clear();
         self.remote_shot_counts.clear();
         self.emotes.clear();
+        self.task_anims = task_anim::TaskAnimations::default();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.wardrobe_mgr.clear();
@@ -21343,6 +21351,22 @@ mod layout_tests {
         ped[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4].copy_from_slice(&av.handle.to_ne_bytes());
         assert!(is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable));
         av
+    }
+
+    #[test]
+    fn task_anim_refuses_recycled_unready_or_downed_copies() {
+        let mut body = [0u8; 256];
+        let mut avatar = attached_avatar(Instant::now(), &mut body, (NetEntityId(9), 1, 0), true);
+        assert!(avatar.accepts_task_anim());
+        avatar.downed = true;
+        assert!(!avatar.accepts_task_anim());
+        avatar.downed = false;
+        avatar.missing_comps = 1;
+        assert!(!avatar.accepts_task_anim());
+        avatar.missing_comps = 0;
+        body[ENTITY_HANDLE_OFF] ^= 1;
+        assert!(!avatar.accepts_task_anim());
+        std::hint::black_box(&body);
     }
 
     #[test]

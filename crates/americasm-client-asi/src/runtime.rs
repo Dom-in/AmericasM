@@ -6932,6 +6932,7 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
     let local_pid = rt.transport.local_player_id().unwrap_or(PlayerId::NONE);
     for op in flush.client_world_ops {
         match op {
+            ClientWorldOp::PlayTaskAnim(anim) => rt.world_sync.queue_task_anim(local_pid, anim),
             ClientWorldOp::PlayEmote {
                 dict_hash,
                 clip_hash,
@@ -7028,6 +7029,9 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
 
 /// Stops the local player's emote here and for everyone nearby.
 fn stop_local_emote(rt: &mut AsiRuntime, local_pid: PlayerId) {
+    if rt.world_sync.stop_task_anim(local_pid) {
+        return;
+    }
     let anim = AnimSync {
         player_id: local_pid,
         dict_hash: 0,
@@ -12063,6 +12067,15 @@ fn run_script_tick_inner(paused: bool) {
                     control_env,
                     now,
                 );
+                if title.world_sync.is_some() {
+                    rt_ref.world_sync.sync_task_animations(
+                        title,
+                        &mut rt_ref.transport,
+                        local_ped,
+                        now,
+                    );
+                    crate::emote_clip::tick(Instant::now());
+                }
             }
             let local_drives = rt_ref.world_seat(local_veh_ptr, lp.seat_idx).drives();
             // SAFETY: running on main script tick thread with valid `title`.

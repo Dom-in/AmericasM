@@ -972,6 +972,9 @@ impl BridgeState {
         }
         for (res, op) in self.client_world_ops.drain(..) {
             match op {
+                ClientWorldOp::PlayTaskAnim(anim) => {
+                    let _ = host.play_task_anim(&res, anim)?;
+                }
                 ClientWorldOp::PlayEmote {
                     dict_hash,
                     clip_hash,
@@ -7034,12 +7037,42 @@ impl LuaScriptRuntime {
                     "PlayEmote",
                     lua.create_function(
                         move |_,
-                              (raw_dict, raw_clip, flags, prop_spec): (
+                              (raw_dict, raw_clip, flags, prop_spec, duration, blend_in): (
                             Value,
                             Value,
                             Option<i64>,
                             Option<Value>,
+                            Option<i32>,
+                            Option<f32>,
                         )| {
+                            if let Some(duration_ms) = duration {
+                                let (Some(dict), Some(clip)) =
+                                    (task_anim_name(&raw_dict), task_anim_name(&raw_clip))
+                                else {
+                                    return Ok(false);
+                                };
+                                let blend_in = blend_in.unwrap_or(4.0);
+                                if duration_ms < -1 || !blend_in.is_finite() {
+                                    return Ok(false);
+                                }
+                                let Ok(flags) = u32::try_from(flags.unwrap_or(1)) else {
+                                    return Ok(false);
+                                };
+                                let anim = americasm_proto::facet::PedAnim {
+                                    dict,
+                                    clip,
+                                    flags,
+                                    duration_ms,
+                                    blend_in,
+                                };
+                                let mut br = bridge.lock_recover();
+                                if br.client_world_ops.len() >= MAX_PENDING_OPS {
+                                    return Ok(false);
+                                }
+                                br.client_world_ops
+                                    .push((Arc::clone(&res), ClientWorldOp::PlayTaskAnim(anim)));
+                                return Ok(true);
+                            }
                             let Some(dict_hash) = parse_lua_hash_u32(raw_dict) else {
                                 return Ok(false);
                             };
@@ -10075,6 +10108,13 @@ fn joaat_hash_u32(name: &str) -> u32 {
     hash ^= hash >> 11;
     hash = hash.wrapping_add(hash << 15);
     hash
+}
+
+fn task_anim_name(value: &Value) -> Option<String> {
+    let name = value.as_str()?;
+    ((1..=americasm_proto::facet::ANIM_NAME_MAX).contains(&name.len())
+        && name.bytes().all(|byte| byte.is_ascii_graphic()))
+    .then(|| name.to_string())
 }
 
 fn parse_lua_hash_u32(v: Value) -> Option<u32> {

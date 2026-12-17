@@ -6617,6 +6617,67 @@ end)
 }
 
 #[test]
+fn task_play_anim_keeps_local_clip_parameters_and_explicit_stops() {
+    use americasm_scripting::{ClientWorldOp, LocalPlayerSnapshot};
+    let (dir, _) = make_resource("task_anim", "task-anim", "");
+    let compat =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/americasm-compat-fivem");
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"task-anim\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"shared.lua\", \"compat.lua\", \"install.lua\", \"test.lua\"]\n",
+    ).unwrap();
+    for (from, to) in [
+        ("shared/compat.lua", "shared.lua"),
+        ("client/compat.lua", "compat.lua"),
+        ("client/install.lua", "install.lua"),
+    ] {
+        fs::copy(compat.join(from), dir.join(to)).unwrap();
+    }
+    fs::write(
+        dir.join("test.lua"),
+        r#"
+local ped = PlayerPedId()
+assert(not TaskPlayAnim(ped + 1, "other", "base", 4, -4, 500, 32))
+assert(TaskPlayAnim(ped, "wave@set", "base", 2.5, -4, 850, 49))
+assert(StopAnimTask(ped, "wave@set", "base", -4))
+assert(not TaskPlayAnim(ped, string.rep("a", 64), "base", 4, -4, 100, 1))
+assert(not TaskPlayAnim(ped, "bad name", "base", 4, -4, 100, 1))
+assert(not TaskPlayAnim(ped, "set", "base", 4, -4, -2, 1))
+assert(not TaskPlayAnim(ped, "set", "base", 4, -4, -1, 0x100000000))
+assert(TaskPlayAnim(ped, "0xD90B970A", "0xC6E5A1DB", 4, -8, -1, 0x208000))
+assert(ClearPedTasks(ped))
+"#,
+    )
+    .unwrap();
+    let host = InMemoryHostApi::new();
+    let mut runtime = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    runtime.sync_local_player_snapshot(LocalPlayerSnapshot {
+        player_id: PlayerId(7),
+        ..LocalPlayerSnapshot::default()
+    });
+    runtime
+        .load_resource(&ResourceBundle::load_from_dir(&dir).unwrap(), &host)
+        .unwrap();
+    let ops = host.drain_client_world_ops();
+    assert_eq!(ops.len(), 4);
+    assert_eq!(
+        ops[0],
+        ClientWorldOp::PlayTaskAnim(americasm_proto::facet::PedAnim {
+            dict: "wave@set".into(),
+            clip: "base".into(),
+            flags: 49,
+            duration_ms: 850,
+            blend_in: 2.5,
+        })
+    );
+    assert!(matches!(ops[1], ClientWorldOp::StopEmote));
+    assert!(matches!(&ops[2], ClientWorldOp::PlayTaskAnim(anim)
+        if anim.duration_ms == -1 && anim.dict == "0xD90B970A" && anim.clip == "0xC6E5A1DB"));
+    assert!(matches!(ops[3], ClientWorldOp::StopEmote));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn compat_fivem_network_and_ped_predicates_handle_both_players_and_vehicles() {
     use americasm_scripting::{LocalPlayerSnapshot, ScriptVehicle};
     let compat_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
