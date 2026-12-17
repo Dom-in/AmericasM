@@ -18,7 +18,7 @@ pub enum LookAction {
     LoadThree,
 }
 
-// Codes contain wardrobe indices only. Resolve item hashes against the local catalogue.
+// Resolve item hashes against the local catalogue. Preserve AM1 when no part is overridden.
 fn encode(d: CreatorAppearanceDraft) -> String {
     let mut fields = vec![
         "AM1".to_owned(),
@@ -45,6 +45,11 @@ fn encode(d: CreatorAppearanceDraft) -> String {
     ] {
         fields.push(value.map_or_else(String::new, |v| v.to_string()));
     }
+    let parts = crate::metaped_wardrobe::part_settings(&d.body_controls);
+    if !parts.is_empty() {
+        fields[0] = "AM2".to_owned();
+        fields.push(americasm_proto::AppearanceSetting::list_to_text(&parts));
+    }
     fields.join("|")
 }
 
@@ -54,9 +59,11 @@ fn decode(code: &str) -> Option<CreatorAppearanceDraft> {
         return None;
     }
     let mut parts = code.split('|');
-    if parts.next()? != "AM1" {
-        return None;
-    }
+    let extended = match parts.next()? {
+        "AM1" => false,
+        "AM2" => true,
+        _ => return None,
+    };
     let mut draft = CreatorAppearanceDraft {
         ped_model: parts.next()?.parse().ok()?,
         hair_style: parts.next()?.parse().ok()?,
@@ -90,6 +97,13 @@ fn decode(code: &str) -> Option<CreatorAppearanceDraft> {
                 return None;
             }
             *field = Some(value);
+        }
+    }
+    if extended {
+        let settings = americasm_proto::AppearanceSetting::list_from_text(parts.next()?)?;
+        draft.body_controls = crate::metaped_wardrobe::body_parts(draft.ped_model, &settings);
+        if settings.is_empty() || draft.body_controls.iter().flatten().count() != settings.len() {
+            return None;
         }
     }
     parts.next().is_none().then_some(draft)
@@ -202,6 +216,7 @@ impl StandaloneOverlayUi {
                 next.body_muscle = source.body_muscle;
                 next.body_hip = source.body_hip;
                 next.body_shoulder = source.body_shoulder;
+                next.body_controls = source.body_controls;
             }
             LookAction::Clothes => {
                 next.top_drawable = source.top_drawable;
@@ -388,6 +403,25 @@ mod tests {
         for slot in 1..=2 {
             std::fs::remove_file(reopened.look_book.path(slot).unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn creator_body_settings_survive_copy_without_changing_old_codes() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.open_character_creator("Robin");
+        let original = encode(ui.creator_appearance);
+        assert!(original.starts_with("AM1|"));
+        let code = format!("{}|2:0,6:-300,9:1400", original.replacen("AM1", "AM2", 1));
+        assert!(ui.import_look(&code, LookAction::Clothes).is_some());
+        assert_eq!(encode(ui.creator_appearance), original);
+        assert!(ui.import_look(&code, LookAction::Body).is_some());
+        assert_eq!(encode(ui.creator_appearance), code);
+        for invalid in [",9:100", ",10:0", ",256:1", ",1:1501"] {
+            assert!(ui.import_look(&format!("{code}{invalid}"), LookAction::Paste).is_none());
+            assert_eq!(encode(ui.creator_appearance), code);
+        }
+        assert!(ui.import_look(&original, LookAction::Paste).is_some());
+        assert_eq!(encode(ui.creator_appearance), original);
     }
 
     #[test]
