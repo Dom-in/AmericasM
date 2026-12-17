@@ -2823,6 +2823,7 @@ pub struct AsiRuntime {
     last_error: Option<String>,
     scratch_remote_peds: Vec<(PlayerId, PlayerState)>,
     scratch_remote_vehs: Vec<(NetEntityId, VehicleState)>,
+    vehicle_fires: crate::vehicle_fire::VehicleFires,
     scratch_speaker_positions: HashMap<PlayerId, [f32; 3]>,
     scratch_speaker_cabins: HashMap<PlayerId, CabinAcousticState>,
     active_speakers: HashMap<PlayerId, SpeakerActivity>,
@@ -3509,6 +3510,7 @@ impl AsiRuntime {
     }
 
     fn clear_session_intents(&mut self) {
+        self.vehicle_fires = Default::default();
         self.local_health_server = SERVER_FULL_HEALTH;
         self.downed_after_respawn = false;
         self.reset_local_seat();
@@ -3848,6 +3850,7 @@ impl AsiRuntime {
             last_error: None,
             scratch_remote_peds: Vec::new(),
             scratch_remote_vehs: Vec::new(),
+            vehicle_fires: Default::default(),
             scratch_speaker_positions: HashMap::new(),
             scratch_speaker_cabins: HashMap::new(),
             active_speakers: HashMap::new(),
@@ -11838,6 +11841,12 @@ fn run_script_tick_inner(paused: bool) {
                     local_ped,
                     local_veh_ptr,
                     lp.veh_net_id,
+                );
+                rt_ref.vehicle_fires.sync(
+                    &handles.vehicles,
+                    local_drives.then_some(lp.veh_net_id),
+                    &mut rt_ref.transport,
+                    now,
                 );
                 rt_ref.resources.set_entity_handles(handles);
             }
