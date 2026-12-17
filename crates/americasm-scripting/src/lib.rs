@@ -528,6 +528,14 @@ pub trait ScriptHostApi: Send + Sync {
         Ok(false)
     }
 
+    fn play_task_anim(
+        &self,
+        _resource: &str,
+        _anim: americasm_proto::facet::PedAnim,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
     /// Stops any active synced emote on the local player.
     fn stop_emote(&self, _resource: &str) -> Result<bool, ScriptError> {
         Ok(false)

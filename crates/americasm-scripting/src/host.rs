@@ -377,6 +377,7 @@ pub struct ScriptWorldText {
 /// Queued client-side 3D world interaction / emote / shop appearance mutation emitted by client Lua.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientWorldOp {
+    PlayTaskAnim(americasm_proto::facet::PedAnim),
     PlayEmote {
         dict_hash: u32,
         clip_hash: u32,
@@ -2380,6 +2381,19 @@ impl ScriptHostApi for InMemoryHostApi {
                 prop_model,
             });
         }
+        Ok(true)
+    }
+
+    fn play_task_anim(
+        &self,
+        _resource: &str,
+        anim: americasm_proto::facet::PedAnim,
+    ) -> Result<bool, ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.client_world_ops.len() >= 128 {
+            return Ok(false);
+        }
+        st.client_world_ops.push(ClientWorldOp::PlayTaskAnim(anim));
         Ok(true)
     }
 

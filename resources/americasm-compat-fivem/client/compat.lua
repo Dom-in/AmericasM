@@ -71,7 +71,7 @@ end
 --- `TaskPlayAnim(ped, dict, clip, blendIn, blendOut, duration, flag, ...)` for the local ped:
 --- plays through the synced emote system, so other players see it too. Other peds are not
 --- driven from client scripts here.
-function Compat.TaskPlayAnim(ped, dict, clip, _blendIn, _blendOut, _duration, flag)
+function Compat.TaskPlayAnim(ped, dict, clip, blendIn, _blendOut, duration, flag)
     if not isLocalPed(ped) then
         Compat.Unsupported("TaskPlayAnim on another ped", "only the local player's ped plays animations from client scripts")
         return false
@@ -79,7 +79,10 @@ function Compat.TaskPlayAnim(ped, dict, clip, _blendIn, _blendOut, _duration, fl
     if type(PlayEmote) ~= "function" then
         return false
     end
-    return PlayEmote(dict, clip, math.tointeger(tonumber(flag)) or 1) == true
+    if type(dict) == "number" then dict = tostring(dict) end
+    if type(clip) == "number" then clip = tostring(clip) end
+    return PlayEmote(dict, clip, math.tointeger(tonumber(flag)) or 1, nil,
+        math.tointeger(tonumber(duration)) or -1, tonumber(blendIn) or 4.0) == true
 end
 
 --- `ClearPedTasks` / `ClearPedTasksImmediately` / `StopAnimTask` for the local ped.
