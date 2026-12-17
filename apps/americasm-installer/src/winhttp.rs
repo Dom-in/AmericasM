@@ -609,7 +609,7 @@ pub fn https_post_json(
                 "failed to query HTTPS status code".to_owned(),
             ));
         }
-        if !matches!(status, 200 | 201 | 202) {
+        if !matches!(status, 200..=202) {
             return Err(InstallerError::Manifest(format!(
                 "{} answered HTTP {status}",
                 parsed.host

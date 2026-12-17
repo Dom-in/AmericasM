@@ -961,16 +961,19 @@ pub fn build_report(
         None => j.push_str("\"crash_log\":null"),
     }
     j.push('}');
-    while j.len() > MAX_REPORT_BYTES {
-        // Too big: drop the context, then the crash log tail.
+    if j.len() > MAX_REPORT_BYTES {
+        // Too big: drop the context, then the crash log tail, then problems. A report that is
+        // still too big with nothing left to drop is not sent.
         let mut smaller = scan.clone();
         if !smaller.context.is_empty() {
             let keep = smaller.context.len() / 2;
             smaller.context.drain(..smaller.context.len() - keep);
         } else if smaller.crash_log.is_some() {
             smaller.crash_log = None;
-        } else {
+        } else if !smaller.problems.is_empty() {
             smaller.problems.truncate(smaller.problems.len() / 2);
+        } else {
+            return None;
         }
         return build_report(&smaller, report_id, launcher_version, now);
     }
@@ -1220,7 +1223,7 @@ mod tests {
             last_log_ts: "2026-12-17T11:00:00.000Z".to_owned(),
             last_crash_mtime: 0,
         };
-        let s = scan(&st, &[log.clone()], &[], &[]);
+        let s = scan(&st, std::slice::from_ref(&log), &[], &[]);
         assert_eq!(s.problems.len(), 3, "{:?}", s.problems);
         assert_eq!(s.problems[0].count, 2);
         assert_eq!(s.problems[0].kind, ProblemKind::Script);
@@ -1253,7 +1256,7 @@ mod tests {
             consent: Consent::Yes,
             ..BugReportSettings::default()
         };
-        let s = scan(&st, &[], &[c.clone()], &[]);
+        let s = scan(&st, &[], std::slice::from_ref(&c), &[]);
         assert_eq!(s.problems[0].kind, ProblemKind::Crash);
         assert!(s.crash_log.is_some());
         let st2 = BugReportSettings {
@@ -1275,13 +1278,13 @@ mod tests {
         )
         .unwrap();
         // No answer yet: nothing happens.
-        let r = run_once(&app, &[log.clone()], &[], &|_| Ok(()));
+        let r = run_once(&app, std::slice::from_ref(&log), &[], &|_| Ok(()));
         assert_eq!(r, RunOutcome::default());
         let mut s = BugReportSettings::default();
         s.set_consent(true, "2026-12-17T11:00:00.000Z", 0);
         s.save(&app).unwrap();
         // Send fails: report stays queued.
-        let r = run_once(&app, &[log.clone()], &[], &|_| Err("offline".into()));
+        let r = run_once(&app, std::slice::from_ref(&log), &[], &|_| Err("offline".into()));
         assert_eq!((r.found, r.sent, r.still_queued), (1, 0, 1));
         // Next start sends it; the line isn't reported twice.
         let sent = std::cell::RefCell::new(Vec::new());
