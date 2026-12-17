@@ -2,7 +2,7 @@
 //! value for late viewers and the relay sequence. Authority and recipients live in `server.rs`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use americasm_proto::PlayerId;
 use americasm_proto::facet::{FacetDelta, FacetId, FacetSpec, FacetTarget};
@@ -16,6 +16,7 @@ struct Stored {
     seq: u32,
     epoch: u32,
     bytes: Vec<u8>,
+    at: Instant,
 }
 
 /// Why a delta was not stored.
@@ -81,6 +82,7 @@ impl FacetStore {
                     seq: d.seq,
                     epoch: d.epoch,
                     bytes: d.payload.clone(),
+                    at: now,
                 },
             );
         }
@@ -89,9 +91,32 @@ impl FacetStore {
 
     /// Every stored change for `target`, for a player who just started seeing it.
     pub fn replay(&self, target: FacetTarget) -> Vec<FacetDelta> {
+        self.replay_where(|t| t == target)
+    }
+
+    /// Every stored change, for a player who just entered this store's routing bucket.
+    pub fn replay_all(&self) -> Vec<FacetDelta> {
+        self.replay_where(|_| true)
+    }
+
+    /// How many targets have a stored value.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Whether `target` has a stored value of `facet`.
+    pub fn contains(&self, target: FacetTarget, facet: FacetId) -> bool {
+        self.values.contains_key(&(target, facet))
+    }
+
+    fn replay_where(&self, keep: impl Fn(FacetTarget) -> bool) -> Vec<FacetDelta> {
         self.values
             .iter()
-            .filter(|((t, _), _)| *t == target)
+            .filter(|((t, _), _)| keep(*t))
             .flat_map(|((t, facet), subs)| {
                 subs.iter().map(|(sub, v)| FacetDelta {
                     target: *t,
@@ -103,6 +128,15 @@ impl FacetStore {
                 })
             })
             .collect()
+    }
+
+    /// Forgets values older than `ttl`. Players who already have them keep them; later viewers
+    /// do not get them, and a new change of the same key is stored again.
+    pub fn expire(&mut self, now: Instant, ttl: Duration) {
+        self.values.retain(|_, subs| {
+            subs.retain(|_, v| now.saturating_duration_since(v.at) < ttl);
+            !subs.is_empty()
+        });
     }
 
     /// Forgets everything about a target that no longer exists.
@@ -150,6 +184,21 @@ mod tests {
         assert!(store.apply(spec, b, delta(2, Vec::new()), now).is_ok());
         assert!(store.replay(FacetTarget::Entity(NetEntityId(7))).is_empty());
         assert_eq!(store.apply(spec, b, delta(3, Vec::new()), now), Err(FacetDrop::Same));
+    }
+
+    #[test]
+    fn expire_forgets_old_values_only() {
+        let spec = spec(FACET_VEH_DEFORM).unwrap();
+        let t0 = Instant::now();
+        let mut store = FacetStore::default();
+        store.apply(spec, PlayerId(1), delta(1, vec![1]), t0).unwrap();
+        let ttl = Duration::from_secs(60);
+        store.expire(t0 + Duration::from_secs(59), ttl);
+        assert_eq!(store.len(), 1);
+        store.expire(t0 + ttl, ttl);
+        assert!(store.is_empty());
+        // The same value is new again.
+        assert!(store.apply(spec, PlayerId(1), delta(2, vec![1]), t0 + ttl).is_ok());
     }
 
     #[test]

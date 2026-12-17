@@ -3495,6 +3495,11 @@ pub struct StandaloneWorldSync {
     deform_sent: HashMap<NetEntityId, deform::DeformSent>,
     /// Dents written into each copy of another player's car.
     deform_copies: HashMap<NetEntityId, deform::DeformCopy>,
+    /// Broken map props (see [`Self::sync_world_props`]).
+    prop_sync: crate::prop_sync::PropSync,
+    /// Facet revision last read for props, and the prop keys already handed to `prop_sync`.
+    prop_rev: Option<u32>,
+    prop_known: HashSet<u64>,
     condition_epoch: Option<Instant>,
     /// Car look sync: when each car's look is next checked, and the copy it was planned for.
     look_next_check: HashMap<NetEntityId, (u64, u32)>,
@@ -4047,6 +4052,63 @@ impl StandaloneWorldSync {
             copy.applied(want, &ops);
         }
         unsafe { self.sync_vehicle_deform(base, cv, reading, remote_vehicles, transport, now_ms) };
+    }
+
+    /// Broken map props (`world.prop` facet, `V4_FACETS`): a break seen here is sent, and every
+    /// break the server keeps for our routing bucket is put on the prop whenever it streams in.
+    /// A bucket or session change forgets the old bucket's breaks.
+    ///
+    /// # Safety
+    /// Main script thread only, while `base`/`w3d` describe the running game.
+    pub unsafe fn sync_world_props(
+        &mut self,
+        base: usize,
+        w3d: &ResolvedWorld3dSync,
+        transport: &mut americasm_proto::ClientTransport,
+        now: Instant,
+    ) {
+        use americasm_proto::facet::{
+            FACET_WORLD_PROP, FacetDelta, FacetTarget, decode_prop, encode_prop, prop_key,
+        };
+        if !transport
+            .negotiated_lmp3_caps()
+            .contains(americasm_proto::lmp3::Lmp3Capabilities::V4_FACETS)
+        {
+            return;
+        }
+        let rev = transport.facets_rev();
+        if self.prop_rev != Some(rev) {
+            self.prop_rev = Some(rev);
+            let values = transport.world_facets(FACET_WORLD_PROP);
+            if self
+                .prop_known
+                .iter()
+                .any(|k| !values.iter().any(|(key, _)| key == k))
+            {
+                self.prop_sync = Default::default();
+                self.prop_known.clear();
+            }
+            for (key, bytes) in values {
+                if self.prop_known.insert(key)
+                    && let Some((model, pos)) = decode_prop(bytes)
+                {
+                    self.prop_sync.queue_remote(model, pos, now);
+                }
+            }
+        }
+        let deltas: Vec<FacetDelta> = unsafe { self.prop_sync.tick(base, w3d, now) }
+            .into_iter()
+            .filter(|d| d.new_bits & WORLD_OBJ_FLAG_BROKEN != 0)
+            .map(|d| FacetDelta {
+                target: FacetTarget::World(prop_key(d.model_hash, d.origin_pos)),
+                facet: FACET_WORLD_PROP,
+                sub: 0,
+                epoch: 0,
+                seq: 0,
+                payload: encode_prop(d.model_hash, d.origin_pos),
+            })
+            .collect();
+        let _ = transport.send_facets(deltas);
     }
 
     /// Dent sync (`veh.deform` facet, `V4_FACETS`): the car we drive sends the dent blocks that moved;

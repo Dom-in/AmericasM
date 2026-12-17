@@ -224,6 +224,14 @@ weapon_drop_expiry_secs = 300    # how long an unclaimed weapon stays on the gro
 
 With `disable_sp_economy = true` a dropped weapon leaves the player's saved loadout and goes to whoever picks it up. If the server cannot save that, the weapon stays on the ground and the player sees a short notice. Scripts can veto a drop or a pickup with `OnWeaponDrop` and `OnWeaponPickup`, and hear about finished ones with `weaponDropped` and `weaponPickedUp`.
 
+### Dents and broken props
+
+Players see dents on each other's cars, and map props another player broke (fences, lamp posts). A broken prop stays broken for everyone in that routing bucket, also for players who join later, until the last player leaves the bucket. Nothing a player does repairs it. To switch one of them off, list it in `server.cfg`:
+
+```
+set sync_disabled_facets "veh.deform world.prop"
+```
+
 ### Story and singleplayer switches
 
 The `[story]` section of `server.toml` decides which of the game's story and singleplayer features players get. Every player on the server gets the same set, whatever their own `multiplayer.ini` says, and a change made from the admin panel or API reaches players already in the game. Leave a switch out to keep its default.
