@@ -83,6 +83,8 @@ pub mod script_draw;
 pub mod script_keybinds;
 pub mod script_log;
 pub mod script_thread_host;
+#[cfg(test)]
+mod script_cameras;
 pub mod session_switch;
 pub mod settings_mirror;
 pub mod settings_mouse;
