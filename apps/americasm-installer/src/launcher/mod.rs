@@ -640,10 +640,15 @@ impl State {
             cache_scan_gen: 0,
             series_s,
             experimental: read_update_channel() == UpdateChannel::Experimental,
-            bug_consent: AppDataLayout::resolve().map_or(
-                americasm_installer::bug_report::Consent::No,
-                |l| americasm_installer::bug_report::BugReportSettings::load(&l.app_dir).consent,
-            ),
+            // Tests must not read this machine's answer: the one-time popup would cover the page.
+            bug_consent: if cfg!(test) {
+                americasm_installer::bug_report::Consent::No
+            } else {
+                AppDataLayout::resolve().map_or(
+                    americasm_installer::bug_report::Consent::No,
+                    |l| americasm_installer::bug_report::BugReportSettings::load(&l.app_dir).consent,
+                )
+            },
             bug_rx: None,
             onboarding_dismissed,
             onboarding_active: false,
