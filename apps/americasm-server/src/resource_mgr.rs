@@ -1267,6 +1267,18 @@ impl ResourceManager {
         if !self.catalog.running().contains_key(resource) {
             return;
         }
+        if matches!(
+            self.resource_runtimes.get(resource),
+            Some(ResourceRuntimeKind::Js)
+        ) {
+            if let Err(err) = self
+                .js_runtime
+                .dispatch_event_to_resource(resource, ev, &self.host)
+            {
+                self.host.log(resource, &err.to_string());
+            }
+            return;
+        }
         let _ = self.runtime.dispatch_event_to_resource(resource, ev, &self.host);
     }
 
