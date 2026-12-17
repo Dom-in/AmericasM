@@ -16,7 +16,10 @@ use americasm::pause_ui::{
     pause_sp_tabs_enabled, pause_ui_hooks_enabled, plan_pause_scene_hides, story_hud_purge_active,
     story_hud_purge_enabled, sync_switches,
 };
-use americasm::runtime::{STORY_DENY_HASHES, sweep_story_blips_at, untag_ptr};
+use americasm::runtime::{
+    STORY_DENY_HASHES, STORY_RESTARTED_SCRIPT, refuse_script_thread, sweep_story_blips_at,
+    untag_ptr,
+};
 use americasm::{cta_mp_attach, cta_mp_connect, cta_mp_disconnect, cta_mp_status_json};
 use americasm_proto::{ClientTransport, SpDisableSwitches};
 
@@ -153,6 +156,30 @@ fn resolved_host_core_all_13_from_symbol_map() {
     assert_eq!(resolved.script_tick_call_site, 0x10_0000);
     assert_eq!(resolved.scr_create_thread, 0x10_0100);
     assert_eq!(resolved.sm_threads, 0x10_0c00);
+}
+
+/// Startup crash N5: while the world loaded, the main story script restarted 0xf024c932 over and
+/// over (each copy ended on its first run) until its script call stack overflowed. That script
+/// must be refused from boot whenever the main story script is let in, not only once the world is
+/// ready (when the story mission switch turns on).
+#[test]
+fn story_restarted_script_is_refused_from_boot_while_the_story_script_runs() {
+    assert_eq!(STORY_RESTARTED_SCRIPT, 0xf024_c932);
+    // Before the world is ready: story switch off, story script on.
+    assert!(refuse_script_thread(0xf024_c932, false, true, &[]));
+    // Only that script: the rest of the deny list still waits for the switch.
+    assert!(!refuse_script_thread(0x71bd_9cf7, false, true, &[]));
+    assert!(!refuse_script_thread(0x5b5e_effe, false, true, &[]));
+    assert!(!refuse_script_thread(0xb5dd_d565, false, true, &[]));
+    // Story script off and switch off: nothing is refused (as before).
+    assert!(!refuse_script_thread(0xf024_c932, false, false, &[]));
+    // Switch on: the whole list and the test list, as before.
+    for h in STORY_DENY_HASHES {
+        assert!(refuse_script_thread(*h, true, false, &[]));
+    }
+    assert!(refuse_script_thread(0x1234_5678, true, false, &[0x1234_5678]));
+    assert!(!refuse_script_thread(0x1234_5678, false, true, &[0x1234_5678]));
+    assert!(!refuse_script_thread(0xb5dd_d565, true, true, &[]));
 }
 
 #[test]

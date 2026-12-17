@@ -185,6 +185,25 @@ pub const STORY_DENY_HASHES: &[u32] = &[
     0xc665_60e7,
 ];
 
+/// Story script the main story script ([`crate::boot_spawn::STORY_MAIN_SCRIPT`]) starts over
+/// and over while the world loads. `JustNoScript` ends each copy on its first run, and every
+/// restart takes the main script's script call stack deeper until the game's own assert stops
+/// the game (`title+0x3de5d72`, startup crash N5). Refused at `CreateThread` from boot instead.
+pub const STORY_RESTARTED_SCRIPT: u32 = 0xf024_c932;
+
+/// Whether `scrThread::CreateThread` refuses `prog_hash`. `block_story` is the story mission
+/// switch (on once the world is ready), `story_script_on` whether the main story script was let
+/// in, and `extra` the test list from `AMERICASM_SCRIPT_DENY`.
+pub fn refuse_script_thread(
+    prog_hash: u32,
+    block_story: bool,
+    story_script_on: bool,
+    extra: &[u32],
+) -> bool {
+    (story_script_on && prog_hash == STORY_RESTARTED_SCRIPT)
+        || (block_story && (STORY_DENY_HASHES.contains(&prog_hash) || extra.contains(&prog_hash)))
+}
+
 /// Strips low 4-bit host engine pointer tags (`ptr & !0x0f`).
 #[inline]
 pub const fn untag_ptr(ptr: u64) -> usize {
@@ -197,6 +216,8 @@ static BLOCK_STORY_SCRIPTS: AtomicBool = AtomicBool::new(false);
 /// How many game script threads were asked for so far, and how many of those were refused.
 static SCRIPT_THREADS_ASKED: AtomicU64 = AtomicU64::new(0);
 static SCRIPT_THREADS_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// The first refused [`STORY_RESTARTED_SCRIPT`] start is logged, so a test run can see the fix.
+static STORY_RESTART_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Game script threads asked for so far, and how many of those the story filter refused.
 pub fn script_thread_counts() -> (u64, u64) {
@@ -12708,15 +12729,30 @@ extern "C" fn on_create_thread(regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::on_create_thread", (), || {
         SCRIPT_THREAD_SEEN.store(true, Ordering::Relaxed);
         SCRIPT_THREADS_ASKED.fetch_add(1, Ordering::Relaxed);
-        if !BLOCK_STORY_SCRIPTS.load(Ordering::Relaxed) || regs.is_null() {
+        let block_story = BLOCK_STORY_SCRIPTS.load(Ordering::Relaxed);
+        let story_on = crate::boot_spawn::story_script_wanted();
+        if (!block_story && !story_on) || regs.is_null() {
             return;
         }
         // SAFETY: `regs` is our valid 16-byte aligned HookRegs frame.
         let r = unsafe { &mut *regs };
         let prog_hash = r.rcx as u32;
-        if STORY_DENY_HASHES.contains(&prog_hash) || extra_denied_scripts().contains(&prog_hash) {
+        let extra: &[u32] = if block_story {
+            extra_denied_scripts()
+        } else {
+            &[]
+        };
+        if refuse_script_thread(prog_hash, block_story, story_on, extra) {
             SCRIPT_THREADS_REFUSED.fetch_add(1, Ordering::Relaxed);
             r.rcx = 0;
+            if prog_hash == STORY_RESTARTED_SCRIPT
+                && !STORY_RESTART_REFUSAL_LOGGED.swap(true, Ordering::Relaxed)
+            {
+                crate::diag_log::log(
+                    "story_scripts",
+                    &format!("refused restart prog_hash=0x{prog_hash:08x} block_story={block_story}"),
+                );
+            }
         }
     });
 }
