@@ -380,29 +380,3 @@ mod tests {
 }
 
 }
-
-fn receive_after_idle(
-    jobs: &mpsc::Receiver<Job>,
-    shared: &std::sync::Weak<std::sync::Mutex<WorkerState>>,
-    generation: u64,
-) -> Option<Job> {
-    let shared = shared.upgrade()?;
-    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
-
-    if !state
-        .current
-        .as_ref()
-        .is_some_and(|(id, _)| *id == generation)
-    {
-        return None;
-    }
-
-    match jobs.try_recv() {
-        Ok(job) => Some(job),
-
-        Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => {
-            state.current = None;
-            None
-        }
-    }
-}
