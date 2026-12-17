@@ -6722,6 +6722,25 @@ fn show_script_lines(lines: Vec<(String, String)>) {
 /// be encoded (over the 900-byte wire limit). Nothing was queued; no message is added to the
 /// wire, so this works with every server. At most 5 lines a second, so a loop that fires such
 /// events cannot flood the console. Other errors (not connected) stay silent as before.
+/// Applies the server's NUI page limit (`setr nui_max_frames`, default 64) before resources
+/// start, so their pages mount under the server's limit and not the default.
+fn apply_server_nui_limit(rt: &mut AsiRuntime) {
+    let Some(americasm_proto::state_bag::BagValue::Str(s)) = rt.transport.state_bags().get(
+        americasm_proto::state_bag::BagTarget::Global,
+        "__convar:nui_max_frames",
+    ) else {
+        return;
+    };
+    let Ok(n) = s.trim().parse::<usize>() else {
+        return;
+    };
+    let range = americasm_nui::NUI_FRAME_LIMIT_RANGE;
+    if rt.resources.nui_mut().max_frames() != n.clamp(*range.start(), *range.end()) {
+        let set = rt.resources.nui_mut().set_max_frames(n);
+        crate::diag_log::log("nui_max_frames", &format!("server={n} limit={set}"));
+    }
+}
+
 fn report_script_event_refused(name: &str, size: usize, err: &americasm_proto::TransportError) {
     static GATE: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
     if !matches!(err, americasm_proto::TransportError::Codec(_)) {
@@ -7955,6 +7974,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
     if rt.transport.status() == ConnectionStatus::Connected {
         // Downloads end long before the game's script thread starts: take the batch now so a
         // server loading page covers the world and the spawn.
+        apply_server_nui_limit(rt);
         rt.resources.receive_sync_batch();
         if rt.resources.loading_screen_waits_for_nui() {
             crate::overlay_input::request_nui_attach_on_ui_thread();
@@ -11942,6 +11962,7 @@ fn run_script_tick_inner(paused: bool) {
             {
                 rt_ref.resources.ensure_gearbox(addrs);
             }
+            apply_server_nui_limit(rt_ref);
             let lua_started = Instant::now();
             let lua_flush = rt_ref.resources.poll_and_tick(
                 now,
@@ -12162,21 +12183,6 @@ fn run_script_tick_inner(paused: bool) {
                     _ => true,
                 };
                 crate::vehicle_radio::set_enabled(radio_on);
-                // The server's NUI page limit (`setr nui_max_frames`), default 64.
-                if let Some(americasm_proto::state_bag::BagValue::Str(s)) = rt_ref
-                    .transport
-                    .state_bags()
-                    .get(americasm_proto::state_bag::BagTarget::Global, "__convar:nui_max_frames")
-                    && let Ok(n) = s.trim().parse::<usize>()
-                    && rt_ref.resources.nui_mut().max_frames()
-                        != n.clamp(
-                            *americasm_nui::NUI_FRAME_LIMIT_RANGE.start(),
-                            *americasm_nui::NUI_FRAME_LIMIT_RANGE.end(),
-                        )
-                {
-                    let set = rt_ref.resources.nui_mut().set_max_frames(n);
-                    crate::diag_log::log("nui_max_frames", &format!("server={n} limit={set}"));
-                }
                 // Streamer Mode keeps the car radio quiet on purpose: neither share nor follow.
                 if !rt_ref.car_radio_suppressor.is_suppressed() {
                     rt_ref.world_sync.sync_vehicle_radio(
