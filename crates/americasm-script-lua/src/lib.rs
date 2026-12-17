@@ -145,6 +145,20 @@ pub const MAX_DB_CALLS_PER_TURN: usize = 8;
 /// Generous startup DB call allowance during `load_resource` (schema init + preload).
 const MAX_DB_CALLS_ON_LOAD: usize = 64;
 
+/// Charges one call against the per-turn DB call budget (`MAX_DB_CALLS_PER_TURN`, or
+/// `MAX_DB_CALLS_ON_LOAD` while loading). Natives whose blocking time is credited to the
+/// watchdog as I/O must be capped like this, or a loop of them would stall the tick unseen.
+fn take_db_call(regs: &Mutex<LocalReg>) -> mlua::Result<()> {
+    let mut r = regs.lock_recover();
+    if r.db_calls_remaining == 0 {
+        return Err(mlua::Error::RuntimeError(format!(
+            "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
+        )));
+    }
+    r.db_calls_remaining -= 1;
+    Ok(())
+}
+
 /// Maximum sleep/timeout duration accepted by `Wait(ms)` and `SetTimeout(ms, fn)` (24 hours).
 const MAX_WAIT_MS: u64 = 86_400_000;
 
@@ -2734,6 +2748,7 @@ impl LuaScriptRuntime {
                 let res = Arc::clone(res_arc);
                 let bridge = self.bridge.clone();
                 let wd = Arc::clone(watchdog);
+                let regs = local_handlers.clone();
                 globals.set(
                     "SchedulePersistentTask",
                     lua.create_function(
@@ -2786,9 +2801,14 @@ impl LuaScriptRuntime {
                                 now_utc_ms,
                             )
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                            let job = task_bridge
-                                .schedule_job(req)
-                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            let job = {
+                                // A SQLite write: like the other DB natives, its time is I/O and
+                                // not script CPU (a slow disk tripped the 20 ms load budget).
+                                take_db_call(&regs)?;
+                                let _io = crate::sandbox::pause_watchdog_for_io();
+                                task_bridge.schedule_job(req)
+                            }
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                             wd.check_budget()?;
                             script_to_lua_value(lua, &job.inspection_view().to_script_value())
                         },
@@ -2800,6 +2820,7 @@ impl LuaScriptRuntime {
                 let res = Arc::clone(res_arc);
                 let bridge = self.bridge.clone();
                 let wd = Arc::clone(watchdog);
+                let regs = local_handlers.clone();
                 globals.set(
                     "AckPersistentTask",
                     lua.create_function(
@@ -2846,9 +2867,12 @@ impl LuaScriptRuntime {
                                 }
                             };
                             let ok = ok_opt.unwrap_or(true);
-                            let acked = task_bridge
-                                .ack_job(&res, dispatch_id, ok, err_opt.as_deref())
-                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            let acked = {
+                                take_db_call(&regs)?;
+                                let _io = crate::sandbox::pause_watchdog_for_io();
+                                task_bridge.ack_job(&res, dispatch_id, ok, err_opt.as_deref())
+                            }
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                             wd.check_budget()?;
                             Ok(acked)
                         },
@@ -2860,6 +2884,7 @@ impl LuaScriptRuntime {
                 let res = Arc::clone(res_arc);
                 let bridge = self.bridge.clone();
                 let wd = Arc::clone(watchdog);
+                let regs = local_handlers.clone();
                 globals.set(
                     "CancelPersistentTask",
                     lua.create_function(
@@ -2875,13 +2900,16 @@ impl LuaScriptRuntime {
                                             .to_owned(),
                                     )
                                 })?;
-                            let cancelled = task_bridge
-                                .cancel_job(
+                            let cancelled = {
+                                take_db_call(&regs)?;
+                                let _io = crate::sandbox::pause_watchdog_for_io();
+                                task_bridge.cancel_job(
                                     &res,
                                     &job_name,
                                     reason.as_deref().unwrap_or("cancelled by script"),
                                 )
-                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            }
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                             wd.check_budget()?;
                             Ok(cancelled)
                         },
