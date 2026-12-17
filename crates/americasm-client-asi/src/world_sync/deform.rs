@@ -1,4 +1,4 @@
-//! Engine side of dent sync (`V4_VEHICLE_DEFORM`): reads the dent cage of the car this game
+//! Engine side of dent sync (the `veh.deform` facet, `V4_FACETS`): reads the dent cage of the car this game
 //! drives and writes the server's offsets into copies of other players' cars.
 //!
 //! Layout from the 4.0 static RE (no live check yet): `root = deform_entity_root(car)`,
@@ -11,16 +11,16 @@
 use super::local_state::is_plausible_user_ptr;
 use super::{read_u32_safe, read_usize_safe};
 use crate::discovery::{ResolvedCombatVehicleSync, is_readable_range};
+use americasm_proto::facet::{FACET_VEH_DEFORM, FacetDelta, FacetTarget};
 use americasm_proto::types::NetEntityId;
 use americasm_proto::vehicle_deform::{
-    DeformKind, MAX_DEFORM_POINTS, MAX_DEFORM_POINTS_PER_EVENT, VehicleDeformState,
-    VehicleDeformWire, changed_points, offset_to_mm,
+    MAX_DEFORM_POINTS, VehicleDeformState, offset_to_mm, offsets_of, plan_blocks,
 };
 
 /// The driven car's cage is read at most this often.
 pub(super) const SEND_EVERY_MS: u64 = 500;
-/// Events per read: 200 points, so even a fully crushed car is out in about 4 s.
-pub(super) const EVENTS_PER_SEND: usize = 2;
+/// Blocks of 64 points per read (about 1.5 KB): even a fully crushed car is out in about 3 s.
+pub(super) const BLOCKS_PER_SEND: usize = 4;
 /// Copies are checked this often for the engine changing their dents under us.
 pub(super) const RECHECK_MS: u64 = 1000;
 
@@ -37,20 +37,9 @@ pub(super) struct DeformSent {
 
 impl DeformSent {
     /// Starts from what the server already holds for the car.
-    pub fn seeded(known: Option<&VehicleDeformState>) -> Self {
-        let sent = known
-            .map(|s| {
-                let mut v = vec![[0; 3]; usize::from(s.point_count)];
-                for (&i, &off) in &s.offsets {
-                    if let Some(slot) = v.get_mut(usize::from(i)) {
-                        *slot = off;
-                    }
-                }
-                v
-            })
-            .unwrap_or_default();
+    pub fn seeded(known: &VehicleDeformState) -> Self {
         Self {
-            sent,
+            sent: offsets_of(known),
             ..Self::default()
         }
     }
@@ -65,55 +54,26 @@ pub(super) struct DeformCopy {
     pub next_ms: u64,
 }
 
-/// Events that bring the server from `sent` to `now`, at most `max_events`; `true` when more
-/// changed points remain. `sent` is updated for what goes out. A cage of another size (or nothing
-/// known yet) starts with a `Replace`.
+/// Facet changes that bring the server from `sent` to `now` (empty `now`: the car was repaired),
+/// at most [`BLOCKS_PER_SEND`] blocks; `true` when more wait. `sent` is updated for what goes out.
 pub(super) fn plan_send(
     net_id: NetEntityId,
     sent: &mut Vec<[i16; 3]>,
     now: &[[i16; 3]],
-    max_events: usize,
-) -> (Vec<VehicleDeformWire>, bool) {
-    let replace = sent.len() != now.len();
-    if replace {
-        *sent = vec![[0; 3]; now.len()];
-    }
-    let changed = changed_points(sent, now);
-    let take = changed.len().min(max_events * MAX_DEFORM_POINTS_PER_EVENT);
-    let wires = changed[..take]
-        .chunks(MAX_DEFORM_POINTS_PER_EVENT)
-        .enumerate()
-        .map(|(i, chunk)| {
-            for p in chunk {
-                sent[usize::from(p.index)] = p.offset_mm;
-            }
-            VehicleDeformWire {
-                net_id,
-                kind: if replace && i == 0 {
-                    DeformKind::Replace
-                } else {
-                    DeformKind::Set
-                },
-                point_count: now.len() as u16,
-                points: chunk.to_vec(),
-            }
+) -> (Vec<FacetDelta>, bool) {
+    let (blocks, more) = plan_blocks(sent, now, BLOCKS_PER_SEND);
+    let deltas = blocks
+        .into_iter()
+        .map(|(sub, payload)| FacetDelta {
+            target: FacetTarget::Entity(net_id),
+            facet: FACET_VEH_DEFORM,
+            sub,
+            epoch: 0,
+            seq: 0,
+            payload,
         })
         .collect();
-    (wires, take < changed.len())
-}
-
-/// The car lost its cage (repaired): one `Clear` when the server still has dents.
-pub(super) fn plan_clear(net_id: NetEntityId, sent: &mut [[i16; 3]]) -> Option<VehicleDeformWire> {
-    if sent.iter().all(|v| *v == [0; 3]) {
-        return None;
-    }
-    sent.fill([0; 3]);
-    Some(VehicleDeformWire {
-        net_id,
-        kind: DeformKind::Clear,
-        point_count: sent.len() as u16,
-        points: Vec::new(),
-    })
+    (deltas, more)
 }
 
 const ROOT_FRAG_OFF: usize = 0x170;
@@ -282,37 +242,33 @@ mod tests {
 
     #[test]
     fn dents_go_out_in_bounded_steps_and_a_repair_clears_once() {
+        use americasm_proto::vehicle_deform::assemble;
         let id = NetEntityId(9);
-        let mut now = vec![[0i16; 3]; 300];
-        for v in now.iter_mut().take(250) {
-            *v = [4, -2, 1];
-        }
-        // Nothing known yet: Replace first, 200 points, the rest waits.
+        let now = vec![[4i16, -2, 1]; 300];
+        // 300 points = 5 blocks: 4 go out, one waits.
         let mut sent = Vec::new();
-        let (wires, more) = plan_send(id, &mut sent, &now, EVENTS_PER_SEND);
-        assert_eq!(wires.len(), 2);
-        assert_eq!(wires[0].kind, DeformKind::Replace);
-        assert_eq!(wires[1].kind, DeformKind::Set);
-        assert!(wires.iter().all(|w| w.point_count == 300));
-        assert!(more);
-        let (wires, more) = plan_send(id, &mut sent, &now, EVENTS_PER_SEND);
-        assert_eq!((wires.len(), wires[0].points.len(), more), (1, 50, false));
-        assert_eq!(wires[0].kind, DeformKind::Set);
-        assert!(plan_send(id, &mut sent, &now, EVENTS_PER_SEND).0.is_empty());
+        let (first, more) = plan_send(id, &mut sent, &now);
+        assert_eq!((first.len(), more), (BLOCKS_PER_SEND, true));
+        assert!(first.iter().all(|d| d.facet == FACET_VEH_DEFORM && !d.payload.is_empty()));
+        let (rest, more) = plan_send(id, &mut sent, &now);
+        assert_eq!((rest.len(), rest[0].sub, more), (1, 4, false));
+        assert!(plan_send(id, &mut sent, &now).0.is_empty());
 
-        // The server's copy ends up equal to the car.
-        let mut server = VehicleDeformState::default();
-        let mut replay = Vec::new();
-        for w in plan_send(id, &mut replay, &now, 10).0 {
-            assert!(server.apply(&w));
-        }
-        assert_eq!(DeformSent::seeded(Some(&server)).sent, now);
+        // What the server stores reads back as the car.
+        let server = assemble(
+            first
+                .iter()
+                .chain(&rest)
+                .map(|d| (d.sub, d.payload.as_slice())),
+        );
+        assert_eq!(DeformSent::seeded(&server).sent, now);
 
-        // A repair: one Clear, then nothing.
-        let clear = plan_clear(id, &mut sent).expect("server still has dents");
-        assert_eq!((clear.kind, clear.point_count), (DeformKind::Clear, 300));
-        assert!(plan_clear(id, &mut sent).is_none());
-        assert!(server.apply(&clear) && server.offsets.is_empty());
+        // A repair: every block goes back to empty once, in bounded steps, then nothing.
+        let (clear, more) = plan_send(id, &mut sent, &[]);
+        assert_eq!((clear.len(), more), (BLOCKS_PER_SEND, true));
+        assert!(clear.iter().all(|d| d.payload.is_empty()));
+        assert_eq!(plan_send(id, &mut sent, &[]).0.len(), 1);
+        assert!(plan_send(id, &mut sent, &[]).0.is_empty());
     }
 
     #[test]

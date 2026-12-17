@@ -1,333 +1,239 @@
-//! Dents on other players' cars (`V4_VEHICLE_DEFORM`).
+//! Dents on other players' cars: the `veh.deform` facet ([`crate::facet::FACET_VEH_DEFORM`]).
 //!
 //! The engine keeps a car's dents as a cage of up to [`MAX_DEFORM_POINTS`] points in the car's own
 //! frame; the body mesh follows how far each point moved from the model's rest shape. The game
-//! that drives a car sends the points that moved, as millimetre offsets from the rest shape, on
-//! [`EVENT_LMP3_VEHICLE_DEFORM`]. The server keeps the latest offsets per car (for late joiners)
-//! and forwards each event to the players who see the car; their copies take the same shape.
+//! that drives a car sends those offsets in millimetres, in blocks of [`DEFORM_BLOCK`] points: the
+//! facet's sub-key is the block index, and each block stands on its own. An empty payload puts a
+//! block back to rest. Offsets are absolute, so applying a block twice changes nothing.
 //!
-//! Offsets are absolute, not impacts, so applying one twice changes nothing.
+//! Block payload: `point_count u16 | offsets [i16; 3] * n` (little-endian), where `point_count`
+//! is the whole cage's size and `n` the points in this block.
 //!
 //! Plain functions, tested without the game.
 
 use std::collections::BTreeMap;
 
-use crate::types::{MAX_EVENT_PAYLOAD_LEN, NetEntityId};
-
-/// Driver -> server report and server -> viewer forward.
-pub const EVENT_LMP3_VEHICLE_DEFORM: &str = "__americasm:lmp3:veh_deform";
-
 /// Largest cage the engine has room for (its GPU slot size).
 pub const MAX_DEFORM_POINTS: u16 = 1536;
-/// Points per event: `9 + 8 * 100 = 809` bytes, under [`MAX_EVENT_PAYLOAD_LEN`].
-pub const MAX_DEFORM_POINTS_PER_EVENT: usize = 100;
+/// Points per block (sub-key).
+pub const DEFORM_BLOCK: usize = 64;
+/// Blocks of the largest cage.
+pub const MAX_DEFORM_BLOCKS: usize = MAX_DEFORM_POINTS as usize / DEFORM_BLOCK;
+/// Largest block payload: 386 bytes.
+pub const MAX_BLOCK_BYTES: usize = 2 + DEFORM_BLOCK * 6;
+/// Farthest a point may sit from its rest position, in millimetres.
+pub const MAX_DEFORM_OFFSET_MM: i16 = 2000;
 
-const HEADER_LEN: usize = 9;
-const POINT_LEN: usize = 8;
-
-/// What an event does to the car's offsets.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum DeformKind {
-    /// Set these points; the rest stay as they are. A zero offset puts a point back.
-    #[default]
-    Set = 0,
-    /// Forget every offset, then set these points (the first event of a full resend).
-    Replace = 1,
-    /// The car was repaired: no offsets at all. Carries no points.
-    Clear = 2,
-}
-
-/// One cage point and how far it moved from the rest shape, in millimetres (car frame).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DeformPoint {
-    pub index: u16,
-    pub offset_mm: [i16; 3],
-}
-
-/// One deformation event.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct VehicleDeformWire {
-    pub net_id: NetEntityId,
-    pub kind: DeformKind,
-    /// Cage size in the sender's game; a copy with another size is a different model.
-    pub point_count: u16,
-    pub points: Vec<DeformPoint>,
-}
-
-impl VehicleDeformWire {
-    /// `net_id u32 | kind u8 | point_count u16 | n u16 | n x (index u16, dx i16, dy i16, dz i16)`.
-    pub fn encode(&self) -> Vec<u8> {
-        let n = self.points.len().min(MAX_DEFORM_POINTS_PER_EVENT);
-        let mut out = Vec::with_capacity(HEADER_LEN + n * POINT_LEN);
-        out.extend_from_slice(&self.net_id.raw().to_le_bytes());
-        out.push(self.kind as u8);
-        out.extend_from_slice(&self.point_count.to_le_bytes());
-        out.extend_from_slice(&(n as u16).to_le_bytes());
-        for p in &self.points[..n] {
-            out.extend_from_slice(&p.index.to_le_bytes());
-            for v in p.offset_mm {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        debug_assert!(out.len() <= MAX_EVENT_PAYLOAD_LEN);
-        out
-    }
-
-    /// Checked decode: `None` for anything malformed, out of range or with trailing bytes.
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < HEADER_LEN || bytes.len() > MAX_EVENT_PAYLOAD_LEN {
-            return None;
-        }
-        let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
-        let net_id = NetEntityId(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-        let kind = match bytes[4] {
-            0 => DeformKind::Set,
-            1 => DeformKind::Replace,
-            2 => DeformKind::Clear,
-            _ => return None,
-        };
-        let point_count = u16_at(5);
-        let n = usize::from(u16_at(7));
-        if !net_id.is_valid()
-            || point_count > MAX_DEFORM_POINTS
-            || n > MAX_DEFORM_POINTS_PER_EVENT
-            || (kind == DeformKind::Clear && n != 0)
-            || bytes.len() != HEADER_LEN + n * POINT_LEN
-        {
-            return None;
-        }
-        let mut points = Vec::with_capacity(n);
-        for k in 0..n {
-            let at = HEADER_LEN + k * POINT_LEN;
-            let index = u16_at(at);
-            if index >= point_count {
-                return None;
-            }
-            let v = |j: usize| u16_at(at + 2 + j * 2) as i16;
-            points.push(DeformPoint {
-                index,
-                offset_mm: [v(0), v(1), v(2)],
-            });
-        }
-        Some(Self {
-            net_id,
-            kind,
-            point_count,
-            points,
-        })
-    }
-}
-
-/// The offsets a car has now (server copy for late joiners, client copy for its game's car).
-/// Only points that moved are kept.
+/// A car's dents as the receiver uses them: cage size and the points that moved.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VehicleDeformState {
     pub point_count: u16,
     pub offsets: BTreeMap<u16, [i16; 3]>,
 }
 
-impl VehicleDeformState {
-    /// Takes one event; `true` when the offsets changed.
-    pub fn apply(&mut self, wire: &VehicleDeformWire) -> bool {
-        let before = self.clone();
-        // A different cage size is another model: what we had no longer fits.
-        if wire.kind != DeformKind::Set || wire.point_count != self.point_count {
-            self.offsets.clear();
-        }
-        self.point_count = wire.point_count;
-        for p in &wire.points {
-            if p.index >= self.point_count {
-                continue;
-            }
-            if p.offset_mm == [0; 3] {
-                self.offsets.remove(&p.index);
-            } else {
-                self.offsets.insert(p.index, p.offset_mm);
-            }
-        }
-        *self != before
-    }
-
-    /// The whole state as events for a viewer who has nothing yet: a `Replace` first, then `Set`s.
-    /// Nothing when the car has no dents.
-    pub fn to_wires(&self, net_id: NetEntityId) -> Vec<VehicleDeformWire> {
-        let points: Vec<DeformPoint> = self
-            .offsets
-            .iter()
-            .map(|(&index, &offset_mm)| DeformPoint { index, offset_mm })
-            .collect();
-        points
-            .chunks(MAX_DEFORM_POINTS_PER_EVENT)
-            .enumerate()
-            .map(|(i, chunk)| VehicleDeformWire {
-                net_id,
-                kind: if i == 0 {
-                    DeformKind::Replace
-                } else {
-                    DeformKind::Set
-                },
-                point_count: self.point_count,
-                points: chunk.to_vec(),
-            })
-            .collect()
-    }
+fn block_len(point_count: u16, sub: u16) -> Option<usize> {
+    let start = usize::from(sub) * DEFORM_BLOCK;
+    let count = usize::from(point_count);
+    (count <= usize::from(MAX_DEFORM_POINTS) && start < count)
+        .then(|| (count - start).min(DEFORM_BLOCK))
 }
 
-/// Metres to whole millimetres, clamped to `i16`; non-finite values count as no offset.
+/// Payload for block `sub` of a cage of `point_count` points; `block` holds that block's offsets.
+/// Empty when every offset is zero (the block is at rest).
+pub fn encode_block(point_count: u16, block: &[[i16; 3]]) -> Vec<u8> {
+    if block.iter().all(|v| *v == [0; 3]) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(2 + block.len() * 6);
+    out.extend_from_slice(&point_count.to_le_bytes());
+    for v in block {
+        for c in v {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// `(point_count, offsets of block sub)` from a non-empty payload, or `None` when it does not
+/// check out: cage too large, `sub` outside it, wrong length, or an offset over 2 m.
+pub fn decode_block(sub: u16, payload: &[u8]) -> Option<(u16, Vec<[i16; 3]>)> {
+    let point_count = u16::from_le_bytes([*payload.first()?, *payload.get(1)?]);
+    let n = block_len(point_count, sub)?;
+    let body = payload.get(2..)?;
+    if body.len() != n * 6 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for p in body.chunks_exact(6) {
+        let v = [0, 1, 2].map(|k| i16::from_le_bytes([p[2 * k], p[2 * k + 1]]));
+        if v.iter().any(|c| c.unsigned_abs() > MAX_DEFORM_OFFSET_MM.unsigned_abs()) {
+            return None;
+        }
+        out.push(v);
+    }
+    Some((point_count, out))
+}
+
+/// The facet's value check (see [`crate::facet::FacetSpec::validate`]).
+pub fn validate_block(sub: u16, payload: &[u8]) -> bool {
+    decode_block(sub, payload).is_some()
+}
+
+/// A car's dents from its stored blocks. Blocks of another cage size than the first one are
+/// left out (a car's cage size does not change; this only guards against a bad mix).
+pub fn assemble<'a>(blocks: impl IntoIterator<Item = (u16, &'a [u8])>) -> VehicleDeformState {
+    let mut state = VehicleDeformState::default();
+    for (sub, payload) in blocks {
+        let Some((count, offsets)) = decode_block(sub, payload) else {
+            continue;
+        };
+        if state.offsets.is_empty() {
+            state.point_count = count;
+        } else if count != state.point_count {
+            continue;
+        }
+        let first = usize::from(sub) * DEFORM_BLOCK;
+        for (i, v) in offsets.into_iter().enumerate() {
+            if v != [0; 3] {
+                state.offsets.insert((first + i) as u16, v);
+            }
+        }
+    }
+    state
+}
+
+/// The whole offset array of `state`, one entry per cage point.
+pub fn offsets_of(state: &VehicleDeformState) -> Vec<[i16; 3]> {
+    let mut v = vec![[0; 3]; usize::from(state.point_count)];
+    for (&i, &off) in &state.offsets {
+        if let Some(slot) = v.get_mut(usize::from(i)) {
+            *slot = off;
+        }
+    }
+    v
+}
+
+/// Blocks that bring the server from `sent` to `now` (both one entry per cage point; an empty
+/// `now` means the car has no dents), at most `max_blocks`, and whether more wait. `sent` is
+/// updated for what goes out.
+pub fn plan_blocks(
+    sent: &mut Vec<[i16; 3]>,
+    now: &[[i16; 3]],
+    max_blocks: usize,
+) -> (Vec<(u16, Vec<u8>)>, bool) {
+    let now: Vec<[i16; 3]> = if now.is_empty() {
+        vec![[0; 3]; sent.len()]
+    } else {
+        now.iter()
+            .take(usize::from(MAX_DEFORM_POINTS))
+            .copied()
+            .collect()
+    };
+    if sent.len() != now.len() {
+        *sent = vec![[0; 3]; now.len()];
+    }
+    let point_count = now.len() as u16;
+    let mut out = Vec::new();
+    let mut more = false;
+    for (b, (s, n)) in sent
+        .chunks_mut(DEFORM_BLOCK)
+        .zip(now.chunks(DEFORM_BLOCK))
+        .enumerate()
+    {
+        if s == n {
+            continue;
+        }
+        if out.len() == max_blocks {
+            more = true;
+            break;
+        }
+        s.copy_from_slice(n);
+        out.push((b as u16, encode_block(point_count, n)));
+    }
+    (out, more)
+}
+
+/// Metres to whole millimetres, clamped to [`MAX_DEFORM_OFFSET_MM`]; non-finite values count as
+/// no offset.
 pub fn offset_to_mm(m: f32) -> i16 {
     if !m.is_finite() {
         return 0;
     }
-    (m * 1000.0)
-        .round()
-        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
-}
-
-/// The points of `now` that differ from `sent` (both full arrays, one entry per cage point).
-/// A shorter `sent` (nothing sent yet) counts as all zero.
-pub fn changed_points(sent: &[[i16; 3]], now: &[[i16; 3]]) -> Vec<DeformPoint> {
-    now.iter()
-        .enumerate()
-        .take(usize::from(MAX_DEFORM_POINTS))
-        .filter(|&(i, v)| sent.get(i).copied().unwrap_or([0; 3]) != *v)
-        .map(|(i, &offset_mm)| DeformPoint {
-            index: i as u16,
-            offset_mm,
-        })
-        .collect()
+    let max = f32::from(MAX_DEFORM_OFFSET_MM);
+    (m * 1000.0).round().clamp(-max, max) as i16
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn pt(index: u16, x: i16) -> DeformPoint {
-        DeformPoint {
-            index,
-            offset_mm: [x, -x, 3],
-        }
+    #[test]
+    fn deform_blocks_round_trip_and_reject_bad_input() {
+        let block = vec![[1, -2, 3]; DEFORM_BLOCK];
+        let p = encode_block(300, &block);
+        assert_eq!(p.len(), MAX_BLOCK_BYTES);
+        assert_eq!(decode_block(0, &p), Some((300, block.clone())));
+        // Last block of 300 points holds 44.
+        let last = vec![[0, 0, 7]; 300 - 4 * DEFORM_BLOCK];
+        let p = encode_block(300, &last);
+        assert_eq!(decode_block(4, &p), Some((300, last)));
+        assert_eq!(decode_block(3, &p), None, "length must match the block");
+        assert_eq!(decode_block(5, &encode_block(300, &[[0, 0, 1]])), None);
+        assert!(encode_block(300, &[[0; 3]; 10]).is_empty());
+        assert_eq!(decode_block(0, &[]), None);
+        assert_eq!(decode_block(0, &[1]), None);
+        let mut big = encode_block(MAX_DEFORM_POINTS + 1, &[[1, 0, 0]]);
+        assert_eq!(decode_block(0, &big), None);
+        big = encode_block(10, &[[2001, 0, 0]; 10]);
+        assert_eq!(decode_block(0, &big), None, "over 2 m");
+        assert!(validate_block(0, &encode_block(10, &[[2000, -2000, 0]; 10])));
     }
 
     #[test]
-    fn deform_wire_round_trips_and_rejects_bad_input() {
-        let wire = VehicleDeformWire {
-            net_id: NetEntityId(77),
-            kind: DeformKind::Set,
-            point_count: 64,
-            points: vec![pt(0, 12), pt(63, -500)],
-        };
-        let bytes = wire.encode();
-        assert_eq!(bytes.len(), 9 + 2 * 8);
-        assert_eq!(VehicleDeformWire::decode(&bytes), Some(wire.clone()));
+    fn deform_plan_sends_changed_blocks_in_bounded_steps_and_resets_on_repair() {
+        let mut now = vec![[0i16; 3]; 300];
+        now[3] = [5, 0, 0];
+        now[70] = [0, -9, 0];
+        now[299] = [0, 0, 1];
+        let mut sent = Vec::new();
+        let (out, more) = plan_blocks(&mut sent, &now, 2);
+        assert_eq!(out.iter().map(|b| b.0).collect::<Vec<_>>(), vec![0, 1]);
+        assert!(more);
+        let (out, more) = plan_blocks(&mut sent, &now, 2);
+        assert_eq!((out.len(), out[0].0, more), (1, 4, false));
+        assert!(plan_blocks(&mut sent, &now, 2).0.is_empty());
 
-        let full = VehicleDeformWire {
-            points: (0..64).cycle().take(MAX_DEFORM_POINTS_PER_EVENT).map(|i| pt(i, 1)).collect(),
-            ..wire.clone()
-        };
-        assert!(full.encode().len() <= MAX_EVENT_PAYLOAD_LEN);
+        // The receiver ends up with the same shape.
+        let mut fresh = Vec::new();
+        let all = plan_blocks(&mut fresh, &now, 99).0;
+        let state = assemble(all.iter().map(|(s, p)| (*s, p.as_slice())));
+        assert_eq!((state.point_count, offsets_of(&state)), (300, now.clone()));
 
-        let mut trailing = bytes.clone();
-        trailing.push(0);
-        assert_eq!(VehicleDeformWire::decode(&trailing), None);
-        assert_eq!(VehicleDeformWire::decode(&bytes[..bytes.len() - 1]), None);
-        let mut bad_kind = bytes.clone();
-        bad_kind[4] = 3;
-        assert_eq!(VehicleDeformWire::decode(&bad_kind), None);
-        let out_of_cage = VehicleDeformWire {
-            points: vec![pt(64, 1)],
-            ..wire.clone()
-        };
-        assert_eq!(VehicleDeformWire::decode(&out_of_cage.encode()), None);
-        let too_big = VehicleDeformWire {
-            point_count: MAX_DEFORM_POINTS + 1,
-            points: vec![],
-            ..wire.clone()
-        };
-        assert_eq!(VehicleDeformWire::decode(&too_big.encode()), None);
-        let clear_with_points = VehicleDeformWire {
-            kind: DeformKind::Clear,
-            ..wire.clone()
-        };
-        assert_eq!(VehicleDeformWire::decode(&clear_with_points.encode()), None);
-        let no_car = VehicleDeformWire {
-            net_id: NetEntityId::NONE,
-            ..wire
-        };
-        assert_eq!(VehicleDeformWire::decode(&no_car.encode()), None);
-    }
+        // A point going back to rest empties its block.
+        now[70] = [0; 3];
+        let (out, _) = plan_blocks(&mut sent, &now, 9);
+        assert_eq!(out, vec![(1, Vec::new())]);
 
-    #[test]
-    fn deform_state_keeps_moved_points_and_resends_them_whole() {
-        let id = NetEntityId(5);
-        let mut state = VehicleDeformState::default();
-        let set = VehicleDeformWire {
-            net_id: id,
-            kind: DeformKind::Set,
-            point_count: 300,
-            points: (0..250).map(|i| pt(i, 7)).collect(),
-        };
-        assert!(state.apply(&set));
-        assert!(!state.apply(&set), "the same offsets again change nothing");
-        assert_eq!(state.offsets.len(), 250);
-
-        // A zero offset puts a point back.
-        let undo = VehicleDeformWire {
-            points: vec![DeformPoint {
-                index: 3,
-                offset_mm: [0; 3],
-            }],
-            ..set.clone()
-        };
-        assert!(state.apply(&undo));
-        assert_eq!(state.offsets.len(), 249);
-
-        // A late joiner gets Replace first, then Sets, and ends up the same.
-        let wires = state.to_wires(id);
-        assert_eq!(wires.len(), 3);
-        assert_eq!(wires[0].kind, DeformKind::Replace);
-        assert!(wires[1..].iter().all(|w| w.kind == DeformKind::Set));
-        let mut joiner = VehicleDeformState {
-            point_count: 300,
-            offsets: [(299u16, [1i16, 1, 1])].into_iter().collect(),
-        };
-        for w in &wires {
-            joiner.apply(&VehicleDeformWire::decode(&w.encode()).unwrap());
-        }
-        assert_eq!(joiner, state);
-
-        // Repair clears; another model size drops what no longer fits.
-        let clear = VehicleDeformWire {
-            net_id: id,
-            kind: DeformKind::Clear,
-            point_count: 300,
-            points: vec![],
-        };
-        assert!(state.apply(&clear));
-        assert!(state.offsets.is_empty() && state.to_wires(id).is_empty());
-        assert!(joiner.apply(&VehicleDeformWire {
-            point_count: 40,
-            points: vec![pt(1, 2)],
-            ..set
-        }));
-        assert_eq!(joiner.offsets.len(), 1);
-    }
-
-    #[test]
-    fn deform_offsets_quantise_and_diff() {
-        assert_eq!(offset_to_mm(0.0124), 12);
-        assert_eq!(offset_to_mm(-0.0126), -13);
-        assert_eq!(offset_to_mm(100.0), i16::MAX);
-        assert_eq!(offset_to_mm(f32::NAN), 0);
-        let now = [[0, 0, 0], [5, 0, 0], [0, 0, 0]];
+        // A repair: every block that still has dents is reset once.
+        let (out, more) = plan_blocks(&mut sent, &[], 9);
         assert_eq!(
-            changed_points(&[], &now),
-            vec![DeformPoint {
-                index: 1,
-                offset_mm: [5, 0, 0]
-            }]
+            out,
+            vec![(0, Vec::new()), (4, Vec::new())],
+            "only blocks with dents"
         );
-        assert!(changed_points(&now, &now).is_empty());
-        let back = [[0, 0, 0]; 3];
-        assert_eq!(changed_points(&now, &back).len(), 1, "a point that went back is sent");
+        assert!(!more);
+        assert!(plan_blocks(&mut sent, &[], 9).0.is_empty());
+    }
+
+    #[test]
+    fn deform_assemble_skips_bad_and_mismatched_blocks() {
+        let a = encode_block(128, &[[1, 1, 1]; 64]);
+        let b = encode_block(200, &[[2, 2, 2]; 64]);
+        let state = assemble([(0, a.as_slice()), (1, b.as_slice()), (1, &[9u8][..])]);
+        assert_eq!(state.point_count, 128);
+        assert_eq!(state.offsets.len(), 64);
+        assert_eq!(offset_to_mm(f32::NAN), 0);
+        assert_eq!(offset_to_mm(0.0125), 13);
+        assert_eq!(offset_to_mm(-9.0), -MAX_DEFORM_OFFSET_MM);
     }
 }

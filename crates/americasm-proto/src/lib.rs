@@ -35,6 +35,7 @@ pub mod state_bag;
 pub mod sync;
 pub mod types;
 pub mod explosion_sync;
+pub mod facet;
 pub mod vehicle_condition;
 pub mod vehicle_deform;
 pub mod vehicle_ext;

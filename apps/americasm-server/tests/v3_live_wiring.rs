@@ -986,7 +986,8 @@ fn v3_vehicle_extended_change_only_relay_and_scope_enter_catchup() {
 
 #[test]
 fn v4_vehicle_deform_relays_from_owner_only_and_catches_up_on_scope_enter() {
-    use americasm_proto::vehicle_deform::{DeformKind, DeformPoint, VehicleDeformWire};
+    use americasm_proto::facet::{FACET_VEH_DEFORM, FacetDelta, FacetTarget};
+    use americasm_proto::vehicle_deform::{assemble, encode_block};
 
     let tmp = unique_temp_dir("v4_veh_deform");
     let cfg = ServerConfig {
@@ -1028,35 +1029,35 @@ fn v4_vehicle_deform_relays_from_owner_only_and_catches_up_on_scope_enter() {
     let _ = step_pair(&mut server, &mut [&mut owner, &mut near, &mut far], 30, 5);
     let veh_id = *near.vehicles().keys().next().expect("near must see vehicle");
 
-    let dent = VehicleDeformWire {
-        net_id: veh_id,
-        kind: DeformKind::Set,
-        point_count: 64,
-        points: vec![DeformPoint {
-            index: 7,
-            offset_mm: [0, -120, 30],
-        }],
+    let target = FacetTarget::Entity(veh_id);
+    let block = |payload: Vec<u8>| FacetDelta {
+        target,
+        facet: FACET_VEH_DEFORM,
+        sub: 0,
+        epoch: 0,
+        seq: 0,
+        payload,
     };
-    owner.send_vehicle_deform(&dent).expect("send dent");
+    let mut points = [[0i16; 3]; 64];
+    points[7] = [0, -120, 30];
+    owner
+        .send_facets(vec![block(encode_block(64, &points))])
+        .expect("send dent");
     let _ = step_pair(&mut server, &mut [&mut owner, &mut near, &mut far], 30, 5);
-    let (near_state, _) = near
-        .vehicle_deform(veh_id)
-        .expect("in-scope peer must receive the dent");
+    assert!(
+        near.facet_rev(target, FACET_VEH_DEFORM).is_some(),
+        "in-scope peer must receive the dent"
+    );
+    let near_state = assemble(near.facet_subs(target, FACET_VEH_DEFORM));
     assert_eq!(near_state.point_count, 64);
     assert_eq!(near_state.offsets.get(&7), Some(&[0, -120, 30]));
     assert!(
-        far.vehicle_deform(veh_id).is_none(),
+        far.facet_rev(target, FACET_VEH_DEFORM).is_none(),
         "out-of-scope peer must not receive the dent"
     );
 
     // A bystander who neither drives nor owns the car must not be able to repair it.
-    let spoof = VehicleDeformWire {
-        net_id: veh_id,
-        kind: DeformKind::Clear,
-        point_count: 64,
-        points: Vec::new(),
-    };
-    let _ = near.send_vehicle_deform(&spoof);
+    let _ = near.send_facets(vec![block(Vec::new())]);
     let _ = step_pair(&mut server, &mut [&mut owner, &mut near, &mut far], 20, 5);
 
     server.grant_anticheat_teleport_grace(far_pid, [25.0, 0.0, 10.0], Instant::now());
@@ -1066,9 +1067,11 @@ fn v4_vehicle_deform_relays_from_owner_only_and_catches_up_on_scope_enter() {
         ..PlayerState::default()
     });
     let _ = step_pair(&mut server, &mut [&mut owner, &mut near, &mut far], 35, 5);
-    let (far_state, _) = far
-        .vehicle_deform(veh_id)
-        .expect("peer entering scope must catch up on the dent");
+    assert!(
+        far.facet_rev(target, FACET_VEH_DEFORM).is_some(),
+        "peer entering scope must catch up on the dent"
+    );
+    let far_state = assemble(far.facet_subs(target, FACET_VEH_DEFORM));
     assert_eq!(
         far_state.offsets.get(&7),
         Some(&[0, -120, 30]),

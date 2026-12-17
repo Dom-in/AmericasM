@@ -2706,11 +2706,10 @@ impl ClientSlot {
             .contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED)
     }
 
-    /// Returns `true` when this peer negotiated `V4_VEHICLE_DEFORM` dent relay.
+    /// Returns `true` when this peer negotiated the `V4_FACETS` sync registry.
     #[inline]
-    fn uses_vehicle_deform(&self) -> bool {
-        self.negotiated_lmp3_caps
-            .contains(Lmp3Capabilities::V4_VEHICLE_DEFORM)
+    fn uses_facets(&self) -> bool {
+        self.negotiated_lmp3_caps.contains(Lmp3Capabilities::V4_FACETS)
     }
 
     /// Returns `true` when this peer negotiated `V3_VEHICLE_TIMESTAMP` sender capture stamps.
@@ -3312,8 +3311,8 @@ pub struct Server {
     pending_vehicle_removals: Vec<NetEntityId>,
     /// Authoritative change-only extended vehicle damage/appearance state (`V3_VEHICLE_EXTENDED`).
     vehicle_extended: HashMap<NetEntityId, VehicleExtendedState>,
-    /// Latest dents per car (`V4_VEHICLE_DEFORM`), for players who see the car later.
-    vehicle_deform: HashMap<NetEntityId, americasm_proto::vehicle_deform::VehicleDeformState>,
+    /// Synced facet values (`V4_FACETS`), kept for players who see the target later.
+    facets: crate::facets::FacetStore,
     /// Per-shooter rate of hits on cars (`EVENT_LMP3_VEHICLE_SHOT`).
     vehicle_shot_rates: HashMap<PlayerId, americasm_proto::vehicle_shot::ShotRate>,
     /// Checks explosion reports before they are passed on (`explosion_sync`).
@@ -4425,7 +4424,7 @@ impl Server {
             vehicle_relay_stamps: HashMap::new(),
             pending_vehicle_removals: Vec::new(),
             vehicle_extended: HashMap::new(),
-            vehicle_deform: HashMap::new(),
+            facets: crate::facets::FacetStore::default(),
             vehicle_shot_rates: HashMap::new(),
             explosion_guard: Default::default(),
             allowed_livery_hashes: BTreeSet::new(),
@@ -7872,7 +7871,8 @@ impl Server {
         self.vehicle_relay_stamps.remove(&net_id);
         self.last_broadcast_vehicles.remove(&net_id);
         self.vehicle_extended.remove(&net_id);
-        self.vehicle_deform.remove(&net_id);
+        self.facets
+            .drop_target(americasm_proto::facet::FacetTarget::Entity(net_id));
         for client in self.clients.values_mut() {
             client.spawned_entities.remove(&net_id);
             if client.latest_state.veh_net_id == net_id {
@@ -12386,6 +12386,7 @@ impl Server {
                     UnreliableMsg::StateSnapshot { .. }
                     | UnreliableMsg::VehicleSnapshot { .. }
                     | UnreliableMsg::CompactNpcSnapshot { .. }
+                    | UnreliableMsg::Facets(_)
                     | UnreliableMsg::KeepaliveAck { .. },
                 )
                 | PacketPayload::AckOnly => {
@@ -14185,6 +14186,18 @@ impl Server {
                 }
                 self.handle_state_bag_write(client_id, delta, now);
             }
+            ReliableMsg::Facets(deltas) => {
+                let policy = self.config.rate_limit;
+                let action = match self.clients.get_mut(&client_id) {
+                    Some(c) => c.guard.allow_event(&policy, now),
+                    None => return,
+                };
+                if action != StrikeAction::Allow {
+                    self.apply_client_strike_action(client_id, "facet flood", action);
+                    return;
+                }
+                self.handle_facets(client_id, deltas, now);
+            }
             ReliableMsg::WeaponFire(mut ev) => {
                 if self.is_blocked_by_rules_gate(
                     client_id,
@@ -15575,14 +15588,6 @@ impl Server {
                     }
                 }
             }
-            return;
-        }
-
-        // 4.0 `V4_VEHICLE_DEFORM`: dents from the car's driver (or owner) to everyone who sees it.
-        if target == EventTarget::Server
-            && name == americasm_proto::vehicle_deform::EVENT_LMP3_VEHICLE_DEFORM
-        {
-            self.handle_vehicle_deform(sender_id, &payload, now);
             return;
         }
 
@@ -17614,32 +17619,23 @@ impl Server {
                     }
                 }
 
-                // Dents of cars that just came into view (`V4_VEHICLE_DEFORM`).
-                if lmp3_caps.contains(Lmp3Capabilities::V4_VEHICLE_DEFORM) {
+                // Facets of entities that just came into view (`V4_FACETS`).
+                if lmp3_caps.contains(Lmp3Capabilities::V4_FACETS) {
+                    let mut replay = Vec::new();
                     for &ent_id in &delta.entered {
-                        if (ent_id & PLAYER_SCOPE_TAG) != 0 {
-                            continue;
+                        if (ent_id & PLAYER_SCOPE_TAG) == 0 {
+                            replay.extend(self.facets.replay(
+                                americasm_proto::facet::FacetTarget::Entity(NetEntityId(ent_id)),
+                            ));
                         }
-                        let nid = NetEntityId(ent_id);
-                        let wires = self
-                            .vehicle_deform
-                            .get(&nid)
-                            .map(|s| s.to_wires(nid))
-                            .unwrap_or_default();
-                        for wire in wires {
-                            let _ = self.queue_client_reliable(
-                                observer,
-                                ReliableLane::Events,
-                                ReliableMsg::NetEvent {
-                                    sender_id: PlayerId::SERVER,
-                                    target: EventTarget::Player(observer),
-                                    name: americasm_proto::vehicle_deform::EVENT_LMP3_VEHICLE_DEFORM
-                                        .to_owned(),
-                                    payload: wire.encode(),
-                                },
-                                now,
-                            );
-                        }
+                    }
+                    for batch in americasm_proto::facet::batches(replay) {
+                        let _ = self.queue_client_reliable(
+                            observer,
+                            ReliableLane::StateBags,
+                            ReliableMsg::Facets(batch),
+                            now,
+                        );
                     }
                 }
 
@@ -19408,66 +19404,95 @@ impl Server {
         );
     }
 
-    /// A dent report: only from the car's seated driver or its owner, in the same routing
-    /// bucket. Kept for late viewers and forwarded to everyone who sees the car.
-    fn handle_vehicle_deform(&mut self, sender_id: PlayerId, payload: &[u8], now: Instant) {
-        use americasm_proto::vehicle_deform::{EVENT_LMP3_VEHICLE_DEFORM, VehicleDeformWire};
-        let Some(wire) = VehicleDeformWire::decode(payload) else {
-            return;
+    /// Facet changes (`V4_FACETS`): kill switch, value checks, authority (the entity's owner or
+    /// seated driver, same routing bucket), rate and order, then stored for late viewers and
+    /// relayed to everyone else who sees the target.
+    fn handle_facets(
+        &mut self,
+        sender_id: PlayerId,
+        deltas: Vec<americasm_proto::facet::FacetDelta>,
+        now: Instant,
+    ) {
+        use americasm_proto::facet::{
+            Authority, DISABLED_FACETS_CONVAR, FacetTarget, batches, is_disabled, spec,
         };
-        let net_id = wire.net_id;
-        let Some((sender_bucket, is_seated_driver)) = self.clients.get(&sender_id).map(|c| {
-            (
-                c.routing_bucket,
-                (c.latest_state.flags & player_flags::IN_VEHICLE) != 0
-                    && c.latest_state.veh_net_id == net_id
-                    && c.latest_state.seat_idx == 0,
-            )
+        let Some((bucket, driven)) = self.clients.get(&sender_id).and_then(|c| {
+            c.uses_facets().then(|| {
+                let driving = (c.latest_state.flags & player_flags::IN_VEHICLE) != 0
+                    && c.latest_state.seat_idx == 0;
+                (c.routing_bucket, driving.then_some(c.latest_state.veh_net_id))
+            })
         }) else {
             return;
         };
-        let veh_exists = self.entity_authority.vehicle(net_id).is_some();
-        let is_owner = self.entity_authority.owner_of(net_id) == Some(sender_id);
-        if !veh_exists
-            || self.entity_authority.bucket_of(net_id) != sender_bucket
-            || (!is_owner && !is_seated_driver)
-        {
+        let disabled = self.get_convar(DISABLED_FACETS_CONVAR).unwrap_or_default();
+        let mut malformed = false;
+        let mut relay = Vec::new();
+        for d in deltas {
+            let Some(spec) = spec(d.facet) else {
+                malformed = true;
+                continue;
+            };
+            if is_disabled(&disabled, spec.name) {
+                continue;
+            }
+            if !spec.accepts(&d) {
+                malformed = true;
+                continue;
+            }
+            // ponytail: only LeaseOwner on vehicles has a 4.0 user; other authorities are refused.
+            let allowed = match (spec.authority, d.target) {
+                (Authority::LeaseOwner, FacetTarget::Entity(net_id)) => {
+                    self.entity_authority.vehicle(net_id).is_some()
+                        && self.entity_authority.bucket_of(net_id) == bucket
+                        && (self.entity_authority.owner_of(net_id) == Some(sender_id)
+                            || driven == Some(net_id))
+                }
+                _ => false,
+            };
+            if allowed && let Ok(out) = self.facets.apply(spec, sender_id, d, now) {
+                relay.push(out);
+            }
+        }
+        if malformed {
+            self.apply_client_strike_action(sender_id, "malformed facet", StrikeAction::Warn);
+        }
+        if relay.is_empty() {
             return;
         }
-        if !self.vehicle_deform.entry(net_id).or_default().apply(&wire) {
-            return;
-        }
-        let encoded = wire.encode();
-        let recipients: Vec<PlayerId> = self
+        let per_peer: Vec<(PlayerId, Vec<americasm_proto::facet::FacetDelta>)> = self
             .clients
             .values()
-            .filter(|c| {
-                c.player_id != sender_id
-                    && c.routing_bucket == sender_bucket
-                    && c.uses_vehicle_deform()
-                    && c.scoped_vehicles
-                        .binary_search_by_key(&net_id.raw(), |&(eid, _)| eid)
-                        .is_ok()
+            .filter(|c| c.player_id != sender_id && c.routing_bucket == bucket && c.uses_facets())
+            .filter_map(|c| {
+                let seen: Vec<_> = relay
+                    .iter()
+                    .filter(|d| match d.target {
+                        FacetTarget::Entity(net_id) => {
+                            c.is_bag_target_in_scope(BagTarget::Entity(net_id))
+                        }
+                        _ => false,
+                    })
+                    .cloned()
+                    .collect();
+                (!seen.is_empty()).then_some((c.player_id, seen))
             })
-            .map(|c| c.player_id)
             .collect();
-        for peer_id in recipients {
-            let _ = self.queue_client_reliable(
-                peer_id,
-                ReliableLane::Events,
-                ReliableMsg::NetEvent {
-                    sender_id: PlayerId::SERVER,
-                    target: EventTarget::Player(peer_id),
-                    name: EVENT_LMP3_VEHICLE_DEFORM.to_owned(),
-                    payload: encoded.clone(),
-                },
-                now,
-            );
+        for (peer_id, deltas) in per_peer {
+            for batch in batches(deltas) {
+                let _ = self.queue_client_reliable(
+                    peer_id,
+                    ReliableLane::StateBags,
+                    ReliableMsg::Facets(batch),
+                    now,
+                );
+            }
         }
     }
 
     fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
         self.explosion_guard.forget_player(client_id.raw());
+        self.facets.forget_sender(client_id);
         self.server_ped_damage.forget(client_id);
         self.script_sound_windows.remove(&client_id);
         self.vehicle_shot_rates.remove(&client_id);

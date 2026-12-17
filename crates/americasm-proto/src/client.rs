@@ -208,6 +208,13 @@ impl VehicleMotion {
 const MAX_EARLIER_POSES: usize = TICK_TIME_RING - 1;
 const HISTORY_MS: u64 = 500;
 
+/// One facet of one target: its revision and every part as `(sequence, payload)`.
+#[derive(Clone, Debug, Default)]
+struct FacetSlot {
+    rev: u32,
+    subs: BTreeMap<u16, (u32, Vec<u8>)>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct VehicleReceipt {
     stamp: VehicleStamp,
@@ -563,8 +570,12 @@ pub struct ClientTransport {
     entity_owner_epochs: BTreeMap<NetEntityId, u32>,
     /// Change-only extended vehicle states tracked for `V3_VEHICLE_EXTENDED` peers.
     vehicle_extended: BTreeMap<NetEntityId, crate::vehicle_ext::VehicleExtendedState>,
-    /// Dents per car and a number that grows on every change (`V4_VEHICLE_DEFORM`).
-    vehicle_deform: BTreeMap<NetEntityId, (crate::vehicle_deform::VehicleDeformState, u32)>,
+    /// Synced facet values per target and facet (`V4_FACETS`).
+    facets: BTreeMap<(crate::facet::FacetTarget, crate::facet::FacetId), FacetSlot>,
+    /// Grows on every facet change, so a revision is never reused after a target goes away.
+    facet_rev: u32,
+    /// Sequence stamped on facet changes this game sends.
+    facet_send_seq: u32,
     /// Replicated shared on-foot NPC states received via `CompactNpcSnapshot` (`V3_SHARED_NPCS`).
     shared_npcs: BTreeMap<NetEntityId, crate::shared_npc::SharedNpcState>,
     /// Last accepted server broadcast tick per shared NPC (ignores out-of-order older packets).
@@ -718,7 +729,9 @@ impl ClientTransport {
             negotiated_lmp3_caps: crate::lmp3::Lmp3Capabilities::NONE,
             entity_owner_epochs: BTreeMap::new(),
             vehicle_extended: BTreeMap::new(),
-            vehicle_deform: BTreeMap::new(),
+            facets: BTreeMap::new(),
+            facet_rev: 0,
+            facet_send_seq: 0,
             shared_npcs: BTreeMap::new(),
             shared_npc_last_tick: BTreeMap::new(),
             pending_npc_assignments: Vec::new(),
@@ -1081,7 +1094,7 @@ impl ClientTransport {
         self.negotiated_lmp3_caps = crate::lmp3::Lmp3Capabilities::NONE;
         self.entity_owner_epochs.clear();
         self.vehicle_extended.clear();
-        self.vehicle_deform.clear();
+        self.facets.clear();
         self.shared_npcs.clear();
         self.shared_npc_last_tick.clear();
         self.pending_npc_assignments.clear();
@@ -1784,40 +1797,112 @@ impl ClientTransport {
         self.send_net_event(crate::vehicle_ext::EVENT_LMP3_VEHICLE_EXT, &payload)
     }
 
-    /// The dents the server holds for `net_id`, and a number that grows on every change
-    /// (`V4_VEHICLE_DEFORM`).
-    pub fn vehicle_deform(
+    /// The revision of one facet of `target`; it changes whenever any part of it changes
+    /// (`V4_FACETS`).
+    pub fn facet_rev(
         &self,
-        net_id: NetEntityId,
-    ) -> Option<(&crate::vehicle_deform::VehicleDeformState, u32)> {
-        self.vehicle_deform.get(&net_id).map(|(s, rev)| (s, *rev))
+        target: crate::facet::FacetTarget,
+        facet: crate::facet::FacetId,
+    ) -> Option<u32> {
+        self.facets.get(&(target, facet)).map(|slot| slot.rev)
     }
 
-    /// Sends dents of a car this game drives (`V4_VEHICLE_DEFORM`) and keeps them as the car's
-    /// known state, so the car is not set back to older dents once someone else drives it.
-    pub fn send_vehicle_deform(
+    /// The non-empty parts of one facet of `target`, as `(sub, payload)` (`V4_FACETS`).
+    pub fn facet_subs(
+        &self,
+        target: crate::facet::FacetTarget,
+        facet: crate::facet::FacetId,
+    ) -> Vec<(u16, &[u8])> {
+        self.facets
+            .get(&(target, facet))
+            .map(|slot| {
+                slot.subs
+                    .iter()
+                    .filter(|(_, (_, bytes))| !bytes.is_empty())
+                    .map(|(sub, (_, bytes))| (*sub, bytes.as_slice()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Sends facet changes this game owns (`V4_FACETS`) and keeps them as the known values, so
+    /// the target is not set back to older values once someone else owns it. Epoch and sequence
+    /// are filled in here.
+    pub fn send_facets(
         &mut self,
-        wire: &crate::vehicle_deform::VehicleDeformWire,
+        mut deltas: Vec<crate::facet::FacetDelta>,
     ) -> Result<(), TransportError> {
-        if !self
-            .negotiated_lmp3_caps
-            .contains(crate::lmp3::Lmp3Capabilities::V4_VEHICLE_DEFORM)
+        if deltas.is_empty()
+            || !self
+                .negotiated_lmp3_caps
+                .contains(crate::lmp3::Lmp3Capabilities::V4_FACETS)
         {
             return Ok(());
         }
-        self.send_net_event(
-            crate::vehicle_deform::EVENT_LMP3_VEHICLE_DEFORM,
-            &wire.encode(),
-        )?;
-        self.note_vehicle_deform(wire);
+        for d in &mut deltas {
+            self.facet_send_seq = self.facet_send_seq.wrapping_add(1);
+            d.seq = self.facet_send_seq;
+            d.epoch = match d.target {
+                crate::facet::FacetTarget::Entity(net_id) => {
+                    self.entity_owner_epoch(net_id).unwrap_or(0)
+                }
+                _ => 0,
+            };
+            // Keep the last server sequence: a later relay from the server must still win.
+            let seq = self
+                .facets
+                .get(&(d.target, d.facet))
+                .and_then(|slot| slot.subs.get(&d.sub))
+                .map_or(0, |(seq, _)| *seq);
+            self.store_facet(d.target, d.facet, d.sub, seq, d.payload.clone());
+        }
+        for batch in crate::facet::batches(deltas) {
+            let pkt = self
+                .reliable
+                .queue_reliable(ReliableMsg::Facets(batch), Instant::now());
+            self.send_packet(&pkt)?;
+        }
         Ok(())
     }
 
-    fn note_vehicle_deform(&mut self, wire: &crate::vehicle_deform::VehicleDeformWire) {
-        let (state, rev) = self.vehicle_deform.entry(wire.net_id).or_default();
-        if state.apply(wire) {
-            *rev = rev.wrapping_add(1);
+    fn store_facet(
+        &mut self,
+        target: crate::facet::FacetTarget,
+        facet: crate::facet::FacetId,
+        sub: u16,
+        seq: u32,
+        payload: Vec<u8>,
+    ) {
+        let slot = self.facets.entry((target, facet)).or_default();
+        let changed = slot.subs.get(&sub).is_none_or(|(_, old)| *old != payload);
+        slot.subs.insert(sub, (seq, payload));
+        if changed {
+            self.facet_rev = self.facet_rev.wrapping_add(1);
+            slot.rev = self.facet_rev;
         }
+    }
+
+    fn receive_facets(&mut self, deltas: Vec<crate::facet::FacetDelta>) {
+        for d in deltas {
+            if !crate::facet::spec(d.facet).is_some_and(|spec| spec.accepts(&d)) {
+                continue;
+            }
+            let stale = self
+                .facets
+                .get(&(d.target, d.facet))
+                .and_then(|slot| slot.subs.get(&d.sub))
+                .is_some_and(|(seq, _)| d.seq <= *seq);
+            if !stale {
+                self.store_facet(d.target, d.facet, d.sub, d.seq, d.payload);
+            }
+        }
+    }
+
+    fn drop_entity_facets(
+        facets: &mut BTreeMap<(crate::facet::FacetTarget, crate::facet::FacetId), FacetSlot>,
+        net_id: NetEntityId,
+    ) {
+        facets.retain(|(target, _), _| *target != crate::facet::FacetTarget::Entity(net_id));
     }
 
     /// Returns the most recent graceful [`crate::lmp3::ServerRestarting`] notice (with signed
@@ -2475,7 +2560,7 @@ impl ClientTransport {
         if self.status == ConnectionStatus::Connected && !self.vehicles.is_empty() {
             let last_seen = &mut self.vehicle_last_seen;
             let vehicle_extended = &mut self.vehicle_extended;
-            let vehicle_deform = &mut self.vehicle_deform;
+            let facets = &mut self.facets;
             let entity_owner_epochs = &mut self.entity_owner_epochs;
             self.vehicles.retain(|net_id, _| {
                 let keep = last_seen.get_mut(net_id).is_some_and(|receipt| {
@@ -2487,7 +2572,7 @@ impl ClientTransport {
                 if !keep {
                     last_seen.remove(net_id);
                     vehicle_extended.remove(net_id);
-                    vehicle_deform.remove(net_id);
+                    Self::drop_entity_facets(facets, *net_id);
                     entity_owner_epochs.remove(net_id);
                 }
                 keep
@@ -3034,7 +3119,7 @@ impl ClientTransport {
                             self.vehicles.remove(&victim);
                             self.vehicle_last_seen.remove(&victim);
                             self.vehicle_extended.remove(&victim);
-                            self.vehicle_deform.remove(&victim);
+                            Self::drop_entity_facets(&mut self.facets, victim);
                             self.entity_owner_epochs.remove(&victim);
                         } else {
                             continue;
@@ -3147,6 +3232,7 @@ impl ClientTransport {
                 | UnreliableMsg::LocalVehicleState(_)
                 | UnreliableMsg::LocalVehicleStateStamped { .. }
                 | UnreliableMsg::LocalNpcBatch(_)
+                | UnreliableMsg::Facets(_)
                 | UnreliableMsg::Keepalive { .. },
             )
             | PacketPayload::AckOnly => {}
@@ -3176,7 +3262,7 @@ impl ClientTransport {
                 self.vehicles.remove(&id);
                 self.vehicle_last_seen.remove(&id);
                 self.vehicle_extended.remove(&id);
-                self.vehicle_deform.remove(&id);
+                Self::drop_entity_facets(&mut self.facets, id);
                 self.entity_owner_epochs.remove(&id);
             }
             if self.removed_vehicles.len() < MAX_CLIENT_VEHICLES
@@ -3496,7 +3582,7 @@ impl ClientTransport {
                                 self.state_bags.prune_scoped_target(target);
                                 if let BagTarget::Entity(net_id) = target {
                                     self.vehicle_extended.remove(&net_id);
-                                    self.vehicle_deform.remove(&net_id);
+                                    Self::drop_entity_facets(&mut self.facets, net_id);
                                     self.entity_owner_epochs.remove(&net_id);
                                 }
                             }
@@ -3604,16 +3690,6 @@ impl ClientTransport {
                         }
                         return;
                     }
-                    if name == crate::vehicle_deform::EVENT_LMP3_VEHICLE_DEFORM {
-                        // Only the server forwards dents, after checking the sender drives the car.
-                        if sender_id == PlayerId::SERVER
-                            && let Some(wire) =
-                                crate::vehicle_deform::VehicleDeformWire::decode(&payload)
-                        {
-                            self.note_vehicle_deform(&wire);
-                        }
-                        return;
-                    }
                     if name == crate::vehicle_ext::EVENT_LMP3_VEHICLE_EXT {
                         if let Ok(delta) =
                             crate::vehicle_ext::VehicleExtendedDelta::decode(&payload)
@@ -3660,6 +3736,7 @@ impl ClientTransport {
                 });
             }
             ReliableMsg::StateBagDelta(delta) => self.receive_bag_delta(delta),
+            ReliableMsg::Facets(deltas) => self.receive_facets(deltas),
             ReliableMsg::StateBagBatch(deltas) => {
                 for delta in deltas {
                     self.receive_bag_delta(delta);
@@ -4156,7 +4233,7 @@ impl ClientTransport {
         self.negotiated_lmp3_caps = crate::lmp3::Lmp3Capabilities::NONE;
         self.entity_owner_epochs.clear();
         self.vehicle_extended.clear();
-        self.vehicle_deform.clear();
+        self.facets.clear();
         self.shared_npcs.clear();
         self.shared_npc_last_tick.clear();
         self.pending_npc_assignments.clear();

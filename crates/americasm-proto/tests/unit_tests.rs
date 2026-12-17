@@ -2862,3 +2862,58 @@ fn only_the_directory_can_mark_a_listing_verified() {
     assert!(parse_verified_endpoints_json("not json").is_empty());
     assert!(parse_verified_endpoints_json("[]").is_empty());
 }
+
+#[test]
+fn codec_roundtrips_facets_on_both_lanes_and_caps_the_count() {
+    use americasm_proto::UnreliableMsg;
+    use americasm_proto::facet::{FacetDelta, FacetTarget, MAX_FACETS_PER_MSG};
+
+    let delta = |target| FacetDelta {
+        target,
+        facet: 1,
+        sub: 3,
+        epoch: 9,
+        seq: 41,
+        payload: vec![1, 2, 3],
+    };
+    let deltas = vec![
+        delta(FacetTarget::Player(PlayerId(5))),
+        delta(FacetTarget::Entity(NetEntityId(70_000))),
+        FacetDelta {
+            payload: Vec::new(),
+            ..delta(FacetTarget::World(u64::MAX - 1))
+        },
+    ];
+    let hdr = PacketHeader {
+        version: PROTOCOL_VERSION,
+        flags: header_flags::RELIABLE,
+        seq: 5,
+        ack: 0,
+        ack_bits: 0,
+    };
+    let reliable = Packet {
+        header: hdr,
+        payload: PacketPayload::Reliable(ReliableMsg::Facets(deltas.clone())),
+    };
+    let wire = encode_packet(&reliable).expect("encode Facets");
+    assert_eq!(decode_packet(&wire).expect("decode Facets"), reliable);
+
+    let unreliable = Packet {
+        header: PacketHeader {
+            flags: header_flags::UNRELIABLE,
+            ..hdr
+        },
+        payload: PacketPayload::Unreliable(UnreliableMsg::Facets(deltas)),
+    };
+    let wire = encode_packet(&unreliable).expect("encode unreliable Facets");
+    assert_eq!(decode_packet(&wire).expect("decode unreliable Facets"), unreliable);
+
+    let too_many = Packet {
+        header: hdr,
+        payload: PacketPayload::Reliable(ReliableMsg::Facets(vec![
+            delta(FacetTarget::Entity(NetEntityId(1)));
+            MAX_FACETS_PER_MSG + 1
+        ])),
+    };
+    assert!(encode_packet(&too_many).is_err());
+}

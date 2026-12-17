@@ -4049,7 +4049,7 @@ impl StandaloneWorldSync {
         unsafe { self.sync_vehicle_deform(base, cv, reading, remote_vehicles, transport, now_ms) };
     }
 
-    /// Dent sync (`V4_VEHICLE_DEFORM`): the car we drive sends the dent cage points that moved;
+    /// Dent sync (`veh.deform` facet, `V4_FACETS`): the car we drive sends the dent blocks that moved;
     /// every copy of another player's car gets the server's dents, and again whenever the engine
     /// changes them under us.
     ///
@@ -4066,47 +4066,36 @@ impl StandaloneWorldSync {
     ) {
         if !transport
             .negotiated_lmp3_caps()
-            .contains(americasm_proto::lmp3::Lmp3Capabilities::V4_VEHICLE_DEFORM)
+            .contains(americasm_proto::lmp3::Lmp3Capabilities::V4_FACETS)
         {
             return;
         }
+        use americasm_proto::facet::{FACET_VEH_DEFORM, FacetTarget};
+        use americasm_proto::vehicle_deform::assemble;
         self.deform_sent
             .retain(|id, _| driven.is_some_and(|(d, _)| d == *id));
         if let Some((id, ptr)) = driven {
             let st = self.deform_sent.entry(id).or_insert_with(|| {
-                deform::DeformSent::seeded(transport.vehicle_deform(id).map(|(s, _)| s))
+                deform::DeformSent::seeded(&assemble(
+                    transport.facet_subs(FacetTarget::Entity(id), FACET_VEH_DEFORM),
+                ))
             });
             if now_ms >= st.next_ms {
                 st.next_ms = now_ms + deform::SEND_EVERY_MS;
                 let key = unsafe { deform::cage_key(base, cv, ptr) };
-                let wires = match key {
-                    Some((0, _)) => {
-                        st.key = key;
-                        st.pending = false;
-                        deform::plan_clear(id, &mut st.sent).into_iter().collect()
-                    }
-                    Some(k) if key != st.key || st.pending => {
-                        match unsafe { deform::read_offsets(base, cv, ptr) } {
-                            Some(now) => {
-                                st.key = Some(k);
-                                let (wires, more) = deform::plan_send(
-                                    id,
-                                    &mut st.sent,
-                                    &now,
-                                    deform::EVENTS_PER_SEND,
-                                );
-                                st.pending = more;
-                                wires
-                            }
-                            None => Vec::new(),
-                        }
-                    }
-                    _ => Vec::new(),
+                let now = match key {
+                    // No cage: never dented or repaired.
+                    Some((0, _)) if key != st.key || st.pending => Some(Vec::new()),
+                    Some(_) if key != st.key || st.pending => unsafe {
+                        deform::read_offsets(base, cv, ptr)
+                    },
+                    _ => None,
                 };
-                for wire in &wires {
-                    if transport.send_vehicle_deform(wire).is_err() {
-                        break;
-                    }
+                if let Some(now) = now {
+                    st.key = key;
+                    let (deltas, more) = deform::plan_send(id, &mut st.sent, &now);
+                    st.pending = more;
+                    let _ = transport.send_facets(deltas);
                 }
             }
         }
@@ -4117,9 +4106,11 @@ impl StandaloneWorldSync {
             if driven.is_some_and(|(d, _)| d == *id) {
                 continue;
             }
-            let (Some(rv), Some((want, rev))) =
-                (self.vehicles.get(id), transport.vehicle_deform(*id))
-            else {
+            let target = FacetTarget::Entity(*id);
+            let (Some(rv), Some(rev)) = (
+                self.vehicles.get(id),
+                transport.facet_rev(target, FACET_VEH_DEFORM),
+            ) else {
                 continue;
             };
             let copy = self.deform_copies.entry(*id).or_default();
@@ -4130,7 +4121,8 @@ impl StandaloneWorldSync {
                 due = key.is_some() && key != copy.key;
             }
             if due {
-                copy.key = unsafe { deform::write_offsets(base, cv, rv.veh_ptr, want) };
+                let want = assemble(transport.facet_subs(target, FACET_VEH_DEFORM));
+                copy.key = unsafe { deform::write_offsets(base, cv, rv.veh_ptr, &want) };
                 copy.veh_ptr = rv.veh_ptr;
                 copy.rev = rev;
                 copy.next_ms = now_ms + deform::RECHECK_MS;
