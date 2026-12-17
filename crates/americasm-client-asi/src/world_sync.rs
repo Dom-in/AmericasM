@@ -2036,6 +2036,8 @@ struct RemoteAvatar {
     pvp_applied: Option<(bool, bool)>,
     /// Since when the engine here has had this copy dead while the server has the player alive.
     dead_here_since: Option<Instant>,
+    /// Last server health successfully applied to this copy, reset on death or replacement.
+    applied_health: Option<f32>,
     /// Since when the player's knocked-down bit has been on (a short ragdoll here).
     knocked_since: Option<Instant>,
     /// Last reload-bit edge played here.
@@ -5935,6 +5937,7 @@ impl StandaloneWorldSync {
                 pvp_enabled,
                 remote_players,
                 player_history,
+                state_bags,
                 now,
             );
             self.try_redirect_local_passenger_boarding(
@@ -7827,7 +7830,7 @@ impl StandaloneWorldSync {
         ext: &ResolvedExtendedSync,
         cv: &ResolvedCombatVehicleSync,
         w3d: &ResolvedWorld3dSync,
-        _local_ped: usize,
+        local_ped: usize,
         local_pos: [f32; 3],
         local_seat: Option<(usize, i8)>,
         local_snap: LocalVehicleSnapshot,
@@ -7835,6 +7838,7 @@ impl StandaloneWorldSync {
         pvp_enabled: bool,
         remote_players: &[(PlayerId, PlayerState)],
         player_history: &BTreeMap<PlayerId, americasm_proto::RemotePlayer>,
+        state_bags: &StateBagStore,
         now: Instant,
     ) {
         let local_veh_ptr = local_seat.map(|(veh, _)| veh);
@@ -7982,6 +7986,7 @@ impl StandaloneWorldSync {
                             downed: false,
                             pvp_applied: None,
                             dead_here_since: None,
+                            applied_health: None,
                             knocked_since: None,
                             reloading: false,
                         },
@@ -8254,6 +8259,18 @@ impl StandaloneWorldSync {
                 crate::diag_log::log(
                     "remote_dead_here_revived",
                     &format!("player={} ok={ok}", pid.raw()),
+                );
+            }
+            // SAFETY: this tick validated or spawned the avatar above. Leave recovery to #161.
+            unsafe {
+                crate::player_vitals::apply(
+                    base,
+                    cv,
+                    av.ped_ptr,
+                    state_bags,
+                    pid,
+                    is_dead || dead_here || av.ped_ptr == local_ped,
+                    &mut av.applied_health,
                 );
             }
             if av.downed && desired_seat.is_none() {
@@ -19713,6 +19730,7 @@ mod layout_tests {
             downed: false,
             pvp_applied: None,
             dead_here_since: None,
+            applied_health: None,
             knocked_since: None,
             reloading: false,
         }

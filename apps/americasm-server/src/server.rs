@@ -7,6 +7,7 @@ pub mod maintenance;
 mod moderation;
 mod script_peds_audio;
 mod vehicle_fire;
+mod player_vitals;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::f32::consts::TAU;
@@ -2624,6 +2625,8 @@ struct ClientSlot {
     /// Timestamp of the last server-confirmed lethal PvP hit (suppresses false Godmode kicks from
     /// in-flight pre-death non-`DEAD` `LocalState` UDP packets during 1-RTT — `SEC-HIGH-03`).
     last_lethal_hit_at: Option<Instant>,
+    /// Cosmetic only. Never used to absorb server damage.
+    reported_armor: Option<f32>,
     /// One-shot server-tracked Character Creator stage transition state (`SEC-HIGH-01`).
     creator_stage_entry_allowed: bool,
     in_character_creator: bool,
@@ -3396,6 +3399,7 @@ pub struct Server {
     scratch_veh_candidates: Vec<VehicleSnapshotCandidate>,
     tx_buf_alt: Vec<u8>,
     pending_state_bag_deltas: BTreeMap<(BagTarget, String), StateBagDelta>,
+    next_player_vitals: Option<Instant>,
     /// State Bag keys only their player receives, as scripts set them (`SetPlayerStatePrivate`).
     /// Kept after the player leaves, so a write still queued then stays private;
     /// [`Server::forget_private_state`] clears it before the id is used again.
@@ -4495,6 +4499,7 @@ impl Server {
             scratch_veh_candidates: Vec::with_capacity(128),
             tx_buf_alt: Vec::with_capacity(MAX_PACKET_SIZE),
             pending_state_bag_deltas: BTreeMap::new(),
+            next_player_vitals: None,
             private_bag_keys: BTreeMap::new(),
             spatial_grid: SpatialHashGrid::new(),
             zone_pop_owner: ZonePopulationOwner::new(),
@@ -10491,6 +10496,7 @@ impl Server {
 
         phases[0] = take_lap_us(&mut lap);
         self.tick_vehicle_fires(now);
+        self.tick_player_vitals(now);
         // 2. Evict timed-out clients, expired connecting deferrals, & stale pending handshake sessions.
         self.evict_timed_out(now);
         self.evict_timed_out_connecting(now);
@@ -12189,6 +12195,7 @@ impl Server {
                 weapon_attachments: HashMap::new(),
                 last_revive_at: None,
                 last_lethal_hit_at: None,
+                reported_armor: None,
                 creator_stage_entry_allowed,
                 in_character_creator: false,
                 seen_peers: SeenIdBitset::default(),
@@ -16097,6 +16104,9 @@ impl Server {
         // The client's own health: damage the server never saw (falls, crashes, NPC hits).
         if target == EventTarget::Server && name == EVENT_VITALS {
             if let Some(vitals) = Vitals::decode(&payload) {
+                if let Some(client) = self.clients.get_mut(&sender_id) {
+                    client.reported_armor = vitals.armor;
+                }
                 let now_ms = self.elapsed_ms_u32(now);
                 if let Some(hp) =
                     self.lag_comp
