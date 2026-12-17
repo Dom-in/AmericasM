@@ -17,6 +17,7 @@ use crate::sync::{
     OwnershipTransfer, PlayerDied, ServerRespawn, ShopAppearanceRequest, ShopKind, VehicleInputs,
     VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState,
 };
+use crate::facet::{FACET_MAX_PAYLOAD, FacetDelta, FacetTarget, MAX_FACETS_PER_MSG};
 use crate::types::{
     EventTarget, ForceTeleport, MAX_EVENT_PAYLOAD_LEN, MAX_MANIFEST_FILES_PER_PACKET,
     MAX_MANIFEST_PATH_LEN, MAX_MANIFEST_RESOURCE_LEN, MAX_PACKET_SIZE, MAX_PEERS_IN_WELCOME,
@@ -77,6 +78,8 @@ const TAG_CHARACTER_RESULT: u8 = 22;
 const TAG_STATE_BAG_BATCH: u8 = 23;
 const TAG_RESOURCE_MANIFEST: u8 = 24;
 const TAG_FORCE_TELEPORT: u8 = 25;
+/// 4.0 sync registry changes (`V4_FACETS`).
+const TAG_FACETS: u8 = 26;
 
 /// Maximum [`StateBagDelta`] entries permitted inside a single `StateBagBatch` packet.
 pub const MAX_STATE_BAGS_PER_BATCH: usize = 64;
@@ -112,6 +115,8 @@ const TAG_COMPACT_STATE_SNAPSHOT_V3: u8 = 11;
 const TAG_LOCAL_NPC_BATCH: u8 = 12;
 /// V3.0 server -> viewer compact quantized shared NPC snapshot (`V3_SHARED_NPCS`).
 const TAG_COMPACT_NPC_SNAPSHOT: u8 = 13;
+/// 4.0 latest-wins sync registry changes (`V4_FACETS`; no 4.0 facet uses it yet).
+const TAG_FACETS_UNRELIABLE: u8 = 14;
 
 // Presence bitmask for LocalNpcEntry records inside `TAG_LOCAL_NPC_BATCH`.
 const LN_HAS_NET_ID: u8 = 1 << 0;
@@ -916,13 +921,13 @@ impl DecodedPacket {
 /// True when `tag` is a reliable message tag this build can decode.
 #[inline]
 pub const fn reliable_tag_known(tag: u8) -> bool {
-    tag >= TAG_HELLO && tag <= TAG_FORCE_TELEPORT
+    tag >= TAG_HELLO && tag <= TAG_FACETS
 }
 
 /// True when `tag` is an unreliable message tag this build can decode.
 #[inline]
 pub const fn unreliable_tag_known(tag: u8) -> bool {
-    tag >= TAG_LOCAL_STATE && tag <= TAG_COMPACT_NPC_SNAPSHOT
+    tag >= TAG_LOCAL_STATE && tag <= TAG_FACETS_UNRELIABLE
 }
 
 /// Decodes a framed [`Packet`] from raw UDP bytes with strict bounds checking.
@@ -1311,6 +1316,10 @@ fn encode_reliable(w: &mut Writer<'_>, msg: &ReliableMsg) -> Result<(), CodecErr
                 w.u64(file.size);
             }
         }
+        ReliableMsg::Facets(deltas) => {
+            w.u8(TAG_FACETS);
+            encode_facets(w, deltas)?;
+        }
         ReliableMsg::ForceTeleport(tp) => {
             w.u8(TAG_FORCE_TELEPORT);
             w.vec3(tp.pos)?;
@@ -1620,6 +1629,7 @@ fn decode_reliable(r: &mut Reader<'_>) -> Result<ReliableMsg, CodecError> {
                 files,
             }))
         }
+        TAG_FACETS => Ok(ReliableMsg::Facets(decode_facets(r)?)),
         TAG_FORCE_TELEPORT => {
             let pos = r.vec3()?;
             let heading = r.f32()?;
@@ -1636,6 +1646,10 @@ fn decode_reliable(r: &mut Reader<'_>) -> Result<ReliableMsg, CodecError> {
 
 fn encode_unreliable(w: &mut Writer<'_>, msg: &UnreliableMsg) -> Result<(), CodecError> {
     match msg {
+        UnreliableMsg::Facets(deltas) => {
+            w.u8(TAG_FACETS_UNRELIABLE);
+            encode_facets(w, deltas)?;
+        }
         UnreliableMsg::LocalState(state) => {
             w.u8(TAG_LOCAL_STATE);
             encode_player_state(w, state)?;
@@ -1855,6 +1869,7 @@ fn encode_unreliable(w: &mut Writer<'_>, msg: &UnreliableMsg) -> Result<(), Code
 fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
     let tag = r.u8()?;
     match tag {
+        TAG_FACETS_UNRELIABLE => Ok(UnreliableMsg::Facets(decode_facets(r)?)),
         TAG_LOCAL_STATE => Ok(UnreliableMsg::LocalState(decode_player_state(r)?)),
         TAG_LOCAL_STATE_ACKED => {
             let acked_snapshot_tick = r.u32()?;
@@ -2136,6 +2151,66 @@ fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
         }
         other => Err(CodecError::InvalidTag(other)),
     }
+}
+
+fn encode_facets(w: &mut Writer<'_>, deltas: &[FacetDelta]) -> Result<(), CodecError> {
+    if deltas.len() > MAX_FACETS_PER_MSG {
+        return Err(CodecError::LengthLimitExceeded {
+            len: deltas.len(),
+            limit: MAX_FACETS_PER_MSG,
+        });
+    }
+    w.u8(deltas.len() as u8);
+    for d in deltas {
+        match d.target {
+            FacetTarget::Player(id) => {
+                w.u8(0);
+                w.u16(id.raw());
+            }
+            FacetTarget::Entity(id) => {
+                w.u8(1);
+                w.u32(id.raw());
+            }
+            FacetTarget::World(key) => {
+                w.u8(2);
+                w.u64(key);
+            }
+        }
+        w.u16(d.facet);
+        w.u16(d.sub);
+        w.u32(d.epoch);
+        w.u32(d.seq);
+        w.blob(&d.payload, FACET_MAX_PAYLOAD)?;
+    }
+    Ok(())
+}
+
+fn decode_facets(r: &mut Reader<'_>) -> Result<Vec<FacetDelta>, CodecError> {
+    let n = usize::from(r.u8()?);
+    if n > MAX_FACETS_PER_MSG {
+        return Err(CodecError::LengthLimitExceeded {
+            len: n,
+            limit: MAX_FACETS_PER_MSG,
+        });
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let target = match r.u8()? {
+            0 => FacetTarget::Player(PlayerId(r.u16()?)),
+            1 => FacetTarget::Entity(NetEntityId(r.u32()?)),
+            2 => FacetTarget::World(r.u64()?),
+            other => return Err(CodecError::InvalidTag(other)),
+        };
+        out.push(FacetDelta {
+            target,
+            facet: r.u16()?,
+            sub: r.u16()?,
+            epoch: r.u32()?,
+            seq: r.u32()?,
+            payload: r.blob(FACET_MAX_PAYLOAD)?,
+        });
+    }
+    Ok(out)
 }
 
 fn encode_state_bag_delta_body(

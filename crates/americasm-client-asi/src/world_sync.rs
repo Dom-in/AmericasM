@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod deform;
 pub(crate) mod local_state;
 pub(crate) mod remote_ped;
 pub(crate) mod server_ped_bodies;
@@ -3490,6 +3491,10 @@ pub struct StandaloneWorldSync {
     condition_owned_synced: HashSet<NetEntityId>,
     /// Condition put on each copy of another player's car.
     condition_copies: HashMap<NetEntityId, crate::vehicle_condition::CopyCondition>,
+    /// Dents the local driver last sent (see [`Self::sync_vehicle_deform`]).
+    deform_sent: HashMap<NetEntityId, deform::DeformSent>,
+    /// Dents written into each copy of another player's car.
+    deform_copies: HashMap<NetEntityId, deform::DeformCopy>,
     condition_epoch: Option<Instant>,
     /// Car look sync: when each car's look is next checked, and the copy it was planned for.
     look_next_check: HashMap<NetEntityId, (u64, u32)>,
@@ -4040,6 +4045,91 @@ impl StandaloneWorldSync {
                 }
             }
             copy.applied(want, &ops);
+        }
+        unsafe { self.sync_vehicle_deform(base, cv, reading, remote_vehicles, transport, now_ms) };
+    }
+
+    /// Dent sync (`veh.deform` facet, `V4_FACETS`): the car we drive sends the dent blocks that moved;
+    /// every copy of another player's car gets the server's dents, and again whenever the engine
+    /// changes them under us.
+    ///
+    /// # Safety
+    /// Main script thread only, while `base`/`cv` describe the running game.
+    unsafe fn sync_vehicle_deform(
+        &mut self,
+        base: usize,
+        cv: &ResolvedCombatVehicleSync,
+        driven: Option<(NetEntityId, usize)>,
+        remote_vehicles: &[(NetEntityId, VehicleState)],
+        transport: &mut americasm_proto::ClientTransport,
+        now_ms: u64,
+    ) {
+        if !transport
+            .negotiated_lmp3_caps()
+            .contains(americasm_proto::lmp3::Lmp3Capabilities::V4_FACETS)
+        {
+            return;
+        }
+        use americasm_proto::facet::{FACET_VEH_DEFORM, FacetTarget};
+        use americasm_proto::vehicle_deform::assemble;
+        self.deform_sent
+            .retain(|id, _| driven.is_some_and(|(d, _)| d == *id));
+        if let Some((id, ptr)) = driven {
+            let st = self.deform_sent.entry(id).or_insert_with(|| {
+                deform::DeformSent::seeded(&assemble(
+                    transport.facet_subs(FacetTarget::Entity(id), FACET_VEH_DEFORM),
+                ))
+            });
+            if now_ms >= st.next_ms {
+                st.next_ms = now_ms + deform::SEND_EVERY_MS;
+                let key = unsafe { deform::cage_key(base, cv, ptr) };
+                let now = match key {
+                    // No cage: never dented or repaired.
+                    Some((0, _)) if key != st.key || st.pending => Some(Vec::new()),
+                    Some(_) if key != st.key || st.pending => unsafe {
+                        deform::read_offsets(base, cv, ptr)
+                    },
+                    _ => None,
+                };
+                if let Some(now) = now {
+                    st.key = key;
+                    let (deltas, more) = deform::plan_send(id, &mut st.sent, &now);
+                    st.pending = more;
+                    let _ = transport.send_facets(deltas);
+                }
+            }
+        }
+
+        self.deform_copies
+            .retain(|id, _| self.vehicles.contains_key(id));
+        for (id, _) in remote_vehicles {
+            if driven.is_some_and(|(d, _)| d == *id) {
+                continue;
+            }
+            let target = FacetTarget::Entity(*id);
+            let (Some(rv), Some(rev)) = (
+                self.vehicles.get(id),
+                transport.facet_rev(target, FACET_VEH_DEFORM),
+            ) else {
+                continue;
+            };
+            let copy = self.deform_copies.entry(*id).or_default();
+            let mut due = copy.veh_ptr != rv.veh_ptr || copy.rev != rev;
+            if !due && now_ms >= copy.next_ms {
+                copy.next_ms = now_ms + deform::RECHECK_MS;
+                let key = unsafe { deform::cage_key(base, cv, rv.veh_ptr) };
+                due = key.is_some() && key != copy.key;
+            }
+            if due {
+                let want = assemble(transport.facet_subs(target, FACET_VEH_DEFORM));
+                // A copy that cannot take the dents (no cage, other size) keeps its current key,
+                // so it is retried only when the engine changes it, not every second.
+                copy.key = unsafe { deform::write_offsets(base, cv, rv.veh_ptr, &want) }
+                    .or_else(|| unsafe { deform::cage_key(base, cv, rv.veh_ptr) });
+                copy.veh_ptr = rv.veh_ptr;
+                copy.rev = rev;
+                copy.next_ms = now_ms + deform::RECHECK_MS;
+            }
         }
     }
 

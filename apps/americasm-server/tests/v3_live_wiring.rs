@@ -985,6 +985,103 @@ fn v3_vehicle_extended_change_only_relay_and_scope_enter_catchup() {
 }
 
 #[test]
+fn v4_vehicle_deform_relays_from_owner_only_and_catches_up_on_scope_enter() {
+    use americasm_proto::facet::{FACET_VEH_DEFORM, FacetDelta, FacetTarget};
+    use americasm_proto::vehicle_deform::{assemble, encode_block};
+
+    let tmp = unique_temp_dir("v4_veh_deform");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        onesync_population_mode: OneSyncPopulationMode::Infinity,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+
+    let mut owner = connect_client(&mut server, addr, "DentOwner");
+    let mut near = connect_client(&mut server, addr, "DentNear");
+    let mut far = connect_client(&mut server, addr, "DentFar");
+    negotiate_v3(&mut server, &mut owner);
+    negotiate_v3(&mut server, &mut near);
+    negotiate_v3(&mut server, &mut far);
+    let owner_pid = owner.local_player_id().expect("owner pid");
+    let far_pid = far.local_player_id().expect("far pid");
+
+    for (c, x) in [(&mut owner, 0.0), (&mut near, 20.0), (&mut far, 900.0)] {
+        let _ = c.send_local_state(&PlayerState {
+            pos: [x, 0.0, 10.0],
+            seq: 1,
+            ..PlayerState::default()
+        });
+    }
+    let _ = owner.send_vehicle_state(&VehicleState {
+        net_id: NetEntityId::NONE,
+        owner: owner_pid,
+        model: americasm_server::rage9_archetype_hash("cheetah"),
+        pos: [5.0, 0.0, 10.0],
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        ..VehicleState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut near, &mut far], 30, 5);
+    let veh_id = *near.vehicles().keys().next().expect("near must see vehicle");
+
+    let target = FacetTarget::Entity(veh_id);
+    let block = |payload: Vec<u8>| FacetDelta {
+        target,
+        facet: FACET_VEH_DEFORM,
+        sub: 0,
+        epoch: 0,
+        seq: 0,
+        payload,
+    };
+    let mut points = [[0i16; 3]; 64];
+    points[7] = [0, -120, 30];
+    owner
+        .send_facets(vec![block(encode_block(64, &points))])
+        .expect("send dent");
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut near, &mut far], 30, 5);
+    assert!(
+        near.facet_rev(target, FACET_VEH_DEFORM).is_some(),
+        "in-scope peer must receive the dent"
+    );
+    let near_state = assemble(near.facet_subs(target, FACET_VEH_DEFORM));
+    assert_eq!(near_state.point_count, 64);
+    assert_eq!(near_state.offsets.get(&7), Some(&[0, -120, 30]));
+    assert!(
+        far.facet_rev(target, FACET_VEH_DEFORM).is_none(),
+        "out-of-scope peer must not receive the dent"
+    );
+
+    // A bystander who neither drives nor owns the car must not be able to repair it.
+    let _ = near.send_facets(vec![block(Vec::new())]);
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut near, &mut far], 20, 5);
+
+    server.grant_anticheat_teleport_grace(far_pid, [25.0, 0.0, 10.0], Instant::now());
+    let _ = far.send_local_state(&PlayerState {
+        pos: [25.0, 0.0, 10.0],
+        seq: 2,
+        ..PlayerState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut owner, &mut near, &mut far], 35, 5);
+    assert!(
+        far.facet_rev(target, FACET_VEH_DEFORM).is_some(),
+        "peer entering scope must catch up on the dent"
+    );
+    let far_state = assemble(far.facet_subs(target, FACET_VEH_DEFORM));
+    assert_eq!(
+        far_state.offsets.get(&7),
+        Some(&[0, -120, 30]),
+        "a non-owner clear must be ignored"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn v3_slim_seated_snapshot_hydrates_and_preserves_2_0_crossplay() {
     let tmp = unique_temp_dir("v3_slim_seated");
     let cfg = ServerConfig {

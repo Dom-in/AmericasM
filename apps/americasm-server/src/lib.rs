@@ -14,6 +14,7 @@ pub mod connect_page;
 pub mod db;
 pub mod economy;
 pub mod entity_authority;
+pub mod facets;
 pub mod fanout_pool;
 pub mod hot_reload;
 pub mod http_fetch;

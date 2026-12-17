@@ -548,8 +548,10 @@ impl Lmp3Capabilities {
     /// 4.0 Creator settings after the older fields of `CharacterCreate`
     /// (`CharacterAppearance::settings`). A client sends them only when the server negotiated it.
     pub const V4_APPEARANCE_EXT: Self = Self(1 << 19);
+    /// 4.0 sync registry: `Facets` messages (see [`crate::facet`]), first used for dents.
+    pub const V4_FACETS: Self = Self(1 << 20);
 
-    /// Bitwise union of all capabilities known to this build (`0xF_FFFF`).
+    /// Bitwise union of all capabilities known to this build (`0x1F_FFFF`).
     pub const ALL_KNOWN: Self = Self(
         Self::DELTA_BITPACK.0
             | Self::QUANTIZED_QUAT.0
@@ -570,7 +572,8 @@ impl Lmp3Capabilities {
             | Self::V3_VOICE_DSP_META.0
             | Self::V3_VEHICLE_TIMESTAMP.0
             | Self::V3_SHARED_NPCS.0
-            | Self::V4_APPEARANCE_EXT.0,
+            | Self::V4_APPEARANCE_EXT.0
+            | Self::V4_FACETS.0,
     );
 
     /// Capabilities this build actually acts on server-side (`0xE_1FD1`).
@@ -591,7 +594,8 @@ impl Lmp3Capabilities {
             | Self::V3_VEHICLE_EXTENDED.0
             | Self::V3_VEHICLE_TIMESTAMP.0
             | Self::V3_SHARED_NPCS.0
-            | Self::V4_APPEARANCE_EXT.0,
+            | Self::V4_APPEARANCE_EXT.0
+            | Self::V4_FACETS.0,
     );
 
     /// Capabilities actively wired and acted upon by the shipping `americasm-client-asi` V3.0
@@ -615,7 +619,8 @@ impl Lmp3Capabilities {
             | Self::V3_ENTITY_SPAWN_ACK.0
             | Self::V3_VEHICLE_EXTENDED.0
             | Self::V3_VEHICLE_TIMESTAMP.0
-            | Self::V4_APPEARANCE_EXT.0,
+            | Self::V4_APPEARANCE_EXT.0
+            | Self::V4_FACETS.0,
     );
 
     /// Constructs capabilities from raw bits, preserving unknown future bits for diagnostics.
@@ -757,6 +762,7 @@ impl fmt::Display for Lmp3Capabilities {
             (Self::V3_VEHICLE_TIMESTAMP, "V3_VEHICLE_TIMESTAMP"),
             (Self::V3_SHARED_NPCS, "V3_SHARED_NPCS"),
             (Self::V4_APPEARANCE_EXT, "V4_APPEARANCE_EXT"),
+            (Self::V4_FACETS, "V4_FACETS"),
         ];
         let mut first = true;
         for (flag, name) in known {

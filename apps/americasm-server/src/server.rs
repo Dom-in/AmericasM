@@ -2707,6 +2707,12 @@ impl ClientSlot {
             .contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED)
     }
 
+    /// Returns `true` when this peer negotiated the `V4_FACETS` sync registry.
+    #[inline]
+    fn uses_facets(&self) -> bool {
+        self.negotiated_lmp3_caps.contains(Lmp3Capabilities::V4_FACETS)
+    }
+
     /// Returns `true` when this peer negotiated `V3_VEHICLE_TIMESTAMP` sender capture stamps.
     #[inline]
     fn uses_vehicle_timestamp(&self) -> bool {
@@ -3317,6 +3323,8 @@ pub struct Server {
     /// Authoritative change-only extended vehicle damage/appearance state (`V3_VEHICLE_EXTENDED`).
     vehicle_extended: HashMap<NetEntityId, VehicleExtendedState>,
     vehicle_fire_deadlines: HashMap<NetEntityId, Instant>,
+    /// Synced facet values (`V4_FACETS`), kept for players who see the target later.
+    facets: crate::facets::FacetStore,
     /// Per-shooter rate of hits on cars (`EVENT_LMP3_VEHICLE_SHOT`).
     vehicle_shot_rates: HashMap<PlayerId, americasm_proto::vehicle_shot::ShotRate>,
     /// Checks explosion reports before they are passed on (`explosion_sync`).
@@ -4433,6 +4441,7 @@ impl Server {
             pending_vehicle_removals: Vec::new(),
             vehicle_extended: HashMap::new(),
             vehicle_fire_deadlines: HashMap::new(),
+            facets: crate::facets::FacetStore::default(),
             vehicle_shot_rates: HashMap::new(),
             explosion_guard: Default::default(),
             allowed_livery_hashes: BTreeSet::new(),
@@ -7950,6 +7959,8 @@ impl Server {
         self.last_broadcast_vehicles.remove(&net_id);
         self.vehicle_extended.remove(&net_id);
         self.vehicle_fire_deadlines.remove(&net_id);
+        self.facets
+            .drop_target(americasm_proto::facet::FacetTarget::Entity(net_id));
         for client in self.clients.values_mut() {
             client.spawned_entities.remove(&net_id);
             if client.latest_state.veh_net_id == net_id {
@@ -12468,6 +12479,7 @@ impl Server {
                     UnreliableMsg::StateSnapshot { .. }
                     | UnreliableMsg::VehicleSnapshot { .. }
                     | UnreliableMsg::CompactNpcSnapshot { .. }
+                    | UnreliableMsg::Facets(_)
                     | UnreliableMsg::KeepaliveAck { .. },
                 )
                 | PacketPayload::AckOnly => {
@@ -14266,6 +14278,18 @@ impl Server {
                     return;
                 }
                 self.handle_state_bag_write(client_id, delta, now);
+            }
+            ReliableMsg::Facets(deltas) => {
+                let policy = self.config.rate_limit;
+                let action = match self.clients.get_mut(&client_id) {
+                    Some(c) => c.guard.allow_event(&policy, now),
+                    None => return,
+                };
+                if action != StrikeAction::Allow {
+                    self.apply_client_strike_action(client_id, "facet flood", action);
+                    return;
+                }
+                self.handle_facets(client_id, deltas, now);
             }
             ReliableMsg::WeaponFire(mut ev) => {
                 if self.is_blocked_by_rules_gate(
@@ -17696,6 +17720,31 @@ impl Server {
                     }
                 }
 
+                // Facets of entities that just came into view (`V4_FACETS`).
+                // Paced through the script backlog: many dented cars at once must not overflow
+                // the viewer's reliable window (a full backlog drops, it never disconnects).
+                if lmp3_caps.contains(Lmp3Capabilities::V4_FACETS) {
+                    let disabled = self
+                        .get_convar(americasm_proto::facet::DISABLED_FACETS_CONVAR)
+                        .unwrap_or_default();
+                    let mut replay = Vec::new();
+                    for &ent_id in &delta.entered {
+                        if (ent_id & PLAYER_SCOPE_TAG) == 0 {
+                            replay.extend(self.facets.replay(
+                                americasm_proto::facet::FacetTarget::Entity(NetEntityId(ent_id)),
+                            ));
+                        }
+                    }
+                    replay.retain(|d| {
+                        americasm_proto::facet::spec(d.facet).is_some_and(|spec| {
+                            !americasm_proto::facet::is_disabled(&disabled, spec.name)
+                        })
+                    });
+                    for batch in americasm_proto::facet::batches(replay) {
+                        self.queue_script_event(observer, ReliableMsg::Facets(batch), now);
+                    }
+                }
+
                 // V3 peers negotiating `V3_VEHICLE_EXTENDED`: lazily send non-default extended
                 // vehicle state on `entityEnteredScope` (zero packets for untouched stock cars).
                 if lmp3_caps.contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED) {
@@ -19461,8 +19510,90 @@ impl Server {
         );
     }
 
+    /// Facet changes (`V4_FACETS`): kill switch, value checks, authority (the entity's owner or
+    /// seated driver, same routing bucket), rate and order, then stored for late viewers and
+    /// relayed to everyone else who sees the target.
+    fn handle_facets(
+        &mut self,
+        sender_id: PlayerId,
+        deltas: Vec<americasm_proto::facet::FacetDelta>,
+        now: Instant,
+    ) {
+        use americasm_proto::facet::{
+            Authority, DISABLED_FACETS_CONVAR, FacetTarget, batches, is_disabled, spec,
+        };
+        let Some((bucket, driven)) = self.clients.get(&sender_id).and_then(|c| {
+            c.uses_facets().then(|| {
+                let driving = (c.latest_state.flags & player_flags::IN_VEHICLE) != 0
+                    && c.latest_state.seat_idx == 0;
+                (c.routing_bucket, driving.then_some(c.latest_state.veh_net_id))
+            })
+        }) else {
+            return;
+        };
+        let disabled = self.get_convar(DISABLED_FACETS_CONVAR).unwrap_or_default();
+        let mut malformed = false;
+        let mut relay = Vec::new();
+        for d in deltas {
+            let Some(spec) = spec(d.facet) else {
+                malformed = true;
+                continue;
+            };
+            if is_disabled(&disabled, spec.name) {
+                continue;
+            }
+            if !spec.accepts(&d) {
+                malformed = true;
+                continue;
+            }
+            // ponytail: only LeaseOwner on vehicles has a 4.0 user; other authorities are refused.
+            let allowed = match (spec.authority, d.target) {
+                (Authority::LeaseOwner, FacetTarget::Entity(net_id)) => {
+                    self.entity_authority.vehicle(net_id).is_some()
+                        && self.entity_authority.bucket_of(net_id) == bucket
+                        && (self.entity_authority.owner_of(net_id) == Some(sender_id)
+                            || driven == Some(net_id))
+                }
+                _ => false,
+            };
+            if allowed && let Ok(out) = self.facets.apply(spec, sender_id, d, now) {
+                relay.push(out);
+            }
+        }
+        if malformed {
+            self.apply_client_strike_action(sender_id, "malformed facet", StrikeAction::Warn);
+        }
+        if relay.is_empty() {
+            return;
+        }
+        let per_peer: Vec<(PlayerId, Vec<americasm_proto::facet::FacetDelta>)> = self
+            .clients
+            .values()
+            .filter(|c| c.player_id != sender_id && c.routing_bucket == bucket && c.uses_facets())
+            .filter_map(|c| {
+                let seen: Vec<_> = relay
+                    .iter()
+                    .filter(|d| match d.target {
+                        FacetTarget::Entity(net_id) => {
+                            c.is_bag_target_in_scope(BagTarget::Entity(net_id))
+                        }
+                        _ => false,
+                    })
+                    .cloned()
+                    .collect();
+                (!seen.is_empty()).then_some((c.player_id, seen))
+            })
+            .collect();
+        for (peer_id, deltas) in per_peer {
+            for batch in batches(deltas) {
+                self.queue_script_event(peer_id, ReliableMsg::Facets(batch), now);
+            }
+        }
+    }
+
     fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
         self.explosion_guard.forget_player(client_id.raw());
+        self.facets.forget_sender(client_id);
         self.server_ped_damage.forget(client_id);
         self.script_sound_windows.remove(&client_id);
         self.vehicle_shot_rates.remove(&client_id);

@@ -2446,6 +2446,30 @@ resolve = "direct"
 offset = 0
 tier = "cosmetic"
 
+# 4.0 dent sync (re40-deformation.md). fn(entity) -> root: the object a car's dent cage hangs off.
+[[signatures]]
+name = "deform_entity_root"
+pattern = "56 48 83 EC 20 0F B6 41 30 48 89 CE 24 FE 3C 02"
+resolve = "direct"
+offset = 0
+tier = "cosmetic"
+
+# fn(frag_inst, donor, flags) -> bool: creates a car's dent cage when it has none.
+[[signatures]]
+name = "deform_ensure"
+pattern = "41 57 41 56 56 57 53 48 83 EC 20 48 83 B9 18 01 00 00 00"
+resolve = "direct"
+offset = 0
+tier = "cosmetic"
+
+# fn(cage, src: *const [f32; 4], first: u32, count: i32): writes cage points, bumps the version.
+[[signatures]]
+name = "deform_set_points"
+pattern = "56 57 48 83 EC 28 8B 81 3C 01 00 00 48 89 CF 44 89 C1"
+resolve = "direct"
+offset = 0
+tier = "cosmetic"
+
 [[signatures]]
 name = "veh_set_window_state"
 pattern = "56 57 53 48 83 EC 20 48 85 C9 74 4C 8B 89 9C 00 00 00 44 89 CE 44 89 C7 89 D3 E8 ?? ?? ?? ?? 48 85 C0 74 34 48 63 CF 48 8D 15 ?? ?? ?? ??"
