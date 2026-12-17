@@ -516,6 +516,7 @@ function SetNetEventRateLimit(eventName, count, windowMs) end
 ---@overload fun(eventName: "playerConnecting", handler: fun(name: string, setKickReason: fun(reason: string), deferrals: table))
 ---@overload fun(eventName: "playerJoining", handler: fun(source: integer, name: string))
 ---@overload fun(eventName: "playerDropped", handler: fun(source: integer, reason: string))
+---@overload fun(eventName: "onNetEventRateLimited", handler: fun(player: integer, eventName: string))
 ---@overload fun(eventName: "playerDied", handler: fun(victimId: integer, killerId: integer, weaponHash: integer, x: number, y: number, z: number))
 ---@overload fun(eventName: "OnWeaponDamage", handler: fun(attacker: integer, victim: integer, weaponHash: integer, damage: number, hitBone: integer))
 ---@overload fun(eventName: "weaponDamageEvent", handler: fun(sender: integer, data: table))
@@ -690,13 +691,15 @@ function GetShopZones() end
 ---@return table?
 function GetCurrentShopZone() end
 
---- [client] Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. Optional 5th and 6th arguments set the sprite and colour as SetBlipSprite and SetBlipColour do.
+--- [client] Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. The optional sprite and colour work as SetBlipSprite and SetBlipColour.
 ---@param x number World X coordinate.
 ---@param y number World Y coordinate.
 ---@param z number World Z coordinate.
 ---@param label? string Name on the map (<= 64 bytes). `BeginTextCommandSetBlipName` sets it too.
+---@param sprite? integer|string Blip sprite, as for SetBlipSprite.
+---@param colour? integer|string Blip colour, as for SetBlipColour.
 ---@return integer
-function AddBlipForCoord(x, y, z, label) end
+function AddBlipForCoord(x, y, z, label, sprite, colour) end
 
 --- [client] Removes a blip this resource made. Pass the id itself.
 ---@param blipId integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
@@ -812,10 +815,6 @@ function GetBlipCoords(blip) end
 --- [client] Starts a blip name. Pass 'STRING' and add the text with `AddTextComponentString`; other entries (GTA V labels) are kept as text.
 ---@param entry string Usually 'STRING'.
 function BeginTextCommandSetBlipName(entry) end
-
---- [client] Adds text to the text command being built. `AddTextComponentSubstringPlayerName` and `AddTextComponentSubstringPlainText` are the same.
----@param text string Text to add (a name is at most 64 bytes in all).
-function AddTextComponentString(text) end
 
 --- [client] Gives the built text to a blip as its name on the map.
 ---@param blip integer Blip id from AddBlipForCoord, AddBlipForEntity or AddBlipForRadius.
@@ -1918,7 +1917,7 @@ function SetTextDropShadow() end
 ---@param entry string Text entry name, usually `"STRING"`.
 function BeginTextCommandDisplayText(entry) end
 
---- [client] Adds text to the current text command (also `AddTextComponentSubstringPlayerName`; `AddTextComponentSubstringTextLabel(label)` adds a label's text). At most 32 components, 1024 bytes of text.
+--- [client] Adds text to the current text command: drawn text, or a blip name after `BeginTextCommandSetBlipName` (a name is at most 64 bytes in all). `AddTextComponentSubstringPlayerName`, `AddTextComponentSubstringPlainText`, `AddTextComponentSubstringWebsite` and `AddTextComponentSubstringKeyboardDisplay` are the same; `AddTextComponentSubstringTextLabel(label)` adds a label's text. At most 32 components, 1024 bytes of text.
 ---@param text string Text; may hold colour codes.
 function AddTextComponentString(text) end
 
@@ -1989,23 +1988,27 @@ function InvokeNative(hash, ...) end
 
 --- [client] InvokeNative, with the result read as a float.
 ---@param hash integer|string Native hash.
+---@param ... any The native's arguments, as for InvokeNative (at most 24).
 ---@return number, ...
-function InvokeNativeFloat(hash) end
+function InvokeNativeFloat(hash, ...) end
 
 --- [client] InvokeNative, with the result read as a boolean.
 ---@param hash integer|string Native hash.
+---@param ... any The native's arguments, as for InvokeNative (at most 24).
 ---@return boolean, ...
-function InvokeNativeBool(hash) end
+function InvokeNativeBool(hash, ...) end
 
 --- [client] InvokeNative, with the result read as a vector (two slots: x, y then z).
 ---@param hash integer|string Native hash.
+---@param ... any The native's arguments, as for InvokeNative (at most 24).
 ---@return table, ...
-function InvokeNativeVector(hash) end
+function InvokeNativeVector(hash, ...) end
 
 --- [client] InvokeNative, with the result read as a pointer to text (nil when unreadable).
 ---@param hash integer|string Native hash.
+---@param ... any The native's arguments, as for InvokeNative (at most 24).
 ---@return string?, ...
-function InvokeNativeString(hash) end
+function InvokeNativeString(hash, ...) end
 
 --- [client] Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
 ---@param prompt integer Prompt handle from UiPromptRegisterBegin.
@@ -2013,9 +2016,17 @@ function InvokeNativeString(hash) end
 ---@return boolean
 function UiPromptSetText(prompt, text) end
 
---- [client] An out-argument for InvokeNative*: the native writes an integer there, returned after the result. PointerValueFloat and PointerValueVector work the same way.
+--- [client] An out-argument for InvokeNative*: the native writes an integer there, returned after the result. See also PointerValueFloat and PointerValueVector.
 ---@return table
 function PointerValueInt() end
+
+--- [client] An out-argument for InvokeNative*: the native writes a float there, returned after the result.
+---@return table
+function PointerValueFloat() end
+
+--- [client] An out-argument for InvokeNative*: the native writes a vector there (x, y, z), returned after the result.
+---@return table
+function PointerValueVector() end
 
 --- [client] True when the game has a native with this hash.
 ---@param hash integer|string Native hash.
@@ -2035,6 +2046,7 @@ function GetNativeCount() end
 ---| "playerConnecting" # [server] A player is connecting. Use deferrals (defer, update, done) to hold or refuse them; `source` is their id. Cancellable.
 ---| "playerJoining" # [server] A player has fully joined.
 ---| "playerDropped" # [server] A player left or was kicked.
+---| "onNetEventRateLimited" # [server] A player went over a SetNetEventRateLimit limit; the extra events were dropped. Raised at most once per window (and once a second) for each player and event.
 ---| "playerDied" # [server] The server confirmed a player death.
 ---| "OnWeaponDamage" # [server] A player hit another player. Cancel to block the damage. Cancellable.
 ---| "weaponDamageEvent" # [server] `OnWeaponDamage` with its details in a table. Cancellable.

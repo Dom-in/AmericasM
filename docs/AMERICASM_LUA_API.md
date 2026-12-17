@@ -207,9 +207,9 @@ StopAllPlayerSounds(source)
 
 ## Blips
 
-### `AddBlipForCoord(x: number, y: number, z: number, label?: string) -> integer` (`client`)
+### `AddBlipForCoord(x: number, y: number, z: number, label?: string, sprite?: integer|string, colour?: integer|string) -> integer` (`client`)
 
-Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. Optional 5th and 6th arguments set the sprite and colour as SetBlipSprite and SetBlipColour do.
+Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. The optional sprite and colour work as SetBlipSprite and SetBlipColour.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -217,6 +217,8 @@ Creates a resource-owned map blip for a place (shown on the pause map and minima
 | `y` | `number` | World Y coordinate. |
 | `z` | `number` | World Z coordinate. |
 | `label?` | `string` | Name on the map (<= 64 bytes). `BeginTextCommandSetBlipName` sets it too. |
+| `sprite?` | `integer|string` | Blip sprite, as for SetBlipSprite. |
+| `colour?` | `integer|string` | Blip colour, as for SetBlipColour. |
 
 ```lua
 local blip = AddBlipForCoord(298.5, -584.2, 43.3, 'Hospital')
@@ -476,18 +478,6 @@ Starts a blip name. Pass 'STRING' and add the text with `AddTextComponentString`
 
 ```lua
 BeginTextCommandSetBlipName('STRING')
-```
-
-### `AddTextComponentString(text: string) -> nil` (`client`)
-
-Adds text to the text command being built. `AddTextComponentSubstringPlayerName` and `AddTextComponentSubstringPlainText` are the same.
-
-| Parameter | Type | Description |
-|---|---|---|
-| `text` | `string` | Text to add (a name is at most 64 bytes in all). |
-
-```lua
-AddTextComponentString('Garage')
 ```
 
 ### `EndTextCommandSetBlipName(blip: integer) -> boolean` (`client`)
@@ -1037,7 +1027,7 @@ Shows a DUI texture for this tick as a 2D sprite: centre and size in 0..1 of the
 | `heading` | `number?` | Rotation in degrees. |
 
 ```lua
-DrawSprite('my_tv', 'screen', 0.8, 0.2, 0.3, 0.3, 0.0, 255, 255, 255, 255)
+DrawSprite('my_tv', 'screen', 0.8, 0.2, 0.3, 0.3, 0.0)
 ```
 
 ### `SetDuiWorldQuad(dui: integer, x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, x3: number, y3: number, z3: number, x4: number, y4: number, z4: number) -> boolean` (`client`)
@@ -1416,7 +1406,7 @@ BeginTextCommandDisplayText('STRING')
 
 ### `AddTextComponentString(text: string) -> nil` (`client`)
 
-Adds text to the current text command (also `AddTextComponentSubstringPlayerName`; `AddTextComponentSubstringTextLabel(label)` adds a label's text). At most 32 components, 1024 bytes of text.
+Adds text to the current text command: drawn text, or a blip name after `BeginTextCommandSetBlipName` (a name is at most 64 bytes in all). `AddTextComponentSubstringPlayerName`, `AddTextComponentSubstringPlainText`, `AddTextComponentSubstringWebsite` and `AddTextComponentSubstringKeyboardDisplay` are the same; `AddTextComponentSubstringTextLabel(label)` adds a label's text. At most 32 components, 1024 bytes of text.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -1543,7 +1533,7 @@ Makes this frame's later text and boxes offsets from a world point (drawn where 
 | `z` | `number` | World Z. |
 
 ```lua
-SetDrawOrigin(c.x, c.y, c.z + 1.0, 0)
+SetDrawOrigin(c.x, c.y, c.z + 1.0)
 SetTextCentre(true)
 BeginTextCommandDisplayText('STRING')
 AddTextComponentString('Hello')
@@ -2104,49 +2094,53 @@ Calls any game native by its 64-bit hash on the game's script thread and returns
 local hour = InvokeNative('0x47dc2440b1e9ddce')
 ```
 
-### `InvokeNativeFloat(hash: integer|string) -> number, ...` (`client`)
+### `InvokeNativeFloat(hash: integer|string, ...: any) -> number, ...` (`client`)
 
 InvokeNative, with the result read as a float.
 
 | Parameter | Type | Description |
 |---|---|---|
 | `hash` | `integer|string` | Native hash. |
+| `...` | `any` | The native's arguments, as for InvokeNative (at most 24). |
 
 ```lua
 local v = InvokeNativeFloat('0xb6ffecab2549fe11')
 ```
 
-### `InvokeNativeBool(hash: integer|string) -> boolean, ...` (`client`)
+### `InvokeNativeBool(hash: integer|string, ...: any) -> boolean, ...` (`client`)
 
 InvokeNative, with the result read as a boolean.
 
 | Parameter | Type | Description |
 |---|---|---|
 | `hash` | `integer|string` | Native hash. |
+| `...` | `any` | The native's arguments, as for InvokeNative (at most 24). |
 
 ```lua
 local yes = InvokeNativeBool(hash, entity)
 ```
 
-### `InvokeNativeVector(hash: integer|string) -> table, ...` (`client`)
+### `InvokeNativeVector(hash: integer|string, ...: any) -> table, ...` (`client`)
 
 InvokeNative, with the result read as a vector (two slots: x, y then z).
 
 | Parameter | Type | Description |
 |---|---|---|
 | `hash` | `integer|string` | Native hash. |
+| `...` | `any` | The native's arguments, as for InvokeNative (at most 24). |
 
 ```lua
 local pos = InvokeNativeVector(hash, entity) -- pos.x, pos.y, pos.z
 ```
 
-### `InvokeNativeString(hash: integer|string) -> string?, ...` (`client`)
+### `InvokeNativeString(hash: integer|string, ...: any) -> string?, ...` (`client`)
 
 InvokeNative, with the result read as a pointer to text (nil when unreadable).
 
 | Parameter | Type | Description |
 |---|---|---|
 | `hash` | `integer|string` | Native hash. |
+| `...` | `any` | The native's arguments, as for InvokeNative (at most 24). |
 
 ```lua
 local name = InvokeNativeString(hash, ...)
@@ -2168,10 +2162,26 @@ UiPromptSetText(p, 'Pick the lock')
 
 ### `PointerValueInt() -> table` (`client`)
 
-An out-argument for InvokeNative*: the native writes an integer there, returned after the result. PointerValueFloat and PointerValueVector work the same way.
+An out-argument for InvokeNative*: the native writes an integer there, returned after the result. See also PointerValueFloat and PointerValueVector.
 
 ```lua
 local ok, value = InvokeNativeBool(hash, PointerValueInt())
+```
+
+### `PointerValueFloat() -> table` (`client`)
+
+An out-argument for InvokeNative*: the native writes a float there, returned after the result.
+
+```lua
+local ok, z = InvokeNativeBool(hash, x, y, 1000.0, PointerValueFloat(), false)
+```
+
+### `PointerValueVector() -> table` (`client`)
+
+An out-argument for InvokeNative*: the native writes a vector there (x, y, z), returned after the result.
+
+```lua
+local ok, pos = InvokeNativeBool(hash, entity, PointerValueVector())
 ```
 
 ### `DoesNativeExist(hash: integer|string) -> boolean` (`client`)

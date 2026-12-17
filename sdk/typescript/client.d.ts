@@ -264,6 +264,7 @@ declare function InvokeNative(
 /**
  * InvokeNative, with the result read as a float.
  * @param hash - Native hash.
+ * @param args - The native's arguments, as for InvokeNative (at most 24).
  */
 declare function InvokeNativeFloat(
   this: void,
@@ -274,6 +275,7 @@ declare function InvokeNativeFloat(
 /**
  * InvokeNative, with the result read as a boolean.
  * @param hash - Native hash.
+ * @param args - The native's arguments, as for InvokeNative (at most 24).
  */
 declare function InvokeNativeBool(
   this: void,
@@ -284,6 +286,7 @@ declare function InvokeNativeBool(
 /**
  * InvokeNative, with the result read as a vector (two slots: x, y then z).
  * @param hash - Native hash.
+ * @param args - The native's arguments, as for InvokeNative (at most 24).
  */
 declare function InvokeNativeVector(
   this: void,
@@ -294,6 +297,7 @@ declare function InvokeNativeVector(
 /**
  * InvokeNative, with the result read as a pointer to text (nil when unreadable).
  * @param hash - Native hash.
+ * @param args - The native's arguments, as for InvokeNative (at most 24).
  */
 declare function InvokeNativeString(
   this: void,
@@ -302,7 +306,7 @@ declare function InvokeNativeString(
 ): LuaMultiReturn<[string | undefined, ...any[]]>;
 
 /**
- * An out-argument for InvokeNative*: the native writes an integer there, returned after the result. PointerValueFloat and PointerValueVector work the same way.
+ * An out-argument for InvokeNative*: the native writes an integer there, returned after the result. See also PointerValueFloat and PointerValueVector.
  */
 declare function PointerValueInt(this: void): AmericasmPointerValue;
 
@@ -364,13 +368,15 @@ declare function GetPlayerArmour(this: void): number;
 declare function SetPlayerArmour(this: void, armour: number): boolean;
 
 /**
- * Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. Optional 5th and 6th arguments set the sprite and colour as SetBlipSprite and SetBlipColour do.
+ * Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. The optional sprite and colour work as SetBlipSprite and SetBlipColour.
  * @param x - World X coordinate.
  * @param y - World Y coordinate.
  * @param z - World Z coordinate.
  * @param label - Name on the map (<= 64 bytes). `BeginTextCommandSetBlipName` sets it too.
+ * @param sprite - Blip sprite, as for SetBlipSprite.
+ * @param colour - Blip colour, as for SetBlipColour.
  */
-declare function AddBlipForCoord(this: void, x: number, y: number, z: number, label?: string): number;
+declare function AddBlipForCoord(this: void, x: number, y: number, z: number, label?: string, sprite?: number | string, colour?: number | string): number;
 
 /**
  * Removes a blip this resource made. Pass the id itself.
@@ -507,12 +513,6 @@ declare function GetBlipCoords(this: void, blip: number): vector3;
  * @param entry - Usually 'STRING'.
  */
 declare function BeginTextCommandSetBlipName(this: void, entry: string): void;
-
-/**
- * Adds text to the text command being built. `AddTextComponentSubstringPlayerName` and `AddTextComponentSubstringPlainText` are the same.
- * @param text - Text to add (a name is at most 64 bytes in all).
- */
-declare function AddTextComponentString(this: void, text: string): void;
 
 /**
  * Gives the built text to a blip as its name on the map.
@@ -1123,7 +1123,7 @@ declare function SetTextDropShadow(this: void): void;
 declare function BeginTextCommandDisplayText(this: void, entry: string): void;
 
 /**
- * Adds text to the current text command (also `AddTextComponentSubstringPlayerName`; `AddTextComponentSubstringTextLabel(label)` adds a label's text). At most 32 components, 1024 bytes of text.
+ * Adds text to the current text command: drawn text, or a blip name after `BeginTextCommandSetBlipName` (a name is at most 64 bytes in all). `AddTextComponentSubstringPlayerName`, `AddTextComponentSubstringPlainText`, `AddTextComponentSubstringWebsite` and `AddTextComponentSubstringKeyboardDisplay` are the same; `AddTextComponentSubstringTextLabel(label)` adds a label's text. At most 32 components, 1024 bytes of text.
  * @param text - Text; may hold colour codes.
  */
 declare function AddTextComponentString(this: void, text: string): void;

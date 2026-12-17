@@ -1101,13 +1101,15 @@ declare function GetShopZones(): Record<string, any>[];
 declare function GetCurrentShopZone(): Record<string, any> | null;
 
 /**
- * [client] Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. Optional 5th and 6th arguments set the sprite and colour as SetBlipSprite and SetBlipColour do.
+ * [client] Creates a resource-owned map blip for a place (shown on the pause map and minimap, max 64 per resource) and returns its id. The optional sprite and colour work as SetBlipSprite and SetBlipColour.
  * @param x World X coordinate.
  * @param y World Y coordinate.
  * @param z World Z coordinate.
  * @param label Name on the map (<= 64 bytes). `BeginTextCommandSetBlipName` sets it too.
+ * @param sprite Blip sprite, as for SetBlipSprite.
+ * @param colour Blip colour, as for SetBlipColour.
  */
-declare function AddBlipForCoord(x: number, y: number, z: number, label?: string): number;
+declare function AddBlipForCoord(x: number, y: number, z: number, label?: string, sprite?: number | string, colour?: number | string): number;
 
 /**
  * [client] Removes a blip this resource made. Pass the id itself.
@@ -1244,12 +1246,6 @@ declare function GetBlipCoords(blip: number): vector3;
  * @param entry Usually 'STRING'.
  */
 declare function BeginTextCommandSetBlipName(entry: string): void;
-
-/**
- * [client] Adds text to the text command being built. `AddTextComponentSubstringPlayerName` and `AddTextComponentSubstringPlainText` are the same.
- * @param text Text to add (a name is at most 64 bytes in all).
- */
-declare function AddTextComponentString(text: string): void;
 
 /**
  * [client] Gives the built text to a blip as its name on the map.
@@ -2579,7 +2575,7 @@ declare function SetTextDropShadow(): void;
 declare function BeginTextCommandDisplayText(entry: string): void;
 
 /**
- * [client] Adds text to the current text command (also `AddTextComponentSubstringPlayerName`; `AddTextComponentSubstringTextLabel(label)` adds a label's text). At most 32 components, 1024 bytes of text.
+ * [client] Adds text to the current text command: drawn text, or a blip name after `BeginTextCommandSetBlipName` (a name is at most 64 bytes in all). `AddTextComponentSubstringPlayerName`, `AddTextComponentSubstringPlainText`, `AddTextComponentSubstringWebsite` and `AddTextComponentSubstringKeyboardDisplay` are the same; `AddTextComponentSubstringTextLabel(label)` adds a label's text. At most 32 components, 1024 bytes of text.
  * @param text Text; may hold colour codes.
  */
 declare function AddTextComponentString(text: string): void;
@@ -2671,26 +2667,30 @@ declare function InvokeNative(hash: number | string, ...args: any[]): [number, a
 /**
  * [client] InvokeNative, with the result read as a float.
  * @param hash Native hash.
+ * @param args The native's arguments, as for InvokeNative (at most 24).
  */
-declare function InvokeNativeFloat(hash: number | string): [number, any];
+declare function InvokeNativeFloat(hash: number | string, ...args: any[]): [number, any];
 
 /**
  * [client] InvokeNative, with the result read as a boolean.
  * @param hash Native hash.
+ * @param args The native's arguments, as for InvokeNative (at most 24).
  */
-declare function InvokeNativeBool(hash: number | string): [boolean, any];
+declare function InvokeNativeBool(hash: number | string, ...args: any[]): [boolean, any];
 
 /**
  * [client] InvokeNative, with the result read as a vector (two slots: x, y then z).
  * @param hash Native hash.
+ * @param args The native's arguments, as for InvokeNative (at most 24).
  */
-declare function InvokeNativeVector(hash: number | string): [Record<string, any>, any];
+declare function InvokeNativeVector(hash: number | string, ...args: any[]): [Record<string, any>, any];
 
 /**
  * [client] InvokeNative, with the result read as a pointer to text (nil when unreadable).
  * @param hash Native hash.
+ * @param args The native's arguments, as for InvokeNative (at most 24).
  */
-declare function InvokeNativeString(hash: number | string): [string | null, any];
+declare function InvokeNativeString(hash: number | string, ...args: any[]): [string | null, any];
 
 /**
  * [client] Sets the label of one of the game's own interaction prompts (made with UiPromptRegisterBegin; set its button, mode and type with the UiPrompt natives, then UiPromptRegisterEnd). Up to 120 bytes, control characters dropped. True when set. Prompts a resource made are deleted when it stops.
@@ -2700,9 +2700,19 @@ declare function InvokeNativeString(hash: number | string): [string | null, any]
 declare function UiPromptSetText(prompt: number, text: string): boolean;
 
 /**
- * [client] An out-argument for InvokeNative*: the native writes an integer there, returned after the result. PointerValueFloat and PointerValueVector work the same way.
+ * [client] An out-argument for InvokeNative*: the native writes an integer there, returned after the result. See also PointerValueFloat and PointerValueVector.
  */
 declare function PointerValueInt(): Record<string, any>;
+
+/**
+ * [client] An out-argument for InvokeNative*: the native writes a float there, returned after the result.
+ */
+declare function PointerValueFloat(): Record<string, any>;
+
+/**
+ * [client] An out-argument for InvokeNative*: the native writes a vector there (x, y, z), returned after the result.
+ */
+declare function PointerValueVector(): Record<string, any>;
 
 /**
  * [client] True when the game has a native with this hash.
@@ -2731,6 +2741,8 @@ interface AmericasmBuiltinEvents {
   playerJoining: (source: number, name: string) => void;
   /** [server] A player left or was kicked. */
   playerDropped: (source: number, reason: string) => void;
+  /** [server] A player went over a SetNetEventRateLimit limit; the extra events were dropped. Raised at most once per window (and once a second) for each player and event. */
+  onNetEventRateLimited: (player: number, eventName: string) => void;
   /** [server] The server confirmed a player death. */
   playerDied: (victimId: number, killerId: number, weaponHash: number, x: number, y: number, z: number) => void;
   /** [server] A player hit another player. Cancel to block the damage. Cancellable. */

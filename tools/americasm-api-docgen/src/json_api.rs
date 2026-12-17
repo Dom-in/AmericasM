@@ -16,6 +16,38 @@ pub const JSON_FILE: &str = "americasm-api.json";
 /// Version of this file's layout. Bump it when a field is renamed or removed.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Other names a script can call a function by (same behaviour).
+const ALIASES: &[(&str, &[&str])] = &[(
+    "AddTextComponentString",
+    &[
+        "AddTextComponentSubstringPlayerName",
+        "AddTextComponentSubstringPlainText",
+        "AddTextComponentSubstringWebsite",
+        "AddTextComponentSubstringKeyboardDisplay",
+    ],
+)];
+
+/// Published file names (minified) made from the full JSON: everything, everything but the
+/// natives, and only the natives.
+pub const PUBLISH_FULL: &str = "sdk.json";
+pub const PUBLISH_CORE: &str = "sdk-core.json";
+pub const PUBLISH_NATIVES: &str = "sdk-natives.json";
+
+/// True when a parameter may be left out: `name?`, `type?` or a description that says so.
+fn is_optional(name: &str, ty: &str, description: &str) -> bool {
+    name.ends_with('?')
+        || ty.ends_with('?')
+        || description.starts_with("Optional")
+        || description.starts_with("(optional")
+        || description.starts_with("Defaults to")
+}
+
+/// Placeholder parameter names of unresearched natives: `p0`, `p1`, ...
+fn is_placeholder(name: &str) -> bool {
+    let rest = name.trim_end_matches('?');
+    rest.len() > 1 && rest.starts_with('p') && rest[1..].chars().all(|c| c.is_ascii_digit())
+}
+
 /// SDK files published next to the JSON, relative to the repository root.
 const SDK_FILES: &[(&str, &str)] = &[
     ("lua", "sdk/americasm_natives.lua"),
@@ -47,9 +79,11 @@ pub fn render_json(
                     "name": p.name,
                     "type": p.lua_type,
                     "description": p.description,
+                    "optional": is_optional(p.name, p.lua_type, p.description),
                 })).collect::<Vec<_>>(),
                 "returns": e.returns,
                 "example": e.example,
+                "aliases": ALIASES.iter().find(|(n, _)| *n == e.name).map_or(&[][..], |(_, a)| *a),
             })
         })
         .collect();
@@ -93,13 +127,23 @@ pub fn render_json(
         .iter()
         .map(|n| {
             let (params, outs) = named_natives::signature(n);
+            // A client function of the same name is installed first, so a script gets that.
+            let shadowed = entries
+                .iter()
+                .any(|e| e.name == n.name && e.side != "server");
             json!({
                 "name": n.name,
                 "hash": n.hash,
                 "side": "client",
-                "params": params.iter().map(|(name, ty)| json!({ "name": name, "type": ty })).collect::<Vec<_>>(),
+                "params": params.iter().map(|(name, ty)| json!({
+                    "name": name,
+                    "type": ty,
+                    "placeholder": is_placeholder(name),
+                })).collect::<Vec<_>>(),
                 "returns": named_natives::return_type(n),
                 "outReturns": outs,
+                "hasPlaceholderParams": params.iter().any(|(name, _)| is_placeholder(name)),
+                "shadowedByFunction": shadowed,
             })
         })
         .collect();
@@ -133,6 +177,29 @@ pub fn render_json(
     let mut out = serde_json::to_string_pretty(&doc).expect("JSON values always serialize");
     out.push('\n');
     out
+}
+
+/// The minified files published at `americasm.tech/api/v1/`: the full reference, the same
+/// without `natives`, and only the natives (with `schemaVersion` and `version`).
+pub fn publish_files(full_json: &str) -> Vec<(&'static str, String)> {
+    let full: Value = serde_json::from_str(full_json).expect("render_json makes valid JSON");
+    let mut core = full.clone();
+    if let Some(map) = core.as_object_mut() {
+        map.remove("natives");
+    }
+    let natives = json!({
+        "schemaVersion": full["schemaVersion"],
+        "version": full["version"],
+        "natives": full["natives"],
+    });
+    [
+        (PUBLISH_FULL, full),
+        (PUBLISH_CORE, core),
+        (PUBLISH_NATIVES, natives),
+    ]
+    .into_iter()
+    .map(|(name, v)| (name, serde_json::to_string(&v).expect("JSON values always serialize")))
+    .collect()
 }
 
 #[cfg(test)]
@@ -175,5 +242,49 @@ mod tests {
                 .contains("/v4.0.0/sdk/americasm.d.ts")
         );
         assert!(text.ends_with("}\n"));
+        let text_fn = v["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "AddTextComponentString")
+            .unwrap();
+        assert_eq!(text_fn["aliases"][0], "AddTextComponentSubstringPlayerName");
+        let blip = v["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "AddBlipForCoord")
+            .unwrap();
+        assert_eq!(blip["params"][0]["optional"], false);
+        assert_eq!(blip["params"][3]["optional"], true);
+        assert_eq!(native["shadowedByFunction"], false);
+
+        let published = publish_files(&text);
+        assert_eq!(published.len(), 3);
+        for (name, body) in &published {
+            assert!(!body.contains('\n'), "{name} is minified");
+            let p: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(p["version"], "4.0.0");
+        }
+        let core: Value = serde_json::from_str(&published[1].1).unwrap();
+        assert!(core.get("natives").is_none());
+        let nat: Value = serde_json::from_str(&published[2].1).unwrap();
+        assert_eq!(nat["natives"][0]["name"], "WaypointRecordingGetCoord");
+    }
+
+    #[test]
+    fn every_function_name_is_listed_once() {
+        let mut seen = std::collections::HashSet::new();
+        for e in BUILTIN_API_DOCS {
+            assert!(seen.insert(e.name), "{} is documented twice", e.name);
+        }
+    }
+
+    #[test]
+    fn placeholders_are_p_and_digits() {
+        assert!(is_placeholder("p0"));
+        assert!(is_placeholder("p12"));
+        assert!(!is_placeholder("ped"));
+        assert!(!is_placeholder("p"));
     }
 }
