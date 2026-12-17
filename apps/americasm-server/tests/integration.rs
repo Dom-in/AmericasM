@@ -4034,8 +4034,18 @@ end)
     assert_eq!(imported_econ.items["radio"].quantity, 2);
     assert_eq!(server.ban_list().entries().len(), 1);
 
-    // Step once to flush resource startup State Bags & verify Lua DB isolation against real SQLite!
-    server.step(Instant::now());
+    // Both startup handlers must have finished publishing before we inspect isolation.
+    assert!(server.resource_manager().catalog().is_running("mod_a"));
+    assert!(server.resource_manager().catalog().is_running("mod_b"));
+    assert!(pump_until(
+        &mut server,
+        &mut [],
+        &mut [],
+        Duration::from_secs(2),
+        |srv, _, _| ["mod_a_isolated", "mod_b_secret"]
+            .iter()
+            .all(|key| srv.state_bags().get(BagTarget::Global, key).is_some()),
+    ));
     assert_eq!(
         server.state_bags().get(BagTarget::Global, "mod_a_rows"),
         Some(&BagValue::Int(1))
@@ -4805,7 +4815,14 @@ end)
     };
     cfg.sanitize();
     let mut server = Server::bind(cfg).unwrap();
-    server.step(Instant::now());
+    assert!(server.resource_manager().catalog().is_running("wh_mod"));
+    assert!(pump_until(
+        &mut server,
+        &mut [],
+        &mut [],
+        Duration::from_secs(2),
+        |srv, _, _| srv.state_bags().get(BagTarget::Global, "wh_rate_limited").is_some(),
+    ));
 
     assert_eq!(
         server.state_bags().get(BagTarget::Global, "wh_ssrf_ok"),
