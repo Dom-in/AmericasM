@@ -1149,6 +1149,7 @@ impl ClientResourceManager {
             return;
         }
         self.gearbox_key = Some(addrs);
+        crate::vehicle_gearbox::set_native_check_addrs(addrs);
         self.runtime
             .set_gearbox_host(Some(Arc::new(crate::vehicle_gearbox::GameGearbox(addrs))));
     }
