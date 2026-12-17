@@ -27,6 +27,7 @@ mod csharp;
 pub use csharp::render_csharp;
 pub mod events;
 pub mod json_api;
+pub mod shapes;
 pub mod named_natives;
 pub mod ts_for_lua;
 

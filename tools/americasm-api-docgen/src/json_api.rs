@@ -9,12 +9,76 @@ use americasm_scripting::ApiDocEntry;
 use crate::ResourceExportsEntry;
 use crate::events::BuiltinEvent;
 use crate::named_natives::{self, NamedNative};
+use crate::shapes::{self, Slot};
 
 /// File name inside the output folder.
 pub const JSON_FILE: &str = "americasm-api.json";
 
 /// Version of this file's layout. Bump it when a field is renamed or removed.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Fields added without changing existing ones (readers of `schemaVersion` 1 keep working).
+/// `schemaRevision` counts these additions.
+pub const SCHEMA_REVISION: u32 = 2;
+
+/// `returnValues` entries for a `returns` string, with names and table types where known.
+fn return_values(owner: &str, returns: &str) -> Vec<Value> {
+    let names = shapes::RETURN_NAMES
+        .iter()
+        .find(|(n, _)| *n == owner)
+        .map(|(_, v)| *v);
+    shapes::parse_returns(returns)
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let (name, description) = match names.and_then(|v| v.get(i)) {
+                Some((n, d)) => (*n, *d),
+                None => ("", ""),
+            };
+            let mut v = json!({
+                "name": if r.variadic { "..." } else { name },
+                "type": r.ty,
+                "optional": r.optional,
+                "variadic": r.variadic,
+                "description": description,
+            });
+            if let Some(t) = shapes::type_at(Slot::Return(owner, i)) {
+                v["typeRef"] = json!(t);
+            }
+            v
+        })
+        .collect()
+}
+
+/// `returnValues` of a named native: its own result (if any), then its out-values.
+fn native_return_values(ret: Option<&str>, outs: &[&str]) -> Vec<Value> {
+    ret.map(|t| json!({ "name": "result", "type": t }))
+        .into_iter()
+        .chain(
+            outs.iter()
+                .enumerate()
+                .map(|(i, t)| json!({ "name": format!("out{}", i + 1), "type": t })),
+        )
+        .collect()
+}
+
+fn types_json() -> Vec<Value> {
+    shapes::TYPES
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "fields": t.fields.iter().map(|f| json!({
+                    "name": f.name,
+                    "type": f.ty,
+                    "optional": f.optional,
+                    "description": f.description,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
 
 /// Other names a script can call a function by (same behaviour).
 const ALIASES: &[(&str, &[&str])] = &[(
@@ -75,15 +139,34 @@ pub fn render_json(
                 "category": e.category,
                 "side": e.side,
                 "summary": e.summary,
-                "params": e.params.iter().map(|p| json!({
-                    "name": p.name,
-                    "type": p.lua_type,
-                    "description": p.description,
-                    "optional": is_optional(p.name, p.lua_type, p.description),
-                })).collect::<Vec<_>>(),
+                "params": e.params.iter().map(|p| {
+                    let mut v = json!({
+                        "name": p.name,
+                        "type": p.lua_type,
+                        "description": p.description,
+                        "optional": is_optional(p.name, p.lua_type, p.description),
+                    });
+                    if let Some(t) = shapes::type_at(Slot::Param(e.name, p.name)) {
+                        v["typeRef"] = json!(t);
+                    }
+                    v
+                }).collect::<Vec<_>>(),
                 "returns": e.returns,
+                "returnValues": return_values(e.name, e.returns),
                 "example": e.example,
                 "aliases": ALIASES.iter().find(|(n, _)| *n == e.name).map_or(&[][..], |(_, a)| *a),
+                "overloads": shapes::OVERLOADS.iter().find(|(n, _)| *n == e.name).map_or_else(Vec::new, |(_, list)| {
+                    list.iter().map(|o| json!({
+                        "description": o.description,
+                        "params": o.params.iter().map(|(name, ty, optional)| json!({
+                            "name": name,
+                            "type": ty,
+                            "optional": optional,
+                        })).collect::<Vec<_>>(),
+                        "returns": o.returns,
+                        "returnValues": return_values("", o.returns),
+                    })).collect::<Vec<_>>()
+                }),
             })
         })
         .collect();
@@ -94,7 +177,13 @@ pub fn render_json(
                 "name": e.name,
                 "side": e.side.tag(),
                 "cancellable": e.cancellable,
-                "params": e.params.iter().map(|(name, ty)| json!({ "name": name, "type": ty })).collect::<Vec<_>>(),
+                "params": e.params.iter().map(|(name, ty)| {
+                    let mut v = json!({ "name": name, "type": ty });
+                    if let Some(t) = shapes::type_at(Slot::EventParam(e.name, name)) {
+                        v["typeRef"] = json!(t);
+                    }
+                    v
+                }).collect::<Vec<_>>(),
                 "description": e.description,
             })
         })
@@ -105,7 +194,12 @@ pub fn render_json(
                 json!({
                     "name": x.name,
                     "params": x.params,
+                    "parameters": x.params.iter().map(|p| {
+                        let (name, ty, optional) = shapes::parse_export_param(p);
+                        json!({ "name": name, "type": ty, "optional": optional })
+                    }).collect::<Vec<_>>(),
                     "returns": x.returns,
+                    "returnValues": return_values("", &x.returns),
                     "description": x.description,
                 })
             })
@@ -135,14 +229,12 @@ pub fn render_json(
                 "name": n.name,
                 "hash": n.hash,
                 "side": "client",
-                "params": params.iter().map(|(name, ty)| json!({
-                    "name": name,
-                    "type": ty,
-                    "placeholder": is_placeholder(name),
-                })).collect::<Vec<_>>(),
+                "params": params.iter().map(|(name, ty)| json!({ "name": name, "type": ty })).collect::<Vec<_>>(),
                 "returns": named_natives::return_type(n),
                 "outReturns": outs,
-                "hasPlaceholderParams": params.iter().any(|(name, _)| is_placeholder(name)),
+                "returnValues": native_return_values(named_natives::return_type(n), &outs),
+                // Names like p0 mark parameters nobody has researched yet.
+                "placeholderParams": params.iter().filter(|(name, _)| is_placeholder(name)).map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
                 "shadowedByFunction": shadowed,
             })
         })
@@ -160,6 +252,7 @@ pub fn render_json(
         .collect();
     let doc = json!({
         "schemaVersion": SCHEMA_VERSION,
+        "schemaRevision": SCHEMA_REVISION,
         "version": version,
         "source": "https://github.com/Vonsek/AmericasM",
         "counts": {
@@ -167,8 +260,10 @@ pub fn render_json(
             "events": events.len(),
             "resources": resources.len(),
             "natives": natives.len(),
+            "types": shapes::TYPES.len(),
         },
         "sdk": sdk,
+        "types": types_json(),
         "functions": functions,
         "events": events,
         "resourceExports": resources,
@@ -198,7 +293,12 @@ pub fn publish_files(full_json: &str) -> Vec<(&'static str, String)> {
         (PUBLISH_NATIVES, natives),
     ]
     .into_iter()
-    .map(|(name, v)| (name, serde_json::to_string(&v).expect("JSON values always serialize")))
+    .map(|(name, v)| {
+        (
+            name,
+            serde_json::to_string(&v).expect("JSON values always serialize"),
+        )
+    })
     .collect()
 }
 
@@ -258,6 +358,38 @@ mod tests {
         assert_eq!(blip["params"][0]["optional"], false);
         assert_eq!(blip["params"][3]["optional"], true);
         assert_eq!(native["shadowedByFunction"], false);
+        assert_eq!(native["returnValues"][0]["type"], "boolean");
+        assert_eq!(native["returnValues"][1]["type"], "vector3");
+        assert_eq!(v["schemaRevision"], SCHEMA_REVISION);
+        assert!(!v["types"].as_array().unwrap().is_empty());
+        let find = |name: &str| {
+            v["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        let state = find("GetVehicleState");
+        assert_eq!(state["returnValues"][0]["typeRef"], "VehicleState");
+        assert_eq!(state["returnValues"][0]["optional"], true);
+        assert_eq!(find("GetPlayerCoords")["returnValues"][2]["name"], "z");
+        assert!(find("RemoveBlip")["returnValues"].as_array().is_some());
+        assert_eq!(
+            find("PerformHttpRequest")["overloads"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let explosion = v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "explosionEvent")
+            .unwrap();
+        assert_eq!(explosion["params"][1]["typeRef"], "ExplosionEventData");
 
         let published = publish_files(&text);
         assert_eq!(published.len(), 3);
