@@ -28381,7 +28381,13 @@ mod tests {
         server.config.privacy_player = Some(false);
         let report = server.build_server_info_report();
         assert!(report.players.iter().any(|p| p == "SecretNick"));
-        assert!(!server.build_signed_heartbeat().to_json().contains("privacy"));
+        // Publishing names in the report does not publish the server address.
+        let json = server.build_signed_heartbeat().to_json();
+        let heartbeat = SignedHeartbeat::parse_json(&json).unwrap();
+        heartbeat.verify(BanList::now_unix_secs()).unwrap();
+        assert!(heartbeat.privacy_settings().hide_endpoint);
+        assert!(!heartbeat.privacy_settings().hide_player_names);
+        assert!(!json.contains("SecretNick"));
     }
 
     #[test]
