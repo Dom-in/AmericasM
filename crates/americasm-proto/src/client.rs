@@ -1391,6 +1391,11 @@ impl ClientTransport {
         &self.vehicles
     }
 
+    /// A newer snapshot can restore an ID before its removal record expires.
+    pub fn vehicle_removed(&self, id: NetEntityId) -> bool {
+        self.removed_vehicles.contains_key(&id) && !self.vehicles.contains_key(&id)
+    }
+
     /// Copy the current car poses for the world step. The transport keeps the
     /// original snapshots for motion history and future packet comparisons.
     pub fn copy_world_vehicles(&self, out: &mut Vec<(NetEntityId, VehicleState)>) {
@@ -5692,6 +5697,7 @@ mod tests {
         v.model = 4;
         c.handle_packet(vehicle_update(0, vec![v.clone()]), now, 230, &mut events);
         c.drop_removed_vehicles(u32::MAX - 1, &[id], now);
+        assert!(!c.vehicle_removed(id));
         assert_eq!(
             c.vehicles().get(&id),
             Some(&v),
@@ -6484,6 +6490,7 @@ mod tests {
 
         // A player cannot delete vehicles for everyone, and engine events never reach scripts.
         client.handle_reliable(removed(PlayerId(2), 21), now, 110, &mut events);
+        assert!(!client.vehicle_removed(NetEntityId(10)));
         assert!(client.vehicles().contains_key(&NetEntityId(10)));
         assert!(
             !events
@@ -6493,6 +6500,7 @@ mod tests {
 
         // The server's deletion drops the car at once; the other car stays.
         client.handle_reliable(removed(PlayerId::SERVER, 21), now, 120, &mut events);
+        assert!(client.vehicle_removed(NetEntityId(10)));
         assert!(!client.vehicles().contains_key(&NetEntityId(10)));
         assert!(client.vehicles().contains_key(&NetEntityId(11)));
 
@@ -6501,6 +6509,7 @@ mod tests {
         assert!(!client.vehicles().contains_key(&NetEntityId(10)));
         // ...a newer one can (the id was reused for a new car).
         client.handle_packet(snap(3, 22, vec![veh(10, 4.0)]), now, 140, &mut events);
+        assert!(!client.vehicle_removed(NetEntityId(10)));
         assert_eq!(client.vehicles()[&NetEntityId(10)].pos[0], 4.0);
 
         // Tombstones expire with the stale timeout.

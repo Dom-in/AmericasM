@@ -12,14 +12,15 @@
 
 #![forbid(unsafe_code)]
 
+mod audio_lua;
 mod blip_lua;
 mod hash_literals;
 mod natives_lua;
 mod discord_lua;
 mod ped_audio_lua;
 pub use natives_lua::{
-    EntityHandles, NativeArg, NativeHost, NativeLookup, NativeResult, pack_args, slot_f32,
-    slots_vector,
+    EntityHandles, NativeArg, NativeHost, NativeLookup, NativeResult, PromptTextHost,
+    calling_resource, pack_args, slot_f32, slots_vector,
 };
 pub mod controls;
 mod controls_lua;
@@ -417,6 +418,7 @@ struct BridgeState {
     ground_probe: Option<GroundProbe>,
     screen_effects: Option<Arc<dyn ScreenEffectHost>>,
     native_host: Option<NativeHost>,
+    prompt_text_host: Option<PromptTextHost>,
     native_lookup: Option<NativeLookup>,
     native_count: usize,
     entity_handles: EntityHandles,
@@ -459,6 +461,7 @@ struct BridgeState {
     nui_callback_regs: Vec<(Arc<str>, String)>,
     nui_messages: Vec<(Arc<str>, String)>,
     loading_screen_ops: Vec<(Arc<str>, americasm_scripting::LoadingScreenOp)>,
+    nui_focus_holders: Vec<Arc<str>>,
     nui_focus_ops: Vec<(Arc<str>, bool, bool)>,
     nui_keep_input_ops: Vec<(Arc<str>, bool)>,
     bag_watcher_ops: Vec<BagWatcherOp>,
@@ -517,6 +520,7 @@ impl Default for BridgeState {
             ground_probe: None,
             screen_effects: None,
             native_host: None,
+            prompt_text_host: None,
             native_lookup: None,
             native_count: 0,
             entity_handles: EntityHandles::default(),
@@ -552,6 +556,7 @@ impl Default for BridgeState {
             nui_callback_regs: Vec::new(),
             nui_messages: Vec::new(),
             loading_screen_ops: Vec::new(),
+            nui_focus_holders: Vec::new(),
             nui_focus_ops: Vec::new(),
             nui_keep_input_ops: Vec::new(),
             bag_watcher_ops: Vec::new(),
@@ -608,6 +613,7 @@ impl BridgeState {
     }
 
     fn sync_from_host(&mut self, host: &dyn ScriptHostApi) {
+        self.nui_focus_holders = host.nui_focus_holders();
         self.player_count = host.player_count();
         self.capability_policy = host.capability_policy();
         if let Some(ace) = host.ace_engine() {
@@ -974,6 +980,9 @@ impl BridgeState {
                 }
                 ClientWorldOp::DiscordPresence(op) => {
                     host.set_discord_presence(&res, op)?;
+                }
+                ClientWorldOp::AudioStream { op, .. } => {
+                    host.audio_stream(&res, op)?;
                 }
             }
         }
@@ -3675,9 +3684,11 @@ impl LuaScriptRuntime {
             //     texture, and the world quad extension.
             self.install_dui(&globals, lua, &res_arc)?;
             // 8d. Every game native by hash: `InvokeNative` and friends.
-            self.install_natives(&globals, lua)?;
+            self.install_natives(&globals, lua, &res_arc)?;
             // 8e. Discord Rich Presence: `SetDiscordAppId`, `SetRichPresence` and friends.
             self.install_discord_presence(&globals, lua, &res_arc)?;
+            // 8f. Audio streams and the game's radio: `PlayAudioStream`, `GetPlayerRadioState`.
+            self.install_audio_streams(&globals, lua, &res_arc)?;
         }
         // 8c. The world clock and weather: `SetWorldTime`, `SetWorldWeather`, `FreezeWorldTime`
         //     (server only), `GetWorldTime`, `GetWorldWeather` (both sides).
@@ -3774,7 +3785,10 @@ impl LuaScriptRuntime {
             };
             globals.set("SetTimeout", set_timeout_fn.clone())?;
 
-            let citizen_tbl = lua.create_table_with_capacity(0, 3)?;
+            let citizen_tbl = lua.create_table_with_capacity(0, 4)?;
+            if self.side == ScriptSide::Client {
+                citizen_tbl.set("InvokeNative", globals.get::<Function>("InvokeNative")?)?;
+            }
             citizen_tbl.set("CreateThread", create_thread_fn)?;
             citizen_tbl.set("Wait", wait_fn)?;
             citizen_tbl.set("SetTimeout", set_timeout_fn)?;
@@ -7240,6 +7254,28 @@ impl LuaScriptRuntime {
                 globals.set("ShutdownLoadingScreenNui", shutdown)?;
             }
             {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "IsNuiFocused",
+                    lua.create_function(move |_, ()| {
+                        let br = bridge.lock_recover();
+                        // SetNuiFocus is flushed after the callback. Apply queued changes in
+                        // order so releasing one UI still reports any waiting UI as focused.
+                        if br.nui_focus_ops.is_empty() {
+                            return Ok(!br.nui_focus_holders.is_empty());
+                        }
+                        let mut holders = br.nui_focus_holders.clone();
+                        for (res, focus, cursor) in &br.nui_focus_ops {
+                            holders.retain(|owner| owner != res);
+                            if *focus || *cursor {
+                                holders.push(Arc::clone(res));
+                            }
+                        }
+                        Ok(!holders.is_empty())
+                    })?,
+                )?;
+            }
+            {
                 let res = Arc::clone(&res_arc);
                 let bridge = self.bridge.clone();
                 globals.set(
@@ -8533,8 +8569,6 @@ const WATCHDOG_QUARANTINE_STRIKES: u32 = 3;
 /// Score added per overrun; one clean tick removes 1 (audit lua-03). A resource that overruns on
 /// more than one tick in `WATCHDOG_STRIKE_WEIGHT + 1` keeps climbing until it is quarantined.
 const WATCHDOG_STRIKE_WEIGHT: u32 = 4;
-/// One step (OnTick or coroutine resume) this long is a runaway whatever its strikes.
-const WATCHDOG_HARD_RUNAWAY_US: u64 = 15_000;
 
 fn next_watchdog_strike_score(score: u32, overran: bool) -> u32 {
     if overran {
@@ -8878,13 +8912,6 @@ impl ScriptRuntime for LuaScriptRuntime {
 
             let run_one =
                 |vm: &mut ResourceVm, func: Function, spent: &mut u64| -> Option<ScriptError> {
-                    if *spent >= hard_budget_us {
-                        return Some(ScriptError::WatchdogTimeout {
-                            resource: vm.name.clone(),
-                            elapsed_us: *spent,
-                            budget_us: hard_budget_us,
-                        });
-                    }
                     let remaining = hard_budget_us.saturating_sub(*spent).max(1);
                     let res = {
                         let _guard = vm.watchdog.arm(Some(remaining));
@@ -8925,7 +8952,6 @@ impl ScriptRuntime for LuaScriptRuntime {
                         vm.consecutive_watchdog_strikes =
                             next_watchdog_strike_score(vm.consecutive_watchdog_strikes, true);
                         let should_quarantine = hook_tripped
-                            || *spent >= WATCHDOG_HARD_RUNAWAY_US
                             || watchdog_strikes_exhausted(vm.consecutive_watchdog_strikes);
                         if should_quarantine {
                             let err = ScriptError::WatchdogTimeout {
@@ -8969,6 +8995,9 @@ impl ScriptRuntime for LuaScriptRuntime {
                 }
                 TickFuncs::Many(list) => {
                     for f in list {
+                        if spent_us >= hard_budget_us {
+                            break;
+                        }
                         if let Some(err) = run_one(&mut vm, f, &mut spent_us) {
                             if matches!(err, ScriptError::WatchdogTimeout { .. }) {
                                 to_quarantine.push((vm.name.clone(), None));
@@ -9221,11 +9250,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                             );
                         }
 
-                        // As for `OnTick` handlers: a thread the watchdog had to interrupt, or one
-                        // step of 15 ms, is a runaway. A step that finished but took the tick over
-                        // budget (a busy game frame, the OS taking the CPU away) is a strike, once
-                        // per tick.
-                        let mut stop = hook_tripped || spent_us >= WATCHDOG_HARD_RUNAWAY_US;
+                        let mut stop = hook_tripped;
                         if tripped && !stop && !struck_this_tick {
                             struck_this_tick = true;
                             vm.consecutive_watchdog_strikes =
@@ -10383,6 +10408,50 @@ fn parse_lua_shop_appearance_patch(
 #[cfg(test)]
 mod watchdog_strike_tests {
     use super::*;
+
+    #[test]
+    fn watchdog_counts_completed_slow_steps_once_per_tick() {
+        let host = americasm_scripting::InMemoryHostApi::new();
+        let dir = std::env::temp_dir().join(format!("watchdog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            "[resource]\nname = 'slow-step'\nversion = '1.0.0'\n[scripts]\nserver = ['main.lua']\n",
+        )
+        .unwrap();
+        for script in [
+            "OnTick(function() delay() end)",
+            "OnTick(function() delay() end) OnTick(function() error('budget spent') end)",
+            "CreateThread(function() while true do delay() Wait(0) end end)",
+        ] {
+            std::fs::write(dir.join("main.lua"), script).unwrap();
+            let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+            let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+            rt.load_resource(&bundle, &host).unwrap();
+            {
+                let vm = rt.vms.lock_recover()["slow-step"].clone();
+                let vm = vm.lock_recover();
+                let delay = vm
+                    .lua
+                    .create_function(|_, ()| {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok(())
+                    })
+                    .unwrap();
+                vm.lua.globals().set("delay", delay).unwrap();
+            }
+            for _ in 0..2 {
+                rt.tick(40, &host).unwrap();
+                assert!(!rt.is_quarantined("slow-step"), "{script}");
+            }
+            assert!(matches!(
+                rt.tick(40, &host),
+                Err(ScriptError::WatchdogTimeout { .. })
+            ));
+            assert!(rt.is_quarantined("slow-step"), "{script}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn overrun_every_other_tick_reaches_quarantine() {

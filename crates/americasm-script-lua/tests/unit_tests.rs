@@ -42,6 +42,32 @@ fn roomy_config() -> LuaSandboxConfig {
     }
 }
 #[test]
+fn citizen_invoke_native_shares_the_client_binding_only() {
+    let (dir, bundle) = make_resource(
+        "citizen_native",
+        "citizen-native",
+        "assert(Citizen.InvokeNative == nil and InvokeNative == nil)",
+    );
+    let host = InMemoryHostApi::new();
+    LuaScriptRuntime::new(ScriptSide::Server, roomy_config())
+        .load_resource(&bundle, &host)
+        .unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"citizen-native\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client.lua\"]\n",
+    ).unwrap();
+    fs::write(
+        dir.join("client.lua"),
+        "assert(type(Citizen.InvokeNative) == 'function' and Citizen.InvokeNative == InvokeNative)",
+    ).unwrap();
+    let client = ResourceBundle::load_from_dir(&dir).unwrap();
+    LuaScriptRuntime::new(ScriptSide::Client, roomy_config())
+        .load_resource(&client, &host)
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn sandbox_blocks_os_execute_io_debug_loadfile_dofile_and_package() {
     let (dir, bundle) = make_resource(
         "sandbox",
@@ -3156,6 +3182,54 @@ end, false)
     assert!(!host.is_player_ace_allowed(PlayerId(5), "command.kick"));
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn is_nui_focused_tracks_pending_grants_handback_and_emergency_release() {
+    let (dir, _) = make_resource(
+        "focus_guard",
+        "focus-guard",
+        r#"
+assert(not IsNuiFocused())
+SetNuiFocus(true, true)
+assert(IsNuiFocused())
+RegisterNUICallback("probe", function(data, cb)
+    if data.release then SetNuiFocus(false, false) end
+    cb({ focused = IsNuiFocused() })
+end)
+"#,
+    );
+    fs::write(
+        dir.join("resource.toml"),
+        r#"[resource]
+name = "focus-guard"
+version = "1.0.0"
+api_version = 2
+[capabilities]
+nui = true
+[scripts]
+client = ["server/main.lua"]
+"#,
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    host.acquire_nui_focus("selector");
+    host.acquire_nui_focus("focus-guard");
+    let mut probe = |payload| {
+        let (ok, reply) = rt
+            .dispatch_nui_callback(Some("focus-guard"), "probe", payload, &host)
+            .unwrap();
+        assert!(ok, "{reply}");
+        reply
+    };
+    assert_eq!(probe(r#"{"release":true}"#), r#"{"focused":true}"#);
+    assert_eq!(host.nui_focus_owner().as_deref(), Some("selector"));
+    host.release_nui_focus("selector");
+    assert_eq!(probe("{}"), r#"{"focused":false}"#);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

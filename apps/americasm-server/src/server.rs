@@ -6,6 +6,8 @@ pub(crate) mod history;
 pub mod maintenance;
 mod moderation;
 mod script_peds_audio;
+mod vehicle_fire;
+mod player_vitals;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::f32::consts::TAU;
@@ -2623,6 +2625,8 @@ struct ClientSlot {
     /// Timestamp of the last server-confirmed lethal PvP hit (suppresses false Godmode kicks from
     /// in-flight pre-death non-`DEAD` `LocalState` UDP packets during 1-RTT — `SEC-HIGH-03`).
     last_lethal_hit_at: Option<Instant>,
+    /// Cosmetic only. Never used to absorb server damage.
+    reported_armor: Option<f32>,
     /// One-shot server-tracked Character Creator stage transition state (`SEC-HIGH-01`).
     creator_stage_entry_allowed: bool,
     in_character_creator: bool,
@@ -2636,6 +2640,7 @@ struct ClientSlot {
     actor_cursor: usize,
     routing_bucket: u32,
     rpc_bucket: TokenBucket,
+    projectile_visuals: TokenBucket,
     rpc_in_flight: usize,
     negotiated_lmp3_caps: Lmp3Capabilities,
     /// Single-shot guard for post-handshake `EVENT_LMP3_HELLO` (`M2-LMP3-01`).
@@ -3183,6 +3188,14 @@ const MAX_WORLD_FACETS_PER_BUCKET: usize = 2048;
 /// all the time, so a bucket that never empties must not fill up for good.
 const WORLD_FACET_TTL: Duration = Duration::from_secs(15 * 60);
 
+type StagedRestart = (americasm_resources::ResourceBundle, americasm_resources::ManifestDiff);
+
+struct TypeScriptRestart {
+    name: String,
+    revision: u32,
+    worker: std::thread::JoinHandle<Result<StagedRestart, String>>,
+}
+
 pub struct Server {
     config: ServerConfig,
     socket: Arc<UdpSocket>,
@@ -3243,6 +3256,8 @@ pub struct Server {
     /// Restarts resources whose files changed (`hot_reload` / `--dev`).
     hot_reload: crate::hot_reload::HotReloader,
     hot_reload_synced_at: Option<Instant>,
+    queued_restarts: VecDeque<String>,
+    active_restart: Option<TypeScriptRestart>,
     pending_resource_config_applies:
         Arc<Mutex<Vec<(String, BTreeMap<String, americasm_resources::ConfigValue>)>>>,
     asset_http: Option<AssetHttpServer>,
@@ -3316,6 +3331,7 @@ pub struct Server {
     pending_vehicle_removals: Vec<NetEntityId>,
     /// Authoritative change-only extended vehicle damage/appearance state (`V3_VEHICLE_EXTENDED`).
     vehicle_extended: HashMap<NetEntityId, VehicleExtendedState>,
+    vehicle_fire_deadlines: HashMap<NetEntityId, Instant>,
     /// Synced facet values (`V4_FACETS`), kept for players who see the target later.
     facets: crate::facets::FacetStore,
     /// World facet values (broken props) per routing bucket, dropped when the bucket empties.
@@ -3383,6 +3399,7 @@ pub struct Server {
     scratch_veh_candidates: Vec<VehicleSnapshotCandidate>,
     tx_buf_alt: Vec<u8>,
     pending_state_bag_deltas: BTreeMap<(BagTarget, String), StateBagDelta>,
+    next_player_vitals: Option<Instant>,
     /// State Bag keys only their player receives, as scripts set them (`SetPlayerStatePrivate`).
     /// Kept after the player leaves, so a write still queued then stays private;
     /// [`Server::forget_private_state`] clears it before the id is used again.
@@ -3875,7 +3892,9 @@ impl Server {
             americasm_script_cs::default_runtime_dir(),
         );
         resource_mgr.set_node_resources(&config.allow_node_resources, &config.node_path);
-        hot_reload.set_prewarm(resource_mgr.typescript_prewarm());
+        if !config.require_signed_resources {
+            hot_reload.set_prewarm(resource_mgr.typescript_prewarm());
+        }
         if !config.allow_node_resources.is_empty() {
             tracing::warn!(
                 resources = ?config.allow_node_resources,
@@ -4380,6 +4399,8 @@ impl Server {
             webhook,
             hot_reload,
             hot_reload_synced_at: None,
+            queued_restarts: VecDeque::new(),
+            active_restart: None,
             resource_mgr,
             pending_resource_config_applies,
             asset_http,
@@ -4433,6 +4454,7 @@ impl Server {
             vehicle_relay_stamps: HashMap::new(),
             pending_vehicle_removals: Vec::new(),
             vehicle_extended: HashMap::new(),
+            vehicle_fire_deadlines: HashMap::new(),
             facets: crate::facets::FacetStore::default(),
             world_facets: HashMap::new(),
             world_facets_sent: HashMap::new(),
@@ -4477,6 +4499,7 @@ impl Server {
             scratch_veh_candidates: Vec::with_capacity(128),
             tx_buf_alt: Vec::with_capacity(MAX_PACKET_SIZE),
             pending_state_bag_deltas: BTreeMap::new(),
+            next_player_vitals: None,
             private_bag_keys: BTreeMap::new(),
             spatial_grid: SpatialHashGrid::new(),
             zone_pop_owner: ZonePopulationOwner::new(),
@@ -5027,6 +5050,15 @@ impl Server {
         self.resource_mgr.get_convar(name)
     }
 
+    fn vehicle_radio_enabled(&self) -> bool {
+        self.get_convar("vehicle_radio").is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "on" | "yes"
+            )
+        })
+    }
+
     /// Sets a server ConVar with an explicit [`americasm_scripting::ConVarScope`].
     ///
     /// When `scope == ConVarScope::Replicated`, replicates it to `GlobalState["__convar:<name>"]`
@@ -5566,6 +5598,7 @@ impl Server {
         let now = Instant::now();
         self.sync_script_snapshot();
         let stopped = self.resource_mgr.stop(name).map_err(|e| e.to_string())?;
+        self.queued_restarts.retain(|queued| queued != name);
         self.flush_script_outputs(now);
         if stopped {
             self.discard_deferred_manifest(name);
@@ -5814,9 +5847,67 @@ impl Server {
         }
     }
 
+    fn queue_typescript_restart(&mut self, name: &str) -> bool {
+        if !self.config.require_signed_resources {
+            return false;
+        }
+        let catalog = self.resource_mgr.catalog();
+        let Some(bundle) = catalog.running().get(name).or_else(|| catalog.discovered().get(name)) else {
+            return false;
+        };
+        if bundle.typescript_scripts().is_empty() {
+            return false;
+        }
+        if !self.queued_restarts.iter().any(|queued| queued == name) {
+            self.queued_restarts.push_back(name.to_owned());
+        }
+        true
+    }
+
+    fn poll_typescript_restarts(&mut self, now: Instant) {
+        if let Some(active) = &self.active_restart {
+            if !active.worker.is_finished() {
+                return;
+            }
+            let Some(job) = self.active_restart.take() else { return };
+            let name = job.name;
+            let result = job.worker.join().unwrap_or_else(|_| Err("compiler worker panicked".into()))
+                .and_then(|staged| {
+                    if self.manifest_revision != job.revision {
+                        return Err("resource set changed during compilation, retry restart".into());
+                    }
+                    self.sync_script_snapshot();
+                    let diff = self.resource_mgr.apply_restart(&name, staged).map_err(|e| e.to_string())?;
+                    self.publish_restart(&name, &diff, now);
+                    Ok(())
+                });
+            if let Err(error) = result {
+                self.log_buffer.push("ERROR", "resources", format!("restart '{name}' failed: {error}"));
+                tracing::warn!(resource = %name, %error, "TypeScript restart failed");
+            }
+        }
+        if let Some(name) = self.queued_restarts.pop_front() {
+            let catalog = self.resource_mgr.reload_snapshot();
+            let target = name.clone();
+            match std::thread::Builder::new().name("ts-restart".into()).spawn(move || {
+                catalog.stage_reload_resource(&target).map_err(|e| e.to_string())
+            }) {
+                Ok(worker) => self.active_restart = Some(TypeScriptRestart {
+                    name,
+                    revision: self.manifest_revision,
+                    worker,
+                }),
+                Err(error) => {
+                    self.log_buffer.push("ERROR", "resources", format!("restart '{name}' failed: {error}"));
+                }
+            }
+        }
+    }
+
     /// Hands the running resources' folders to the hot-reload watcher and restarts the ones whose
     /// files changed. Disk access happens on the watcher thread, never here.
     fn poll_hot_reload(&mut self, now: Instant) {
+        self.poll_typescript_restarts(now);
         if !self.hot_reload.enabled() {
             self.hot_reload_synced_at = None;
             return;
@@ -5837,6 +5928,9 @@ impl Server {
         }
         for name in self.hot_reload.drain() {
             if !self.resource_mgr.catalog().is_running(&name) {
+                continue;
+            }
+            if self.queue_typescript_restart(&name) {
                 continue;
             }
             let line = match self.restart_resource(&name) {
@@ -5882,6 +5976,11 @@ impl Server {
         let now = Instant::now();
         self.sync_script_snapshot();
         let diff = self.resource_mgr.restart(name).map_err(|e| e.to_string())?;
+        self.publish_restart(name, &diff, now);
+        Ok(diff)
+    }
+
+    fn publish_restart(&mut self, name: &str, diff: &americasm_resources::ManifestDiff, now: Instant) {
         self.flush_script_outputs(now);
         self.log_buffer.push(
             "INFO",
@@ -5914,7 +6013,6 @@ impl Server {
         if name.eq_ignore_ascii_case("americasm-loadingscreen") {
             self.reload_loading_screen_from_config(now);
         }
-        Ok(diff)
     }
 
     fn build_resource_started_payload(&self, res_name: &str) -> Vec<u8> {
@@ -7293,6 +7391,10 @@ impl Server {
                     format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json_str(&err)),
                 ),
             },
+            AdminApiRequest::RestartResource { resource } if self.queue_typescript_restart(&resource) => {
+                self.audit_log.record("admin_http", "restart_resource", &resource, "queued");
+                (202, r#"{"ok":true,"queued":true}"#.to_owned())
+            }
             AdminApiRequest::RestartResource { resource } => match self.restart_resource(&resource)
             {
                 Ok(diff) => {
@@ -7882,6 +7984,7 @@ impl Server {
         self.vehicle_relay_stamps.remove(&net_id);
         self.last_broadcast_vehicles.remove(&net_id);
         self.vehicle_extended.remove(&net_id);
+        self.vehicle_fire_deadlines.remove(&net_id);
         self.facets
             .drop_target(americasm_proto::facet::FacetTarget::Entity(net_id));
         for client in self.clients.values_mut() {
@@ -9618,6 +9721,9 @@ impl Server {
                 Ok(false) => (format!("Resource '{name}' is not running."), false),
                 Err(err) => (format!("Failed to stop '{name}': {err}"), false),
             },
+            ServerCommand::Restart(name) if self.queue_typescript_restart(&name) => {
+                (format!("Queued restart of '{name}'."), false)
+            }
             ServerCommand::Restart(name) => match self.restart_resource(&name) {
                 Ok(diff) => (
                     format!(
@@ -10389,6 +10495,8 @@ impl Server {
         }
 
         phases[0] = take_lap_us(&mut lap);
+        self.tick_vehicle_fires(now);
+        self.tick_player_vitals(now);
         // 2. Evict timed-out clients, expired connecting deferrals, & stale pending handshake sessions.
         self.evict_timed_out(now);
         self.evict_timed_out_connecting(now);
@@ -10434,6 +10542,7 @@ impl Server {
                 self.world_vehicles_dirty = true;
             }
             for net_id in evicted {
+                self.vehicle_fire_deadlines.remove(&net_id);
                 self.vehicles.remove(&net_id);
                 self.ephemeral_vehicles.remove(&net_id);
                 self.provisional_unverified_vehicles.remove(&net_id);
@@ -12086,6 +12195,7 @@ impl Server {
                 weapon_attachments: HashMap::new(),
                 last_revive_at: None,
                 last_lethal_hit_at: None,
+                reported_armor: None,
                 creator_stage_entry_allowed,
                 in_character_creator: false,
                 seen_peers: SeenIdBitset::default(),
@@ -12098,6 +12208,7 @@ impl Server {
                     MAX_RPC_REQUESTS_PER_SEC,
                     now,
                 ),
+                projectile_visuals: TokenBucket::new(20.0, 20.0, now),
                 rpc_in_flight: 0,
                 negotiated_lmp3_caps: Lmp3Capabilities::NONE,
                 lmp3_hello_received: false,
@@ -15705,6 +15816,63 @@ impl Server {
             return;
         }
 
+        // Only the server relays visual reports. Never route a peer's direct or broadcast
+        // request through script handlers, even when the feature is disabled.
+        if name == "__americasm:projectile" {
+            use americasm_proto::explosion_sync::RELAY_RADIUS_M;
+            if target != EventTarget::Server
+                || self
+                    .get_convar("sync_projectiles")
+                    .is_some_and(|v| crate::config::parse_bool(&v) != Some(true))
+            {
+                return;
+            }
+            let Ok(event) = americasm_proto::SyncedProjectileEvent::decode(&payload) else {
+                return;
+            };
+            let Some(sender) = self.clients.get_mut(&sender_id) else {
+                return;
+            };
+            let distance_sq = |pos: [f32; 3]| {
+                (0..3).map(|i| (pos[i] - event.origin[i]).powi(2)).sum::<f32>()
+            };
+            let origin_distance = distance_sq(sender.latest_state.pos);
+            if event.shooter_id != sender_id
+                || !sender.has_state
+                || !origin_distance.is_finite()
+                || origin_distance > 10.0 * 10.0
+                || !sender.projectile_visuals.allow(1.0, now)
+            {
+                return;
+            }
+            let bucket = sender.routing_bucket;
+            let peers: Vec<_> = self
+                .clients
+                .values()
+                .filter(|peer| {
+                    peer.player_id != sender_id
+                        && peer.has_state
+                        && peer.routing_bucket == bucket
+                        && distance_sq(peer.latest_state.pos) <= RELAY_RADIUS_M * RELAY_RADIUS_M
+                })
+                .map(|peer| peer.player_id)
+                .collect();
+            for id in peers {
+                let _ = self.queue_client_reliable(
+                    id,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::SERVER,
+                        target: EventTarget::Player(id),
+                        name: name.clone(),
+                        payload: payload.clone(),
+                    },
+                    now,
+                );
+            }
+            return;
+        }
+
         // Explosions one player saw, passed on to the players near them.
         if target == EventTarget::Server && name == americasm_proto::explosion_sync::EVENT_EXPLOSION
         {
@@ -15936,6 +16104,9 @@ impl Server {
         // The client's own health: damage the server never saw (falls, crashes, NPC hits).
         if target == EventTarget::Server && name == EVENT_VITALS {
             if let Some(vitals) = Vitals::decode(&payload) {
+                if let Some(client) = self.clients.get_mut(&sender_id) {
+                    client.reported_armor = vitals.armor;
+                }
                 let now_ms = self.elapsed_ms_u32(now);
                 if let Some(hp) =
                     self.lag_comp
@@ -16268,7 +16439,19 @@ impl Server {
         }
     }
 
-    fn handle_state_bag_write(&mut self, sender_id: PlayerId, delta: StateBagDelta, _now: Instant) {
+    fn handle_state_bag_write(&mut self, sender_id: PlayerId, delta: StateBagDelta, now: Instant) {
+        if delta.key == "veh:burning"
+            && let BagTarget::Entity(id) = delta.target
+        {
+            if let BagValue::Bool(burning) = delta.value {
+                self.report_vehicle_fire(sender_id, id, burning, now);
+            }
+            return;
+        }
+        if delta.key.eq_ignore_ascii_case("entity:radio") && !self.vehicle_radio_enabled() {
+            tracing::debug!(%sender_id, "ignored car radio write while vehicle_radio is off");
+            return;
+        }
         let Some((identity_id, src_ip)) = self
             .clients
             .get(&sender_id)
@@ -16296,9 +16479,27 @@ impl Server {
                         .is_some_and(|v| v.owner == sender_id)
                         || self.entity_authority.owner_of(net_id) == Some(sender_id))
                         && is_client_writable_entity_bag_key(&delta.key))
+                    || (is_occupant_writable_entity_bag_key(&delta.key)
+                        && self
+                            .entity_authority
+                            .player_seat(sender_id)
+                            .is_some_and(|(car, _)| car == net_id))
             }
         };
         if !authorized {
+            // A rider's radio write races their seat: one sent as they leave the car lands after
+            // the server has them out of it. Dropped, never a kick.
+            if matches!(delta.target, BagTarget::Entity(_))
+                && is_occupant_writable_entity_bag_key(&delta.key)
+            {
+                tracing::debug!(
+                    %sender_id,
+                    target = ?delta.target,
+                    key = %delta.key,
+                    "ignored car radio write from a player not in the car"
+                );
+                return;
+            }
             tracing::warn!(
                 security_event = "unauthorized_state_bag",
                 %sender_id,
@@ -22241,10 +22442,17 @@ pub fn is_client_writable_player_bag_key(key: &str) -> bool {
 }
 
 /// Explicit strict allowlist of State Bag keys a non-admin entity owner may write on their owned `Entity(id)`.
+/// Entity State Bag keys anyone sitting in the car may write, not only its owner: the car radio,
+/// which every occupant may change (issue #163).
+pub fn is_occupant_writable_entity_bag_key(key: &str) -> bool {
+    key == "entity:radio"
+}
+
 pub fn is_client_writable_entity_bag_key(key: &str) -> bool {
     key == "entity:anim"
         || key == "entity:lights"
         || key == "entity:look"
+        || key == "entity:radio"
         || key
             .strip_prefix("entity:custom:")
             .is_some_and(|s| !s.is_empty())
@@ -23642,6 +23850,68 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_fire_is_driver_authorized_and_the_server_finishes_the_countdown() {
+        let mut server = review_server();
+        let (driver, _driver) = review_connect(&mut server);
+        let (passenger, _passenger) = review_connect(&mut server);
+        let id = server
+            .entity_authority
+            .spawn_server_vehicle(
+                NetEntityId(42),
+                0x1234,
+                [1., 0., 30.],
+                0.,
+                0,
+                0,
+                &mut server.next_vehicle_id,
+            )
+            .unwrap();
+        server.entity_authority.try_reserve_seat(driver, id, 0).unwrap();
+        server.entity_authority.try_reserve_seat(passenger, id, 1).unwrap();
+        let target = BagTarget::Entity(id);
+        let request = |burning| StateBagDelta {
+            target,
+            key: "veh:burning".into(),
+            value: BagValue::Bool(burning),
+            replicated: true,
+            revision: 0,
+        };
+        let now = Instant::now() - Duration::from_secs(10);
+        server.handle_state_bag_write(passenger, request(true), now);
+        assert_eq!(server.state_bags.get(target, "veh:burning"), None);
+        server.clients.get_mut(&driver).unwrap().routing_bucket = 1;
+        server.handle_state_bag_write(driver, request(true), now);
+        assert_eq!(server.state_bags.get(target, "veh:burning"), None);
+        server.clients.get_mut(&driver).unwrap().routing_bucket = 0;
+        server.handle_state_bag_write(driver, request(true), now);
+        assert_eq!(server.state_bags.get(target, "veh:burning"), Some(&BagValue::Bool(true)));
+        server.handle_state_bag_write(driver, request(false), now);
+        let later = now + Duration::from_secs(10);
+        server.step(later);
+        assert!(server.vehicle_extended_state(id).is_none());
+        server.handle_state_bag_write(driver, request(true), later);
+        server.handle_state_bag_write(driver, request(true), later + Duration::from_secs(4));
+        server.step(later + Duration::from_secs(4));
+        assert!(server.vehicle_extended_state(id).is_none());
+        // Received in the expiry tick, before step has processed its timers.
+        server.handle_state_bag_write(driver, request(false), later + Duration::from_secs(5));
+        server.step(later + Duration::from_secs(5));
+        let snapshot = server
+            .vehicle_extended_state(id)
+            .expect("expiry records a wreck even when a cancellation arrives in that tick")
+            .to_non_default_delta()
+            .unwrap();
+        assert_ne!(
+            snapshot.status & americasm_proto::vehicle_ext::veh_status::WRECKED,
+            0
+        );
+        assert_eq!(
+            server.state_bags.get(target, "veh:burning"),
+            Some(&BagValue::Bool(false))
+        );
+    }
+
+    #[test]
     fn driver_disconnect_releases_the_seat_even_behind_a_lost_event() {
         let mut server = review_server();
         let (pid, _client) = review_connect(&mut server);
@@ -24925,6 +25195,207 @@ mod tests {
                 .vehicle_rx_seq
                 .contains_key(&car_id),
             "outgoing owner's vehicle_rx_seq was not cleared on handoff"
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn anyone_in_the_car_may_set_its_radio_but_not_its_other_keys_and_bystanders_may_not() {
+        // Issue #163: a passenger changes the station for the whole car.
+        let mut server = review_server();
+        server.set_convar("vehicle_radio", "true", true).unwrap();
+        let (driver, _c1) = review_connect(&mut server);
+        let (passenger, _c2) = review_connect(&mut server);
+        let (bystander, _c3) = review_connect(&mut server);
+        let now = server.started_at + Duration::from_secs(1);
+        server.handle_local_state(
+            driver,
+            PlayerState {
+                player_id: driver,
+                seq: 1,
+                tick_ms: 1_000,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 0,
+                pos: [10.0, 20.0, 30.0],
+                veh_pos: [10.0, 20.0, 30.0],
+                veh_model: 0x56c8_a501,
+                ..PlayerState::default()
+            },
+            now,
+        );
+        let (car_id, _) = server.entity_authority.player_seat(driver).unwrap();
+        server.handle_local_vehicle_state(
+            driver,
+            VehicleState {
+                net_id: car_id,
+                owner: driver,
+                model: 0x56c8_a501,
+                pos: [10.0, 20.0, 30.0],
+                ..VehicleState::default()
+            },
+            7,
+            now,
+        );
+        server.handle_local_state(
+            passenger,
+            PlayerState {
+                player_id: passenger,
+                seq: 1,
+                tick_ms: 1_010,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 1,
+                pos: [10.0, 20.0, 30.0],
+                veh_net_id: car_id,
+                veh_pos: [10.0, 20.0, 30.0],
+                veh_model: 0x56c8_a501,
+                ..PlayerState::default()
+            },
+            now + Duration::from_millis(10),
+        );
+        assert_eq!(
+            server.entity_authority.player_seat(passenger).map(|(car, _)| car),
+            Some(car_id),
+            "the passenger sits in the car"
+        );
+        let write = |key: &str, station: i64| StateBagDelta {
+            target: BagTarget::Entity(car_id),
+            key: key.to_owned(),
+            value: BagValue::Int(station),
+            revision: 1,
+            replicated: true,
+        };
+        let at = now + Duration::from_millis(20);
+        server.handle_state_bag_write(passenger, write("entity:radio", 0x1234), at);
+        assert_eq!(
+            server.state_bags.get(BagTarget::Entity(car_id), "entity:radio"),
+            Some(&BagValue::Int(0x1234)),
+            "the passenger's station is the car's"
+        );
+        server.handle_state_bag_write(passenger, write("entity:look", 1), at);
+        assert!(
+            server.state_bags.get(BagTarget::Entity(car_id), "entity:look").is_none(),
+            "a passenger may not write the car's other keys"
+        );
+        server.handle_state_bag_write(bystander, write("entity:radio", 0x9999), at);
+        assert_eq!(
+            server.state_bags.get(BagTarget::Entity(car_id), "entity:radio"),
+            Some(&BagValue::Int(0x1234)),
+            "a player outside the car may not change its radio"
+        );
+        assert!(
+            server.clients.contains_key(&bystander),
+            "a refused radio write is ignored, never a kick"
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_radio_write_that_lands_after_leaving_the_car_is_ignored_not_kicked() {
+        let mut server = review_server();
+        server.set_convar("vehicle_radio", "true", true).unwrap();
+        let (driver, _c1) = review_connect(&mut server);
+        let (passenger, _c2) = review_connect(&mut server);
+        let now = server.started_at + Duration::from_secs(1);
+        let in_car = |pid: PlayerId, seat: i8, veh_net_id: NetEntityId| PlayerState {
+            player_id: pid,
+            seq: 1,
+            tick_ms: 1_000,
+            flags: player_flags::IN_VEHICLE,
+            seat_idx: seat,
+            pos: [10.0, 20.0, 30.0],
+            veh_net_id,
+            veh_pos: [10.0, 20.0, 30.0],
+            veh_model: 0x56c8_a501,
+            ..PlayerState::default()
+        };
+        server.handle_local_state(driver, in_car(driver, 0, NetEntityId::NONE), now);
+        let (car_id, _) = server.entity_authority.player_seat(driver).unwrap();
+        server.handle_local_state(
+            passenger,
+            in_car(passenger, 1, car_id),
+            now + Duration::from_millis(10),
+        );
+        server.exit_player_vehicle(passenger, now + Duration::from_millis(20));
+        assert_eq!(server.entity_authority.player_seat(passenger), None);
+        server.handle_state_bag_write(
+            passenger,
+            StateBagDelta {
+                target: BagTarget::Entity(car_id),
+                key: "entity:radio".to_owned(),
+                value: BagValue::Int(0x1234),
+                revision: 1,
+                replicated: true,
+            },
+            now + Duration::from_millis(30),
+        );
+        assert!(server.clients.contains_key(&passenger), "still connected");
+        assert!(
+            server
+                .state_bags
+                .get(BagTarget::Entity(car_id), "entity:radio")
+                .is_none(),
+            "and the write did not land"
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn car_radio_writes_are_dropped_until_the_vehicle_radio_switch_is_on() {
+        let mut server = review_server();
+        let (driver, _c1) = review_connect(&mut server);
+        let now = server.started_at + Duration::from_secs(1);
+        server.handle_local_state(
+            driver,
+            PlayerState {
+                player_id: driver,
+                seq: 1,
+                tick_ms: 1_000,
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 0,
+                pos: [10.0, 20.0, 30.0],
+                veh_pos: [10.0, 20.0, 30.0],
+                veh_model: 0x56c8_a501,
+                ..PlayerState::default()
+            },
+            now,
+        );
+        let (car_id, _) = server.entity_authority.player_seat(driver).unwrap();
+        server.handle_local_vehicle_state(
+            driver,
+            VehicleState {
+                net_id: car_id,
+                owner: driver,
+                model: 0x56c8_a501,
+                pos: [10.0, 20.0, 30.0],
+                ..VehicleState::default()
+            },
+            7,
+            now,
+        );
+        let write = || StateBagDelta {
+            target: BagTarget::Entity(car_id),
+            key: "entity:radio".to_owned(),
+            value: BagValue::Int(0x1234),
+            revision: 1,
+            replicated: true,
+        };
+        let at = now + Duration::from_millis(20);
+        server.handle_state_bag_write(driver, write(), at);
+        assert!(
+            server
+                .state_bags
+                .get(BagTarget::Entity(car_id), "entity:radio")
+                .is_none(),
+            "vehicle_radio defaults off and drops radio writes"
+        );
+        server.set_convar("vehicle_radio", "true", true).unwrap();
+        server.handle_state_bag_write(driver, write(), at + Duration::from_millis(10));
+        assert_eq!(
+            server
+                .state_bags
+                .get(BagTarget::Entity(car_id), "entity:radio"),
+            Some(&BagValue::Int(0x1234)),
+            "vehicle_radio on accepts the driver's radio write"
         );
         server.shutdown();
     }
@@ -28570,7 +29041,10 @@ mod tests {
         parsed.verify(BanList::now_unix_secs()).unwrap();
         // A later heartbeat never carries an older timestamp.
         assert!(server.build_signed_heartbeat().timestamp_unix >= hb.timestamp_unix);
-        let plain = review_server().build_signed_heartbeat();
+        let mut default_server = review_server();
+        assert!(default_server.build_signed_heartbeat().privacy);
+        default_server.config.privacy = false;
+        let plain = default_server.build_signed_heartbeat();
         assert!(plain.privacy_settings().is_default());
         assert!(!plain.to_json().contains("privacy"));
     }
@@ -28603,7 +29077,13 @@ mod tests {
         server.config.privacy_player = Some(false);
         let report = server.build_server_info_report();
         assert!(report.players.iter().any(|p| p == "SecretNick"));
-        assert!(!server.build_signed_heartbeat().to_json().contains("privacy"));
+        // Publishing names in the report does not publish the server address.
+        let json = server.build_signed_heartbeat().to_json();
+        let heartbeat = SignedHeartbeat::parse_json(&json).unwrap();
+        heartbeat.verify(BanList::now_unix_secs()).unwrap();
+        assert!(heartbeat.privacy_settings().hide_endpoint);
+        assert!(!heartbeat.privacy_settings().hide_player_names);
+        assert!(!json.contains("SecretNick"));
     }
 
     #[test]
@@ -28779,6 +29259,22 @@ mod tests {
     }
 
     #[test]
+    fn a_driver_may_share_the_car_radio_but_not_on_a_player_bag() {
+        // Issue #163: the car's owner (its driver) writes the radio state on the car, and so may
+        // anyone sitting in it; no other key is open to riders.
+        assert!(is_client_writable_entity_bag_key("entity:radio"));
+        assert!(is_occupant_writable_entity_bag_key("entity:radio"));
+        for key in ["entity:look", "entity:lights", "entity:anim", "entity:custom:x"] {
+            assert!(!is_occupant_writable_entity_bag_key(key));
+        }
+        assert!(!is_client_writable_player_bag_key("entity:radio"));
+        assert_eq!(
+            client_bag_value_limit("entity:radio"),
+            MAX_CLIENT_BAG_VALUE_BYTES
+        );
+    }
+
+    #[test]
     fn a_full_car_look_fits_a_client_bag_write_and_other_keys_keep_the_small_cap() {
         // Variant preset plus 64 fitted parts, as the client encodes it.
         let look_len = 1 + 4 + 64 * 4;
@@ -28792,6 +29288,111 @@ mod tests {
             client_bag_value_limit("player:anim"),
             MAX_CLIENT_BAG_VALUE_BYTES
         );
+    }
+
+    #[test]
+    fn projectile_visual_relay_checks_source_range_and_bucket() {
+        use americasm_proto::{ClientEvent, SyncedProjectileEvent};
+
+        const EVENT: &str = "__americasm:projectile";
+        let mut server = review_server();
+        let (sender, mut source) = review_connect(&mut server);
+        let (peer, mut receiver) = review_connect(&mut server);
+        for id in [sender, peer] {
+            let client = server.clients.get_mut(&id).unwrap();
+            client.routing_bucket = DEFAULT_ROUTING_BUCKET;
+            client.has_state = true;
+            client.latest_state.pos = [10.0, 20.0, 30.0];
+        }
+        let visual = SyncedProjectileEvent {
+            shooter_id: sender,
+            weapon_hash: 1,
+            projectile_hash: 2,
+            origin: [11.0, 20.0, 30.0],
+            velocity: [0.0; 3],
+            target_net_id: None,
+            fuse_ms: 1000,
+        };
+        let now = Instant::now();
+        let send = |server: &mut Server, event: SyncedProjectileEvent| {
+            server.handle_net_event(
+                sender,
+                EventTarget::Server,
+                EVENT.to_owned(),
+                event.encode_array().unwrap().to_vec(),
+                now,
+            );
+        };
+        server.clients.get_mut(&peer).unwrap().routing_bucket = 7;
+        send(&mut server, visual);
+        server.clients.get_mut(&peer).unwrap().routing_bucket = DEFAULT_ROUTING_BUCKET;
+        server.clients.get_mut(&peer).unwrap().latest_state.pos[0] = 900.0;
+        send(&mut server, visual);
+        server.clients.get_mut(&peer).unwrap().latest_state.pos[0] = 12.0;
+        send(
+            &mut server,
+            SyncedProjectileEvent {
+                shooter_id: peer,
+                ..visual
+            },
+        );
+        send(
+            &mut server,
+            SyncedProjectileEvent {
+                origin: [30.0, 20.0, 30.0],
+                ..visual
+            },
+        );
+        server.handle_net_event(
+            sender,
+            EventTarget::Server,
+            EVENT.to_owned(),
+            vec![0; 39],
+            now,
+        );
+        send(&mut server, visual);
+        server.set_convar("sync_projectiles", "false", false).unwrap();
+        send(&mut server, visual);
+
+        // A reliable marker on each lane makes the negative assertions independent of timing.
+        for (id, transport, expected) in [(sender, &mut source, 0), (peer, &mut receiver, 1)] {
+            assert!(server.queue_client_reliable(
+                id,
+                ReliableLane::Events,
+                ReliableMsg::NetEvent {
+                    sender_id: PlayerId::NONE,
+                    target: EventTarget::Player(id),
+                    name: "visual-marker".to_owned(),
+                    payload: Vec::new(),
+                },
+                now,
+            ));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut received = 0;
+            let mut marker = false;
+            while !marker && Instant::now() < deadline {
+                server.step(Instant::now());
+                for event in transport.poll().events {
+                    if let ClientEvent::NetEvent {
+                        sender_id,
+                        name,
+                        payload,
+                    } = event
+                    {
+                        if name == EVENT {
+                            assert_eq!(sender_id, PlayerId::NONE);
+                            assert_eq!(SyncedProjectileEvent::decode(&payload).unwrap(), visual);
+                            received += 1;
+                        } else if name == "visual-marker" {
+                            marker = true;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(marker, "did not receive the reliable marker for {id:?}");
+            assert_eq!(received, expected, "visual count for {id:?}");
+        }
     }
 
     #[test]

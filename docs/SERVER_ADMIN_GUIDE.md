@@ -30,12 +30,14 @@ Open PowerShell (or a terminal) in your server folder and run the server:
 
 On first launch with no config file, the server writes a commented default `server.cfg` (`AmericasM 3.0 Official Server`, safe defaults and the bundled resources), generates `admin_token.txt` (keep this file private), prints the join address and listening UDP port, and stays running. `server.example.cfg` in the repository is the same file. A folder that already has a `server.toml` keeps using it, see [The config file](#the-config-file).
 
-On Linux or macOS, build from the repository root with Rust 1.88 or later and run from the same directory so it finds `resources/`:
+On Linux or macOS, build from the repository root with Rust 1.89 or later and run from the same directory so it finds `resources/`:
 
 ```sh
 cargo build --locked --release -p americasm-server
 ./target/release/americasm-server
 ```
+
+To run the standalone staff panel on Linux or macOS, create a private token file with `openssl rand -hex 32 > admin_token.txt && chmod 600 admin_token.txt` and start `./target/release/americasm-webpanel --api-token-file admin_token.txt` (the server reads the same file with `--admin-api-token-file admin_token.txt`).
 
 ### 3. Check your setup and connect
 
@@ -113,7 +115,22 @@ ensure americasm-freeroam-template
 setr map "Harbor City"
 # Police scanner and dispatch chatter for players (off unless you turn it on)
 setr police_chatter false
+# Vehicle fires on remote copies and seconds until a burning vehicle is wrecked
+setr vehicle_fire_copies true
+set vehicle_burn_seconds 5
+# Show nearby players a short-lived marker for thrown or fired items (default on)
+setr sync_projectiles true
+# Car radio sync for players (off unless you turn it on)
+setr vehicle_radio false
 ```
+
+Set `vehicle_fire_copies` to `false` with `setr` to skip fire calls on remote copies.
+The driver still reports fires and the server still tracks wrecks. The burn time
+accepts positive whole seconds and defaults to 5. Changes apply to new fires only.
+
+Set `setr sync_projectiles false` to stop relaying and displaying these markers.
+Each client shows at most 32 at once. The markers have no collision or damage and
+do not load models supplied by other players. Exact model matching is unverified.
 
 ---
 
@@ -275,7 +292,7 @@ A listed server sends a signed heartbeat every 30 seconds. After the first accep
 | `sv_description` | none | Plain text, up to 500 characters. |
 | `sv_website` | none | An `https://` website. |
 | `sv_discord` | none | An `https://discord.gg/<code>` invite. |
-| `sv_privacy` | `false` | Keeps the server's IP address and port off the public website and API. The console prints a join link (`https://americasm.tech/join/...`) to share instead. |
+| `sv_privacy` | `true` | Public listings show the join link printed in the console. Set `sv_privacy = false` to publish the IP address and port. |
 | `sv_privacy_player` | not set (names stay private) | `false` publishes the real player names on the website and API. Not set or `true`, the server only sends `Player` once per connected player, so names never leave it. The player count stays accurate. |
 | `sv_privacy_join_epoch` | `0` | Raise it to get a new join link. The old link stops working. |
 
@@ -289,7 +306,7 @@ sv_discord "https://discord.gg/example"
 sv_privacy true
 ```
 
-`sv_privacy` hides the address from the server list only. A player who joins still connects to the server directly and can see the address their game connected to.
+`sv_privacy` hides the address from casual scraping only. The join page obtains it from `POST /v1/join/<id>/connect` and players connect directly. Existing configurations with an explicit `false` still publish the address.
 
 If the server is running but the list shows it offline, check the console for the masterlist's answer:
 
@@ -306,6 +323,21 @@ americasm-cli sign-resource resources\my-script --key resource-signing.key
 ```
 
 `sign-resource` writes `resource.toml.sig.json` next to `resource.toml` and prints the `public_key_hex` to add to `resource_signing_pubkeys`. Sign again after every change. With signing on, the bundled `americasm-*` resources need a signature as well.
+
+### Script cameras
+
+Script cameras are on by default. Add `setr script_cameras false` to `server.cfg`
+to disable them for all clients. Use `setr script_cameras true` to enable them again.
+
+Client resources can request `CreateCamera(0x019286A9, false)` on a game script
+tick. Check for a positive handle before positioning or activating the camera.
+Only the resource that created it may control it. Other camera types return zero.
+The host game script can end before the resource does, so a saved handle can expire.
+
+After activating the camera, call `RenderScriptCams(true, false, 0, true, false, 0)`.
+The six arguments control rendering and do not include a camera handle. When the
+menu closes, call `RenderScriptCams(false, false, 0, true, false, 0)` and
+`DestroyCam(camera, false)`. Stopping the resource also schedules cleanup.
 
 ### Player identifiers in scripts
 

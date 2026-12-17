@@ -2589,6 +2589,7 @@ pub struct AsiRuntime {
     voice_open_mic: bool,
     transport: ClientTransport,
     world_sync: StandaloneWorldSync,
+    projectile_sync: crate::projectile_sync::ProjectileSync,
     resources: ClientResourceManager,
     pending_despawn_all: bool,
     /// Set by `end_session_state()` so the next main script tick strips Server-A weapons, ejects
@@ -2685,7 +2686,7 @@ pub struct AsiRuntime {
     /// The local ped's armor bar (`0..=100`), `None` without armor; re-read with the threshold.
     local_armor: Option<f32>,
     /// When the last own-health report went to the server, and the value it carried.
-    last_vitals_sent: Option<(Instant, f32)>,
+    last_vitals_sent: Option<(Instant, Vitals)>,
     /// Vehicle and seat of the last `local_seat` log line.
     last_seat_log: Option<(usize, i8)>,
     /// The local player sits in a seat another player holds.
@@ -2823,6 +2824,7 @@ pub struct AsiRuntime {
     last_error: Option<String>,
     scratch_remote_peds: Vec<(PlayerId, PlayerState)>,
     scratch_remote_vehs: Vec<(NetEntityId, VehicleState)>,
+    vehicle_fires: crate::vehicle_fire::VehicleFires,
     scratch_speaker_positions: HashMap<PlayerId, [f32; 3]>,
     scratch_speaker_cabins: HashMap<PlayerId, CabinAcousticState>,
     active_speakers: HashMap<PlayerId, SpeakerActivity>,
@@ -3171,6 +3173,7 @@ impl AsiRuntime {
         self.health_max_ped = 0;
         self.dead_threshold_at = None;
         self.health_ref = None;
+        self.last_vitals_sent = None;
         self.downed_anchor = None;
         self.downed_frozen_ped = 0;
         self.downed_ragdoll_at = None;
@@ -3244,6 +3247,7 @@ impl AsiRuntime {
             && state.seat_idx == 0
             && state.veh_model == model
             && (!id.is_valid() || synced_ptr_nid.is_none_or(|current| current == id))
+            && !synced_ptr_nid.is_some_and(|id| self.transport.vehicle_removed(id))
             && !self.yielding_seat(local_veh_ptr, state.seat_idx))
         .then_some(veh)
     }
@@ -3283,6 +3287,16 @@ impl AsiRuntime {
         synced_ptr_nid: Option<NetEntityId>,
         now: Instant,
     ) -> Option<LocalVehicleReport> {
+        // A missing snapshot alone must never evict a driver. On a confirmed
+        // removal, yield this binding before the send pacer so the world step
+        // keeps the car tracked until the engine accepts the occupant's exit.
+        if state.flags & player_flags::IN_VEHICLE != 0
+            && state.seat_idx == 0
+            && let Some(ptr) = local_veh_ptr.filter(|&ptr| ptr != 0)
+            && synced_ptr_nid.is_some_and(|id| self.transport.vehicle_removed(id))
+        {
+            self.seat_yield = Some(LocalSeatYield::for_conflict(self.seat_yield, ptr, 0, now));
+        }
         // The world step consumes a fresh engine read every frame. Only
         // transmitting is paced. A passenger must keep their car in scope
         // between datagrams, including a seat change or a new binding.
@@ -3509,6 +3523,7 @@ impl AsiRuntime {
     }
 
     fn clear_session_intents(&mut self) {
+        self.vehicle_fires = Default::default();
         self.local_health_server = SERVER_FULL_HEALTH;
         self.downed_after_respawn = false;
         self.reset_local_seat();
@@ -3518,6 +3533,7 @@ impl AsiRuntime {
         self.granted_weapons.clear();
         self.weapon_ammo_ledger.clear();
         self.weapon_drops.clear();
+        self.projectile_sync = Default::default();
         self.weapon_drop_key_edge = crate::photo_mode::KeyEdge::default();
         self.weapon_pickup_key_edge = crate::photo_mode::KeyEdge::default();
         self.pending_body_loadout_sync = false;
@@ -3550,6 +3566,7 @@ impl AsiRuntime {
         self.last_voice_tx_active = false;
         // Script sounds end and a script's game volume or mute is undone with the session.
         crate::script_audio::reset();
+        crate::custom_radio::reset();
         // V04 / SND-03: mute session audio on disconnect only if a live world session had started.
         if should_mute_audio_on_session_end(self.entered_world_notified) {
             crate::process_audio::set_muted(true);
@@ -3581,6 +3598,7 @@ impl AsiRuntime {
         self.pending_force_teleport = None;
         self.pending_local_health = None;
         self.health_ref = None;
+        self.last_vitals_sent = None;
         self.pending_open_creator = false;
         self.creator_auto_swapped = false;
         // A Creator left open on the old server must not land the player on its return spot.
@@ -3709,6 +3727,7 @@ impl AsiRuntime {
             voice_open_mic: false,
             transport,
             world_sync: StandaloneWorldSync::new(),
+            projectile_sync: Default::default(),
             resources: ClientResourceManager::new(),
             pending_despawn_all: false,
             pending_local_session_reset: false,
@@ -3848,6 +3867,7 @@ impl AsiRuntime {
             last_error: None,
             scratch_remote_peds: Vec::new(),
             scratch_remote_vehs: Vec::new(),
+            vehicle_fires: Default::default(),
             scratch_speaker_positions: HashMap::new(),
             scratch_speaker_cabins: HashMap::new(),
             active_speakers: HashMap::new(),
@@ -4751,6 +4771,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         rt.pending_local_session_reset = false;
         rt.pending_local_health = None;
         rt.health_ref = None;
+        rt.last_vitals_sent = None;
         rt.pending_local_weapon = None;
         rt.local_health = 100.0;
         rt.local_downed = false;
@@ -5494,6 +5515,7 @@ pub fn detach() {
         rt.resmon_entries.clear();
         rt.resmon_sampled_at = None;
         rt.world_sync.clear_tracking();
+        rt.projectile_sync = Default::default();
         rt.script_to_native_blips.clear();
         rt.native_blips_to_release.clear();
         rt.active_speakers.clear();
@@ -5541,6 +5563,7 @@ pub fn detach() {
         rt.pending_local_health = None;
         rt.health_ref = None;
         rt.pending_open_creator = false;
+        rt.last_vitals_sent = None;
         rt.creator_auto_swapped = false;
         rt.creator_anchor = None;
         rt.creator_return = None;
@@ -5909,7 +5932,14 @@ fn drain_overlay_commands(in_script_tick: bool) {
                     let parsed = draft_to_parsed_appearance(draft);
                     rt.creator_preview_appearance = Some(parsed);
                     rt.creator_preview_dirty = true;
-                    if draft.ped_model != 0 && draft.ped_model != prev_model {
+                    if draft.outfit != 0
+                        && rt.world_sync.local_outfit() != (draft.ped_model, draft.outfit)
+                    {
+                        // Restoring a saved outfit can require a new ped even on the same model.
+                        rt.world_sync.queue_local_model_swap_outfit(
+                            draft.ped_model, draft.outfit, None, false,
+                        );
+                    } else if draft.ped_model != 0 && draft.ped_model != prev_model {
                         rt.world_sync.queue_local_model_swap(draft.ped_model);
                     }
                 } else {
@@ -6782,6 +6812,48 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
                 }
                 rt.discord_presence_dirty = true;
             }
+            ClientWorldOp::AudioStream { resource, op } => match op {
+                americasm_scripting::AudioStreamOp::Station {
+                    name,
+                    url,
+                    volume,
+                    picture,
+                } => {
+                    crate::custom_radio::configure(&resource, Some((name, url, volume)));
+                    let png = picture.as_deref().map(|file| {
+                        let path = rt
+                            .resources
+                            .resource_sound_path(&resource, file)
+                            .ok_or_else(|| format!("{file} is not a file the resource sends to players"))?;
+                        let meta = std::fs::metadata(&path).map_err(|e| format!("{file}: {e}"))?;
+                        if meta.len() > crate::custom_radio::MAX_PICTURE_FILE {
+                            return Err(format!("{file} is bigger than 4 MB"));
+                        }
+                        // Page files may sit scrambled in the private cache.
+                        americasm_resources::private_cache::read(&path)
+                            .map_err(|e| format!("{file}: {e}"))
+                    });
+                    let done = match png.transpose() {
+                        Ok(png) => crate::custom_radio::set_picture(&resource, png.as_deref()),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = done {
+                        crate::diag_log::log(
+                            "custom_radio",
+                            &format!("{resource}: the station picture: {e}"),
+                        );
+                    }
+                }
+                americasm_scripting::AudioStreamOp::StationOff => {
+                    crate::custom_radio::configure(&resource, None);
+                }
+                op => {
+                    let resources = &rt.resources;
+                    crate::script_audio::stream_op(&resource, op, |res, file| {
+                        resources.resource_sound_path(res, file)
+                    });
+                }
+            },
         }
     }
 }
@@ -6816,6 +6888,22 @@ fn send_chat_line(rt: &mut AsiRuntime, text: &str, may_queue: bool) {
     let (cmd, rest) = trimmed
         .split_once(char::is_whitespace)
         .unwrap_or((trimmed, ""));
+    if cmd.eq_ignore_ascii_case("/streamreset") {
+        let endpoint = rt.last_connected_endpoint.clone();
+        let result = if !rest.trim().is_empty() {
+            "Usage: /streamreset".to_owned()
+        } else if endpoint.is_empty() {
+            "Connect to a server first.".to_owned()
+        } else {
+            match rt.stream_consent_store().forget(&endpoint) {
+                Ok(true) => "Stream choice cleared for the next join. Restart the game to unload mounted files.".to_owned(),
+                Ok(false) => "No saved stream choice for this server.".to_owned(),
+                Err(error) => format!("Could not clear the stream choice: {error}"),
+            }
+        };
+        crate::overlay_d3d12::push_console_log(result);
+        return;
+    }
     if cmd.eq_ignore_ascii_case("/gadget") {
         match crate::overlay_ui::parse_gadget_arg(rest) {
             Some(item) => {
@@ -6993,6 +7081,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
             }
             ClientEvent::PlayerLeft { player_id, reason } => {
                 rt.world_sync.peer_left(player_id);
+                rt.projectile_sync.peer_left(player_id);
                 rt.active_speakers.remove(&player_id);
                 crate::voice_listen::forget(player_id);
                 if let Some(voice) = &mut rt.voice {
@@ -7164,12 +7253,19 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                         &payload,
                     );
                 }
+                if name == crate::projectile_sync::EVENT {
+                    if let Some(local) = rt.transport.local_player_id() {
+                        rt.projectile_sync.receive(sender_id, local, &payload, Instant::now());
+                    }
+                    continue;
+                }
                 if sender_id == PlayerId::SERVER
                     && name == americasm_proto::explosion_sync::EVENT_EXPLOSION
                 {
                     if let Ok(report) =
                         americasm_proto::explosion_sync::ExplosionReport::decode(&payload)
                     {
+                        rt.projectile_sync.clear_near(report.pos, Instant::now());
                         rt.world_sync.queue_remote_explosion(report);
                     }
                     continue;
@@ -8064,6 +8160,7 @@ fn run_script_tick_inner(paused: bool) {
     tick_mark(line!());
     poll_transport_and_events(&mut rt);
     if !paused {
+        crate::script_cameras::tick(rt.transport.state_bags());
         drain_deferred_script_net_events(&mut rt);
     }
     tick_mark(line!());
@@ -8712,18 +8809,14 @@ fn run_script_tick_inner(paused: bool) {
         && rt.transport.status() == ConnectionStatus::Connected
     {
         let hp = rt.local_health_server;
-        let armor = rt.local_armor;
+        let vitals = Vitals { health: hp, armor: rt.local_armor };
         let due = rt.last_vitals_sent.is_none_or(|(at, sent)| {
-            let since = now.saturating_duration_since(at);
-            (since >= Duration::from_millis(250) && (hp - sent).abs() >= 1.0)
-                || since >= Duration::from_secs(5)
+            crate::player_vitals::due(now.saturating_duration_since(at), sent, vitals)
         });
-        if due {
-            let payload = Vitals { health: hp, armor }.encode();
-            let _ = rt.transport.send_net_event(EVENT_VITALS, &payload);
+        if due && rt.transport.send_net_event(EVENT_VITALS, &vitals.encode()).is_ok() {
             if rt
                 .last_vitals_sent
-                .is_none_or(|(_, sent)| (hp - sent).abs() >= 1.0)
+                .is_none_or(|(_, sent)| (hp - sent.health).abs() >= 1.0)
             {
                 crate::diag_log::log(
                     "vitals_sent",
@@ -8733,7 +8826,7 @@ fn run_script_tick_inner(paused: bool) {
                     ),
                 );
             }
-            rt.last_vitals_sent = Some((now, hp));
+            rt.last_vitals_sent = Some((now, vitals));
         }
     }
     tick_mark(line!());
@@ -11262,6 +11355,7 @@ fn run_script_tick_inner(paused: bool) {
                     }
                     world_markers
                 });
+                rt_ref.projectile_sync.append_markers(markers_now, &mut world_markers);
                 if let Some(cam) = los_cam {
                     crate::marker_los::with_cache(|los| {
                         let marker_ids: HashSet<u32> =
@@ -11541,6 +11635,11 @@ fn run_script_tick_inner(paused: bool) {
                 current_shop: None,
                 weapons: rt_ref.owned_weapons.clone(),
                 held_weapon: rt_ref.held_weapon,
+                radio: {
+                    // The server's wheel station: installs once the game's radio is loaded.
+                    crate::custom_radio::tick(title.base, title.size);
+                    crate::game_radio::read(title.base, title.size)
+                },
                 vehicles: crate::client_resources::script_vehicles(
                     &rt_ref.scratch_remote_vehs,
                     rt_ref
@@ -11805,6 +11904,28 @@ fn run_script_tick_inner(paused: bool) {
                     &mut rt_ref.transport,
                     now,
                 );
+                let radio_on = match rt_ref.transport.state_bags().get(
+                    americasm_proto::state_bag::BagTarget::Global,
+                    "__convar:vehicle_radio",
+                ) {
+                    Some(americasm_proto::state_bag::BagValue::Str(s)) => {
+                        crate::police_quiet::convar_on(Some(s.as_str()))
+                    }
+                    Some(americasm_proto::state_bag::BagValue::Bool(b)) => *b,
+                    _ => false,
+                };
+                crate::vehicle_radio::set_enabled(radio_on);
+                // Streamer Mode keeps the car radio quiet on purpose: neither share nor follow.
+                if !rt_ref.car_radio_suppressor.is_suppressed() {
+                    rt_ref.world_sync.sync_vehicle_radio(
+                        title,
+                        local_veh_ptr,
+                        local_drives,
+                        lp.veh_net_id,
+                        &mut rt_ref.transport,
+                        now,
+                    );
+                }
                 rt_ref
                     .world_sync
                     .sync_explosions(lp.pos, &mut rt_ref.transport, now);
@@ -11814,6 +11935,13 @@ fn run_script_tick_inner(paused: bool) {
                     &mut rt_ref.transport,
                     now,
                 );
+                rt_ref.projectile_sync.tick(
+                    &title,
+                    &mut rt_ref.transport,
+                    local_ped,
+                    local_veh_ptr.filter(|_| local_drives),
+                    now,
+                );
                 // Scripts pass these to natives next tick (other players' cars and characters).
                 let handles = rt_ref.world_sync.script_entity_handles(
                     title,
@@ -11821,6 +11949,12 @@ fn run_script_tick_inner(paused: bool) {
                     local_ped,
                     local_veh_ptr,
                     lp.veh_net_id,
+                );
+                rt_ref.vehicle_fires.sync(
+                    &handles.vehicles,
+                    local_drives.then_some(lp.veh_net_id),
+                    &mut rt_ref.transport,
+                    now,
                 );
                 rt_ref.resources.set_entity_handles(handles);
             }
@@ -11993,6 +12127,19 @@ fn run_script_tick_inner(paused: bool) {
                 crate::script_audio::apply(cmd, |res, file| {
                     resources.resource_sound_path(res, file)
                 });
+            }
+            // Client scripts hear how their audio streams go (`audioStreamState`).
+            for (res, id, state, detail) in crate::script_audio::drain_stream_events() {
+                let flush = rt_ref.resources.dispatch_resource_event(
+                    &res,
+                    "audioStreamState",
+                    vec![
+                        ScriptValue::Int(i64::from(id)),
+                        ScriptValue::Str(state.to_owned()),
+                        ScriptValue::Str(detail),
+                    ],
+                );
+                apply_client_script_flush(rt_ref, flush);
             }
 
             // Bodies for script-spawned server peds: server-owned health, hits by the local
@@ -15862,6 +16009,29 @@ mod tests {
     }
 
     #[test]
+    fn streamreset_forgets_only_the_current_server_for_the_next_join() {
+        use crate::stream_consent::{Choice, ConsentStore};
+        let dir = std::env::temp_dir().join(format!("am-reset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rt = AsiRuntime::new();
+        rt.last_connected_endpoint = "Play.Example.com:30120".into();
+        rt.stream_consent = Some(ConsentStore::load(&dir));
+        rt.stream_consent_store().set("other.example:30120", Choice::Allow);
+        for choice in [Choice::Skip, Choice::Allow] {
+            rt.stream_consent_store().set("play.example.com:30120", choice);
+            rt.stream_answer = Some(choice);
+            send_chat_line(&mut rt, "/StreamReset", true);
+            assert_eq!(rt.stream_answer, Some(choice));
+            assert!(rt.pending_console_commands.is_empty());
+            assert_eq!(rt.stream_consent_store().get("play.example.com:30120"), None);
+            let saved = ConsentStore::load(&dir);
+            assert_eq!(saved.get("play.example.com:30120"), None);
+            assert_eq!(saved.get("other.example:30120"), Some(Choice::Allow));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn switching_servers_tears_down_the_old_session() {
         let mut rt = AsiRuntime::new();
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -16047,8 +16217,63 @@ mod tests {
 
     #[test]
     fn nonfatal_tick_hook_fallback_completes_lmp2_aead_handshake_and_writes_diag_log() {
-        let tmp =
-            std::env::temp_dir().join(format!("cta_asi_tick_fallback_{}", std::process::id()));
+        with_connected_fallback("tick_fallback", |_, _| {});
+    }
+
+    #[test]
+    fn server_removal_retires_the_driver_while_snapshot_gaps_do_not() {
+        with_connected_fallback("driver_removal", |rt, send| {
+            let id = NetEntityId(19);
+            let ptr = 0x5080;
+            let mut state = PlayerState {
+                flags: player_flags::IN_VEHICLE,
+                seat_idx: 0,
+                veh_model: 0x2134,
+                ..PlayerState::default()
+            };
+            let now = Instant::now();
+            rt.local_driven_veh = Some((state.veh_model, id, now, ptr));
+            let _ = rt.prepare_local_frame(&mut state, Some(ptr), Some(id), now);
+            assert!(rt.world_seat(Some(ptr), 0).drives());
+            assert_eq!(
+                rt.correction_vehicle(Some(ptr), Some(&state), Some(id)),
+                Some(ptr)
+            );
+            let before = rt.transport.rx_wire_packets();
+            send(ReliableMsg::NetEvent {
+                sender_id: PlayerId::SERVER,
+                target: americasm_proto::EventTarget::Player(PlayerId(42)),
+                name: americasm_proto::EVENT_VEHICLE_REMOVED.to_owned(),
+                payload: americasm_proto::encode_vehicle_removed(20, &[id]),
+            });
+            for _ in 0..20 {
+                poll_transport_and_events(rt);
+                if rt.transport.rx_wire_packets() > before {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(rt.transport.rx_wire_packets() > before);
+            let next = now + Duration::from_millis(100);
+            assert_eq!(
+                rt.correction_vehicle(Some(ptr), Some(&state), Some(id)),
+                None
+            );
+            let report = rt.prepare_local_frame(&mut state, Some(ptr), Some(id), next);
+            let seat = rt.world_seat(Some(ptr), 0);
+            assert!(!seat.drives(), "the stale-car pass must unseat this driver");
+            assert_eq!(seat.index(), 0, "protect the seat until native exit");
+            assert!(report.is_none(), "never register the deleted body again");
+            assert!(rt.local_driven_veh.is_none(), "do not park it on exit");
+            assert!(rt.world_seat(Some(0x7020), 0).drives());
+        });
+    }
+
+    fn with_connected_fallback(
+        tag: &str,
+        exercise: impl FnOnce(&mut AsiRuntime, &mut dyn FnMut(ReliableMsg)),
+    ) {
+        let tmp = std::env::temp_dir().join(format!("cta_asi_{tag}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
@@ -16183,6 +16408,20 @@ mod tests {
         assert!(log_contents.contains("tick_hook: fallback_bg_poll"));
         assert!(log_contents.contains("connected: pid=42 server='DropIn Test' encrypted=true"));
 
+        exercise(&mut rt, &mut |msg| {
+            let packet = Packet {
+                header: PacketHeader {
+                    seq: 2,
+                    ..welcome_pkt.header
+                },
+                payload: PacketPayload::Reliable(msg),
+            };
+            let mut encrypted = Vec::new();
+            cipher
+                .encrypt_into(&encode_packet(&packet).unwrap(), &mut encrypted)
+                .unwrap();
+            srv_sock.send_to(&encrypted, cli_addr).unwrap();
+        });
         rt.transport.disconnect("test cleanup");
         let _ = fs::remove_dir_all(&tmp);
     }

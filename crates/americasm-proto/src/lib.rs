@@ -63,6 +63,7 @@ pub use browser::{
     ServerListing, ServerMetadata, ServerPrivacy, SignedHeartbeat, discover_lan_servers,
     encode_server_listings_json, encode_server_listings_json_verified,
     encode_server_listings_json_with, parse_server_listings_json,
+    parse_server_listings_with_links,
     parse_verified_endpoints_json, sanitize_discord_invite_url,
     sanitize_https_public_url, sanitize_server_description,
 };
