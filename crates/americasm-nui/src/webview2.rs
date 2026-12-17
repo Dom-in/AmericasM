@@ -3805,6 +3805,7 @@ pub struct ShellStats {
 }
 
 /// At most this many unread frame reports are kept (the oldest give way).
+#[cfg_attr(not(windows), allow(dead_code))]
 const MAX_FRAME_STATUS_BACKLOG: usize = 4096;
 
 static FRAME_STATUS: std::sync::Mutex<std::collections::VecDeque<FrameStatus>> =
@@ -3812,6 +3813,7 @@ static FRAME_STATUS: std::sync::Mutex<std::collections::VecDeque<FrameStatus>> =
 static SHELL_STATS: std::sync::Mutex<Option<ShellStats>> = std::sync::Mutex::new(None);
 static BROWSER_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn push_frame_status(status: FrameStatus) {
     if let Ok(mut q) = FRAME_STATUS.lock() {
         while q.len() >= MAX_FRAME_STATUS_BACKLOG {
