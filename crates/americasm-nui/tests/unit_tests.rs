@@ -1555,3 +1555,13 @@ fn closing_one_frame_hands_nui_focus_back_to_the_frame_that_still_wants_it() {
     assert_eq!(nui.focus_owner(), None);
     assert!(!nui.focus().has_focus);
 }
+
+#[test]
+fn host_page_frame_cap_is_the_hard_maximum() {
+    // The Rust manager enforces `nui_max_frames`; the page must never drop a frame it mounts.
+    let cap = format!(
+        "const MAX_FRAMES = {};",
+        americasm_nui::NUI_FRAME_LIMIT_RANGE.end()
+    );
+    assert!(americasm_nui::HOST_SHELL_JS.contains(&cap));
+}

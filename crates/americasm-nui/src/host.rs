@@ -106,7 +106,8 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
 (function () {
   const ORIGIN = "https://americasm-nui.local";
   const SHELL_PROTOCOL_VERSION = 1;
-  const MAX_FRAMES = 16;
+  // The Rust host enforces the server's nui_max_frames; this is only the hard ceiling (256).
+  const MAX_FRAMES = 256;
   const MAX_FRAME_QUEUE = 128;
   const MAX_FRAME_QUEUE_BYTES = 512 * 1024;
   const frames = new Map();
