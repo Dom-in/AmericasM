@@ -913,7 +913,11 @@ impl ClientResourceManager {
 
     /// Executes the unblockable `Shift+Esc` emergency escape hatch releasing NUI focus & cursor.
     pub fn emergency_release_nui_focus(&mut self) {
-        if let Some(owner) = self.host.nui_focus_owner() {
+        // Releasing the owner hands focus to the next waiting lease, so release them all.
+        for _ in 0..64 {
+            let Some(owner) = self.host.nui_focus_owner() else {
+                break;
+            };
             let _ = self.host.release_nui_focus(&owner);
         }
         self.nui.user_emergency_release_focus_at(Instant::now());
@@ -2005,7 +2009,7 @@ impl ClientResourceManager {
             // hides unclassified/sensitive NUI frames fail-closed with zero visible flash.
             crate::overlay_d3d12::register_nui_resource_privacy(&name, nui_privacy);
             let hide_now = crate::overlay_d3d12::should_hide_nui_resource(&name);
-            self.nui.set_frame_hidden(&name, hide_now);
+            self.set_nui_frame_hidden(&name, hide_now);
             let _ = self
                 .host
                 .register_owned_handle(&name, OwnedKind::NuiFrame(name.clone()));
@@ -2058,6 +2062,14 @@ impl ClientResourceManager {
         )
     }
 
+    fn set_nui_frame_hidden(&mut self, resource: &str, hidden: bool) -> bool {
+        let changed = self.nui.set_frame_hidden(resource, hidden);
+        if changed && hidden {
+            self.host.release_nui_focus(resource);
+        }
+        changed
+    }
+
     fn sync_streamer_nui_visibility_with(
         &mut self,
         streamer_enabled: bool,
@@ -2067,7 +2079,7 @@ impl ClientResourceManager {
         let mut changed = false;
         for frame in frames {
             let hide = should_hide(&frame.resource);
-            if self.nui.set_frame_hidden(&frame.resource, hide) {
+            if self.set_nui_frame_hidden(&frame.resource, hide) {
                 changed = true;
             }
         }
@@ -2431,10 +2443,17 @@ impl ClientResourceManager {
             if (upd.has_focus || upd.has_cursor)
                 && crate::overlay_d3d12::should_hide_nui_resource(&upd.resource)
             {
+                self.host.release_nui_focus(&upd.resource);
                 continue;
             }
             self.nui
                 .set_nui_focus_for(&upd.resource, upd.has_focus, upd.has_cursor);
+            // Hidden frames and grants during the Shift+Esc lockout are rejected.
+            if (upd.has_focus || upd.has_cursor)
+                && self.nui.focus_owner() != Some(upd.resource.as_str())
+            {
+                self.host.release_nui_focus(&upd.resource);
+            }
             focus_changed = true;
         }
         for ki in self.host.drain_nui_keep_input_updates() {
@@ -4307,6 +4326,73 @@ AddEventHandler("t:loop", function() n = n + 1; ShowNotification("n" .. n); Trig
 #[cfg(test)]
 mod nui_attach_tests {
     use super::*;
+
+    #[test]
+    fn hiding_a_frame_hands_script_and_surface_focus_back_together() {
+        let mut mgr = ClientResourceManager::new();
+        for name in ["selector", "welcome"] {
+            mgr.nui
+                .mount_frame(
+                    name,
+                    &format!("https://americasm-nui.local/{name}/ui/index.html"),
+                    NuiLayer::Modal,
+                )
+                .unwrap();
+            mgr.host.set_nui_focus(name, true, true).unwrap();
+        }
+        mgr.drain_flush();
+        assert!(mgr.sync_streamer_nui_visibility_with(true, |r| r == "welcome"));
+        assert_eq!(mgr.nui.focus_owner(), Some("selector"));
+        assert_eq!(mgr.host.nui_focus_owner().as_deref(), Some("selector"));
+        mgr.host.set_nui_focus("selector", false, false).unwrap();
+        mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), None);
+        assert_eq!(mgr.host.nui_focus_owner(), None);
+    }
+
+    #[test]
+    fn hiding_a_waiting_frame_removes_its_script_lease_too() {
+        let mut mgr = ClientResourceManager::new();
+        for name in ["selector", "welcome"] {
+            mgr.nui
+                .mount_frame(
+                    name,
+                    &format!("https://americasm-nui.local/{name}/ui/index.html"),
+                    NuiLayer::Modal,
+                )
+                .unwrap();
+            mgr.host.set_nui_focus(name, true, true).unwrap();
+        }
+        mgr.drain_flush();
+        assert!(mgr.sync_streamer_nui_visibility_with(true, |r| r == "selector"));
+        assert_eq!(mgr.nui.focus_owner(), Some("welcome"));
+        mgr.host.set_nui_focus("welcome", false, false).unwrap();
+        mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), None);
+        assert_eq!(mgr.host.nui_focus_owner(), None);
+    }
+
+    #[test]
+    fn emergency_focus_lockout_drops_rejected_script_claims() {
+        let mut mgr = ClientResourceManager::new();
+        mgr.host.set_nui_focus("selector", true, true).unwrap();
+        mgr.host.set_nui_focus("welcome", true, true).unwrap();
+        mgr.drain_flush();
+        mgr.emergency_release_nui_focus();
+        mgr.host.set_nui_focus("welcome", true, true).unwrap();
+        mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), None);
+        assert_eq!(mgr.host.nui_focus_owner(), None);
+
+        // Model an expired lockout without making this test sleep for ten seconds.
+        mgr.nui.user_emergency_release_focus_at(
+            Instant::now() - americasm_nui::EMERGENCY_FOCUS_LOCKOUT,
+        );
+        mgr.host.set_nui_focus("welcome", true, true).unwrap();
+        mgr.drain_flush();
+        assert_eq!(mgr.nui.focus_owner(), Some("welcome"));
+        assert_eq!(mgr.host.nui_focus_owner().as_deref(), Some("welcome"));
+    }
 
     #[test]
     fn headless_welcome_keeps_the_request_but_never_captures_input() {

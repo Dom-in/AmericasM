@@ -3639,6 +3639,14 @@ impl ScriptHostApi for InMemoryHostApi {
         Ok(())
     }
 
+    fn nui_focus_holders(&self) -> Vec<Arc<str>> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .ownership
+            .nui_focus_holders()
+    }
+
     fn set_nui_focus(
         &self,
         resource: &str,

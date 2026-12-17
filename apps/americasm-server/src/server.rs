@@ -28657,6 +28657,109 @@ mod tests {
     }
 
     #[test]
+    fn projectile_visual_relay_checks_source_range_and_bucket() {
+        use americasm_proto::{ClientEvent, SyncedProjectileEvent};
+
+        const EVENT: &str = "__americasm:projectile";
+        let mut server = review_server();
+        let (sender, mut source) = review_connect(&mut server);
+        let (peer, mut receiver) = review_connect(&mut server);
+        for id in [sender, peer] {
+            let client = server.clients.get_mut(&id).unwrap();
+            client.routing_bucket = DEFAULT_ROUTING_BUCKET;
+            client.has_state = true;
+            client.latest_state.pos = [10.0, 20.0, 30.0];
+        }
+        let visual = SyncedProjectileEvent {
+            shooter_id: sender,
+            weapon_hash: 1,
+            projectile_hash: 2,
+            origin: [11.0, 20.0, 30.0],
+            velocity: [0.0; 3],
+            target_net_id: None,
+            fuse_ms: 1000,
+        };
+        let now = Instant::now();
+        let send = |server: &mut Server, event: SyncedProjectileEvent| {
+            server.handle_net_event(
+                sender,
+                EventTarget::Server,
+                EVENT.to_owned(),
+                event.encode_array().unwrap().to_vec(),
+                now,
+            );
+        };
+        server.clients.get_mut(&peer).unwrap().routing_bucket = 7;
+        send(&mut server, visual);
+        server.clients.get_mut(&peer).unwrap().routing_bucket = DEFAULT_ROUTING_BUCKET;
+        server.clients.get_mut(&peer).unwrap().latest_state.pos[0] = 900.0;
+        send(&mut server, visual);
+        server.clients.get_mut(&peer).unwrap().latest_state.pos[0] = 12.0;
+        send(
+            &mut server,
+            SyncedProjectileEvent {
+                shooter_id: peer,
+                ..visual
+            },
+        );
+        send(
+            &mut server,
+            SyncedProjectileEvent {
+                origin: [30.0, 20.0, 30.0],
+                ..visual
+            },
+        );
+        server.handle_net_event(
+            sender,
+            EventTarget::Server,
+            EVENT.to_owned(),
+            vec![0; 39],
+            now,
+        );
+        send(&mut server, visual);
+
+        // A reliable marker on each lane makes the negative assertions independent of timing.
+        for (id, transport, expected) in [(sender, &mut source, 0), (peer, &mut receiver, 1)] {
+            assert!(server.queue_client_reliable(
+                id,
+                ReliableLane::Events,
+                ReliableMsg::NetEvent {
+                    sender_id: PlayerId::NONE,
+                    target: EventTarget::Player(id),
+                    name: "visual-marker".to_owned(),
+                    payload: Vec::new(),
+                },
+                now,
+            ));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut received = 0;
+            let mut marker = false;
+            while !marker && Instant::now() < deadline {
+                server.step(Instant::now());
+                for event in transport.poll().events {
+                    if let ClientEvent::NetEvent {
+                        sender_id,
+                        name,
+                        payload,
+                    } = event
+                    {
+                        if name == EVENT {
+                            assert_eq!(sender_id, PlayerId::NONE);
+                            assert_eq!(SyncedProjectileEvent::decode(&payload).unwrap(), visual);
+                            received += 1;
+                        } else if name == "visual-marker" {
+                            marker = true;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(marker, "did not receive the reliable marker for {id:?}");
+            assert_eq!(received, expected, "visual count for {id:?}");
+        }
+    }
+
+    #[test]
     fn servernet_voice_targets_from_scripts_carry_voice_past_proximity() {
         // Radio and phone scripts name the players a speaker talks to; those hear the speaker
         // at any distance, and nobody else beyond proximity range does.
