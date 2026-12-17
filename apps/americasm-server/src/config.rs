@@ -454,9 +454,9 @@ enable_wanted_police = true
 # (server.cfg: `setr police_chatter true`).
 police_chatter = false
 
-# Car radio sync for players. Off unless you turn it on
-# (server.cfg: `setr vehicle_radio true`).
-vehicle_radio = false
+# Car radio sync for players. On by default; set `false` to turn it off
+# (server.cfg: `setr vehicle_radio false`).
+vehicle_radio = true
 
 # Enable or suppress ambient story/world NPC encounters.
 enable_npc_encounters = true
@@ -3610,8 +3610,8 @@ impl ServerConfig {
                             .insert("police_chatter".to_owned(), b.to_string());
                     }
                 }
-                // Car radio sync on clients. Off unless the owner turns it on;
-                // server.cfg sets the same switch with `setr vehicle_radio true`.
+                // Car radio sync on clients. On unless the owner turns it off;
+                // server.cfg sets the same switch with `setr vehicle_radio false`.
                 "vehicle_radio" => {
                     if let Some(b) = parse_bool(unquoted) {
                         cfg.replicated_convars
@@ -4861,33 +4861,33 @@ disabled_resources = ["americasm-economy"]
     }
 
     #[test]
-    fn vehicle_radio_is_off_unless_the_owner_turns_it_on() {
+    fn vehicle_radio_is_on_unless_the_owner_turns_it_off() {
         let example = ServerConfig::parse_toml(DEFAULT_SERVER_TOML);
         assert_eq!(
             example
                 .replicated_convars
                 .get("vehicle_radio")
                 .map(String::as_str),
-            Some("false")
-        );
-        let on = ServerConfig::parse_toml(
-            &DEFAULT_SERVER_TOML.replace("vehicle_radio = false", "vehicle_radio = true"),
-        );
-        assert_eq!(
-            on.replicated_convars
-                .get("vehicle_radio")
-                .map(String::as_str),
             Some("true")
         );
+        let off = ServerConfig::parse_toml(
+            &DEFAULT_SERVER_TOML.replace("vehicle_radio = true", "vehicle_radio = false"),
+        );
+        assert_eq!(
+            off.replicated_convars
+                .get("vehicle_radio")
+                .map(String::as_str),
+            Some("false")
+        );
         for cfg in [
-            ServerConfig::parse_cfg("setr vehicle_radio true\n"),
-            ServerConfig::parse_cfg("vehicle_radio true\n"),
+            ServerConfig::parse_cfg("setr vehicle_radio false\n"),
+            ServerConfig::parse_cfg("vehicle_radio false\n"),
         ] {
             assert_eq!(
                 cfg.replicated_convars
                     .get("vehicle_radio")
                     .map(String::as_str),
-                Some("true")
+                Some("false")
             );
         }
         let legacy = ServerConfig::parse_toml("[server]\nname = \"Legacy RP\"\n");

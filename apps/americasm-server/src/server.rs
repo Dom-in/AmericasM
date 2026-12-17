@@ -5050,11 +5050,12 @@ impl Server {
         self.resource_mgr.get_convar(name)
     }
 
+    /// Car radio sync is on unless the owner sets `vehicle_radio` to false.
     fn vehicle_radio_enabled(&self) -> bool {
-        self.get_convar("vehicle_radio").is_some_and(|v| {
-            matches!(
+        self.get_convar("vehicle_radio").is_none_or(|v| {
+            !matches!(
                 v.trim().to_ascii_lowercase().as_str(),
-                "true" | "1" | "on" | "yes"
+                "false" | "0" | "off" | "no"
             )
         })
     }
@@ -25340,8 +25341,9 @@ mod tests {
     }
 
     #[test]
-    fn car_radio_writes_are_dropped_until_the_vehicle_radio_switch_is_on() {
+    fn car_radio_writes_are_dropped_while_the_vehicle_radio_switch_is_off() {
         let mut server = review_server();
+        server.set_convar("vehicle_radio", "false", true).unwrap();
         let (driver, _c1) = review_connect(&mut server);
         let now = server.started_at + Duration::from_secs(1);
         server.handle_local_state(
@@ -25386,7 +25388,7 @@ mod tests {
                 .state_bags
                 .get(BagTarget::Entity(car_id), "entity:radio")
                 .is_none(),
-            "vehicle_radio defaults off and drops radio writes"
+            "vehicle_radio false drops radio writes"
         );
         server.set_convar("vehicle_radio", "true", true).unwrap();
         server.handle_state_bag_write(driver, write(), at + Duration::from_millis(10));

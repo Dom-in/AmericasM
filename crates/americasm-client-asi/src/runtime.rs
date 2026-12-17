@@ -12110,7 +12110,8 @@ fn run_script_tick_inner(paused: bool) {
                         crate::police_quiet::convar_on(Some(s.as_str()))
                     }
                     Some(americasm_proto::state_bag::BagValue::Bool(b)) => *b,
-                    _ => false,
+                    // On by default: only an explicit `vehicle_radio false` turns it off.
+                    _ => true,
                 };
                 crate::vehicle_radio::set_enabled(radio_on);
                 // Streamer Mode keeps the car radio quiet on purpose: neither share nor follow.
