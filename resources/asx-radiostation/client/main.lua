@@ -13,7 +13,10 @@ local function nameStation()
     return true
 end
 
-if nameStation() then
+-- The shipped placeholder address is not a stream: leave the wheel alone until the owner sets one.
+local placeholder = type(RadioConfig.Url) == "string" and RadioConfig.Url:find("://example.com/", 1, true) ~= nil
+
+if not placeholder and nameStation() then
     CreateThread(function()
         Wait(2000)
         nameStation()
