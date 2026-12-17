@@ -79,6 +79,7 @@ pub mod restart_hold;
 pub mod runtime;
 pub mod screen_effects;
 pub mod script_blips;
+mod script_cameras;
 pub mod script_controls;
 pub mod script_draw;
 pub mod script_keybinds;

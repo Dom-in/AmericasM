@@ -324,6 +324,21 @@ americasm-cli sign-resource resources\my-script --key resource-signing.key
 
 `sign-resource` writes `resource.toml.sig.json` next to `resource.toml` and prints the `public_key_hex` to add to `resource_signing_pubkeys`. Sign again after every change. With signing on, the bundled `americasm-*` resources need a signature as well.
 
+### Script cameras
+
+Script cameras are on by default. Add `setr script_cameras false` to `server.cfg`
+to disable them for all clients. Use `setr script_cameras true` to enable them again.
+
+Client resources can request `CreateCamera(0x019286A9, false)` on a game script
+tick. Check for a positive handle before positioning or activating the camera.
+Only the resource that created it may control it. Other camera types return zero.
+The host game script can end before the resource does, so a saved handle can expire.
+
+After activating the camera, call `RenderScriptCams(true, false, 0, true, false, 0)`.
+The six arguments control rendering and do not include a camera handle. When the
+menu closes, call `RenderScriptCams(false, false, 0, true, false, 0)` and
+`DestroyCam(camera, false)`. Stopping the resource also schedules cleanup.
+
 ### Player identifiers in scripts
 
 `GetPlayerIdentifiers(source)` lists a player's `cta:<hex>` identity first, then any verified `discord:`/`steam:`/`github:`/`sso:` tokens. Set `script_player_ips = true` in `server.toml` to add `ip:<address>` as well. It is off by default, so scripts never see player addresses unless you turn it on. `GetPlayerIdentifierByType(source, "discord")`, `GetNumPlayerIdentifiers(source)` and `GetPlayerIdentifier(source, index)` (from 0) read the same list.
