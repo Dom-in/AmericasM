@@ -3,7 +3,7 @@ use americasm_proto::{PlayerId, SyncedProjectileEvent};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
-struct ProjectileSync;
+struct ProjectileSync {}
 
 impl ProjectileSync {
     fn receive(&mut self, _: PlayerId, _: PlayerId, _: &[u8], _: Instant) {}
