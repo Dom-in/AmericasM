@@ -464,7 +464,11 @@ pub fn create_sandboxed_vm(
     globals.set("os", safe_os)?;
 
     // Configure Lua 5.4 generational GC (low pause latency per performance design guidelines §3.3).
-    lua.gc_gen(20, 100);
+    lua.gc_set_mode(mlua::state::GcMode::Generational(
+        mlua::state::GcGenParams::default()
+            .minor_multiplier(20)
+            .minor_to_major(100),
+    ));
 
     // Enforce hard per-VM memory cap.
     lua.set_memory_limit(config.memory_limit_bytes)?;
@@ -477,7 +481,7 @@ pub fn create_sandboxed_vm(
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(WATCHDOG_INSTRUCTION_INTERVAL),
         make_watchdog_hook(watchdog.clone()),
-    );
+    )?;
 
     // Harden `coroutine.create`, `coroutine.wrap`, `coroutine.resume`, `pcall`, `xpcall`,
     // `setmetatable`, `string` metatable, and `string.{find,match,gmatch,gsub,rep}` so scripts
@@ -496,7 +500,8 @@ pub fn create_sandboxed_vm(
 /// coroutine right before it is resumed and re-hook the resumer (`hook_current_thread`) as
 /// soon as control comes back. Never hook a thread that is not about to run.
 pub(crate) fn attach_watchdog_hook(thread: &Thread, watchdog: &Arc<WatchdogState>) {
-    thread.set_hook(
+    // mlua 0.12 returns a Result here; it only fails on a finished or foreign thread.
+    let _ = thread.set_hook(
         HookTriggers::new().every_nth_instruction(WATCHDOG_INSTRUCTION_INTERVAL),
         make_watchdog_hook(watchdog.clone()),
     );
@@ -505,7 +510,7 @@ pub(crate) fn attach_watchdog_hook(thread: &Thread, watchdog: &Arc<WatchdogState
 /// Puts the watchdog hook back on the thread that is running now (the main thread when called
 /// from host code, the calling coroutine when called from inside a Lua callback).
 pub(crate) fn hook_current_thread(lua: &Lua, watchdog: &Arc<WatchdogState>) {
-    lua.set_hook(
+    let _ = lua.set_hook(
         HookTriggers::new().every_nth_instruction(WATCHDOG_INSTRUCTION_INTERVAL),
         make_watchdog_hook(watchdog.clone()),
     );
@@ -653,7 +658,7 @@ pub(crate) fn reject_to_be_closed_syntax(src: &str) -> Result<(), String> {
 
 fn make_watchdog_hook(
     hook_wd: Arc<WatchdogState>,
-) -> impl Fn(&Lua, mlua::Debug<'_>) -> mlua::Result<VmState> + Send + 'static {
+) -> impl Fn(&Lua, &mlua::debug::Debug<'_>) -> mlua::Result<VmState> + Send + 'static {
     move |_lua, _debug| {
         if !hook_wd.active.load(Ordering::Acquire) {
             return Ok(VmState::Continue);
@@ -849,14 +854,14 @@ fn install_metatable_and_finalizer_guards(
         "#,
     )
     .set_name("=@cta_freeze_string_mt")
-    .set_mode(mlua::ChunkMode::Text)
+    .set_mode(mlua::chunk::ChunkMode::Text)
     .exec()?;
 
     // 2. Private C-level metatable helpers (bypass `__metatable` ONLY for installing our internal
     //    guard metatable on tables that are themselves used as metatables; script-facing
     //    `setmetatable` and `getmetatable` preserve standard `__metatable` protection semantics).
     let c_setmt = lua.create_function(|_, (tbl, mt): (Table, Option<Table>)| {
-        tbl.set_metatable(mt);
+        tbl.set_metatable(mt)?;
         Ok(())
     })?;
     let c_getmt = lua.create_function(|_, tbl: Table| Ok(tbl.metatable()))?;
@@ -1070,7 +1075,7 @@ fn install_metatable_and_finalizer_guards(
             "##,
         )
         .set_name("=@cta_metatable_guards")
-        .set_mode(mlua::ChunkMode::Text)
+        .set_mode(mlua::chunk::ChunkMode::Text)
         .eval()?;
 
     installer.call::<()>((c_setmt, c_getmt, c_raw_tostring, check_wd))?;
@@ -1760,7 +1765,7 @@ mod io_credit_tests {
         //    cannot be injected onto it.
         let raw_host_tbl = lua.create_table().unwrap();
         let raw_host_mt = lua.create_table().unwrap();
-        raw_host_tbl.set_metatable(Some(raw_host_mt));
+        raw_host_tbl.set_metatable(Some(raw_host_mt)).unwrap();
         lua.globals().set("__raw_host_tbl", raw_host_tbl).unwrap();
         let blocked: bool = lua
             .load(

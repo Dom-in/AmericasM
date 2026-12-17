@@ -76,7 +76,8 @@ use americasm_scripting::{
     validate_convar_key, validate_economy_account_name, validate_resource_sql,
     validate_typed_event_args,
 };
-use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
+use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, Value};
+use mlua::thread::ThreadStatus;
 
 use crate::convert::{
     bag_to_lua_value, format_bag_target, lua_to_bag_value, lua_to_script_value, parse_bag_target,
@@ -3769,7 +3770,7 @@ impl LuaScriptRuntime {
             let wait_fn: Function = lua
                 .load(WAIT_SHIM_LUA)
                 .set_name("=@cta_wait_shim")
-                .set_mode(mlua::ChunkMode::Text)
+                .set_mode(mlua::chunk::ChunkMode::Text)
                 .eval()?;
             globals.set("Wait", wait_fn.clone())?;
 
@@ -4123,12 +4124,12 @@ impl LuaScriptRuntime {
         }
 
         // 10. `GetStateBag(bagName, key)` & `SetStateBag(bagName, key, val, [replicated])` + `GlobalState` proxy
-        //     Uses borrowed `mlua::String` so reads and unchanged writes allocate ZERO Rust `String`s!
+        //     Uses borrowed `mlua::LuaString` so reads and unchanged writes allocate ZERO Rust `String`s!
         {
             let bridge = self.bridge.clone();
             globals.set(
                 "GetStateBag",
-                lua.create_function(move |lua, (bag_spec, key): (mlua::String, mlua::String)| {
+                lua.create_function(move |lua, (bag_spec, key): (mlua::LuaString, mlua::LuaString)| {
                     let bag_s = bag_spec.to_str()?;
                     let key_s = key.to_str()?;
                     let target = parse_bag_target(&bag_s)
@@ -4156,8 +4157,8 @@ impl LuaScriptRuntime {
                 lua.create_function(
                     move |_,
                           (bag_spec, key, val, replicated): (
-                        mlua::String,
-                        mlua::String,
+                        mlua::LuaString,
+                        mlua::LuaString,
                         Value,
                         Option<bool>,
                     )| {
@@ -4218,7 +4219,7 @@ impl LuaScriptRuntime {
             let gs_mt = lua.create_table()?;
             gs_mt.set(
                 "__index",
-                lua.create_function(move |lua, (_t, key): (Table, mlua::String)| {
+                lua.create_function(move |lua, (_t, key): (Table, mlua::LuaString)| {
                     let key_s = key.to_str()?;
                     let br = bridge_r.lock_recover();
                     match br.get_bag(BagTarget::Global, &key_s) {
@@ -4236,7 +4237,7 @@ impl LuaScriptRuntime {
             )?;
             gs_mt.set(
                 "__newindex",
-                lua.create_function(move |_, (_t, key, val): (Table, mlua::String, Value)| {
+                lua.create_function(move |_, (_t, key, val): (Table, mlua::LuaString, Value)| {
                     let key_s = key.to_str()?;
                     let bv = lua_to_bag_value(val)?;
                     bridge_w
@@ -4246,7 +4247,7 @@ impl LuaScriptRuntime {
                 })?,
             )?;
             gs_mt.set("__metatable", "protected")?;
-            gs.set_metatable(Some(gs_mt));
+            gs.set_metatable(Some(gs_mt))?;
             globals.set("GlobalState", gs)?;
         }
 
@@ -4256,7 +4257,7 @@ impl LuaScriptRuntime {
             let bridge = self.bridge.clone();
             globals.set(
                 "GetStorySwitch",
-                lua.create_function(move |_, name: mlua::String| {
+                lua.create_function(move |_, name: mlua::LuaString| {
                     let name = name.to_str()?;
                     let mut switches = americasm_proto::SpDisableSwitches::default();
                     let br = bridge.lock_recover();
@@ -5533,7 +5534,7 @@ impl LuaScriptRuntime {
                 let wd = Arc::clone(watchdog);
                 globals.set(
                     "MySqlPrepareDump",
-                    lua.create_function(move |lua, text: mlua::String| {
+                    lua.create_function(move |lua, text: mlua::LuaString| {
                         wd.check_budget()?;
                         let bytes = text.as_bytes();
                         let dump =
@@ -5749,7 +5750,7 @@ impl LuaScriptRuntime {
                 globals.set(
                     "WebSocketSend",
                     lua.create_function(
-                        move |_, (id, data, binary): (i64, mlua::String, Option<bool>)| {
+                        move |_, (id, data, binary): (i64, mlua::LuaString, Option<bool>)| {
                             let ws = bridge.lock_recover().websocket_bridge.clone();
                             let Some(ws) = ws else {
                                 return Ok((
@@ -7345,7 +7346,7 @@ impl LuaScriptRuntime {
                 let await_fn: Function = lua
                     .load(RPC_AWAIT_SHIM_LUA)
                     .set_name("=@am_rpc_await_shim")
-                    .set_mode(mlua::ChunkMode::Text)
+                    .set_mode(mlua::chunk::ChunkMode::Text)
                     .call(starter)?;
                 globals.set("AwaitServerCallback", await_fn)?;
             }
@@ -7679,12 +7680,12 @@ impl LuaScriptRuntime {
                         })?,
                     )?;
                     proxy_mt.set("__metatable", "protected")?;
-                    proxy.set_metatable(Some(proxy_mt));
+                    proxy.set_metatable(Some(proxy_mt))?;
                     Ok(proxy)
                 })?,
             )?;
             exports_mt.set("__metatable", "protected")?;
-            exports_tbl.set_metatable(Some(exports_mt));
+            exports_tbl.set_metatable(Some(exports_mt))?;
             globals.set("exports", exports_tbl)?;
         }
 
@@ -8862,7 +8863,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                 // bytecode can NEVER bypass source inspection or exploit the Lua VM!
                 lua.load(&*src)
                     .set_name(format!("@{name}/{rel_path}"))
-                    .set_mode(mlua::ChunkMode::Text)
+                    .set_mode(mlua::chunk::ChunkMode::Text)
                     .exec()
             };
             let tripped = watchdog.tripped();
@@ -9542,7 +9543,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                 {
                     let gc_budget = hard_budget_us.saturating_sub(spent_us).max(250);
                     let _guard = vm.watchdog.arm(Some(gc_budget));
-                    let _ = vm.lua.gc_step_kbytes(self.config.gc_step_kb);
+                    let _ = vm.lua.gc_step();
                     drop(_guard);
                     if vm.watchdog.tripped() {
                         let elapsed = vm.watchdog.last_elapsed_us();
@@ -10163,7 +10164,7 @@ fn joaat_hash_u32(name: &str) -> u32 {
 }
 
 fn task_anim_name(value: &Value) -> Option<String> {
-    let name = value.as_str()?;
+    let name = value.as_string()?.to_str().ok()?;
     ((1..=americasm_proto::facet::ANIM_NAME_MAX).contains(&name.len())
         && name.bytes().all(|byte| byte.is_ascii_graphic()))
     .then(|| name.to_string())
