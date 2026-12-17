@@ -3179,6 +3179,9 @@ const ENDED_SESSION_RESEND_GAP: Duration = Duration::from_millis(100);
 const ENDED_SESSION_MAX_RESENDS: u8 = 40;
 /// Most broken props kept per routing bucket (`world.prop`); later new ones are not synced.
 const MAX_WORLD_FACETS_PER_BUCKET: usize = 2048;
+/// How long the server keeps a broken prop for players who come later. Traffic breaks props
+/// all the time, so a bucket that never empties must not fill up for good.
+const WORLD_FACET_TTL: Duration = Duration::from_secs(15 * 60);
 
 pub struct Server {
     config: ServerConfig,
@@ -17445,8 +17448,10 @@ impl Server {
 
         if !self.world_facets.is_empty() {
             let clients = &self.clients;
-            self.world_facets
-                .retain(|bucket, _| clients.values().any(|c| c.routing_bucket == *bucket));
+            self.world_facets.retain(|bucket, store| {
+                store.expire(now, WORLD_FACET_TTL);
+                clients.values().any(|c| c.routing_bucket == *bucket)
+            });
         }
 
         for (observer, obs_pos, obs_bucket, obs_veh_id, lmp3_caps, has_state) in observers {
@@ -19455,8 +19460,8 @@ impl Server {
         let mut malformed = false;
         let mut relay = Vec::new();
         for d in deltas {
+            // A facet this build does not know (a newer client): ignored, not a strike.
             let Some(spec) = spec(d.facet) else {
-                malformed = true;
                 continue;
             };
             if is_disabled(&disabled, spec.name) {
