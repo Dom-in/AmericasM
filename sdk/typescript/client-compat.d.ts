@@ -765,6 +765,8 @@ declare function AddToClockTime(this: void, p0: number, p1: number, p2: number):
 declare function AddVegModifierSphere(this: void, x0: number, y0: number, z0: number, p1: number, p2: number, p3: number, entity4: AmericasmEntity): number;
 /** Native 0xE17466CC42CCDBD7. */
 declare function AddVegModifierZone(this: void, p0: number, p1: number, p2: number, entity3: AmericasmEntity): number;
+/** Native 0xF8D9720AB9633C40. */
+declare function AddVehicleCustomItem(this: void, entity0: AmericasmEntity, p1: number): void;
 /** Native 0x8077C1877E7F2923. */
 declare function AddVolumeKey(this: void, p0: number, p1: number): void;
 /** Native 0x1772F4E2FE7B8AF5. */
@@ -2977,6 +2979,8 @@ declare function RemoveVehicleAsset(this: void, p0: number): void;
 declare function RemoveVehicleCombatAvoidanceArea(this: void, p0: number): void;
 /** Native 0x80843699C4B400F2. */
 declare function RemoveVehicleCrewEmblem(this: void, entity0: AmericasmEntity, p1: number): void;
+/** Native 0xBAF45734DD937C4E. */
+declare function RemoveVehicleCustomItem(this: void, entity0: AmericasmEntity, p1: number): void;
 /** Native 0xEA0D220E8BA0EA5D. */
 declare function RemoveVehicleWindow(this: void, entity0: AmericasmEntity, p1: number): void;
 /** Native 0x375442F85CEAD890. */
