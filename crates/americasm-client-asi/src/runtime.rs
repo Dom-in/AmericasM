@@ -8090,6 +8090,7 @@ fn run_script_tick_inner(paused: bool) {
     tick_mark(line!());
     poll_transport_and_events(&mut rt);
     if !paused {
+        crate::script_cameras::tick(rt.transport.state_bags());
         drain_deferred_script_net_events(&mut rt);
     }
     tick_mark(line!());
