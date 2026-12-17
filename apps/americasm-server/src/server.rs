@@ -2637,6 +2637,7 @@ struct ClientSlot {
     actor_cursor: usize,
     routing_bucket: u32,
     rpc_bucket: TokenBucket,
+    projectile_visuals: TokenBucket,
     rpc_in_flight: usize,
     negotiated_lmp3_caps: Lmp3Capabilities,
     /// Single-shot guard for post-handshake `EVENT_LMP3_HELLO` (`M2-LMP3-01`).
@@ -12191,6 +12192,7 @@ impl Server {
                     MAX_RPC_REQUESTS_PER_SEC,
                     now,
                 ),
+                projectile_visuals: TokenBucket::new(20.0, 20.0, now),
                 rpc_in_flight: 0,
                 negotiated_lmp3_caps: Lmp3Capabilities::NONE,
                 lmp3_hello_received: false,
@@ -15795,6 +15797,63 @@ impl Server {
                 _ => return,
             };
             self.voice_router.set_voice_targets(sender_id, &ids);
+            return;
+        }
+
+        // Only the server relays visual reports. Never route a peer's direct or broadcast
+        // request through script handlers, even when the feature is disabled.
+        if name == "__americasm:projectile" {
+            use americasm_proto::explosion_sync::RELAY_RADIUS_M;
+            if target != EventTarget::Server
+                || self
+                    .get_convar("sync_projectiles")
+                    .is_some_and(|v| crate::config::parse_bool(&v) != Some(true))
+            {
+                return;
+            }
+            let Ok(event) = americasm_proto::SyncedProjectileEvent::decode(&payload) else {
+                return;
+            };
+            let Some(sender) = self.clients.get_mut(&sender_id) else {
+                return;
+            };
+            let distance_sq = |pos: [f32; 3]| {
+                (0..3).map(|i| (pos[i] - event.origin[i]).powi(2)).sum::<f32>()
+            };
+            let origin_distance = distance_sq(sender.latest_state.pos);
+            if event.shooter_id != sender_id
+                || !sender.has_state
+                || !origin_distance.is_finite()
+                || origin_distance > 10.0 * 10.0
+                || !sender.projectile_visuals.allow(1.0, now)
+            {
+                return;
+            }
+            let bucket = sender.routing_bucket;
+            let peers: Vec<_> = self
+                .clients
+                .values()
+                .filter(|peer| {
+                    peer.player_id != sender_id
+                        && peer.has_state
+                        && peer.routing_bucket == bucket
+                        && distance_sq(peer.latest_state.pos) <= RELAY_RADIUS_M * RELAY_RADIUS_M
+                })
+                .map(|peer| peer.player_id)
+                .collect();
+            for id in peers {
+                let _ = self.queue_client_reliable(
+                    id,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::SERVER,
+                        target: EventTarget::Player(id),
+                        name: name.clone(),
+                        payload: payload.clone(),
+                    },
+                    now,
+                );
+            }
             return;
         }
 

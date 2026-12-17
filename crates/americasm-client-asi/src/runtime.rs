@@ -2589,6 +2589,7 @@ pub struct AsiRuntime {
     voice_open_mic: bool,
     transport: ClientTransport,
     world_sync: StandaloneWorldSync,
+    projectile_sync: crate::projectile_sync::ProjectileSync,
     resources: ClientResourceManager,
     pending_despawn_all: bool,
     /// Set by `end_session_state()` so the next main script tick strips Server-A weapons, ejects
@@ -3245,6 +3246,7 @@ impl AsiRuntime {
             && state.seat_idx == 0
             && state.veh_model == model
             && (!id.is_valid() || synced_ptr_nid.is_none_or(|current| current == id))
+            && !synced_ptr_nid.is_some_and(|id| self.transport.vehicle_removed(id))
             && !self.yielding_seat(local_veh_ptr, state.seat_idx))
         .then_some(veh)
     }
@@ -3284,6 +3286,16 @@ impl AsiRuntime {
         synced_ptr_nid: Option<NetEntityId>,
         now: Instant,
     ) -> Option<LocalVehicleReport> {
+        // A missing snapshot alone must never evict a driver. On a confirmed
+        // removal, yield this binding before the send pacer so the world step
+        // keeps the car tracked until the engine accepts the occupant's exit.
+        if state.flags & player_flags::IN_VEHICLE != 0
+            && state.seat_idx == 0
+            && let Some(ptr) = local_veh_ptr.filter(|&ptr| ptr != 0)
+            && synced_ptr_nid.is_some_and(|id| self.transport.vehicle_removed(id))
+        {
+            self.seat_yield = Some(LocalSeatYield::for_conflict(self.seat_yield, ptr, 0, now));
+        }
         // The world step consumes a fresh engine read every frame. Only
         // transmitting is paced. A passenger must keep their car in scope
         // between datagrams, including a seat change or a new binding.
@@ -3520,6 +3532,7 @@ impl AsiRuntime {
         self.granted_weapons.clear();
         self.weapon_ammo_ledger.clear();
         self.weapon_drops.clear();
+        self.projectile_sync = Default::default();
         self.weapon_drop_key_edge = crate::photo_mode::KeyEdge::default();
         self.weapon_pickup_key_edge = crate::photo_mode::KeyEdge::default();
         self.pending_body_loadout_sync = false;
@@ -3711,6 +3724,7 @@ impl AsiRuntime {
             voice_open_mic: false,
             transport,
             world_sync: StandaloneWorldSync::new(),
+            projectile_sync: Default::default(),
             resources: ClientResourceManager::new(),
             pending_despawn_all: false,
             pending_local_session_reset: false,
@@ -5497,6 +5511,7 @@ pub fn detach() {
         rt.resmon_entries.clear();
         rt.resmon_sampled_at = None;
         rt.world_sync.clear_tracking();
+        rt.projectile_sync = Default::default();
         rt.script_to_native_blips.clear();
         rt.native_blips_to_release.clear();
         rt.active_speakers.clear();
@@ -7019,6 +7034,7 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
             }
             ClientEvent::PlayerLeft { player_id, reason } => {
                 rt.world_sync.peer_left(player_id);
+                rt.projectile_sync.peer_left(player_id);
                 rt.active_speakers.remove(&player_id);
                 crate::voice_listen::forget(player_id);
                 if let Some(voice) = &mut rt.voice {
@@ -7190,12 +7206,19 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                         &payload,
                     );
                 }
+                if name == crate::projectile_sync::EVENT {
+                    if let Some(local) = rt.transport.local_player_id() {
+                        rt.projectile_sync.receive(sender_id, local, &payload, Instant::now());
+                    }
+                    continue;
+                }
                 if sender_id == PlayerId::SERVER
                     && name == americasm_proto::explosion_sync::EVENT_EXPLOSION
                 {
                     if let Ok(report) =
                         americasm_proto::explosion_sync::ExplosionReport::decode(&payload)
                     {
+                        rt.projectile_sync.clear_near(report.pos, Instant::now());
                         rt.world_sync.queue_remote_explosion(report);
                     }
                     continue;
@@ -11288,6 +11311,7 @@ fn run_script_tick_inner(paused: bool) {
                     }
                     world_markers
                 });
+                rt_ref.projectile_sync.append_markers(markers_now, &mut world_markers);
                 if let Some(cam) = los_cam {
                     crate::marker_los::with_cache(|los| {
                         let marker_ids: HashSet<u32> =
@@ -11838,6 +11862,13 @@ fn run_script_tick_inner(paused: bool) {
                     title.base,
                     &title.world_3d_sync,
                     &mut rt_ref.transport,
+                    now,
+                );
+                rt_ref.projectile_sync.tick(
+                    &title,
+                    &mut rt_ref.transport,
+                    local_ped,
+                    local_veh_ptr.filter(|_| local_drives),
                     now,
                 );
                 // Scripts pass these to natives next tick (other players' cars and characters).
@@ -16120,6 +16151,10 @@ mod tests {
             rt.local_driven_veh = Some((state.veh_model, id, now, ptr));
             let _ = rt.prepare_local_frame(&mut state, Some(ptr), Some(id), now);
             assert!(rt.world_seat(Some(ptr), 0).drives());
+            assert_eq!(
+                rt.correction_vehicle(Some(ptr), Some(&state), Some(id)),
+                Some(ptr)
+            );
             let before = rt.transport.rx_wire_packets();
             send(ReliableMsg::NetEvent {
                 sender_id: PlayerId::SERVER,
@@ -16136,6 +16171,10 @@ mod tests {
             }
             assert!(rt.transport.rx_wire_packets() > before);
             let next = now + Duration::from_millis(100);
+            assert_eq!(
+                rt.correction_vehicle(Some(ptr), Some(&state), Some(id)),
+                None
+            );
             let report = rt.prepare_local_frame(&mut state, Some(ptr), Some(id), next);
             let seat = rt.world_seat(Some(ptr), 0);
             assert!(!seat.drives(), "the stale-car pass must unseat this driver");

@@ -118,11 +118,17 @@ setr police_chatter false
 # Vehicle fires on remote copies and seconds until a burning vehicle is wrecked
 setr vehicle_fire_copies true
 set vehicle_burn_seconds 5
+# Show nearby players a short-lived marker for thrown or fired items (default on)
+setr sync_projectiles true
 ```
 
 Set `vehicle_fire_copies` to `false` with `setr` to skip fire calls on remote copies.
 The driver still reports fires and the server still tracks wrecks. The burn time
 accepts positive whole seconds and defaults to 5. Changes apply to new fires only.
+
+Set `setr sync_projectiles false` to stop relaying and displaying these markers.
+Each client shows at most 32 at once. The markers have no collision or damage and
+do not load models supplied by other players. Exact model matching is unverified.
 
 ---
 
