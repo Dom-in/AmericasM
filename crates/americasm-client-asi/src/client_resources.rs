@@ -1575,6 +1575,11 @@ impl ClientResourceManager {
         let nui_callbacks_processed = inbound_nui.len();
         let mut player_block_nui_callbacks = Vec::new();
         for req in inbound_nui {
+            if req.callback == americasm_nui::BUG_JS_CALLBACK {
+                log_nui_js_error(&req.resource, &req.payload_json);
+                let _ = self.nui.reply_to_callback(&req.resource, req.req_id, true, "{}");
+                continue;
+            }
             if is_player_block_nui_callback(&req.callback) {
                 let (ok, reply_json) = if req.resource != "americasm-core-ui" {
                     (
@@ -1634,6 +1639,11 @@ impl ClientResourceManager {
         let processed = inbound_nui.len();
         let mut block_cbs = Vec::new();
         for req in inbound_nui {
+            if req.callback == americasm_nui::BUG_JS_CALLBACK {
+                log_nui_js_error(&req.resource, &req.payload_json);
+                let _ = self.nui.reply_to_callback(&req.resource, req.req_id, true, "{}");
+                continue;
+            }
             let (ok, reply_json) = if is_player_block_nui_callback(&req.callback) {
                 if req.resource != "americasm-core-ui" {
                     (
@@ -1872,6 +1882,7 @@ impl ClientResourceManager {
     /// `@<dep>/<path>` imports against already-loaded client bundles and verifying BLAKE3 hashes).
     pub fn load_verified_bundle(&mut self, mut bundle: ResourceBundle) -> Result<(), String> {
         let name = bundle.name().to_owned();
+        let version = bundle.manifest.resource.version.clone();
         if self.active_bundles.contains_key(&name) {
             self.unload_resource(&name);
         }
@@ -2113,6 +2124,10 @@ impl ClientResourceManager {
                 self.pending_help_text = Some(h);
             }
         }
+        crate::diag_log::log(
+            "resource_loaded",
+            &format!("resource={name} version={}", version.replace(' ', "_")),
+        );
         Ok(())
     }
 
@@ -5847,4 +5862,27 @@ mod loadscreen_tests {
         assert_eq!(frame(&mgr, "my-load").unwrap().layer, NuiLayer::Loading);
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// Writes one in-game page (NUI) error to `americasm.log` as `[nui_js_error]`. At most 20 lines a
+/// minute so a page stuck in an error loop can't flood the log.
+fn log_nui_js_error(resource: &str, payload_json: &str) {
+    use std::sync::Mutex;
+    static WINDOW: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+    if let Ok(mut w) = WINDOW.lock() {
+        let now = Instant::now();
+        if w.0.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(60)) {
+            *w = (Some(now), 0);
+        }
+        if w.1 >= 20 {
+            return;
+        }
+        w.1 += 1;
+    }
+    let text: String = payload_json
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(2000)
+        .collect();
+    crate::diag_log::log("nui_js_error", &format!("[{resource}] {text}"));
 }

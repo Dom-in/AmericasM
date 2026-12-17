@@ -33,12 +33,16 @@ pub const SCHEMA: &str = "americasm.bugreport/1";
 pub const MAX_QUEUED: usize = 5;
 /// Problems kept in one report.
 pub const MAX_PROBLEMS: usize = 40;
-/// Characters kept of one problem line.
-const MAX_PROBLEM_CHARS: usize = 700;
-/// Log lines kept as context (the newest ones since the last look).
-const MAX_CONTEXT_LINES: usize = 300;
+/// Characters kept of one problem line (script errors carry their whole stack trace).
+const MAX_PROBLEM_CHARS: usize = 4000;
+/// Log lines kept as context: everything from two minutes before a problem until shortly after.
+const MAX_CONTEXT_LINES: usize = 800;
 /// Bytes kept of the context log.
-const MAX_CONTEXT_BYTES: usize = 160 * 1024;
+const MAX_CONTEXT_BYTES: usize = 220 * 1024;
+/// Context window before a problem.
+const CONTEXT_BEFORE_MS: i64 = 120_000;
+/// Context window after a problem.
+const CONTEXT_AFTER_MS: i64 = 10_000;
 /// Bytes read from the end of `americasm.log`.
 const MAX_LOG_READ: u64 = 3 * 1024 * 1024;
 /// Lines kept of a crash log.
@@ -187,6 +191,10 @@ pub struct Scan {
     pub client_version: Option<String>,
     /// Time stamp of the newest line read (the next look starts after it).
     pub newest_ts: String,
+    /// Short hash of the last server address joined (groups reports per server, never the address).
+    pub server_hash: Option<String>,
+    /// Resources loaded on the last server (`name@version`).
+    pub resources: Vec<String>,
     pub newest_crash_mtime: u64,
 }
 
@@ -204,6 +212,36 @@ pub fn is_log_ts(s: &str) -> bool {
         && b.iter()
             .enumerate()
             .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19 | 23) || c.is_ascii_digit())
+}
+
+/// Milliseconds since 1970 for a log time stamp.
+pub fn ts_ms(ts: &str) -> Option<i64> {
+    if !is_log_ts(ts) {
+        return None;
+    }
+    let n = |a: usize, b: usize| ts[a..b].parse::<i64>().ok();
+    let (y, m, d) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
+    let (hh, mm, ss, ms) = (n(11, 13)?, n(14, 16)?, n(17, 19)?, n(20, 23)?);
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 86_400 + hh * 3600 + mm * 60 + ss) * 1000) + ms)
+}
+
+/// Short hash of a server address (`host:port`), lower-cased.
+pub fn server_hash(endpoint: &str) -> String {
+    blake3::hash(endpoint.trim().to_ascii_lowercase().as_bytes()).to_hex()[..16].to_owned()
+}
+
+fn value_of<'a>(detail: &'a str, key: &str) -> Option<&'a str> {
+    detail
+        .split(' ')
+        .find_map(|w| w.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+        .filter(|v| !v.is_empty())
 }
 
 /// Splits `[ts] [v3.5.0 proto=7] [category] detail` into its parts.
@@ -350,9 +388,11 @@ fn redact_all_ipv4(s: &str) -> String {
 }
 
 /// Keys whose value names or identifies the player.
-const IDENTITY_KEYS: [&str; 14] = [
+const IDENTITY_KEYS: [&str; 23] = [
     "name", "player", "player_name", "display_name", "character", "char", "identity",
-    "identity_id", "license", "steam", "discord", "user", "username", "email",
+    "identity_id", "license", "steam", "discord", "user", "username", "email", "nick", "nickname",
+    // Server addresses (the report carries a hash of the address instead).
+    "endpoint", "addr", "address", "host", "server_addr", "asset_http", "target",
 ];
 
 /// Word-level pass: `key=value` identity values, long hex ids, long digit ids, e-mails.
@@ -376,7 +416,15 @@ fn redact_word(word: &str) -> String {
         return format!("{k}={}", redact_word(v));
     }
     let core = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '.');
-    if core.contains('@') && core.contains('.') && core.len() >= 6 {
+    let is_email = core.split_once('@').is_some_and(|(user, dom)| {
+        !user.is_empty()
+            && dom.contains('.')
+            && dom
+                .rsplit('.')
+                .next()
+                .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+    });
+    if is_email {
         return word.replace(core, "[EMAIL]");
     }
     let hex_run = longest_run(word, |c| c.is_ascii_hexdigit());
@@ -501,7 +549,8 @@ pub fn scan(
             }
         }
     }
-    let mut context: Vec<String> = Vec::new();
+    let mut context: Vec<(Option<i64>, String)> = Vec::new();
+    let mut problem_times: Vec<i64> = Vec::new();
     if let Some(text) = best {
         for line in text.lines() {
             let Some((ts, ver, cat, detail)) = split_log_line(line) else {
@@ -516,9 +565,32 @@ pub fn scan(
             if let Some(v) = ver.strip_prefix('v').and_then(|v| v.split(' ').next()) {
                 out.client_version = Some(v.to_owned());
             }
+            match cat {
+                "connect_started" => {
+                    if let Some(ep) = value_of(detail, "endpoint") {
+                        out.server_hash = Some(server_hash(ep));
+                        out.resources.clear();
+                    }
+                }
+                "resource_loaded" => {
+                    if let (Some(r), Some(v)) =
+                        (value_of(detail, "resource"), value_of(detail, "version"))
+                    {
+                        let item = anonymise(&format!("{r}@{v}"), own);
+                        out.resources.retain(|x| x != &item);
+                        if out.resources.len() < 300 {
+                            out.resources.push(item);
+                        }
+                    }
+                }
+                _ => {}
+            }
             let clean = anonymise(line, own);
-            context.push(clean);
+            context.push((ts_ms(ts), clean));
             if let Some(kind) = classify(cat, detail) {
+                if let Some(t) = ts_ms(ts) {
+                    problem_times.push(t);
+                }
                 let text = clip_chars(&anonymise(detail, own), MAX_PROBLEM_CHARS);
                 let key = shape(&text);
                 if let Some(p) = out
@@ -539,6 +611,22 @@ pub fn scan(
             }
         }
     }
+    // Keep the lines from two minutes before each problem until shortly after it.
+    let mut context: Vec<String> = if problem_times.is_empty() {
+        context.into_iter().map(|(_, l)| l).collect()
+    } else {
+        context
+            .into_iter()
+            .filter(|(t, _)| {
+                t.is_none_or(|t| {
+                    problem_times
+                        .iter()
+                        .any(|p| t >= p - CONTEXT_BEFORE_MS && t <= p + CONTEXT_AFTER_MS)
+                })
+            })
+            .map(|(_, l)| l)
+            .collect()
+    };
     if context.len() > MAX_CONTEXT_LINES {
         context.drain(..context.len() - MAX_CONTEXT_LINES);
     }
@@ -582,6 +670,119 @@ pub fn scan(
         }
     }
     out
+}
+
+/// PC facts that help reproduce a bug and identify no one: Windows build, memory, CPU threads,
+/// graphics card and driver version.
+pub fn system_info() -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = Vec::new();
+    if let Ok(n) = std::thread::available_parallelism() {
+        v.push(("cpu_threads".to_owned(), n.get().to_string()));
+    }
+    #[cfg(windows)]
+    win_info::collect(&mut v);
+    v.into_iter()
+        .map(|(k, val)| (k, anonymise(&clip_chars(&val, 120), &own_names())))
+        .collect()
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win_info {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn reg_str(key: HKEY, sub: &str, name: &str) -> Option<String> {
+        let (sub_w, name_w) = (wide(sub), wide(name));
+        let mut buf = [0u16; 512];
+        let mut len = (buf.len() * 2) as u32;
+        // SAFETY: buffers are valid and sized; RegGetValueW writes at most `len` bytes.
+        let rc = unsafe {
+            RegGetValueW(
+                key,
+                sub_w.as_ptr(),
+                name_w.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &raw mut len,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let n = (len as usize / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..n]);
+        let s = s.trim_end_matches('\0').trim().to_owned();
+        (!s.is_empty()).then_some(s)
+    }
+
+    fn reg_dword(key: HKEY, sub: &str, name: &str) -> Option<u32> {
+        let (sub_w, name_w) = (wide(sub), wide(name));
+        let mut val: u32 = 0;
+        let mut len = 4u32;
+        // SAFETY: `val` is a valid 4-byte buffer.
+        let rc = unsafe {
+            RegGetValueW(
+                key,
+                sub_w.as_ptr(),
+                name_w.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&raw mut val).cast(),
+                &raw mut len,
+            )
+        };
+        (rc == 0).then_some(val)
+    }
+
+    pub fn collect(v: &mut Vec<(String, String)>) {
+        const NT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        let product = reg_str(HKEY_LOCAL_MACHINE, NT, "ProductName").unwrap_or_default();
+        let display = reg_str(HKEY_LOCAL_MACHINE, NT, "DisplayVersion").unwrap_or_default();
+        let build = reg_str(HKEY_LOCAL_MACHINE, NT, "CurrentBuild").unwrap_or_default();
+        let ubr = reg_dword(HKEY_LOCAL_MACHINE, NT, "UBR");
+        if !build.is_empty() {
+            // Windows 11 still says "Windows 10" in ProductName; the build number tells.
+            let name = if build.parse::<u32>().is_ok_and(|b| b >= 22_000) {
+                product.replace("Windows 10", "Windows 11")
+            } else {
+                product
+            };
+            let ubr = ubr.map(|u| format!(".{u}")).unwrap_or_default();
+            v.push(("windows".to_owned(), format!("{name} {display} build {build}{ubr}").trim().to_owned()));
+        }
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: `m` is a valid MEMORYSTATUSEX with dwLength set.
+        if unsafe { GlobalMemoryStatusEx(&raw mut m) } != 0 {
+            let gb = |b: u64| format!("{:.1} GB", b as f64 / 1_073_741_824.0);
+            v.push(("ram_total".to_owned(), gb(m.ullTotalPhys)));
+            v.push(("ram_free".to_owned(), gb(m.ullAvailPhys)));
+        }
+        const GPU: &str =
+            r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+        let mut n = 0;
+        for i in 0..8 {
+            let sub = format!("{GPU}\\{i:04}");
+            let Some(desc) = reg_str(HKEY_LOCAL_MACHINE, &sub, "DriverDesc") else {
+                continue;
+            };
+            let drv = reg_str(HKEY_LOCAL_MACHINE, &sub, "DriverVersion").unwrap_or_default();
+            let key = if n == 0 { "gpu".to_owned() } else { format!("gpu{}", n + 1) };
+            v.push((key, format!("{desc} (driver {drv})")));
+            n += 1;
+            if n >= 3 {
+                break;
+            }
+        }
+    }
 }
 
 /// JSON string with quotes.
@@ -662,6 +863,22 @@ pub fn build_report(scan: &Scan, report_id: &str, launcher_version: &str, now: &
         json_str(scan.client_version.as_deref().unwrap_or(""))
     ));
     j.push_str(&format!("\"os\":{},", json_str(std::env::consts::OS)));
+    j.push_str(&format!(
+        "\"server_hash\":{},",
+        json_str(scan.server_hash.as_deref().unwrap_or(""))
+    ));
+    j.push_str(&format!(
+        "\"resources\":[{}],",
+        scan.resources.iter().map(|r| json_str(r)).collect::<Vec<_>>().join(",")
+    ));
+    j.push_str("\"system\":{");
+    for (i, (k, v)) in system_info().iter().enumerate() {
+        if i > 0 {
+            j.push(',');
+        }
+        j.push_str(&format!("{}:{}", json_str(k), json_str(v)));
+    }
+    j.push_str("},");
     j.push_str("\"trigger\":\"auto\",");
     j.push_str(&format!(
         "\"kinds\":[{}],",
@@ -980,6 +1197,39 @@ mod tests {
         });
         assert_eq!((r.found, r.sent, r.still_queued), (0, 1, 0));
         assert!(sent.borrow()[0].contains("ERROR: boom"));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn deeper_context_server_hash_and_resources() {
+        let d = tmp("deep");
+        let log = d.join("americasm.log");
+        let mut text = String::new();
+        // An old line (10 min before), a connect, resources, then an error.
+        text.push_str("[2026-12-17T11:50:00.000Z] [v3.5.0 proto=7] [boot] far away\n");
+        text.push_str("[2026-12-17T11:58:30.000Z] [v3.5.0 proto=7] [connect_started] endpoint=play.example.com:30120 nick=Lucas\n");
+        text.push_str("[2026-12-17T11:58:40.000Z] [v3.5.0 proto=7] [resource_loaded] resource=shop version=1.2.0\n");
+        text.push_str("[2026-12-17T11:59:00.000Z] [v3.5.0 proto=7] [nui_js_error] [shop] {\"kind\":\"error\",\"msg\":\"x is undefined\"}\n");
+        fs::write(&log, text).unwrap();
+        let st = BugReportSettings {
+            consent: Consent::Yes,
+            last_log_ts: "2026-12-17T11:00:00.000Z".to_owned(),
+            last_crash_mtime: 0,
+        };
+        let s = scan(&st, &[log], &[], &[]);
+        assert_eq!(s.problems.len(), 1);
+        assert_eq!(s.problems[0].kind, ProblemKind::Nui);
+        assert_eq!(s.server_hash.as_deref(), Some(server_hash("play.example.com:30120").as_str()));
+        assert_eq!(s.resources, vec!["shop@1.2.0".to_owned()]);
+        assert!(!s.context.iter().any(|l| l.contains("far away")));
+        assert!(s.context.iter().any(|l| l.contains("connect_started")));
+        assert!(!s.context.iter().any(|l| l.contains("Lucas")));
+        let json = build_report(&s, "id1", "3.5.0", "now").unwrap();
+        assert!(json.contains("\"resources\":[\"shop@1.2.0\"]"));
+        assert!(json.contains("\"system\":{\"cpu_threads\""));
+        assert!(!json.contains("play.example.com"));
+        assert_eq!(ts_ms("1970-01-01T00:00:01.500Z"), Some(1500));
+        assert_eq!(ts_ms("2026-12-17T00:00:00.000Z").map(|m| m / 86_400_000), Some(20_804));
         let _ = fs::remove_dir_all(d);
     }
 
