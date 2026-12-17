@@ -28793,6 +28793,8 @@ mod tests {
             now,
         );
         send(&mut server, visual);
+        server.set_convar("sync_projectiles", "false", false).unwrap();
+        send(&mut server, visual);
 
         // A reliable marker on each lane makes the negative assertions independent of timing.
         for (id, transport, expected) in [(sender, &mut source, 0), (peer, &mut receiver, 1)] {
