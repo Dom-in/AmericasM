@@ -1576,6 +1576,20 @@ offset = 0
 tier = "optional"
 
 [[signatures]]
+name = "entity_frag_inst"
+pattern = "56 48 83 EC 20 0F B6 41 30 48 89 CE 24 FE"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
+name = "frag_break_all_groups"
+pattern = "41 57 41 56 41 54 56 57 55 53 48 81 EC 80 00 00 00 C5 F8 29 74 24 70 48 BF 00 00 00 00 FF FF FF FF"
+resolve = "direct"
+offset = 0
+tier = "optional"
+
+[[signatures]]
 name = "object_pool"
 pattern = "56 57 53 48 83 EC 30 48 8B 05 ?? ?? ?? ?? 48 85 C0 74 53 44 8B 05 ?? ?? ?? ?? 8B 50 0C 48 8D 5C 24 28 48 8D 74 24 2C 48 8D 0D ?? ?? ?? ?? 48 8D 3D ?? ?? ?? ?? C7 06 04 00 00 00"
 resolve = "rip_rel32"
