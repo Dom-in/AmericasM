@@ -101,6 +101,7 @@ pub mod streamer_mode;
 pub mod ui_panels;
 pub mod vehicle_condition;
 mod vehicle_fire;
+pub mod player_vitals;
 pub mod vehicle_lights;
 pub mod vehicle_look;
 pub mod voice_listen;

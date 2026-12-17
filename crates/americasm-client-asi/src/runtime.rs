@@ -2685,7 +2685,7 @@ pub struct AsiRuntime {
     /// The local ped's armor bar (`0..=100`), `None` without armor; re-read with the threshold.
     local_armor: Option<f32>,
     /// When the last own-health report went to the server, and the value it carried.
-    last_vitals_sent: Option<(Instant, f32)>,
+    last_vitals_sent: Option<(Instant, Vitals)>,
     /// Vehicle and seat of the last `local_seat` log line.
     last_seat_log: Option<(usize, i8)>,
     /// The local player sits in a seat another player holds.
@@ -3172,6 +3172,7 @@ impl AsiRuntime {
         self.health_max_ped = 0;
         self.dead_threshold_at = None;
         self.health_ref = None;
+        self.last_vitals_sent = None;
         self.downed_anchor = None;
         self.downed_frozen_ped = 0;
         self.downed_ragdoll_at = None;
@@ -3583,6 +3584,7 @@ impl AsiRuntime {
         self.pending_force_teleport = None;
         self.pending_local_health = None;
         self.health_ref = None;
+        self.last_vitals_sent = None;
         self.pending_open_creator = false;
         self.creator_auto_swapped = false;
         // A Creator left open on the old server must not land the player on its return spot.
@@ -4754,6 +4756,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         rt.pending_local_session_reset = false;
         rt.pending_local_health = None;
         rt.health_ref = None;
+        rt.last_vitals_sent = None;
         rt.pending_local_weapon = None;
         rt.local_health = 100.0;
         rt.local_downed = false;
@@ -5544,6 +5547,7 @@ pub fn detach() {
         rt.pending_local_health = None;
         rt.health_ref = None;
         rt.pending_open_creator = false;
+        rt.last_vitals_sent = None;
         rt.creator_auto_swapped = false;
         rt.creator_anchor = None;
         rt.creator_return = None;
@@ -8738,18 +8742,14 @@ fn run_script_tick_inner(paused: bool) {
         && rt.transport.status() == ConnectionStatus::Connected
     {
         let hp = rt.local_health_server;
-        let armor = rt.local_armor;
+        let vitals = Vitals { health: hp, armor: rt.local_armor };
         let due = rt.last_vitals_sent.is_none_or(|(at, sent)| {
-            let since = now.saturating_duration_since(at);
-            (since >= Duration::from_millis(250) && (hp - sent).abs() >= 1.0)
-                || since >= Duration::from_secs(5)
+            crate::player_vitals::due(now.saturating_duration_since(at), sent, vitals)
         });
-        if due {
-            let payload = Vitals { health: hp, armor }.encode();
-            let _ = rt.transport.send_net_event(EVENT_VITALS, &payload);
+        if due && rt.transport.send_net_event(EVENT_VITALS, &vitals.encode()).is_ok() {
             if rt
                 .last_vitals_sent
-                .is_none_or(|(_, sent)| (hp - sent).abs() >= 1.0)
+                .is_none_or(|(_, sent)| (hp - sent.health).abs() >= 1.0)
             {
                 crate::diag_log::log(
                     "vitals_sent",
@@ -8759,7 +8759,7 @@ fn run_script_tick_inner(paused: bool) {
                     ),
                 );
             }
-            rt.last_vitals_sent = Some((now, hp));
+            rt.last_vitals_sent = Some((now, vitals));
         }
     }
     tick_mark(line!());
