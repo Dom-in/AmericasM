@@ -18,8 +18,8 @@ mod natives_lua;
 mod discord_lua;
 mod ped_audio_lua;
 pub use natives_lua::{
-    EntityHandles, NativeArg, NativeHost, NativeLookup, NativeResult, pack_args, slot_f32,
-    slots_vector,
+    EntityHandles, NativeArg, NativeHost, NativeLookup, NativeResult, PromptTextHost,
+    calling_resource, pack_args, slot_f32, slots_vector,
 };
 pub mod controls;
 mod controls_lua;
@@ -417,6 +417,7 @@ struct BridgeState {
     ground_probe: Option<GroundProbe>,
     screen_effects: Option<Arc<dyn ScreenEffectHost>>,
     native_host: Option<NativeHost>,
+    prompt_text_host: Option<PromptTextHost>,
     native_lookup: Option<NativeLookup>,
     native_count: usize,
     entity_handles: EntityHandles,
@@ -517,6 +518,7 @@ impl Default for BridgeState {
             ground_probe: None,
             screen_effects: None,
             native_host: None,
+            prompt_text_host: None,
             native_lookup: None,
             native_count: 0,
             entity_handles: EntityHandles::default(),
@@ -3675,7 +3677,7 @@ impl LuaScriptRuntime {
             //     texture, and the world quad extension.
             self.install_dui(&globals, lua, &res_arc)?;
             // 8d. Every game native by hash: `InvokeNative` and friends.
-            self.install_natives(&globals, lua)?;
+            self.install_natives(&globals, lua, &res_arc)?;
             // 8e. Discord Rich Presence: `SetDiscordAppId`, `SetRichPresence` and friends.
             self.install_discord_presence(&globals, lua, &res_arc)?;
         }
