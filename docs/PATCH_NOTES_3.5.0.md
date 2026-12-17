@@ -22,6 +22,7 @@
 - **Tuning shop.** The new `americasm-tuning` resource lets the driver buy and save car builds. It is not in the default configuration; add it to your server to use it.
 - **Vehicle fires.** A burning car becomes a wreck after five seconds by default. Set `vehicle_burn_seconds` to a positive whole number to change the delay for new fires. Use `setr vehicle_fire_copies false` to turn off flames on other players' screens.
 - **Projectiles.** Nearby players see short-lived markers for thrown or fired items. The markers do no damage. Use `setr sync_projectiles false` to disable them.
+- **New roleplay servers.** `americasm-cli init --template roleplay` now sets `[scripting] watchdog_hard_us = 8000`, so building the database on the first start no longer stops asx-core on a slow machine. If a new roleplay server says asx-core was quarantined on its first start, add that setting to its `server.toml`.
 - **NUI pages.** Players load up to 64 resource NUI pages at once (was 16). Change the limit with `setr nui_max_frames <1-256>`. A resource over the limit shows a warning in F8.
 - **Upgrading.** Back up the server database before starting 3.5. The character changes update the database schema from 11 to 12.
 
