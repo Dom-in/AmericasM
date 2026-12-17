@@ -787,6 +787,7 @@ pub fn parsed_appearance_to_wardrobe_request(
             muscle,
             hip: app.body_hip,
             shoulder: app.body_shoulder,
+            parts: crate::metaped_wardrobe::body_parts(app.ped_model, &app.settings),
         },
         player_head: crate::metaped_wardrobe::is_player_base_model(app.ped_model),
     }

@@ -948,6 +948,8 @@ pub struct CreatorAppearanceDraft {
     pub body_muscle: Option<f32>,
     pub body_hip: Option<f32>,
     pub body_shoulder: Option<f32>,
+    /// Per-part adjustments in thousandths. None follows the group slider.
+    pub body_controls: crate::metaped_wardrobe::BodyParts,
     /// A game character's outfit hash (0 = its default outfit).
     pub outfit: u32,
 }
@@ -1009,6 +1011,7 @@ impl PartialEq for CreatorAppearanceDraft {
             && opt_f32_eq(self.body_muscle, other.body_muscle)
             && opt_f32_eq(self.body_hip, other.body_hip)
             && opt_f32_eq(self.body_shoulder, other.body_shoulder)
+            && self.body_controls == other.body_controls
             && self.outfit == other.outfit
     }
 }
@@ -1111,6 +1114,8 @@ pub enum HitAction {
     CreatorPrevModel,
     CreatorNextModel,
     CreatorAdjust(CreatorField, i8),
+    CreatorBodyPage(i8),
+    CreatorBodyPart(usize, i8),
     CreatorRotate(i8),
     CreatorToggleZoom,
     CreatorRandomize,
@@ -3241,6 +3246,7 @@ pub struct StandaloneOverlayUi {
     pub creator_face_zoom: bool,
     /// Open Creator tab (see [`HitAction::CreatorTab`]).
     pub creator_tab: u8,
+    creator_body_page: u8,
     /// Start times of the short hover, tab and open transitions.
     anim: UiAnim,
     pub creator_rand_seed: u64,
@@ -3382,6 +3388,7 @@ impl StandaloneOverlayUi {
             },
             creator_face_zoom: false,
             creator_tab: 0,
+            creator_body_page: 0,
             anim: UiAnim::default(),
             creator_rand_seed: 0x9E37_79B9_7F4A_7C15,
             creator_error: None,
@@ -4987,6 +4994,15 @@ impl StandaloneOverlayUi {
             HitAction::CreatorAdjust(CreatorField::Outfit, delta) => {
                 self.step_creator_outfit(delta)
             }
+            HitAction::CreatorBodyPage(delta) => {
+                self.creator_body_page =
+                    (i16::from(self.creator_body_page) + i16::from(delta)).rem_euclid(3) as u8;
+                None
+            }
+            HitAction::CreatorBodyPart(key, delta) => {
+                self.creator_appearance.step_body_part(key, delta);
+                Some(OverlayCommand::PreviewCharacterAppearance(self.creator_appearance))
+            }
             HitAction::CreatorAdjust(field, delta) => {
                 self.step_creator_field(field, delta);
                 Some(OverlayCommand::PreviewCharacterAppearance(
@@ -6215,6 +6231,11 @@ impl StandaloneOverlayUi {
                     h.str(&self.creator_name);
                     h.bool(self.creator_name_select_all);
                     h.usize(self.creator_preset_idx);
+                    h.u8(self.creator_tab);
+                    h.u8(self.creator_body_page);
+                    for part in self.creator_appearance.body_controls {
+                        h.u16(part.unwrap_or(i16::MIN) as u16);
+                    }
                     h.bool(self.look_book.open);
                     h.str(self.look_book.status);
                     h.u64(self.creator_appearance.ped_model);
@@ -7778,6 +7799,15 @@ impl StandaloneOverlayUi {
                     HitAction::CreatorAdjust(field, 1),
                 )
             };
+            if self.creator_tab == 3 {
+                rows.push((
+                    "Area",
+                    ["Build", "Upper body", "Lower body"][usize::from(self.creator_body_page)]
+                        .to_owned(),
+                    HitAction::CreatorBodyPage(-1),
+                    HitAction::CreatorBodyPage(1),
+                ));
+            }
             match self.creator_tab {
                 0 => {
                     let model_name = cur_info.map_or_else(
@@ -7883,6 +7913,21 @@ impl StandaloneOverlayUi {
                     ] {
                         let (l, r) = adjust(field);
                         rows.push((title, value, l, r));
+                    }
+                }
+                3 if self.creator_body_page != 0 => {
+                    let start = usize::from(self.creator_body_page - 1) * 5;
+                    for key in start..start + 5 {
+                        let label = crate::metaped_wardrobe::PARTS[key].0;
+                        let value = app.body_controls[key]
+                            .or_else(|| app.inherited_body_value(key))
+                            .map(|v| f32::from(v) / 1000.0);
+                        rows.push((
+                            label,
+                            morph_label(value),
+                            HitAction::CreatorBodyPart(key, -1),
+                            HitAction::CreatorBodyPart(key, 1),
+                        ));
                     }
                 }
                 _ => {
@@ -8855,6 +8900,15 @@ impl FnvHasher64 {
                 self.u8(23);
                 self.u8(f as u8);
                 self.u8(d as u8);
+            }
+            Some(HitAction::CreatorBodyPage(delta)) => {
+                self.u8(103);
+                self.u8(delta as u8);
+            }
+            Some(HitAction::CreatorBodyPart(key, delta)) => {
+                self.u8(104);
+                self.usize(key);
+                self.u8(delta as u8);
             }
             Some(HitAction::CreatorRotate(d)) => {
                 self.u8(24);
@@ -12021,6 +12075,47 @@ mod ground_ring_tests {
 #[cfg(test)]
 mod u18_creator_tests {
     use super::*;
+
+    #[test]
+    fn creator_body_settings_have_two_independent_pages_and_undo() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        ui.open_character_creator("Robin");
+        ui.creator_tab = 3;
+        let mut canvas = OverlayCanvas::new(1280, 720);
+        let hud = InWorldHudSnapshot::default();
+        let mut click = |ui: &mut StandaloneOverlayUi, action| {
+            ui.render(&mut canvas, &hud);
+            let &(r, _) = ui.hit_rects.iter().find(|(_, a)| *a == action).unwrap();
+            ui.on_left_click(r.x + r.w / 2, r.y + r.h / 2, Instant::now())
+        };
+        let before = ui.creator_appearance;
+        assert!(click(&mut ui, HitAction::CreatorBodyPage(1)).is_none());
+        assert_eq!(ui.creator_appearance, before);
+        assert!(matches!(
+            click(&mut ui, HitAction::CreatorBodyPart(2, 1)),
+            Some(OverlayCommand::PreviewCharacterAppearance(d)) if d.body_controls[2] == Some(100)
+        ));
+        let upper = ui.creator_appearance;
+        click(&mut ui, HitAction::CreatorBodyPage(1));
+        click(&mut ui, HitAction::CreatorBodyPart(8, -1));
+        assert_eq!(ui.creator_appearance.body_controls[8], Some(-100));
+        assert_eq!(ui.creator_appearance.body_controls[2], Some(100));
+        click(&mut ui, HitAction::CreatorLook(LookAction::Toggle));
+        click(&mut ui, HitAction::CreatorLook(LookAction::Undo));
+        assert_eq!(ui.creator_appearance, upper);
+    }
+
+    #[test]
+    fn creator_body_settings_change_the_cached_tab_even_when_the_look_is_unchanged() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        ui.open_character_creator("Robin");
+        let hud = InWorldHudSnapshot::default();
+        let look = ui.compute_ui_fingerprint(1280, 720, &hud);
+        ui.creator_tab = 3;
+        assert_ne!(look, ui.compute_ui_fingerprint(1280, 720, &hud));
+    }
 
     #[test]
     fn creator_fingerprint_invalidates_on_equal_size_lock_swap_and_nonpreset_model_change() {

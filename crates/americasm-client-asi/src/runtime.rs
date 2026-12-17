@@ -314,7 +314,7 @@ fn draft_to_parsed_appearance(d: CreatorAppearanceDraft) -> ParsedAppearance {
         body_hip: d.body_hip,
         body_shoulder: d.body_shoulder,
         outfit: d.outfit,
-        settings: Vec::new(),
+        settings: d.body_settings(),
     }
 }
 
@@ -6103,7 +6103,7 @@ fn drain_overlay_commands(in_script_tick: bool) {
                             glasses: appearance.glasses,
                             undershirt: appearance.undershirt,
                             outfit: appearance.outfit,
-                            settings: Vec::new(),
+                            settings: appearance.body_settings(),
                         },
                     };
                     if let Err(err) = rt.transport.send_character_create(&req) {
@@ -13633,6 +13633,21 @@ fn needs_returning_player_model_swap(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn creator_body_settings_preserve_legacy_hips_and_shoulders_in_preview() {
+        let draft = CreatorAppearanceDraft {
+            ped_model: DEFAULT_RP_PED_MODEL,
+            body_hip: Some(-0.2),
+            body_shoulder: Some(0.7),
+            ..Default::default()
+        };
+        let parsed = draft_to_parsed_appearance(draft);
+        assert_eq!(
+            americasm_proto::AppearanceSetting::list_to_text(&parsed.settings),
+            "4:700,5:-200,6:-200"
+        );
+    }
+
     #[test]
     fn platform_creator_waits_for_the_gamemode_when_deferred() {
         use americasm_proto::BagValue as V;
