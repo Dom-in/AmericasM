@@ -7587,7 +7587,7 @@ impl StandaloneOverlayUi {
             canvas.draw_text_styled(
                 mx + pad,
                 my + 20,
-                "Character",
+                "Create character",
                 font,
                 20,
                 600,
