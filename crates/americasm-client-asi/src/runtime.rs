@@ -3246,6 +3246,7 @@ impl AsiRuntime {
             && state.seat_idx == 0
             && state.veh_model == model
             && (!id.is_valid() || synced_ptr_nid.is_none_or(|current| current == id))
+            && !synced_ptr_nid.is_some_and(|id| self.transport.vehicle_removed(id))
             && !self.yielding_seat(local_veh_ptr, state.seat_idx))
         .then_some(veh)
     }
@@ -3285,6 +3286,16 @@ impl AsiRuntime {
         synced_ptr_nid: Option<NetEntityId>,
         now: Instant,
     ) -> Option<LocalVehicleReport> {
+        // A missing snapshot alone must never evict a driver. On a confirmed
+        // removal, yield this binding before the send pacer so the world step
+        // keeps the car tracked until the engine accepts the occupant's exit.
+        if state.flags & player_flags::IN_VEHICLE != 0
+            && state.seat_idx == 0
+            && let Some(ptr) = local_veh_ptr.filter(|&ptr| ptr != 0)
+            && synced_ptr_nid.is_some_and(|id| self.transport.vehicle_removed(id))
+        {
+            self.seat_yield = Some(LocalSeatYield::for_conflict(self.seat_yield, ptr, 0, now));
+        }
         // The world step consumes a fresh engine read every frame. Only
         // transmitting is paced. A passenger must keep their car in scope
         // between datagrams, including a seat change or a new binding.
@@ -16134,6 +16145,10 @@ mod tests {
             rt.local_driven_veh = Some((state.veh_model, id, now, ptr));
             let _ = rt.prepare_local_frame(&mut state, Some(ptr), Some(id), now);
             assert!(rt.world_seat(Some(ptr), 0).drives());
+            assert_eq!(
+                rt.correction_vehicle(Some(ptr), Some(&state), Some(id)),
+                Some(ptr)
+            );
             let before = rt.transport.rx_wire_packets();
             send(ReliableMsg::NetEvent {
                 sender_id: PlayerId::SERVER,
@@ -16150,6 +16165,10 @@ mod tests {
             }
             assert!(rt.transport.rx_wire_packets() > before);
             let next = now + Duration::from_millis(100);
+            assert_eq!(
+                rt.correction_vehicle(Some(ptr), Some(&state), Some(id)),
+                None
+            );
             let report = rt.prepare_local_frame(&mut state, Some(ptr), Some(id), next);
             let seat = rt.world_seat(Some(ptr), 0);
             assert!(!seat.drives(), "the stale-car pass must unseat this driver");
