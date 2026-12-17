@@ -279,6 +279,10 @@ lib = {}
 ---@field pickSpawnPoint fun(requestedId?: string): table Selects a requested or round-robin spawn point.
 ---@field requestRespawn fun(playerId: integer, requestedSpawnId?: string): table? Authoritatively respawns a player at the chosen spawn point.
 
+---@class AmericasmExports_americasm_tuning
+---@field PlanTune fun(model: string, fitted: string, choices: table, previous?: string): table Validates choices and returns removals and additions for a packed hex item list.
+---@field RegisterTuningPart fun(model: string, category: string, hash: string, label: string): boolean Registers a tested model-specific item using hexadecimal model and item hashes.
+
 ---@class AmericasmExports_americasm_vehicles
 ---@field enterSeat fun(playerId: integer, netId: integer, seatIdx: integer): table Requests a nearby seat for up to five seconds. ok means accepted. status is pending, occupied (server confirmed), or denied. Enter normally in game.
 ---@field getActiveVehicleCount fun(): integer Returns total active personal vehicles tracked by this resource.
@@ -467,6 +471,7 @@ lib = {}
 ---@field ["americasm-resmon"] AmericasmExports_americasm_resmon
 ---@field ["americasm-shops"] AmericasmExports_americasm_shops
 ---@field ["americasm-spawnmanager"] AmericasmExports_americasm_spawnmanager
+---@field ["americasm-tuning"] AmericasmExports_americasm_tuning
 ---@field ["americasm-vehicles"] AmericasmExports_americasm_vehicles
 ---@field ["americasm-voice-ui"] AmericasmExports_americasm_voice_ui
 ---@field ["americasm-weaponwheel"] AmericasmExports_americasm_weaponwheel

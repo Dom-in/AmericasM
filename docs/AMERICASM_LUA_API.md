@@ -3771,6 +3771,17 @@ Authoritative Harbor/Westside spawn point & ServerRespawn coordinator with RPC s
 |---|---|---|---|
 | `exports["americasm-spawnmanager"].getLastSpawn` | `()` | `table?` | Returns the most recent ServerRespawn directive received by the client. |
 
+### `americasm-tuning` (`v1.0.0`)
+
+Driver-only tuning shop with a model-specific parts catalogue and saved builds.
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-tuning"].RegisterTuningPart` | `(model: string, category: string, hash: string, label: string)` | `boolean` | Registers a tested model-specific item using hexadecimal model and item hashes. |
+| `exports["americasm-tuning"].PlanTune` | `(model: string, fitted: string, choices: table, previous?: string)` | `table` | Validates choices and returns removals and additions for a packed hex item list. |
+
 ### `americasm-vehicles` (`v2.0.0`)
 
 Server-authoritative vehicle spawning, seat locking, headlights/engine state, and owner cleanup (/veh, /dv, /vlock, /seat)

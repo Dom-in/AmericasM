@@ -495,6 +495,14 @@ interface AmericasmExports_americasm_spawnmanager {
   requestRespawn(playerId: number, requestedSpawnId?: string): Record<string, any> | null;
 }
 
+/** Driver-only tuning shop with a model-specific parts catalogue and saved builds. (v1.0.0) */
+interface AmericasmExports_americasm_tuning {
+  /** Validates choices and returns removals and additions for a packed hex item list. */
+  PlanTune(model: string, fitted: string, choices: Record<string, any>, previous?: string): Record<string, any>;
+  /** Registers a tested model-specific item using hexadecimal model and item hashes. */
+  RegisterTuningPart(model: string, category: string, hash: string, label: string): boolean;
+}
+
 /** Server-authoritative vehicle spawning, seat locking, headlights/engine state, and owner cleanup (/veh, /dv, /vlock, /seat) (v2.0.0) */
 interface AmericasmExports_americasm_vehicles {
   /** Requests a nearby seat for up to five seconds. ok means accepted. status is pending, occupied (server confirmed), or denied. Enter normally in game. */
@@ -854,6 +862,7 @@ interface AmericasmExportsTable {
   "americasm-resmon": AmericasmExports_americasm_resmon;
   "americasm-shops": AmericasmExports_americasm_shops;
   "americasm-spawnmanager": AmericasmExports_americasm_spawnmanager;
+  "americasm-tuning": AmericasmExports_americasm_tuning;
   "americasm-vehicles": AmericasmExports_americasm_vehicles;
   "americasm-voice-ui": AmericasmExports_americasm_voice_ui;
   "americasm-weaponwheel": AmericasmExports_americasm_weaponwheel;
