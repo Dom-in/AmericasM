@@ -1332,7 +1332,7 @@ impl State {
         }
         let Some((host_port, specs)) = self.prefetch_specs.get(&key).cloned() else {
             self.toast(
-                "Pre-download isn't published by this server yet — assets will download on join.",
+                "This server doesn't offer pre-download yet. Its files download when you join.",
                 ToastKind::Info,
             );
             self.invalidate();
@@ -1451,11 +1451,11 @@ impl State {
                             },
                         );
                         let msg = if report.bytes_downloaded == 0 {
-                            "Server assets verified in local cache — ready for instant join."
+                            "This server's files are already downloaded. You can join right away."
                                 .to_owned()
                         } else {
                             let mb = (report.bytes_downloaded as f64 / (1024.0 * 1024.0)).max(0.1);
-                            format!("Pre-downloaded {mb:.1} MB — ready for instant join.")
+                            format!("Downloaded {mb:.1} MB. You can join right away.")
                         };
                         self.toast(msg, ToastKind::Success);
                     }
@@ -2013,7 +2013,7 @@ impl State {
                     if let Some((st, note)) = notif {
                         let (msg, kind) = match st {
                             ApplicationStatus::Accepted => (
-                                "Your whitelist application was approved — you can join now!"
+                                "Your whitelist application was approved. You can join now."
                                     .to_owned(),
                                 ToastKind::Success,
                             ),

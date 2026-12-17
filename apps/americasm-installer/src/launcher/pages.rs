@@ -924,9 +924,9 @@ fn onboarding_card(st: &mut State, g: &mut Gfx, r: R) -> f32 {
     ui::chip(g, &progress, hx + tw + 12.0, hy + 1.0, pfg, pbg);
 
     let subtitle = if all_done {
-        "Everything is in place. Click Continue whenever you're ready to jump in."
+        "All set. Click Continue to play."
     } else {
-        "Complete these three quick steps once. Singleplayer saves are never touched."
+        "Do these three steps once. Your singleplayer saves are never touched."
     };
     g.text(
         subtitle,
@@ -961,7 +961,7 @@ fn onboarding_card(st: &mut State, g: &mut Gfx, r: R) -> f32 {
             .as_deref()
             .map_or_else(|| "AmericasM ready".to_owned(), |v| format!("v{v} ready"))
     } else {
-        "Verify isolated MP files & jump straight in.".to_owned()
+        "Check the multiplayer files and start playing.".to_owned()
     };
 
     let steps: [(bool, &str, &str, bool, Id, &str, Icon); 3] = [
@@ -1179,7 +1179,7 @@ fn hero(st: &mut State, g: &mut Gfx, r: R) {
 
     let desc_y = title_y + mark_sz + 24.0;
     g.text(
-        "Encrypted community worlds, proximity voice, and isolated multiplayer profiles.",
+        "Community servers, proximity voice, and multiplayer data kept apart from your story saves.",
         R::new(col_x, desc_y, left_max_w.min(540.0), 40.0),
         T::new(14.5, Weight::Regular).wrap(1.45),
         TEXT_2,
@@ -2126,7 +2126,7 @@ fn empty_servers(st: &mut State, g: &mut Gfx, x: f32, y: f32, w: f32) -> f32 {
         )
     } else if st.hide_empty || st.hide_full {
         (
-            "No servers match your active toggles",
+            "No servers match your toggles",
             "Turn off Hide Empty or Hide Full to see more servers.",
         )
     } else {
@@ -3306,7 +3306,7 @@ fn paint_whitelist_status(st: &mut State, g: &mut Gfx, endpoint: &str, ir: R, pa
                         Some((Id::WhitelistRefresh, "Refresh")),
                     ),
                     Some(ApplicationStatus::Pending) => (
-                        "Application submitted and awaiting staff review.",
+                        "Application sent. Waiting for staff to review it.",
                         WARN,
                         Some(("Pending review", WARN, WARN.a(0.14))),
                         Some((
@@ -3326,7 +3326,7 @@ fn paint_whitelist_status(st: &mut State, g: &mut Gfx, endpoint: &str, ir: R, pa
                             if can_reapply {
                                 "Previous application was declined."
                             } else {
-                                "Previous application declined (cooldown active)."
+                                "Your last application was declined. You can apply again after the wait."
                             },
                             DANGER,
                             Some(("Declined", DANGER, DANGER.a(0.14))),
