@@ -66,7 +66,7 @@ getrandom = "0.4.4"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 lewton = "0.10.2"
 memchr = "2.8.3"
-mlua = { version = "0.10.5", features = ["lua54", "vendored", "serialize", "send"] }
+mlua = { version = "0.12.3", features = ["lua54", "vendored", "serialize", "send"] }
 opus-pure = "0.2.4"
 rquickjs = "0.15"
 serde = { version = "1", features = ["derive"] }
