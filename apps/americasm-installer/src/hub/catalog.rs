@@ -153,6 +153,8 @@ fn apply_listings(
         row.description = meta.description;
         row.website = meta.website;
         row.discord = meta.discord;
+        // Set again by the directory's locales (`Update::Locales`) right after.
+        row.locale = None;
     }
 }
 
@@ -214,6 +216,7 @@ pub fn merge_discovery(
         saved.description = None;
         saved.website = None;
         saved.discord = None;
+        saved.locale = None;
         by_endpoint.insert(canonical_endpoint_key(&saved.endpoint), saved);
     }
     apply_listings(&mut by_endpoint, listings);

@@ -60,7 +60,8 @@ pub use asi_sign::{
 pub use browser::{
     DEFAULT_MASTERLIST_PORT, HEARTBEAT_MAX_SKEW_SECS, LanServerEntry, MAX_SERVER_DESCRIPTION_CHARS,
     MAX_SERVER_DISCORD_URL_LEN, MAX_SERVER_IMAGE_URL_LEN, MAX_SERVER_WEBSITE_URL_LEN,
-    ServerListing, ServerMetadata, ServerPrivacy, SignedHeartbeat, discover_lan_servers,
+    ServerListing, ServerLocale, ServerMetadata, ServerPrivacy,
+    SignedHeartbeat, discover_lan_servers, normalize_language_tag, parse_server_locale,
     encode_server_listings_json, encode_server_listings_json_verified,
     encode_server_listings_json_with, parse_server_listings_json,
     parse_server_listings_with_links,
@@ -82,8 +83,8 @@ pub use codec::{
     encode_state_snapshot_preencoded_into, encode_vehicle_snapshot_indexed_into,
     encode_vehicle_snapshot_into, encode_voice_frame_into, estimate_state_bag_delta_wire_len,
     finish_compact_snapshot_packet, pack_pos_compact_7b, pack_pos_submm_10b, pack_quat35_5b,
-    patch_packet_header_in_place, reliable_tag_known, unpack_pos_compact_7b, unpack_pos_submm_10b,
-    unpack_quat35_5b, unreliable_tag_known,
+    patch_packet_header_in_place, reliable_tag_known, undecodable_reliable_header,
+    unpack_pos_compact_7b, unpack_pos_submm_10b, unpack_quat35_5b, unreliable_tag_known,
 };
 pub use codec::{append_vehicle_inputs_ext, vehicle_inputs_ext_len};
 pub use compat::{

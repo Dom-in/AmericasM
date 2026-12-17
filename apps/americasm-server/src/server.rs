@@ -164,6 +164,10 @@ const PENDING_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum concurrent unjoined pending LMP2 sessions to bound memory under floods (scales to 512p).
 const MAX_PENDING_SESSIONS: usize = 512;
 
+/// How often a join parked in a `playerConnecting` deferral is told the server is still there.
+/// The client counts its connect timeout from the last packet the server authenticated.
+const CONNECTING_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Dedicated per-client outbound voice token-bucket rate (bytes/sec), isolated from sync
 /// `egress_budget_bytes` so 5+ simultaneous speakers can never starve movement snapshots.
 const DEFAULT_VOICE_EGRESS_BYTES_PER_SEC: f64 = 48_000.0;
@@ -1046,6 +1050,8 @@ struct ConnectingEntry {
     nickname: String,
     ped_model: u64,
     started_at: Instant,
+    /// When the last keepalive went out (see [`CONNECTING_KEEPALIVE_INTERVAL`]).
+    last_keepalive: Instant,
     last_update_msg: Option<String>,
 }
 
@@ -1758,6 +1764,23 @@ impl CompactActorBuffers {
 /// Maximum reliable join-burst packets sent synchronously inside `finalize_client_join`
 /// (keeps initial burst well below `ReplayWindow::WINDOW_SIZE = 256` and OS `SO_RCVBUF`).
 const JOIN_INITIAL_BURST_PACKETS: usize = 48;
+
+/// True when this manifest chunk encodes into one datagram. Used to cut chunks by size.
+fn manifest_chunk_encodes(chunk: &ResourceManifestPacket, scratch: &mut Vec<u8>) -> bool {
+    let header = PacketHeader {
+        version: PROTOCOL_VERSION,
+        flags: header_flags::RELIABLE,
+        seq: 0,
+        ack: 0,
+        ack_bits: 0,
+    };
+    encode_reliable_msg_into(
+        header,
+        &ReliableMsg::ResourceManifest(chunk.clone()),
+        scratch,
+    )
+    .is_ok()
+}
 
 /// Number of queued post-join reliable messages (overflow peers / state bags / doors) drained
 /// per client per server broadcast tick (~600 pkt/s at 25 Hz).
@@ -3179,6 +3202,10 @@ struct EndedSession {
 
 /// How long an ended session answers its client's packets with the `Disconnect` notice.
 const ENDED_SESSION_HOLD: Duration = Duration::from_secs(15);
+
+/// Most tags, and longest tag in bytes, that the list verifier accepts in a v1 heartbeat.
+const HEARTBEAT_V1_MAX_TAGS: usize = 16;
+const HEARTBEAT_V1_MAX_TAG_BYTES: usize = 32;
 /// Least time between two notices to one ended session, and the most notices it gets.
 const ENDED_SESSION_RESEND_GAP: Duration = Duration::from_millis(100);
 const ENDED_SESSION_MAX_RESENDS: u8 = 40;
@@ -3912,6 +3939,9 @@ impl Server {
         for (k, v) in &config.server_info_convars {
             let _ =
                 resource_mgr.set_convar_scoped(k, v, americasm_scripting::ConVarScope::ServerInfo);
+        }
+        if let (_, Some(warning)) = crate::config::server_locale_from(config.locale_setting()) {
+            tracing::warn!("{warning}");
         }
         // Resources switch optional roleplay mechanics on the gameplay preset, so it is always
         // readable through GetConvar("world_preset"), even when server.toml leaves it implicit.
@@ -5499,15 +5529,65 @@ impl Server {
                 });
                 continue;
             }
-            let total_chunks = files.len().div_ceil(FILES_PER_CHUNK) as u16;
-            for (idx, chunk) in files.chunks(FILES_PER_CHUNK).enumerate() {
+            // A chunk holds at most FILES_PER_CHUNK files and must also encode into one datagram:
+            // long paths (up to MAX_MANIFEST_PATH_LEN each) make eight files too big, and a chunk
+            // that does not encode never reaches the client, so its files are never authorised.
+            // Cut by encoded size; the probe carries the widest chunk fields so the size it
+            // measures is never smaller than the real one.
+            let mut probe = ResourceManifestPacket {
+                revision: self.manifest_revision,
+                total_chunks: u16::MAX,
+                chunk_index: u16::MAX,
+                resource: res_name.clone(),
+                blake3_root,
+                files: Vec::new(),
+            };
+            let mut scratch = Vec::new();
+            let mut chunks: Vec<Vec<ResourceManifestFile>> = Vec::new();
+            for file in files {
+                probe.files.push(file);
+                if probe.files.len() <= FILES_PER_CHUNK
+                    && manifest_chunk_encodes(&probe, &mut scratch)
+                {
+                    continue;
+                }
+                let file = probe.files.pop().expect("pushed above");
+                if !probe.files.is_empty() {
+                    chunks.push(std::mem::take(&mut probe.files));
+                }
+                probe.files.push(file);
+                if !manifest_chunk_encodes(&probe, &mut scratch) {
+                    tracing::warn!(
+                        resource = %res_name,
+                        path = %probe.files[0].path,
+                        "manifest entry skipped: it does not fit into one packet, so clients cannot load this file"
+                    );
+                    probe.files.clear();
+                }
+            }
+            if !probe.files.is_empty() {
+                chunks.push(std::mem::take(&mut probe.files));
+            }
+            if chunks.is_empty() {
+                packets.push(ResourceManifestPacket {
+                    revision: self.manifest_revision,
+                    total_chunks: 1,
+                    chunk_index: 0,
+                    resource: res_name.clone(),
+                    blake3_root,
+                    files: Vec::new(),
+                });
+                continue;
+            }
+            let total_chunks = chunks.len() as u16;
+            for (idx, chunk) in chunks.into_iter().enumerate() {
                 packets.push(ResourceManifestPacket {
                     revision: self.manifest_revision,
                     total_chunks,
                     chunk_index: idx as u16,
                     resource: res_name.clone(),
                     blake3_root,
-                    files: chunk.to_vec(),
+                    files: chunk,
                 });
             }
         }
@@ -7022,7 +7102,11 @@ impl Server {
                 // server.toml (security keys, comments) is kept, and CLI/env overrides held in
                 // self.config are never persisted.
                 let mut toml_updates: Vec<(&str, &[&str], String)> = Vec::new();
-                if let Some(name) = patch.name {
+                if let Some(name) = patch
+                    .name
+                    .map(|n| crate::config::clean_server_name(&n))
+                    .filter(|n| !n.trim().is_empty())
+                {
                     toml_updates.push(("server", &["name"][..], format!("\"{name}\"")));
                     self.config.name = name;
                 }
@@ -8637,16 +8721,30 @@ impl Server {
             .clone()
             .unwrap_or_else(|| self.local_addr.to_string());
         let mut tags = self.config.tags.clone();
-        if let Some(gt) = self.gametype() {
-            let entry = format!("gametype:{gt}");
-            if !tags.contains(&entry) {
-                tags.push(entry);
-            }
-        }
-        if let Some(mn) = self.mapname() {
-            let entry = format!("mapname:{mn}");
-            if !tags.contains(&entry) {
-                tags.push(entry);
+        // The list verifier refuses a v1 heartbeat with more than 16 tags or a tag over 32
+        // bytes, and then the whole server drops off the list. Resource-set values go through
+        // the same `sanitize_tag` the v2 heartbeat uses and are dropped, not sent, when they do
+        // not fit.
+        for meta in [
+            self.gametype().map(|v| format!("gametype:{v}")),
+            self.mapname().map(|v| format!("mapname:{v}")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match sanitize_tag(&meta) {
+                Ok(clean)
+                    if clean.len() <= HEARTBEAT_V1_MAX_TAG_BYTES
+                        && tags.len() < HEARTBEAT_V1_MAX_TAGS =>
+                {
+                    if !tags.contains(&clean) {
+                        tags.push(clean);
+                    }
+                }
+                _ => tracing::debug!(
+                    tag = %meta,
+                    "left out of the v1 heartbeat: the list accepts 16 tags of 32 bytes"
+                ),
             }
         }
         if self
@@ -8655,11 +8753,19 @@ impl Server {
             .unwrap_or_else(|e| e.into_inner())
             .config()
             .enabled
+            && tags.len() < HEARTBEAT_V1_MAX_TAGS
             && !tags.iter().any(|t| t == "whitelist-apps")
         {
             tags.push("whitelist-apps".to_owned());
         }
-        SignedHeartbeat::sign_with_privacy(
+        // The live `sets locale` (the console can change it), not only the one from the config.
+        let locale_setting = self
+            .server_info_convars()
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("locale"))
+            .map(|(_, v)| v);
+        let (locale, _) = crate::config::server_locale_from(locale_setting.as_deref());
+        SignedHeartbeat::sign_with_locale(
             &self.server_identity,
             self.config.name.clone(),
             endpoint,
@@ -8670,6 +8776,7 @@ impl Server {
             self.config.whitelist_only,
             self.config.server_metadata(),
             self.config.server_privacy(),
+            locale,
             self.heartbeat_clock.next(BanList::now_unix_secs()),
         )
     }
@@ -11695,6 +11802,7 @@ impl Server {
                         nickname,
                         ped_model,
                         started_at: now,
+                        last_keepalive: now,
                         last_update_msg: last_update,
                     },
                 );
@@ -11779,6 +11887,33 @@ impl Server {
                 );
                 self.send_encrypted_raw(entry.src, &mut entry.pending.cipher, &disc);
             }
+        }
+        // A parked join can outlast the client's connect timeout (a queue, a slow check in a
+        // script).
+        // An empty authenticated packet every second tells the client it is still being handled.
+        let keepalive = PacketHeader {
+            version: PROTOCOL_VERSION,
+            flags: header_flags::ACK_ONLY,
+            seq: 0,
+            ack: 0,
+            ack_bits: 0,
+        };
+        if encode_ack_only_into(keepalive, &mut self.tx_buf).is_err() {
+            return;
+        }
+        for entry in self.connecting_queue.values_mut() {
+            if now.saturating_duration_since(entry.last_keepalive) < CONNECTING_KEEPALIVE_INTERVAL {
+                continue;
+            }
+            entry.last_keepalive = now;
+            send_tx_buf_encrypted(
+                &self.socket,
+                &self.tx_buf,
+                &mut self.wire_tx_buf,
+                &mut self.tx_packets,
+                entry.src,
+                &mut entry.pending.cipher,
+            );
         }
     }
 
@@ -12097,6 +12232,10 @@ impl Server {
         // Send only the first `JOIN_INITIAL_BURST_PACKETS` (48) synchronously on join so
         // large servers never overflow `ReplayWindow` (1024) or OS UDP receive buffers;
         // drain the tail smoothly over subsequent ticks.
+        // Every message gets the encode check the later sends have (`queue_client_reliable`):
+        // one that cannot be encoded would take a sequence number, never leave, and block its
+        // lane for this player until they time out.
+        extra_msgs.retain(|msg| self.reliable_msg_encodes(player_id, msg));
         let mut extra_packets =
             Vec::with_capacity(extra_msgs.len().min(JOIN_INITIAL_BURST_PACKETS));
         let mut pending_join_msgs = VecDeque::new();

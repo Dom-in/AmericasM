@@ -132,6 +132,28 @@ Set `setr sync_projectiles false` to stop relaying and displaying these markers.
 Each client shows at most 32 at once. The markers have no collision or damage and
 do not load models supplied by other players. Exact model matching is unverified.
 
+### UDP buffers on Linux
+
+The game socket is created with the kernel's default buffer sizes. On most distributions that
+is 212992 bytes, which holds roughly 220 small datagrams. A busy server receives that many in a few
+tens of milliseconds, so one slow tick drops packets and players see stutter. Raise the
+defaults before a server fills up. These are the values `tools/loadtest/vps/setup.sh` uses,
+and they apply to every UDP socket on the host:
+
+```sh
+sudo tee /etc/sysctl.d/90-americasm.conf >/dev/null <<'SYS'
+net.core.rmem_default = 8388608
+net.core.wmem_default = 8388608
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+SYS
+sudo sysctl --system
+```
+
+Restart the server afterwards: a socket keeps the size it was created with.
+`ss -lunm | grep -A1 ':30120'` shows the socket's buffers (`rb` receive, `tb` send), and
+`nstat -az UdpRcvbufErrors` counts the datagrams the kernel dropped because a buffer was full.
+
 ---
 
 ## 2. Connections and player identity
@@ -295,6 +317,7 @@ A listed server sends a signed heartbeat every 30 seconds. After the first accep
 | `sv_privacy` | `true` | Public listings show the join link printed in the console. Set `sv_privacy = false` to publish the IP address and port. |
 | `sv_privacy_player` | not set (names stay private) | `false` publishes the real player names on the website and API. Not set or `true`, the server only sends `Player` once per connected player, so names never leave it. The player count stays accurate. |
 | `sv_privacy_join_epoch` | `0` | Raise it to get a new join link. The old link stops working. |
+| `sets locale` (`locale` under `[server_info_convars]` in `server.toml`) | not set (International) | The server's one language, as a BCP 47 tag such as `pt-BR`, `en` or `pl-PL`. The server list shows its flag and lets players filter by language. A list such as `pt-BR,en-US`, or anything else that is not one tag, makes the server International, and the console warns at startup. |
 
 Links must be public `https://` addresses: no IP addresses in private ranges, no `localhost`, no spaces or quotes. Icon and banner links can be at most 256 characters. The server logs a warning and leaves out any link that breaks these rules. Host the pictures where anyone can load them without signing in.
 
@@ -304,6 +327,7 @@ sv_banner_url "https://cdn.example.com/myserver/banner.jpg"
 sv_description "Serious RP, custom jobs and cars."
 sv_discord "https://discord.gg/example"
 sv_privacy true
+sets locale "pt-BR"
 ```
 
 `sv_privacy` hides the address from casual scraping only. The join page obtains it from `POST /v1/join/<id>/connect` and players connect directly. Existing configurations with an explicit `false` still publish the address.
