@@ -7078,6 +7078,8 @@ fn compat_fivem_named_natives_call_the_game_with_fivem_style_arguments() {
     const GET_FORCED_WEATHER: u64 = 0x0A2C_87B3_22A9_F541;
     const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
     const SMASH_VEHICLE_WINDOW: u64 = 0x6E20_D1C3_6CF3_23AE;
+    const ADD_VEHICLE_CUSTOM_ITEM: u64 = 0xF8D9_720A_B963_3C40;
+    const REMOVE_VEHICLE_CUSTOM_ITEM: u64 = 0xBAF4_5734_DD93_7C4E;
     const CUT_GAMEPLAY_CAM_TO_RELATIVE: u64 = 0x19A2_2EB7_9460_2C16;
     const GET_GAMEPLAY_CAM_RELATIVE_PITCH: u64 = 0x57FC_07D8_6655_2144;
     const IS_VEHICLE_TYRE_BURST: u64 = 0x0522_993D_5719_2214;
@@ -7123,6 +7125,8 @@ exports("probe", function()
     SetPedIntoVehicle(PlayerPedId(), parked, -1)
     SetPedIntoVehicle(9, parked, 0)
     SmashVehicleWindow(parked, 2)
+    AddVehicleCustomItem(parked, 0x12345678)
+    RemoveVehicleCustomItem(parked, 0x12345678)
     SetGameplayCamRelativeHeading(30)
     local camPitchDeg = GetGameplayCamRelativePitch()
     local burst = IsVehicleTyreBurst(GetVehiclePedIsIn(PlayerPedId(), false), 1, false)
@@ -7291,6 +7295,20 @@ end)
         vec![vec![NativeArg::Handle([0x55, 0x66]), NativeArg::Int(2)]]
     );
     let parked = NativeArg::Handle([0x55, 0x66]);
+    assert_eq!(
+        args_of(ADD_VEHICLE_CUSTOM_ITEM),
+        vec![vec![
+            parked.clone(),
+            NativeArg::Int(0x1234_5678)
+        ]]
+    );
+    assert_eq!(
+        args_of(REMOVE_VEHICLE_CUSTOM_ITEM),
+        vec![vec![
+            parked.clone(),
+            NativeArg::Int(0x1234_5678)
+        ]]
+    );
     assert_eq!(
         args_of(GET_PETROL_CAPACITY_AND_LEVEL)[0],
         vec![parked.clone(), NativeArg::OutFloat, NativeArg::OutFloat]

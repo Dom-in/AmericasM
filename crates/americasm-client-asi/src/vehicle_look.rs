@@ -175,7 +175,9 @@ mod tests {
 
     #[test]
     fn a_car_tuned_by_a_script_shares_its_new_look() {
-        use crate::native_hashes::{ADD_VEHICLE_CUSTOM_ITEM, SET_VEHICLE_LIGHTS};
+        use crate::native_hashes::{
+            ADD_VEHICLE_CUSTOM_ITEM, REMOVE_VEHICLE_CUSTOM_ITEM, SET_VEHICLE_LIGHTS,
+        };
         let first = VehicleAppearanceState::canonical(0x1234, vec![]);
         let tuned = VehicleAppearanceState::canonical(0x1234, vec![7]);
         let written = encode_look(&first);
@@ -190,6 +192,9 @@ mod tests {
         assert!(!take_tuned(car));
         note_script_call(ADD_VEHICLE_CUSTOM_ITEM, &[0x7001, 0x7002, 7]);
         note_script_call(ADD_VEHICLE_CUSTOM_ITEM, &[0x7001, 0x7002, 8]);
+        assert!(take_tuned(car));
+        assert!(!take_tuned(car));
+        note_script_call(REMOVE_VEHICLE_CUSTOM_ITEM, &[0x7001, 0x7002, 7]);
         assert!(take_tuned(car));
         assert!(!take_tuned(car));
     }
