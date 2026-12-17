@@ -117,6 +117,14 @@ pub const FACET_VEH_DEFORM: FacetId = 1;
 /// undone by that reset, never by a client.
 pub const FACET_WORLD_PROP: FacetId = 2;
 
+/// A script animation on the sender's own character (`TaskPlayAnim`): target `Player(self)`,
+/// sub 0, payload [`PedAnim::encode`]; empty means it stopped. The sender clears it when the
+/// animation ends, so a late viewer never starts one that is already over.
+pub const FACET_PED_ANIM: FacetId = 3;
+
+/// Longest animation dictionary or clip name in a `ped.anim` value.
+pub const ANIM_NAME_MAX: usize = 63;
+
 /// Payload size of a `world.prop` value: model hash and position.
 pub const PROP_PAYLOAD: usize = 16;
 /// Largest coordinate a prop position may have, in metres.
@@ -156,7 +164,77 @@ pub static FACETS: &[FacetSpec] = &[
         reassert: false,
         validate: validate_prop,
     },
+    FacetSpec {
+        id: FACET_PED_ANIM,
+        name: "ped.anim",
+        target: TargetKind::Player,
+        kind: FacetKind::State,
+        merge: Merge::Replace,
+        authority: Authority::SelfPlayer,
+        max_bytes: (14 + 2 * ANIM_NAME_MAX) as u16,
+        max_subs: 1,
+        min_interval_ms: 0,
+        budget_bps: 1024,
+        reassert: false,
+        validate: validate_ped_anim,
+    },
 ];
+
+/// `ped.anim` value: what `TaskPlayAnim` was called with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PedAnim {
+    pub dict: String,
+    pub clip: String,
+    /// The engine's animation flag bits (loop, upper body, ...), passed through as given.
+    pub flags: u32,
+    /// -1 plays until stopped.
+    pub duration_ms: i32,
+    pub blend_in: f32,
+}
+
+impl PedAnim {
+    /// `flags u32 | duration_ms i32 | blend_in f32 | dict_len u8 dict | clip_len u8 clip`, LE.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(14 + self.dict.len() + self.clip.len());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.duration_ms.to_le_bytes());
+        out.extend_from_slice(&self.blend_in.to_le_bytes());
+        for name in [&self.dict, &self.clip] {
+            out.push(name.len().min(255) as u8);
+            out.extend_from_slice(name.as_bytes());
+        }
+        out
+    }
+
+    /// The value in `payload`, if it is well formed (names 1..=63 printable ASCII).
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        let word = |i: usize| -> Option<[u8; 4]> { payload.get(i..i + 4)?.try_into().ok() };
+        let flags = u32::from_le_bytes(word(0)?);
+        let duration_ms = i32::from_le_bytes(word(4)?);
+        let blend_in = f32::from_le_bytes(word(8)?);
+        let mut at = 12;
+        let mut name = || -> Option<String> {
+            let len = usize::from(*payload.get(at)?);
+            let bytes = payload.get(at + 1..at + 1 + len)?;
+            at += 1 + len;
+            ((1..=ANIM_NAME_MAX).contains(&len) && bytes.iter().all(|b| b.is_ascii_graphic()))
+                .then(|| String::from_utf8_lossy(bytes).into_owned())
+        };
+        let dict = name()?;
+        let clip = name()?;
+        (at == payload.len() && blend_in.is_finite() && duration_ms >= -1).then_some(Self {
+            dict,
+            clip,
+            flags,
+            duration_ms,
+            blend_in,
+        })
+    }
+}
+
+fn validate_ped_anim(sub: u16, payload: &[u8]) -> bool {
+    sub == 0 && PedAnim::decode(payload).is_some()
+}
 
 /// `world.prop` payload: model hash, then x, y, z (all little endian).
 pub fn encode_prop(model: u32, pos: [f32; 3]) -> Vec<u8> {
@@ -330,6 +408,51 @@ mod tests {
         d.payload = encode_prop(7, [0.0, 30_000.0, 0.0]);
         assert!(!s.accepts(&d));
         d.payload.truncate(12);
+        assert!(!s.accepts(&d));
+    }
+
+    #[test]
+    fn ped_anim_roundtrips_and_rejects_bad_names() {
+        let s = spec(FACET_PED_ANIM).unwrap();
+        let anim = PedAnim {
+            dict: "amb@world_human_smoking@male@idle_a".into(),
+            clip: "idle_c".into(),
+            flags: 49,
+            duration_ms: -1,
+            blend_in: 8.0,
+        };
+        let mut d = FacetDelta {
+            target: FacetTarget::Player(PlayerId(4)),
+            facet: FACET_PED_ANIM,
+            sub: 0,
+            epoch: 0,
+            seq: 1,
+            payload: anim.encode(),
+        };
+        assert_eq!(PedAnim::decode(&d.payload), Some(anim.clone()));
+        assert!(s.accepts(&d));
+        let longest = PedAnim {
+            dict: "d".repeat(ANIM_NAME_MAX),
+            clip: "c".repeat(ANIM_NAME_MAX),
+            ..anim.clone()
+        };
+        d.payload = longest.encode();
+        assert!(s.accepts(&d), "the longest names fit the row");
+        for bad in [
+            PedAnim { dict: String::new(), ..anim.clone() },
+            PedAnim { clip: "a b".into(), ..anim.clone() },
+            PedAnim { dict: "d".repeat(ANIM_NAME_MAX + 1), ..anim.clone() },
+            PedAnim { duration_ms: -2, ..anim.clone() },
+            PedAnim { blend_in: f32::NAN, ..anim.clone() },
+        ] {
+            assert!(PedAnim::decode(&bad.encode()).is_none(), "{bad:?}");
+        }
+        let mut trailing = anim.encode();
+        trailing.push(0);
+        assert!(PedAnim::decode(&trailing).is_none());
+        d.payload = Vec::new();
+        assert!(s.accepts(&d), "empty is the stop");
+        d.target = FacetTarget::Entity(crate::types::NetEntityId(1));
         assert!(!s.accepts(&d));
     }
 

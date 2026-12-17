@@ -1156,6 +1156,88 @@ fn v4_broken_props_reach_the_bucket_replay_late_and_reset_on_bucket_change() {
 }
 
 #[test]
+fn v4_ped_anim_is_self_only_relays_in_scope_and_replays_on_scope_enter() {
+    use americasm_proto::facet::{FACET_PED_ANIM, FacetDelta, FacetTarget, PedAnim};
+
+    let tmp = unique_temp_dir("v4_ped_anim");
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        onesync_population_mode: OneSyncPopulationMode::Infinity,
+        resources_dir: tmp.join("resources"),
+        pcap_dir: tmp.join("netdumps"),
+        backup_dir: tmp.join("backups"),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr();
+
+    let mut actor = connect_client(&mut server, addr, "AnimActor");
+    let mut near = connect_client(&mut server, addr, "AnimNear");
+    let mut far = connect_client(&mut server, addr, "AnimFar");
+    negotiate_v3(&mut server, &mut actor);
+    negotiate_v3(&mut server, &mut near);
+    negotiate_v3(&mut server, &mut far);
+    let actor_pid = actor.local_player_id().expect("actor pid");
+    let far_pid = far.local_player_id().expect("far pid");
+    for (c, x) in [(&mut actor, 0.0), (&mut near, 20.0), (&mut far, 900.0)] {
+        let _ = c.send_local_state(&PlayerState {
+            pos: [x, 0.0, 10.0],
+            seq: 1,
+            ..PlayerState::default()
+        });
+    }
+    let _ = step_pair(&mut server, &mut [&mut actor, &mut near, &mut far], 30, 5);
+
+    let target = FacetTarget::Player(actor_pid);
+    let anim = |payload: Vec<u8>| FacetDelta {
+        target,
+        facet: FACET_PED_ANIM,
+        sub: 0,
+        epoch: 0,
+        seq: 0,
+        payload,
+    };
+    let smoking = PedAnim {
+        dict: "amb@world_human_smoking@male@idle_a".into(),
+        clip: "idle_c".into(),
+        flags: 49,
+        duration_ms: -1,
+        blend_in: 8.0,
+    };
+    actor
+        .send_facets(vec![anim(smoking.encode())])
+        .expect("send anim");
+    let _ = step_pair(&mut server, &mut [&mut actor, &mut near, &mut far], 30, 5);
+    let got = near.facet_subs(target, FACET_PED_ANIM);
+    assert_eq!(got.len(), 1, "in-scope peer gets the animation");
+    assert_eq!(PedAnim::decode(got[0].1), Some(smoking.clone()));
+    assert!(far.facet_rev(target, FACET_PED_ANIM).is_none(), "out of scope");
+
+    // Nobody can set or stop another player's animation.
+    let _ = near.send_facets(vec![anim(Vec::new())]);
+    let _ = step_pair(&mut server, &mut [&mut actor, &mut near, &mut far], 20, 5);
+
+    server.grant_anticheat_teleport_grace(far_pid, [25.0, 0.0, 10.0], Instant::now());
+    let _ = far.send_local_state(&PlayerState {
+        pos: [25.0, 0.0, 10.0],
+        seq: 2,
+        ..PlayerState::default()
+    });
+    let _ = step_pair(&mut server, &mut [&mut actor, &mut near, &mut far], 35, 5);
+    let late = far.facet_subs(target, FACET_PED_ANIM);
+    assert_eq!(late.len(), 1, "a viewer coming into scope catches up");
+    assert_eq!(PedAnim::decode(late[0].1), Some(smoking));
+
+    actor.send_facets(vec![anim(Vec::new())]).expect("stop");
+    let _ = step_pair(&mut server, &mut [&mut actor, &mut near, &mut far], 30, 5);
+    assert!(near.facet_subs(target, FACET_PED_ANIM).is_empty(), "stop reaches viewers");
+    assert!(far.facet_subs(target, FACET_PED_ANIM).is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn v3_slim_seated_snapshot_hydrates_and_preserves_2_0_crossplay() {
     let tmp = unique_temp_dir("v3_slim_seated");
     let cfg = ServerConfig {
