@@ -12,6 +12,8 @@
 - **Dying and respawning.** A player revived by an admin or another resource is no longer sent to the hospital later by the old timer, and their next death shows the downed screen again.
 - **Crashes.** Fixed a crash when a car you were sitting in was deleted (for example with `/dv`).
 - **Quitting.** Fixed a case where closing the server browser or using `quit` or `storymode` in F8 could leave the game running in the background.
+- **Scripts that sometimes failed.** Client scripts now call game functions reliably. Before, many direct game calls from scripts failed without an error after the first few seconds, which made some features work only some of the time.
+- **Anonymous bug reports.** The launcher asks once whether to send anonymous reports when the game or a script breaks. A report holds the error, the last two minutes of the log, the resources in use and basic PC facts, with no name, IP address or server address. Turn it on or off any time in Settings under Help.
 
 ## Server owners
 
@@ -39,8 +41,11 @@
 ## Dependencies
 
 - Building from source now requires Rust 1.89 or newer. The server uses `rusqlite` 0.41. Radio streams use `symphonia` for audio and `png` for station icons.
+- Updated `mlua` to 0.12, `ed25519-dalek` to 3, `windows` and `windows-numerics` to 0.101 and `serde` to 1.0.230. Lua now refuses a number with a fraction (such as `1.5`) where a whole number is required, instead of rounding it.
 
 ## Known issues
+
+- **Bug reports from NUI pages.** Errors inside in-game NUI pages are not yet included in bug reports.
 
 - **Startup crashes.** This release includes an attempted fix for a crash while loading the world. Please report it if it happens again.
 - **Armor.** Scripts cannot yet give armor to a player who wears no armor pieces.
