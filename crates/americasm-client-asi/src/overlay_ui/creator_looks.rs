@@ -49,6 +49,7 @@ fn encode(d: CreatorAppearanceDraft) -> String {
 }
 
 fn decode(code: &str) -> Option<CreatorAppearanceDraft> {
+    let code = code.trim();
     if code.len() >= crate::overlay_input::MAX_CLIPBOARD_PASTE_LEN {
         return None;
     }
@@ -169,6 +170,7 @@ impl StandaloneOverlayUi {
 
     fn import_look(&mut self, code: &str, action: LookAction) -> Option<OverlayCommand> {
         self.look_book.status = "Invalid look code";
+        let code = code.trim();
         let source = decode(code)?;
         if !self.allowed_look(source.ped_model) {
             self.look_book.status = "Character unavailable on this server";
@@ -386,6 +388,21 @@ mod tests {
         for slot in 1..=2 {
             std::fs::remove_file(reopened.look_book.path(slot).unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn creator_look_accepts_code_with_trailing_newline() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.open_character_creator("Robin");
+        ui.apply_default_starter_outfit();
+        ui.creator_appearance.body_belly = Some(0.25);
+        ui.sync_creator_wardrobe_hashes();
+        let with_newline = format!("{}\n", encode(ui.creator_appearance));
+        let mut other = StandaloneOverlayUi::new("");
+        other.open_character_creator("Alex");
+        assert!(other.import_look(&with_newline, LookAction::Paste).is_some());
+        assert_eq!(other.creator_appearance, ui.creator_appearance);
+        assert!(decode(&with_newline).is_some());
     }
 
     #[test]
