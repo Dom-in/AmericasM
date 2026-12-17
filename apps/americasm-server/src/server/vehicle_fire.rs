@@ -1,7 +1,13 @@
 use super::*;
 use americasm_proto::vehicle_ext::veh_status::WRECKED;
 
-const BURN_TIME: Duration = Duration::from_secs(5);
+fn burn_time(value: Option<&str>) -> Duration {
+    let seconds = value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(5);
+    Duration::from_secs(u64::from(seconds))
+}
 
 impl Server {
     pub(super) fn report_vehicle_fire(
@@ -33,7 +39,8 @@ impl Server {
         }
         if self.set_vehicle_fire(id, burning) {
             if burning {
-                self.vehicle_fire_deadlines.insert(id, now + BURN_TIME);
+                let duration = burn_time(self.get_convar("vehicle_burn_seconds").as_deref());
+                self.vehicle_fire_deadlines.insert(id, now + duration);
             } else {
                 self.vehicle_fire_deadlines.remove(&id);
             }
@@ -117,4 +124,12 @@ impl Server {
             }
         }
     }
+}
+
+#[test]
+fn vehicle_fire_duration_accepts_positive_seconds_and_defaults_to_five() {
+    for value in [None, Some("0"), Some("invalid"), Some("-1")] {
+        assert_eq!(burn_time(value), Duration::from_secs(5));
+    }
+    assert_eq!(burn_time(Some("12")), Duration::from_secs(12));
 }
