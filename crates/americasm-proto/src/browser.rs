@@ -693,6 +693,15 @@ pub fn parse_verified_endpoints_json(text: &str) -> Vec<String> {
 
 /// Parses a JSON array of [`ServerListing`]s returned by `GET /v1/servers`.
 pub fn parse_server_listings_json(text: &str) -> Result<Vec<ServerListing>, String> {
+    parse_server_listings_with_links(text, |_| None)
+}
+
+/// Clients that support private listings can supply a validator for public join URLs.
+/// Other clients keep the empty endpoint and never pass a URL to a socket.
+pub fn parse_server_listings_with_links(
+    text: &str,
+    accept_link: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<ServerListing>, String> {
     let mut p = JsonReader::new(text);
     p.skip_ws();
     p.expect('[')?;
@@ -708,6 +717,8 @@ pub fn parse_server_listings_json(text: &str) -> Result<Vec<ServerListing>, Stri
         let mut server_id = String::new();
         let mut name = String::new();
         let mut endpoint = String::new();
+        let mut join_url = None;
+        let mut private = false;
         let mut profile = ServerProfile::High;
         let mut players = 0u16;
         let mut max_players = 0u16;
@@ -732,6 +743,8 @@ pub fn parse_server_listings_json(text: &str) -> Result<Vec<ServerListing>, Stri
                     "server_id" => server_id = p.read_string()?,
                     "name" => name = p.read_string()?,
                     "endpoint" => endpoint = p.read_string()?,
+                    "join_url" => join_url = p.read_optional_string()?,
+                    "privacy" => private = p.read_bool()?,
                     "profile" => {
                         let s = p.read_string()?;
                         profile = s.parse::<ServerProfile>().map_err(|e| e.to_owned())?;
@@ -771,6 +784,9 @@ pub fn parse_server_listings_json(text: &str) -> Result<Vec<ServerListing>, Stri
         }
         if out.len() >= 4096 {
             return Err("too many server listings".to_owned());
+        }
+        if private {
+            endpoint = join_url.as_deref().and_then(&accept_link).unwrap_or_default();
         }
         let meta = ServerMetadata {
             icon_url,

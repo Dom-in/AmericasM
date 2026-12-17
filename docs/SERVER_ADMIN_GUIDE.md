@@ -269,7 +269,7 @@ A listed server sends a signed heartbeat every 30 seconds. After the first accep
 | `sv_description` | none | Plain text, up to 500 characters. |
 | `sv_website` | none | An `https://` website. |
 | `sv_discord` | none | An `https://discord.gg/<code>` invite. |
-| `sv_privacy` | `false` | Keeps the server's IP address and port off the public website and API. The console prints a join link (`https://americasm.tech/join/...`) to share instead. |
+| `sv_privacy` | `true` | Public listings show the join link printed in the console. Set `sv_privacy = false` to publish the IP address and port. |
 | `sv_privacy_player` | not set (names stay private) | `false` publishes the real player names on the website and API. Not set or `true`, the server only sends `Player` once per connected player, so names never leave it. The player count stays accurate. |
 | `sv_privacy_join_epoch` | `0` | Raise it to get a new join link. The old link stops working. |
 
@@ -283,7 +283,7 @@ sv_discord "https://discord.gg/example"
 sv_privacy true
 ```
 
-`sv_privacy` hides the address from the server list only. A player who joins still connects to the server directly and can see the address their game connected to.
+`sv_privacy` hides the address from casual scraping only. The join page obtains it from `POST /v1/join/<id>/connect` and players connect directly. Existing configurations with an explicit `false` still publish the address.
 
 If the server is running but the list shows it offline, check the console for the masterlist's answer:
 

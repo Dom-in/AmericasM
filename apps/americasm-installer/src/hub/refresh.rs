@@ -12,7 +12,7 @@ use americasm_browser::{
     CTA_LAN_PING_PORT, LanDiscoveryEntry, LanScanner, fetch_masterlist_servers,
 };
 use americasm_proto::{
-    DEFAULT_PUBLIC_MASTERLIST_URL, ServerListing, parse_server_listings_json,
+    DEFAULT_PUBLIC_MASTERLIST_URL, ServerListing,
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -361,7 +361,7 @@ pub fn fetch_masterlist_servers_and_trust(
                     2 * 1024 * 1024,
                     timeout,
                 ) && let Ok(body) = std::str::from_utf8(&bytes)
-                    && let Ok(listings) = parse_server_listings_json(body)
+                    && let Ok(listings) = super::catalog::directory_listings(body)
                 {
                     let trust = parse_masterlist_trust_json(body);
                     return Some((listings, trust));
