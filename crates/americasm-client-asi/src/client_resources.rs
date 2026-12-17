@@ -2072,6 +2072,16 @@ impl ClientResourceManager {
                     "nui_mount_err",
                     &format!("resource={name} url={url} err={e}"),
                 );
+                if let americasm_nui::NuiError::FrameLimitExceeded { max } = e {
+                    crate::overlay_d3d12::push_console_log(crate::dev_console::format_line(
+                        crate::dev_console::LogLevel::Warning,
+                        &name,
+                        &format!(
+                            "no NUI page: this server allows {max} NUI pages at once. \
+                             The server owner can raise it with `setr nui_max_frames <1-256>`."
+                        ),
+                    ));
+                }
             }
         }
 

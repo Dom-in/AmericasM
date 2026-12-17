@@ -12162,6 +12162,21 @@ fn run_script_tick_inner(paused: bool) {
                     _ => true,
                 };
                 crate::vehicle_radio::set_enabled(radio_on);
+                // The server's NUI page limit (`setr nui_max_frames`), default 64.
+                if let Some(americasm_proto::state_bag::BagValue::Str(s)) = rt_ref
+                    .transport
+                    .state_bags()
+                    .get(americasm_proto::state_bag::BagTarget::Global, "__convar:nui_max_frames")
+                    && let Ok(n) = s.trim().parse::<usize>()
+                    && rt_ref.resources.nui_mut().max_frames()
+                        != n.clamp(
+                            *americasm_nui::NUI_FRAME_LIMIT_RANGE.start(),
+                            *americasm_nui::NUI_FRAME_LIMIT_RANGE.end(),
+                        )
+                {
+                    let set = rt_ref.resources.nui_mut().set_max_frames(n);
+                    crate::diag_log::log("nui_max_frames", &format!("server={n} limit={set}"));
+                }
                 // Streamer Mode keeps the car radio quiet on purpose: neither share nor follow.
                 if !rt_ref.car_radio_suppressor.is_suppressed() {
                     rt_ref.world_sync.sync_vehicle_radio(

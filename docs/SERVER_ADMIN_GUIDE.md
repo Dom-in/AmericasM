@@ -122,6 +122,8 @@ set vehicle_burn_seconds 5
 setr sync_projectiles true
 # Car radio sync for players (on by default)
 setr vehicle_radio true
+# How many resource NUI pages a player loads at once (1-256, default 64)
+setr nui_max_frames 64
 ```
 
 Set `vehicle_fire_copies` to `false` with `setr` to skip fire calls on remote copies.
