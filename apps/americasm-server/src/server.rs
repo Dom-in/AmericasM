@@ -17851,11 +17851,14 @@ impl Server {
                         .unwrap_or_default();
                     let mut replay = Vec::new();
                     for &ent_id in &delta.entered {
-                        if (ent_id & PLAYER_SCOPE_TAG) == 0 {
-                            replay.extend(self.facets.replay(
-                                americasm_proto::facet::FacetTarget::Entity(NetEntityId(ent_id)),
-                            ));
-                        }
+                        let target = if (ent_id & PLAYER_SCOPE_TAG) == 0 {
+                            americasm_proto::facet::FacetTarget::Entity(NetEntityId(ent_id))
+                        } else if let Ok(raw) = u16::try_from(ent_id & !PLAYER_SCOPE_TAG) {
+                            americasm_proto::facet::FacetTarget::Player(PlayerId(raw))
+                        } else {
+                            continue;
+                        };
+                        replay.extend(self.facets.replay(target));
                     }
                     replay.retain(|d| {
                         americasm_proto::facet::spec(d.facet).is_some_and(|spec| {
@@ -19672,8 +19675,10 @@ impl Server {
                 malformed = true;
                 continue;
             }
-            // ponytail: LeaseOwner on vehicles and Nearby on props have 4.0 users; others are refused.
+            // ponytail: LeaseOwner on vehicles, Nearby on props and SelfPlayer have 4.0 users;
+            // others are refused.
             let allowed = match (spec.authority, d.target) {
+                (Authority::SelfPlayer, FacetTarget::Player(pid)) => pid == sender_id,
                 (Authority::LeaseOwner, FacetTarget::Entity(net_id)) => {
                     self.entity_authority.vehicle(net_id).is_some()
                         && self.entity_authority.bucket_of(net_id) == bucket
@@ -19727,7 +19732,7 @@ impl Server {
                             c.is_bag_target_in_scope(BagTarget::Entity(net_id))
                         }
                         FacetTarget::World(_) => true,
-                        FacetTarget::Player(_) => false,
+                        FacetTarget::Player(pid) => c.is_bag_target_in_scope(BagTarget::Player(pid)),
                     })
                     .cloned()
                     .collect();
@@ -19777,6 +19782,8 @@ impl Server {
     fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
         self.explosion_guard.forget_player(client_id.raw());
         self.facets.forget_sender(client_id);
+        self.facets
+            .drop_target(americasm_proto::facet::FacetTarget::Player(client_id));
         self.world_facets_sent.remove(&client_id);
         for store in self.world_facets.values_mut() {
             store.forget_sender(client_id);

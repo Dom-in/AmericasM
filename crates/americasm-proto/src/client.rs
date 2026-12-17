@@ -3418,6 +3418,10 @@ impl ClientTransport {
                     self.retired_pose_ticks.insert(player_id, tick);
                 }
                 self.pending_snapshot_seen.remove(&player_id);
+                // The server replays a player's facets when they come back into view.
+                self.facets.retain(|(target, _), _| {
+                    *target != crate::facet::FacetTarget::Player(player_id)
+                });
                 // A routing-bucket hop is not a disconnect: the server never replays player bags
                 // on return, so keep appearance/health/downed instead of wiping them.
                 let departure = if reason == "routing_bucket" {
@@ -3619,6 +3623,10 @@ impl ClientTransport {
                                     self.vehicle_extended.remove(&net_id);
                                     Self::drop_entity_facets(&mut self.facets, net_id);
                                     self.entity_owner_epochs.remove(&net_id);
+                                } else if let BagTarget::Player(pid) = target {
+                                    self.facets.retain(|(t, _), _| {
+                                        *t != crate::facet::FacetTarget::Player(pid)
+                                    });
                                 }
                             }
                         }
