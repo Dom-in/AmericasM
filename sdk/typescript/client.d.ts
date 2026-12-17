@@ -139,7 +139,7 @@ declare function Notify(this: void, notice: string | AmericasmNotice): void;
 /**
  * Registers a client Lua handler invoked when this resource's sandboxed NUI page posts a callback (drained <= 8/tick inside the client tick watchdog budget; auto-disposed on stop/restart).
  * @param name - Callback identifier (`[a-zA-Z0-9_:-]`, 1..=64 bytes).
- * @param handler - Lua handler receiving parsed JSON payload and reply callback `cb(table)`.
+ * @param handler - Lua handler receiving the parsed JSON payload and the reply callback `cb(table)`. Call `cb` once, now or later (for example after a server reply); the page's `fetch` waits for it. If `cb` is never called, the page gets `{}` once `cb` is collected. With callback strict mode on (the default, `[nui] callback_strict_mode`), only this resource's own page can call it; other pages get HTTP 403 with an empty body.
  */
 declare function RegisterNUICallback(
   this: void,
@@ -1005,6 +1005,65 @@ declare function SetDuiWorldQuad(this: void, dui: number, x1: number, y1: number
  * @param dui - DUI id from CreateDui.
  */
 declare function ClearDuiWorldQuad(this: void, dui: number): void;
+
+/**
+ * Moves the mouse over a DUI page of this resource, in the page's own pixels (pointer and mouse move events in the page). The DUI id or its GetDuiHandle string.
+ * @param dui - DUI id from CreateDui.
+ * @param x - Page x in CSS pixels.
+ * @param y - Page y in CSS pixels.
+ */
+declare function SendDuiMouseMove(this: void, dui: number, x: number, y: number): void;
+
+/**
+ * Presses a mouse button over a DUI page of this resource at the last SendDuiMouseMove position.
+ * @param dui - DUI id from CreateDui.
+ * @param button - 'left' (default), 'middle' or 'right'.
+ */
+declare function SendDuiMouseDown(this: void, dui: number, button?: string): void;
+
+/**
+ * Releases a mouse button over a DUI page of this resource (a down then up makes a click).
+ * @param dui - DUI id from CreateDui.
+ * @param button - 'left' (default), 'middle' or 'right'.
+ */
+declare function SendDuiMouseUp(this: void, dui: number, button?: string): void;
+
+/**
+ * Scrolls the mouse wheel over a DUI page of this resource, in pixels.
+ * @param dui - DUI id from CreateDui.
+ * @param deltaY - Vertical scroll in pixels (positive scrolls down).
+ * @param deltaX - Horizontal scroll in pixels.
+ */
+declare function SendDuiMouseWheel(this: void, dui: number, deltaY: number, deltaX?: number): void;
+
+/**
+ * Draws one textured world triangle this tick. Only DUI textures for now: two triangles of the same texture whose texture coordinates together reach the four page corners show the page on that quad, projected with the live camera (the page follows the texture coordinates, so a mirrored mesh still reads the right way). Call both triangles every tick (Wait(0) loop). Drawn over the world (no depth test yet).
+ * @param x1 - Vertex 1 world X.
+ * @param y1 - Vertex 1 world Y.
+ * @param z1 - Vertex 1 world Z.
+ * @param x2 - Vertex 2 world X.
+ * @param y2 - Vertex 2 world Y.
+ * @param z2 - Vertex 2 world Z.
+ * @param x3 - Vertex 3 world X.
+ * @param y3 - Vertex 3 world Y.
+ * @param z3 - Vertex 3 world Z.
+ * @param r - Red (ignored).
+ * @param g - Green (ignored).
+ * @param b - Blue (ignored).
+ * @param a - Alpha (ignored).
+ * @param txd - Texture dictionary.
+ * @param name - Texture name.
+ * @param u1 - Vertex 1 texture U (0..1).
+ * @param v1 - Vertex 1 texture V (0..1).
+ * @param w1 - Vertex 1 texture W (ignored).
+ * @param u2 - Vertex 2 texture U (0..1).
+ * @param v2 - Vertex 2 texture V (0..1).
+ * @param w2 - Vertex 2 texture W (ignored).
+ * @param u3 - Vertex 3 texture U (0..1).
+ * @param v3 - Vertex 3 texture V (0..1).
+ * @param w3 - Vertex 3 texture W (ignored).
+ */
+declare function DrawSpritePoly(this: void, x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, x3: number, y3: number, z3: number, r: number, g: number, b: number, a: number, txd: string, name: string, u1: number, v1: number, w1: number, u2: number, v2: number, w2: number, u3: number, v3: number, w3: number): void;
 
 /**
  * Font of the next drawn text. Font ids map to the overlay's fonts: 0 Chalet London -> Segoe UI, 1 House Script -> Outfit, 2 monospace -> Consolas, 4 Chalet Comprime -> Segoe UI semibold, 7 Pricedown -> Outfit extra bold, others -> Segoe UI. Text state applies to the next `EndTextCommandDisplayText` and then goes back to the defaults (font 0, scale 0.35, white, left, no outline or shadow).

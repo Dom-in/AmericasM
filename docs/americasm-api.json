@@ -1,7 +1,7 @@
 {
   "counts": {
     "events": 26,
-    "functions": 262,
+    "functions": 267,
     "natives": 2116,
     "resources": 41
   },
@@ -3075,7 +3075,7 @@
           "type": "string"
         },
         {
-          "description": "Lua handler receiving parsed JSON payload and reply callback `cb(table)`.",
+          "description": "Lua handler receiving the parsed JSON payload and the reply callback `cb(table)`. Call `cb` once, now or later (for example after a server reply); the page's `fetch` waits for it. If `cb` is never called, the page gets `{}` once `cb` is collected. With callback strict mode on (the default, `[nui] callback_strict_mode`), only this resource's own page can call it; other pages get HTTP 403 with an empty body.",
           "name": "handler",
           "type": "fun(data: table, cb: fun(reply: any))"
         }
@@ -4861,6 +4861,226 @@
       "returns": "nil",
       "side": "client",
       "summary": "Stops showing a DUI on its world quad."
+    },
+    {
+      "category": "DUI",
+      "example": "SendDuiMouseMove(dui, 320, 180)",
+      "name": "SendDuiMouseMove",
+      "params": [
+        {
+          "description": "DUI id from CreateDui.",
+          "name": "dui",
+          "type": "integer"
+        },
+        {
+          "description": "Page x in CSS pixels.",
+          "name": "x",
+          "type": "integer"
+        },
+        {
+          "description": "Page y in CSS pixels.",
+          "name": "y",
+          "type": "integer"
+        }
+      ],
+      "returns": "nil",
+      "side": "client",
+      "summary": "Moves the mouse over a DUI page of this resource, in the page's own pixels (pointer and mouse move events in the page). The DUI id or its GetDuiHandle string."
+    },
+    {
+      "category": "DUI",
+      "example": "SendDuiMouseDown(dui, 'left')",
+      "name": "SendDuiMouseDown",
+      "params": [
+        {
+          "description": "DUI id from CreateDui.",
+          "name": "dui",
+          "type": "integer"
+        },
+        {
+          "description": "'left' (default), 'middle' or 'right'.",
+          "name": "button?",
+          "type": "string"
+        }
+      ],
+      "returns": "nil",
+      "side": "client",
+      "summary": "Presses a mouse button over a DUI page of this resource at the last SendDuiMouseMove position."
+    },
+    {
+      "category": "DUI",
+      "example": "SendDuiMouseUp(dui, 'left')",
+      "name": "SendDuiMouseUp",
+      "params": [
+        {
+          "description": "DUI id from CreateDui.",
+          "name": "dui",
+          "type": "integer"
+        },
+        {
+          "description": "'left' (default), 'middle' or 'right'.",
+          "name": "button?",
+          "type": "string"
+        }
+      ],
+      "returns": "nil",
+      "side": "client",
+      "summary": "Releases a mouse button over a DUI page of this resource (a down then up makes a click)."
+    },
+    {
+      "category": "DUI",
+      "example": "SendDuiMouseWheel(dui, 120)",
+      "name": "SendDuiMouseWheel",
+      "params": [
+        {
+          "description": "DUI id from CreateDui.",
+          "name": "dui",
+          "type": "integer"
+        },
+        {
+          "description": "Vertical scroll in pixels (positive scrolls down).",
+          "name": "deltaY",
+          "type": "integer"
+        },
+        {
+          "description": "Horizontal scroll in pixels.",
+          "name": "deltaX?",
+          "type": "integer"
+        }
+      ],
+      "returns": "nil",
+      "side": "client",
+      "summary": "Scrolls the mouse wheel over a DUI page of this resource, in pixels."
+    },
+    {
+      "category": "DUI",
+      "example": "DrawSpritePoly(tl.x, tl.y, tl.z, tr.x, tr.y, tr.z, br.x, br.y, br.z, 255, 255, 255, 255, 'my_tv', 'screen', 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0)",
+      "name": "DrawSpritePoly",
+      "params": [
+        {
+          "description": "Vertex 1 world X.",
+          "name": "x1",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 1 world Y.",
+          "name": "y1",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 1 world Z.",
+          "name": "z1",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 2 world X.",
+          "name": "x2",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 2 world Y.",
+          "name": "y2",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 2 world Z.",
+          "name": "z2",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 3 world X.",
+          "name": "x3",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 3 world Y.",
+          "name": "y3",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 3 world Z.",
+          "name": "z3",
+          "type": "number"
+        },
+        {
+          "description": "Red (ignored).",
+          "name": "r",
+          "type": "integer"
+        },
+        {
+          "description": "Green (ignored).",
+          "name": "g",
+          "type": "integer"
+        },
+        {
+          "description": "Blue (ignored).",
+          "name": "b",
+          "type": "integer"
+        },
+        {
+          "description": "Alpha (ignored).",
+          "name": "a",
+          "type": "integer"
+        },
+        {
+          "description": "Texture dictionary.",
+          "name": "txd",
+          "type": "string"
+        },
+        {
+          "description": "Texture name.",
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "description": "Vertex 1 texture U (0..1).",
+          "name": "u1",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 1 texture V (0..1).",
+          "name": "v1",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 1 texture W (ignored).",
+          "name": "w1",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 2 texture U (0..1).",
+          "name": "u2",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 2 texture V (0..1).",
+          "name": "v2",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 2 texture W (ignored).",
+          "name": "w2",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 3 texture U (0..1).",
+          "name": "u3",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 3 texture V (0..1).",
+          "name": "v3",
+          "type": "number"
+        },
+        {
+          "description": "Vertex 3 texture W (ignored).",
+          "name": "w3",
+          "type": "number"
+        }
+      ],
+      "returns": "nil",
+      "side": "client",
+      "summary": "Draws one textured world triangle this tick. Only DUI textures for now: two triangles of the same texture whose texture coordinates together reach the four page corners show the page on that quad, projected with the live camera (the page follows the texture coordinates, so a mirrored mesh still reads the right way). Call both triangles every tick (Wait(0) loop). Drawn over the world (no depth test yet)."
     },
     {
       "category": "Drawing",
