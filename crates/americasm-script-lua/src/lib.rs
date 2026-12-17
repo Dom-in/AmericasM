@@ -17,7 +17,9 @@ mod blip_lua;
 mod hash_literals;
 mod natives_lua;
 mod discord_lua;
+mod gearbox_lua;
 mod ped_audio_lua;
+pub use gearbox_lua::{GearboxState, MAX_GEAR_RATIO, VehicleGearboxHost};
 pub use natives_lua::{
     EntityHandles, NativeArg, NativeHost, NativeLookup, NativeResult, PromptTextHost,
     calling_resource, pack_args, slot_f32, slots_vector,
@@ -417,6 +419,7 @@ struct BridgeState {
     kvp_bridge: Arc<dyn KvpBridge>,
     ground_probe: Option<GroundProbe>,
     screen_effects: Option<Arc<dyn ScreenEffectHost>>,
+    gearbox: Option<Arc<dyn VehicleGearboxHost>>,
     native_host: Option<NativeHost>,
     prompt_text_host: Option<PromptTextHost>,
     native_lookup: Option<NativeLookup>,
@@ -519,6 +522,7 @@ impl Default for BridgeState {
             kvp_bridge: Arc::new(InMemoryKvpStore::default()),
             ground_probe: None,
             screen_effects: None,
+            gearbox: None,
             native_host: None,
             prompt_text_host: None,
             native_lookup: None,
@@ -3689,6 +3693,8 @@ impl LuaScriptRuntime {
             self.install_discord_presence(&globals, lua, &res_arc)?;
             // 8f. Audio streams and the game's radio: `PlayAudioStream`, `GetPlayerRadioState`.
             self.install_audio_streams(&globals, lua, &res_arc)?;
+            // 8f. A car's gearbox: `GetVehicleGear`, `SetVehicleGearRatio` and friends.
+            self.install_gearbox(&globals, lua)?;
         }
         // 8c. The world clock and weather: `SetWorldTime`, `SetWorldWeather`, `FreezeWorldTime`
         //     (server only), `GetWorldTime`, `GetWorldWeather` (both sides).
