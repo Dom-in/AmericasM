@@ -922,6 +922,8 @@ enable_wanted_police true
 police_chatter false
 # Nearby players see temporary markers for thrown or fired items by default.
 # setr sync_projectiles false
+# Car radio sync for players.
+vehicle_radio false
 # Ambient story and world NPC encounters.
 enable_npc_encounters true
 # Ambient traffic and pedestrians (0.0 = empty, 1.0 = full).

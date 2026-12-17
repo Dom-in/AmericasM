@@ -120,6 +120,8 @@ setr vehicle_fire_copies true
 set vehicle_burn_seconds 5
 # Show nearby players a short-lived marker for thrown or fired items (default on)
 setr sync_projectiles true
+# Car radio sync for players (off unless you turn it on)
+setr vehicle_radio false
 ```
 
 Set `vehicle_fire_copies` to `false` with `setr` to skip fire calls on remote copies.

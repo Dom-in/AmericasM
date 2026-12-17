@@ -95,6 +95,10 @@ enable_wanted_police = true
 # (server.cfg: `setr police_chatter true`).
 police_chatter = false
 
+# Car radio sync for players. Off unless you turn it on
+# (server.cfg: `setr vehicle_radio true`).
+vehicle_radio = false
+
 # Enable or suppress ambient story/world NPC encounters.
 enable_npc_encounters = true
 
