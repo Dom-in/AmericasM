@@ -3437,6 +3437,20 @@ pub fn local_routing_bucket(
     }
 }
 
+/// A parked car the server gave `local_player_id` within reading range of `local_pos`: nobody
+/// in the driver seat, so its owner describes it (look, condition).
+fn is_owned_parked_nearby(
+    st: &VehicleState,
+    local_player_id: Option<PlayerId>,
+    local_pos: [f32; 3],
+) -> bool {
+    local_player_id.is_some_and(|pid| st.owner == pid)
+        && st.seat_occupants.iter().all(|&(seat, _)| seat != 0)
+        && dist_sq_3d(st.pos, local_pos)
+            <= crate::vehicle_condition::OWNED_READ_RADIUS_M
+                * crate::vehicle_condition::OWNED_READ_RADIUS_M
+}
+
 /// Selects a farthest unoccupied non-local remote vehicle to evict when at `MAX_REMOTE_VEHICLES`
 /// so approaching occupied vehicles are never blocked by distant parked cars (S08).
 #[allow(clippy::too_many_arguments)]
@@ -4239,11 +4253,7 @@ impl StandaloneWorldSync {
             ours.push((local_veh_net_id, ptr));
         }
         for (id, st) in remote_vehicles {
-            if local_player_id.is_some_and(|pid| st.owner == pid)
-                && st.seat_occupants.iter().all(|&(seat, _)| seat != 0)
-                && dist_sq_3d(st.pos, local_pos)
-                    <= crate::vehicle_condition::OWNED_READ_RADIUS_M
-                        * crate::vehicle_condition::OWNED_READ_RADIUS_M
+            if is_owned_parked_nearby(st, local_player_id, local_pos)
                 && !ours.iter().any(|&(oid, _)| oid == *id)
                 && let Some(rv) = self.vehicles.get(id)
             {
@@ -4269,11 +4279,11 @@ impl StandaloneWorldSync {
                 Some(BagValue::Bytes(b)) => Some(b.as_slice()),
                 _ => None,
             };
-            // A client script tuned the car we drive: its new look is shared again.
-            let tuned = local_drives
-                && id == local_veh_net_id
-                // SAFETY: live car the local player drives, on the script thread.
-                && unsafe { entity_ptr_to_native_guid(base, cv, ptr) }.is_some_and(look::take_tuned);
+            // A client script tuned a car of ours (driven, or parked and owned nearby): its new
+            // look is shared again, so others and late joiners see it without anyone driving it.
+            // SAFETY: live car of ours, on the script thread.
+            let tuned =
+                unsafe { entity_ptr_to_native_guid(base, cv, ptr) }.is_some_and(look::take_tuned);
             if !tuned && look::decode_look(existing.unwrap_or_default()).is_some() {
                 // Already described: our car is a copy like any other below.
                 continue;
@@ -21819,6 +21829,25 @@ mod layout_tests {
         });
         COMP40.store(std::ptr::null_mut(), Ordering::Relaxed);
         assert!(!unsafe { set_ped_config_flag_bit(base, &ext, valid_ped, 121, true) });
+    }
+
+    #[test]
+    fn a_parked_car_we_own_nearby_shares_its_tune_without_a_driver() {
+        let me = PlayerId(3);
+        let parked = VehicleState {
+            owner: me,
+            pos: [10.0, 0.0, 0.0],
+            seat_occupants: vec![(1, PlayerId(7))],
+            ..VehicleState::default()
+        };
+        assert!(is_owned_parked_nearby(&parked, Some(me), [0.0; 3]));
+        assert!(!is_owned_parked_nearby(&parked, None, [0.0; 3]));
+        let theirs = VehicleState { owner: PlayerId(7), ..parked.clone() };
+        assert!(!is_owned_parked_nearby(&theirs, Some(me), [0.0; 3]));
+        let driven = VehicleState { seat_occupants: vec![(0, PlayerId(7))], ..parked.clone() };
+        assert!(!is_owned_parked_nearby(&driven, Some(me), [0.0; 3]));
+        let far = [crate::vehicle_condition::OWNED_READ_RADIUS_M + 11.0, 0.0, 0.0];
+        assert!(!is_owned_parked_nearby(&parked, Some(me), far));
     }
 
     #[test]
