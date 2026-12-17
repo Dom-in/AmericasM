@@ -1899,6 +1899,55 @@ declare function DeleteServerVehicle(netId: number): boolean;
 declare function SetVehicleDirt(netId: number, level: number): boolean;
 
 /**
+ * [shared] The car a player sits in and the seat: (netId, seat), or (0, -1) when the player is on foot. Seat 0 is the driver.
+ * @param playerId The player; the local player when left out.
+ */
+declare function GetPlayerVehicle(playerId?: number): [number, number];
+
+/**
+ * [shared] The network ids of every car the script side knows about: on a client the cars in its snapshot, on the server every world car.
+ */
+declare function GetKnownVehicles(): number[];
+
+/**
+ * [shared] A car's tracked state by network id, or nil for an unknown car. Fields: model, x, y, z, heading, speed, occupants (seat to player id). From the flags the driver's client sends: lights (0 off or game-controlled normal, 1 low beam, 2 high beam: the game's real light state cannot be read, so the H key and script light calls are what is tracked), indicators ({left, right}, set by script calls and the three indicator keys) and engine_on (true unless a script called SetVehicleEngineOn(false)). A car known only from a player's report has no lights, indicators or engine_on (nil). gear (0 is reverse, 1 first, same as GetVehicleGear) is set on a client only, and only while the game has the car's gearbox awake. No rpm, no exact light state and no true neutral yet.
+ * @param netId The car's network id.
+ */
+declare function GetVehicleState(netId: number): Record<string, any> | null;
+
+/**
+ * [client] Sets the local player's seatbelt flag, shared with everyone through the player state bag (player:custom:seatbelt). Only a flag for dashboards and scripts: the game has no seatbelt physics. false when there is no local player.
+ * @param on Belted or not.
+ */
+declare function SetPlayerSeatbelt(on: boolean): boolean;
+
+/**
+ * [shared] The seatbelt flag set with SetPlayerSeatbelt; false when never set.
+ * @param playerId The player; the local player when left out.
+ */
+declare function GetPlayerSeatbelt(playerId?: number): boolean;
+
+/**
+ * [client] The street at a position. Gives two integers, the street name hash and the crossing street hash (0 for none). This build has no native that turns a hash into text, so match the hashes against a table of your own street names; zone names are not available yet.
+ * @param x World x.
+ * @param y World y.
+ * @param z World z.
+ */
+declare function GetStreetNameAtCoord(x: number, y: number, z: number): [number, number];
+
+/**
+ * [client] A ped's current stamina in the game's own units; divide by GetPedMaxStamina for a 0..1 bar.
+ * @param ped A ped handle, for example PlayerPedId().
+ */
+declare function GetPedStamina(ped: number | Record<string, any>): number;
+
+/**
+ * [client] A ped's maximum stamina in the game's own units.
+ * @param ped A ped handle, for example PlayerPedId().
+ */
+declare function GetPedMaxStamina(ped: number | Record<string, any>): number;
+
+/**
  * [client] The gear a car is in: 0 is reverse, 1 the first forward gear. nil for anything that is not a car with a gearbox, and for a parked car whose gearbox the game has not woken yet (one nobody has driven); every gearbox function answers nil or false for such a car until it moves.
  * @param vehicle Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
  */

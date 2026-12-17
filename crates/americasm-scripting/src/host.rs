@@ -254,6 +254,9 @@ pub struct ScriptVehicle {
     pub speed: f32,
     /// `(seat, player)`: seat 0 is the driver, 1 and up the passengers.
     pub occupants: Vec<(i8, PlayerId)>,
+    /// The car's [`americasm_proto::vehicle_flags`] as the server tracks them, or `None` for a car
+    /// only a player's own report told us about (those carry no light or engine state).
+    pub flags: Option<u16>,
 }
 
 /// Most vehicles handed to scripts per tick.
@@ -281,6 +284,7 @@ pub fn script_vehicles<'a>(
             heading: finite(heading_from_quat(st.rot_quat)),
             speed: speed_of(&st.vel),
             occupants: st.seat_occupants.iter().take(16).map(|&(s, p)| (s, p)).collect(),
+            flags: Some(st.flags),
         })
         .collect();
     let from_world = out.len();

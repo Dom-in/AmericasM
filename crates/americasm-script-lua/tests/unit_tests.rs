@@ -6564,6 +6564,7 @@ end)
                 heading: std::f32::consts::FRAC_PI_2,
                 speed: 12.5,
                 occupants: vec![(1, PlayerId(4)), (0, PlayerId(9))],
+                flags: None,
             }]
         } else {
             Vec::new()
@@ -6981,6 +6982,7 @@ end)
             heading: 0.0,
             speed: 5.0,
             occupants: vec![(0, PlayerId(7)), (1, PlayerId(8))],
+            flags: None,
         }],
         ..LocalPlayerSnapshot::default()
     };
@@ -7200,6 +7202,7 @@ end)
             heading: 0.0,
             speed: 0.0,
             occupants: vec![(-1, PlayerId(4))],
+            flags: None,
         }],
         ..LocalPlayerSnapshot::default()
     };
@@ -7612,6 +7615,67 @@ end)
     assert_eq!(get("walkerCar"), ScriptValue::Int(0));
     assert_eq!(get("driver"), ScriptValue::Int(3));
     assert_eq!(get("known"), ScriptValue::Int(2));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vehicle_state_reports_lights_indicators_engine_and_seatbelt() {
+    use americasm_proto::vehicle_flags as f;
+    use americasm_scripting::ScriptVehicle;
+
+    let (dir, bundle) = make_resource(
+        "dash_state",
+        "dash",
+        r#"
+exports("probe", function()
+    local a, b = GetVehicleState(7), GetVehicleState(8)
+    return {
+        lights = a.lights, left = a.indicators.left, right = a.indicators.right,
+        engine = a.engine_on,
+        bLights = b.lights == nil, bInd = b.indicators == nil, bEngine = b.engine_on == nil,
+        gear = a.gear == nil,
+        belt3 = GetPlayerSeatbelt(3), belt4 = GetPlayerSeatbelt(4),
+    }
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.sync_world_vehicles(vec![
+        ScriptVehicle {
+            net_id: 7,
+            flags: Some(f::HEADLIGHTS | f::HIGHBEAMS | f::INDICATOR_RIGHT | f::ENGINE_ON),
+            ..ScriptVehicle::default()
+        },
+        ScriptVehicle {
+            net_id: 8,
+            ..ScriptVehicle::default()
+        },
+    ]);
+    rt.sync_host_cache(
+        std::collections::HashMap::new(),
+        [(
+            BagTarget::Player(PlayerId(3)),
+            "player:custom:seatbelt".to_owned(),
+            BagValue::Bool(true),
+        )],
+    );
+    rt.load_resource(&bundle, &host).unwrap();
+    let m = match rt.call_export("dash", "probe", vec![], &host).unwrap() {
+        ScriptValue::Map(m) => m,
+        other => panic!("probe: {other:?}"),
+    };
+    let get = |k: &str| m.get(k).cloned().unwrap_or(ScriptValue::Null);
+    assert_eq!(get("lights"), ScriptValue::Int(2));
+    assert_eq!(get("left"), ScriptValue::Bool(false));
+    assert_eq!(get("right"), ScriptValue::Bool(true));
+    assert_eq!(get("engine"), ScriptValue::Bool(true));
+    // A car known only from a player's report has none of them.
+    for k in ["bLights", "bInd", "bEngine", "gear"] {
+        assert_eq!(get(k), ScriptValue::Bool(true), "{k}");
+    }
+    assert_eq!(get("belt3"), ScriptValue::Bool(true));
+    assert_eq!(get("belt4"), ScriptValue::Bool(false));
     let _ = fs::remove_dir_all(&dir);
 }
 

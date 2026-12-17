@@ -2386,6 +2386,54 @@ Authoritatively bans (persisted to ban list) and disconnects a connected player 
 BanPlayer(targetSrc, 'Banned by administrator')
 ```
 
+### `SetPlayerSeatbelt(on: boolean) -> boolean` (`client`)
+
+Sets the local player's seatbelt flag, shared with everyone through the player state bag (player:custom:seatbelt). Only a flag for dashboards and scripts: the game has no seatbelt physics. false when there is no local player.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `on` | `boolean` | Belted or not. |
+
+```lua
+SetPlayerSeatbelt(true)
+```
+
+### `GetPlayerSeatbelt(playerId: integer?) -> boolean` (`shared`)
+
+The seatbelt flag set with SetPlayerSeatbelt; false when never set.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer?` | The player; the local player when left out. |
+
+```lua
+if GetPlayerSeatbelt() then print('belted') end
+```
+
+### `GetPedStamina(ped: integer|table) -> number` (`client`)
+
+A ped's current stamina in the game's own units; divide by GetPedMaxStamina for a 0..1 bar.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ped` | `integer|table` | A ped handle, for example PlayerPedId(). |
+
+```lua
+local pct = GetPedStamina(ped) / GetPedMaxStamina(ped)
+```
+
+### `GetPedMaxStamina(ped: integer|table) -> number` (`client`)
+
+A ped's maximum stamina in the game's own units.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `ped` | `integer|table` | A ped handle, for example PlayerPedId(). |
+
+```lua
+local max = GetPedMaxStamina(PlayerPedId())
+```
+
 ## RPC
 
 ### `RegisterServerCallback(name: string, handler: fun(source: integer, ...: any): any) -> boolean` (`server`)
@@ -2756,6 +2804,38 @@ Sets a server vehicle's dirt level (0 clean to 15 filthy, clamped) and syncs it 
 SetVehicleDirt(netId, 0.0)
 ```
 
+### `GetPlayerVehicle(playerId: integer?) -> integer, integer` (`shared`)
+
+The car a player sits in and the seat: (netId, seat), or (0, -1) when the player is on foot. Seat 0 is the driver.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer?` | The player; the local player when left out. |
+
+```lua
+local netId, seat = GetPlayerVehicle()
+```
+
+### `GetKnownVehicles() -> integer[]` (`shared`)
+
+The network ids of every car the script side knows about: on a client the cars in its snapshot, on the server every world car.
+
+```lua
+for _, netId in ipairs(GetKnownVehicles()) do print(netId) end
+```
+
+### `GetVehicleState(netId: integer) -> table?` (`shared`)
+
+A car's tracked state by network id, or nil for an unknown car. Fields: model, x, y, z, heading, speed, occupants (seat to player id). From the flags the driver's client sends: lights (0 off or game-controlled normal, 1 low beam, 2 high beam: the game's real light state cannot be read, so the H key and script light calls are what is tracked), indicators ({left, right}, set by script calls and the three indicator keys) and engine_on (true unless a script called SetVehicleEngineOn(false)). A car known only from a player's report has no lights, indicators or engine_on (nil). gear (0 is reverse, 1 first, same as GetVehicleGear) is set on a client only, and only while the game has the car's gearbox awake. No rpm, no exact light state and no true neutral yet.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `netId` | `integer` | The car's network id. |
+
+```lua
+local s = GetVehicleState(netId); if s and s.indicators.left then print('left') end
+```
+
 ### `GetVehicleGear(vehicle: integer|table) -> integer?` (`client`)
 
 The gear a car is in: 0 is reverse, 1 the first forward gear. nil for anything that is not a car with a gearbox, and for a parked car whose gearbox the game has not woken yet (one nobody has driven); every gearbox function answers nil or false for such a car until it moves.
@@ -2983,6 +3063,20 @@ Whether the game's pause menu, map or settings screen is up (for example to hide
 
 ```lua
 if IsPauseMenuActive() then return end
+```
+
+### `GetStreetNameAtCoord(x: number, y: number, z: number) -> integer, integer` (`client`)
+
+The street at a position. Gives two integers, the street name hash and the crossing street hash (0 for none). This build has no native that turns a hash into text, so match the hashes against a table of your own street names; zone names are not available yet.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `x` | `number` | World x. |
+| `y` | `number` | World y. |
+| `z` | `number` | World z. |
+
+```lua
+local street, crossing = GetStreetNameAtCoord(x, y, z)
 ```
 
 ### `SetDoorState(doorHash: integer|string, locked: boolean, openRatio: number) -> boolean` (`server`)

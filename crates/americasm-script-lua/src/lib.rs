@@ -332,6 +332,9 @@ pub trait ScreenEffectHost: Send + Sync {
     fn set_death_look_wanted(&self, wanted: bool);
 }
 
+/// The player state bag key `SetPlayerSeatbelt` writes (a client may write its own `player:custom:*`).
+const SEATBELT_BAG_KEY: &str = "player:custom:seatbelt";
+
 /// A resource may inspect only its own accepted spawns. Motion ownership
 /// can migrate independently and never implies seat occupancy.
 struct ScriptVehicle {
@@ -4631,7 +4634,7 @@ impl LuaScriptRuntime {
                     else {
                         return Ok(Value::Nil);
                     };
-                    let t = lua.create_table_with_capacity(0, 7)?;
+                    let t = lua.create_table_with_capacity(0, 12)?;
                     // Model keys are 64-bit; the bits pass through as one integer.
                     t.set("model", v.model as i64)?;
                     t.set("x", f64::from(v.pos[0]))?;
@@ -4644,7 +4647,84 @@ impl LuaScriptRuntime {
                         seats.set(i64::from(*seat), i64::from(p.0))?;
                     }
                     t.set("occupants", seats)?;
+                    // Lights, indicators and engine, from the flags the driver's client sends. A
+                    // car known only from a player's report has none, so the keys stay nil.
+                    if let Some(flags) = v.flags {
+                        use americasm_proto::vehicle_flags as f;
+                        let lights = if flags & f::HIGHBEAMS != 0 {
+                            2
+                        } else {
+                            i64::from(flags & f::HEADLIGHTS != 0)
+                        };
+                        t.set("lights", lights)?;
+                        let indicators = lua.create_table_with_capacity(0, 2)?;
+                        indicators.set("left", flags & f::INDICATOR_LEFT != 0)?;
+                        indicators.set("right", flags & f::INDICATOR_RIGHT != 0)?;
+                        t.set("indicators", indicators)?;
+                        t.set("engine_on", flags & f::ENGINE_ON != 0)?;
+                    }
+                    // The gear, as `GetVehicleGear` reads it (client only, and only for a car the
+                    // game shows with a woken gearbox).
+                    let gearbox = br
+                        .gearbox
+                        .clone()
+                        .zip(br.entity_handles.vehicles.get(&v.net_id).copied());
+                    drop(br);
+                    if let Some((host, handle)) = gearbox
+                        && let Some(state) = host.read(handle)
+                    {
+                        t.set("gear", i64::from(state.gear))?;
+                    }
                     Ok(Value::Table(t))
+                })?,
+            )?;
+        }
+        // `SetPlayerSeatbelt(on)` (client) and `GetPlayerSeatbelt([playerId])`: a flag on the
+        // player's own state bag, for dashboards and scripts. The game has no seatbelt physics.
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            if self.side == ScriptSide::Client {
+                globals.set(
+                    "SetPlayerSeatbelt",
+                    lua.create_function(move |_, on: bool| {
+                        let mut br = bridge.lock_recover();
+                        let Some(id) = br.local_player.as_ref().map(|l| l.player_id) else {
+                            return Ok(false);
+                        };
+                        br.write_bag(
+                            &res,
+                            BagTarget::Player(id),
+                            SEATBELT_BAG_KEY,
+                            BagValue::Bool(on),
+                            true,
+                        );
+                        Ok(true)
+                    })?,
+                )?;
+            }
+        }
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetPlayerSeatbelt",
+                lua.create_function(move |_, pid: Option<i64>| {
+                    let br = bridge.lock_recover();
+                    let id = match pid {
+                        Some(raw) => match u16::try_from(raw) {
+                            Ok(id) => PlayerId(id),
+                            Err(_) => return Ok(false),
+                        },
+                        None => match br.local_player.as_ref() {
+                            Some(local) => local.player_id,
+                            None => return Ok(false),
+                        },
+                    };
+                    Ok(match br.get_bag(BagTarget::Player(id), SEATBELT_BAG_KEY) {
+                        Some(BagValue::Bool(b)) => *b,
+                        Some(BagValue::Int(i)) => *i != 0,
+                        _ => false,
+                    })
                 })?,
             )?;
         }

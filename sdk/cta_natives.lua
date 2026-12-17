@@ -1349,6 +1349,47 @@ function DeleteServerVehicle(netId) end
 ---@return boolean
 function SetVehicleDirt(netId, level) end
 
+--- [shared] The car a player sits in and the seat: (netId, seat), or (0, -1) when the player is on foot. Seat 0 is the driver.
+---@param playerId integer? The player; the local player when left out.
+---@return integer, integer
+function GetPlayerVehicle(playerId) end
+
+--- [shared] The network ids of every car the script side knows about: on a client the cars in its snapshot, on the server every world car.
+---@return integer[]
+function GetKnownVehicles() end
+
+--- [shared] A car's tracked state by network id, or nil for an unknown car. Fields: model, x, y, z, heading, speed, occupants (seat to player id). From the flags the driver's client sends: lights (0 off or game-controlled normal, 1 low beam, 2 high beam: the game's real light state cannot be read, so the H key and script light calls are what is tracked), indicators ({left, right}, set by script calls and the three indicator keys) and engine_on (true unless a script called SetVehicleEngineOn(false)). A car known only from a player's report has no lights, indicators or engine_on (nil). gear (0 is reverse, 1 first, same as GetVehicleGear) is set on a client only, and only while the game has the car's gearbox awake. No rpm, no exact light state and no true neutral yet.
+---@param netId integer The car's network id.
+---@return table?
+function GetVehicleState(netId) end
+
+--- [client] Sets the local player's seatbelt flag, shared with everyone through the player state bag (player:custom:seatbelt). Only a flag for dashboards and scripts: the game has no seatbelt physics. false when there is no local player.
+---@param on boolean Belted or not.
+---@return boolean
+function SetPlayerSeatbelt(on) end
+
+--- [shared] The seatbelt flag set with SetPlayerSeatbelt; false when never set.
+---@param playerId integer? The player; the local player when left out.
+---@return boolean
+function GetPlayerSeatbelt(playerId) end
+
+--- [client] The street at a position. Gives two integers, the street name hash and the crossing street hash (0 for none). This build has no native that turns a hash into text, so match the hashes against a table of your own street names; zone names are not available yet.
+---@param x number World x.
+---@param y number World y.
+---@param z number World z.
+---@return integer, integer
+function GetStreetNameAtCoord(x, y, z) end
+
+--- [client] A ped's current stamina in the game's own units; divide by GetPedMaxStamina for a 0..1 bar.
+---@param ped integer|table A ped handle, for example PlayerPedId().
+---@return number
+function GetPedStamina(ped) end
+
+--- [client] A ped's maximum stamina in the game's own units.
+---@param ped integer|table A ped handle, for example PlayerPedId().
+---@return number
+function GetPedMaxStamina(ped) end
+
 --- [client] The gear a car is in: 0 is reverse, 1 the first forward gear. nil for anything that is not a car with a gearbox, and for a parked car whose gearbox the game has not woken yet (one nobody has driven); every gearbox function answers nil or false for such a car until it moves.
 ---@param vehicle integer|table Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
 ---@return integer?
