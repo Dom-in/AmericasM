@@ -132,6 +132,14 @@ pub fn stop() {
     imp::stop();
 }
 
+// Hook for `crate::steam_identity` (player identifiers): the only addition to this module.
+/// Runs `f` with the open connection's ISteamClient, pipe and user, holding the connection so
+/// it cannot be closed meanwhile. `None` while no connection is open.
+#[cfg(all(windows, target_arch = "x86_64", not(test)))]
+pub(crate) fn with_connection<R>(f: impl FnOnce(usize, i32, i32) -> R) -> Option<R> {
+    imp::with_connection(f)
+}
+
 #[cfg(all(windows, target_arch = "x86_64", not(test)))]
 mod imp {
     use super::{
@@ -262,6 +270,13 @@ mod imp {
             }
             restore_env(SAVED_ENV.try_lock().ok());
         }
+    }
+
+    // Hook for `crate::steam_identity` (see `super::with_connection`).
+    pub(super) fn with_connection<R>(f: impl FnOnce(usize, i32, i32) -> R) -> Option<R> {
+        let slot = CONNECTION.lock().ok()?;
+        let conn = slot.as_ref()?;
+        Some(f(conn.client, conn.pipe, conn.user))
     }
 
     /// Puts back the environment saved by [`pin_app_env`], once (after the pipe is closed).
