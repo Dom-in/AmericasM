@@ -2759,7 +2759,7 @@ lib.progressBar({ label = "Brewing", duration = 1500, canCancel = true })
 lib.skillCheck({ "easy" }, { "E" })
 lib.notify({ title = "Shop", description = "Welcome", type = "success" })
 lib.showTextUI("Open Counter", { key = "E" })
-lib.inputDialog("Order", { { type = "number", label = "Qty", default = 1 } })
+GlobalState.v21_dialog_id = lib.inputDialog("Order", { { type = "number", label = "Qty", default = 1 } })
 "#,
     )
     .unwrap();
@@ -2806,6 +2806,10 @@ lib.inputDialog("Order", { { type = "number", label = "Qty", default = 1 } })
         out_msgs.iter().any(|m| m.contains("\"openInputDialog\"")),
         "lib.inputDialog must emit openInputDialog NUI payload"
     );
+    let Some(BagValue::Int(dialog_id)) = mgr.get_state_bag(BagTarget::Global, "v21_dialog_id")
+    else {
+        panic!("missing Order dialog id");
+    };
     assert!(mgr.nui().focus().has_focus);
     assert_eq!(mgr.nui().focus_owner(), Some("americasm-lib"));
 
@@ -2836,7 +2840,7 @@ lib.inputDialog("Order", { { type = "number", label = "Qty", default = 1 } })
 
     let f2 = mgr.poll_and_tick(
         t0 + Duration::from_millis(60),
-        players,
+        players.clone(),
         &bags,
         &[],
         Some(&lp),
@@ -2847,13 +2851,34 @@ lib.inputDialog("Order", { { type = "number", label = "Qty", default = 1 } })
         Some(BagValue::Int(12))
     );
 
-    // Unloading focus owner auto-releases focus & cursor and unmounts its frame cleanly.
+    assert_eq!(mgr.nui().focus_owner(), Some("v21-nui-app"));
     mgr.unload_resource("v21-nui-app");
+    assert_eq!(mgr.nui().mounted_frame_count(), 1);
+    assert_eq!(mgr.owned_handle_count("v21-nui-app"), 0);
+    assert_eq!(mgr.nui().focus_owner(), Some("americasm-lib"));
+    assert!(mgr.nui().focus().has_focus);
+    assert!(mgr.nui().focus().has_cursor);
+    assert!(!mgr.nui().focus().keep_input);
+
+    mgr.nui_mut()
+        .enqueue_inbound_callback(NuiCallbackRequest {
+            resource: "americasm-lib".to_owned(),
+            callback: "lib:inputCancel".to_owned(),
+            req_id: 13,
+            payload_json: format!(r#"{{"id":{dialog_id},"caller":"v21-nui-app"}}"#),
+        })
+        .unwrap();
+    let cancelled = mgr.poll_and_tick(
+        t0 + Duration::from_millis(120),
+        players,
+        &bags,
+        &[],
+        Some(&lp),
+    );
+    assert_eq!(cancelled.nui_callbacks_processed, 1);
     assert_eq!(mgr.nui().focus_owner(), None);
     assert!(!mgr.nui().focus().has_focus);
     assert!(!mgr.nui().focus().has_cursor);
-    assert_eq!(mgr.nui().mounted_frame_count(), 1);
-    assert_eq!(mgr.owned_handle_count("v21-nui-app"), 0);
 
     // Resize updates surface dimensions cleanly.
     mgr.resize_nui(1920, 1080);
