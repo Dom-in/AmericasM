@@ -680,6 +680,32 @@ declare function SetNuiFocus(this: void, hasFocus: boolean, hasCursor: boolean):
 declare function SetNuiFocusKeepInput(this: void, keepInput: boolean): void;
 
 /**
+ * Sets the local player's seatbelt flag, shared with everyone through the player state bag (player:custom:seatbelt). Only a flag for dashboards and scripts: the game has no seatbelt physics. false when there is no local player.
+ * @param on - Belted or not.
+ */
+declare function SetPlayerSeatbelt(this: void, on: boolean): boolean;
+
+/**
+ * The street at a position. Gives two integers, the street name hash and the crossing street hash (0 for none). This build has no native that turns a hash into text, so match the hashes against a table of your own street names; zone names are not available yet.
+ * @param x - World x.
+ * @param y - World y.
+ * @param z - World z.
+ */
+declare function GetStreetNameAtCoord(this: void, x: number, y: number, z: number): LuaMultiReturn<[number, number]>;
+
+/**
+ * A ped's current stamina in the game's own units; divide by GetPedMaxStamina for a 0..1 bar.
+ * @param ped - A ped handle, for example PlayerPedId().
+ */
+declare function GetPedStamina(this: void, ped: number | Record<string, any>): number;
+
+/**
+ * A ped's maximum stamina in the game's own units.
+ * @param ped - A ped handle, for example PlayerPedId().
+ */
+declare function GetPedMaxStamina(this: void, ped: number | Record<string, any>): number;
+
+/**
  * The gear a car is in: 0 is reverse, 1 the first forward gear. nil for anything that is not a car with a gearbox, and for a parked car whose gearbox the game has not woken yet (one nobody has driven); every gearbox function answers nil or false for such a car until it moves.
  * @param vehicle - Vehicle network ID, or a handle from GetVehicleNativeHandle or InvokeNativeHandle.
  */

@@ -2697,6 +2697,130 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "SetVehicleDirt(netId, 0.0)",
     },
     ApiDocEntry {
+        name: "GetPlayerVehicle",
+        category: "Vehicles",
+        side: "shared",
+        summary: "The car a player sits in and the seat: (netId, seat), or (0, -1) when the player is on foot. Seat 0 is the driver.",
+        params: &[
+            ApiParamDoc {
+                name: "playerId",
+                lua_type: "integer?",
+                description: "The player; the local player when left out.",
+            },
+        ],
+        returns: "integer, integer",
+        example: "local netId, seat = GetPlayerVehicle()",
+    },
+    ApiDocEntry {
+        name: "GetKnownVehicles",
+        category: "Vehicles",
+        side: "shared",
+        summary: "The network ids of every car the script side knows about: on a client the cars in its snapshot, on the server every world car.",
+        params: &[],
+        returns: "integer[]",
+        example: "for _, netId in ipairs(GetKnownVehicles()) do print(netId) end",
+    },
+    ApiDocEntry {
+        name: "GetVehicleState",
+        category: "Vehicles",
+        side: "shared",
+        summary: "A car's tracked state by network id, or nil for an unknown car. Fields: model, x, y, z, heading, speed, occupants (seat to player id). From the flags the driver's client sends: lights (0 off or game-controlled normal, 1 low beam, 2 high beam: the game's real light state cannot be read, so the H key and script light calls are what is tracked), indicators ({left, right}, set by script calls and the three indicator keys) and engine_on (true unless a script called SetVehicleEngineOn(false)). A car known only from a player's report has no lights, indicators or engine_on (nil). gear (0 is reverse, 1 first, same as GetVehicleGear) is set on a client only, and only while the game has the car's gearbox awake. No rpm, no exact light state and no true neutral yet.",
+        params: &[
+            ApiParamDoc {
+                name: "netId",
+                lua_type: "integer",
+                description: "The car's network id.",
+            },
+        ],
+        returns: "table?",
+        example: "local s = GetVehicleState(netId); if s and s.indicators.left then print('left') end",
+    },
+    ApiDocEntry {
+        name: "SetPlayerSeatbelt",
+        category: "Players",
+        side: "client",
+        summary: "Sets the local player's seatbelt flag, shared with everyone through the player state bag (player:custom:seatbelt). Only a flag for dashboards and scripts: the game has no seatbelt physics. false when there is no local player.",
+        params: &[
+            ApiParamDoc {
+                name: "on",
+                lua_type: "boolean",
+                description: "Belted or not.",
+            },
+        ],
+        returns: "boolean",
+        example: "SetPlayerSeatbelt(true)",
+    },
+    ApiDocEntry {
+        name: "GetPlayerSeatbelt",
+        category: "Players",
+        side: "shared",
+        summary: "The seatbelt flag set with SetPlayerSeatbelt; false when never set.",
+        params: &[
+            ApiParamDoc {
+                name: "playerId",
+                lua_type: "integer?",
+                description: "The player; the local player when left out.",
+            },
+        ],
+        returns: "boolean",
+        example: "if GetPlayerSeatbelt() then print('belted') end",
+    },
+    ApiDocEntry {
+        name: "GetStreetNameAtCoord",
+        category: "World",
+        side: "client",
+        summary: "The street at a position. Gives two integers, the street name hash and the crossing street hash (0 for none). This build has no native that turns a hash into text, so match the hashes against a table of your own street names; zone names are not available yet.",
+        params: &[
+            ApiParamDoc {
+                name: "x",
+                lua_type: "number",
+                description: "World x.",
+            },
+            ApiParamDoc {
+                name: "y",
+                lua_type: "number",
+                description: "World y.",
+            },
+            ApiParamDoc {
+                name: "z",
+                lua_type: "number",
+                description: "World z.",
+            },
+        ],
+        returns: "integer, integer",
+        example: "local street, crossing = GetStreetNameAtCoord(x, y, z)",
+    },
+    ApiDocEntry {
+        name: "GetPedStamina",
+        category: "Players",
+        side: "client",
+        summary: "A ped's current stamina in the game's own units; divide by GetPedMaxStamina for a 0..1 bar.",
+        params: &[
+            ApiParamDoc {
+                name: "ped",
+                lua_type: "integer|table",
+                description: "A ped handle, for example PlayerPedId().",
+            },
+        ],
+        returns: "number",
+        example: "local pct = GetPedStamina(ped) / GetPedMaxStamina(ped)",
+    },
+    ApiDocEntry {
+        name: "GetPedMaxStamina",
+        category: "Players",
+        side: "client",
+        summary: "A ped's maximum stamina in the game's own units.",
+        params: &[
+            ApiParamDoc {
+                name: "ped",
+                lua_type: "integer|table",
+                description: "A ped handle, for example PlayerPedId().",
+            },
+        ],
+        returns: "number",
+        example: "local max = GetPedMaxStamina(PlayerPedId())",
+    },
+    ApiDocEntry {
         name: "GetVehicleGear",
         category: "Vehicles",
         side: "client",

@@ -1723,8 +1723,6 @@ declare function GetPedLastDroppedHat(this: void, entity0: AmericasmEntity): Ame
 declare function GetPedLeftHandEntity(this: void, entity0: AmericasmEntity): AmericasmEntityHandle;
 /** Native 0x17CDB10CB8FF5BE9. */
 declare function GetPedMaxHealth(this: void, entity0: AmericasmEntity): number;
-/** Native 0x49EC11AA34BD501D. */
-declare function GetPedMaxStamina(this: void, entity0: AmericasmEntity): number;
 /** Native 0xCC48EC61C1505E3A. */
 declare function GetPedModelNameInPopulationSet(this: void, hash0: number | string, p1: number): number;
 /** Native 0x45784518C096EBA4. */
@@ -1743,8 +1741,6 @@ declare function GetPedRightHandEntity(this: void, entity0: AmericasmEntity): Am
 declare function GetPedSeeingRange(this: void, entity0: AmericasmEntity): number;
 /** Native 0x147B8D736C3749B2. */
 declare function GetPedSourceOfDeath(this: void, entity0: AmericasmEntity): AmericasmEntityHandle;
-/** Native 0x76C5574A88A5E358. */
-declare function GetPedStamina(this: void, entity0: AmericasmEntity): number;
 /** Native 0xCEE51675E1677E84. */
 declare function GetPedTimeOfDeath(this: void, entity0: AmericasmEntity): number;
 /** Native 0x6FC6758E4241EB7C. */
@@ -1855,8 +1851,6 @@ declare function GetStatusOfSavegameOperation(this: void, p0: number): number;
 declare function GetStatusOfSortedListOperation(this: void): number;
 /** Native 0xC334E8DAB5C258B3. */
 declare function GetStatusOfTakeHighQualityPhoto(this: void): number;
-/** Native 0x4B3E1B3FD14BEF8D. */
-declare function GetStreetNameAtCoord(this: void, x0: number, y0: number, z0: number): LuaMultiReturn<[number, number]>;
 /** Native 0xE81CA5834180DDAB. */
 declare function GetSystemTime(this: void): number;
 /** Native 0x51C501E3C0CE8D01. */

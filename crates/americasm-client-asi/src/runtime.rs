@@ -1644,6 +1644,34 @@ fn tick_staff_modes(
     }
 }
 
+/// The three turn indicator keys: a fresh press counts for the car the player drives.
+fn poll_indicator_keys(rt: &mut AsiRuntime, input_suppressed: bool) {
+    #[cfg(windows)]
+    let foreground = game_window_is_foreground();
+    #[cfg(not(windows))]
+    let foreground = false;
+    use crate::vehicle_lights::IndicatorKey;
+    for (i, (action, key)) in [
+        (crate::keybinds::ACTION_INDICATOR_LEFT, IndicatorKey::Left),
+        (crate::keybinds::ACTION_INDICATOR_RIGHT, IndicatorKey::Right),
+        (crate::keybinds::ACTION_HAZARD_LIGHTS, IndicatorKey::Hazard),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let down = foreground
+            && !input_suppressed
+            && rt
+                .keybinds
+                .vk_for_action(action)
+                .and_then(|v| i32::try_from(v).ok())
+                .is_some_and(photo_key_down);
+        if rt.indicator_key_edges[i].pressed(down) {
+            crate::vehicle_lights::note_indicator_press(key);
+        }
+    }
+}
+
 /// Runs client resource commands bound with `RegisterKeyMapping` (`+cmd` / `-cmd` on hold).
 fn run_script_key_mappings(
     rt: &mut AsiRuntime,
@@ -2893,6 +2921,7 @@ pub struct AsiRuntime {
     /// Server-replicated ground weapon drops + keybind edges (`drop` and `E` pickup).
     weapon_drops: crate::weapon_drops::WeaponDropClientState,
     weapon_drop_key_edge: crate::photo_mode::KeyEdge,
+    indicator_key_edges: [crate::photo_mode::KeyEdge; 3],
     weapon_pickup_key_edge: crate::photo_mode::KeyEdge,
     netdump: ClientNetdumpRecorder,
     netdump_tick: u32,
@@ -3556,6 +3585,7 @@ impl AsiRuntime {
         self.weapon_drops.clear();
         self.projectile_sync = Default::default();
         self.weapon_drop_key_edge = crate::photo_mode::KeyEdge::default();
+        self.indicator_key_edges = Default::default();
         self.weapon_pickup_key_edge = crate::photo_mode::KeyEdge::default();
         self.pending_body_loadout_sync = false;
         self.hook_fired_weapons.clear();
@@ -3919,6 +3949,7 @@ impl AsiRuntime {
             photo_release_vk: None,
             weapon_drops: crate::weapon_drops::WeaponDropClientState::new(),
             weapon_drop_key_edge: crate::photo_mode::KeyEdge::default(),
+            indicator_key_edges: Default::default(),
             weapon_pickup_key_edge: crate::photo_mode::KeyEdge::default(),
             netdump: ClientNetdumpRecorder::default(),
             netdump_tick: 0,
@@ -11137,6 +11168,17 @@ fn run_script_tick_inner(paused: bool) {
                     let mut lights = DRIVER_LIGHTS.lock().unwrap_or_else(|e| e.into_inner());
                     let lights = lights.get_or_insert_default();
                     vflags |= lights.step(p, guid.map(|g| g.0));
+                    if lights.key_changed_indicators() {
+                        // SAFETY: script tick thread; `p` is the live car the player drives.
+                        unsafe {
+                            crate::world_sync::apply_vehicle_indicators_native(
+                                title.base,
+                                &title.combat_veh_sync,
+                                p,
+                                vflags,
+                            );
+                        }
+                    }
                     if lights.engine_on() {
                         vflags |= vehicle_flags::ENGINE_ON;
                     }
@@ -11739,6 +11781,7 @@ fn run_script_tick_inner(paused: bool) {
                 control_frame.pad_buttons,
                 control_frame.suppressed,
             );
+            poll_indicator_keys(rt_ref, input_suppressed);
             rt_ref.resources.feed_control_frame(&control_frame);
             run_script_key_mappings(rt_ref, input_suppressed, force_release_holds);
 
