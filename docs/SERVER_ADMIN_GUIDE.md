@@ -113,6 +113,8 @@ ensure americasm-freeroam-template
 setr map "Harbor City"
 # Police scanner and dispatch chatter for players (off unless you turn it on)
 setr police_chatter false
+# Car radio sync for players (off unless you turn it on)
+setr vehicle_radio false
 ```
 
 ---

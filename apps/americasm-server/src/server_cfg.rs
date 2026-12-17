@@ -920,6 +920,8 @@ enable_police true
 enable_wanted_police true
 # Police scanner and dispatch chatter for players.
 police_chatter false
+# Car radio sync for players.
+vehicle_radio false
 # Ambient story and world NPC encounters.
 enable_npc_encounters true
 # Ambient traffic and pedestrians (0.0 = empty, 1.0 = full).
