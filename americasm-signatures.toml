@@ -1582,6 +1582,14 @@ resolve = "rip_rel32"
 disp_offset = 10
 instr_end_offset = 14
 
+[[signatures]]
+name = "projectile_pool"
+pattern = "48 8B 35 ?? ?? ?? ?? 8B 7E 0C 85 FF 74 35"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+tier = "optional"
+
 # Running screen effects (red death look, story filters): a linked list, next at +0x108. The
 # game's own walk of it (rva 0x5DDD20) loads the first entry and the end address.
 # Expected on b99f876b: list head rva 0xAB76268, end sentinel rva 0xAB76270.

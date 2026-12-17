@@ -115,7 +115,13 @@ ensure americasm-freeroam-template
 setr map "Harbor City"
 # Police scanner and dispatch chatter for players (off unless you turn it on)
 setr police_chatter false
+# Show nearby players a short-lived marker for thrown or fired items (default on)
+setr sync_projectiles true
 ```
+
+Set `setr sync_projectiles false` to stop relaying and displaying these markers.
+Each client shows at most 32 at once. The markers have no collision or damage and
+do not load models supplied by other players. Exact model matching is unverified.
 
 ---
 

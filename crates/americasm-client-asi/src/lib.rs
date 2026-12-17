@@ -69,7 +69,6 @@ pub mod process_audio;
 pub mod game_volume;
 pub mod script_audio;
 pub mod process_mem;
-#[cfg(test)]
 mod projectile_sync;
 pub mod remote_actions;
 pub mod resmon_hud;

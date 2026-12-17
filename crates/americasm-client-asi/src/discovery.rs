@@ -822,6 +822,7 @@ pub struct ResolvedWorld3dSync {
     pub object_desc_init: Option<usize>,
     pub object_create_from_desc: Option<usize>,
     pub object_delete: Option<usize>,
+    pub projectile_pool: Option<usize>,
     pub object_pool: Option<usize>,
     /// Running screen effects: the global holding the first entry, the end address, and the
     /// stop function `fn(hash: u32, group: u32)`.
@@ -1069,6 +1070,7 @@ impl ResolvedWorld3dSync {
             object_desc_init: get(&["object_desc_init"]),
             object_create_from_desc: get(&["object_create_from_desc"]),
             object_delete: get(&["object_delete"]),
+            projectile_pool: get(&["projectile_pool"]),
             object_pool: get(&["object_pool"]),
             screen_effect_list_head: get(&["screen_effect_list_head"]),
             screen_effect_list_end: get(&["screen_effect_list_end"]),
