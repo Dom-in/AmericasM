@@ -2734,6 +2734,9 @@ pub struct AsiRuntime {
     max_health: f32,
     /// The local ped's armor bar (`0..=100`), `None` without armor; re-read with the threshold.
     local_armor: Option<f32>,
+    /// The armor bar a client script asked for (`SetPlayerArmour`), put on the worn pieces at the
+    /// next armor read.
+    pending_local_armor: Option<f32>,
     /// When the last own-health report went to the server, and the value it carried.
     last_vitals_sent: Option<(Instant, Vitals)>,
     /// Vehicle and seat of the last `local_seat` log line.
@@ -3832,6 +3835,7 @@ impl AsiRuntime {
             move_context_resets: 0,
             max_health: 100.0,
             local_armor: None,
+            pending_local_armor: None,
             last_vitals_sent: None,
             last_seat_log: None,
             seat_yield: None,
@@ -7005,6 +7009,7 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
                     rt.pending_local_weapon = Some(item);
                 }
             }
+            ClientWorldOp::SetArmour { value } => rt.pending_local_armor = Some(value),
             ClientWorldOp::DiscordPresence(op) => {
                 if let americasm_scripting::DiscordPresenceOp::AppId(id) = &op {
                     rt.discord_script_app_id = Some(id.clone());
@@ -8979,7 +8984,17 @@ fn run_script_tick_inner(paused: bool) {
             // No health component yet: never damaged or set, so what it reads is full.
             rt.max_health = rt.local_health;
         }
-        rt.local_armor = read_u32_safe(local_ped + ENTITY_HANDLE_OFF).and_then(|h| unsafe {
+        let handle = read_u32_safe(local_ped + ENTITY_HANDLE_OFF);
+        if let Some(percent) = rt.pending_local_armor.take()
+            && let (Some(h), Some(rva)) = (handle, title.combat_veh_sync.ped_comp_armor_get)
+        {
+            let written = unsafe { crate::ped_armor::set_ped_armor(title.base, rva, h, percent) };
+            crate::diag_log::log(
+                "script_set_armor",
+                &format!("percent={percent:.1} pieces={written}"),
+            );
+        }
+        rt.local_armor = handle.and_then(|h| unsafe {
             crate::world_sync::engine_read_ped_armor(title.base, &title.combat_veh_sync, h)
         });
         rt.dead_threshold_at = Some(now);
@@ -11851,6 +11866,7 @@ fn run_script_tick_inner(paused: bool) {
                 current_shop: None,
                 weapons: rt_ref.owned_weapons.clone(),
                 held_weapon: rt_ref.held_weapon,
+                armor: rt_ref.local_armor,
                 radio: {
                     // The server's wheel station: installs once the game's radio is loaded.
                     crate::custom_radio::tick(title.base, title.size);

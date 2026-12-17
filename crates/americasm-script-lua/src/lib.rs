@@ -369,6 +369,9 @@ struct BridgeState {
     player_federated_identities: HashMap<PlayerId, Vec<String>>,
     player_headings: HashMap<PlayerId, f32>,
     player_healths: HashMap<PlayerId, f32>,
+    /// Client side: the local player's armor `0..=100`, `None` without worn armor
+    /// (`GetPlayerArmour`).
+    local_armour: Option<f32>,
     player_in_vehicle: HashSet<PlayerId>,
     /// Server side: the cars the server knows, with the players' seats (`GetVehicleState`,
     /// `GetPlayerVehicle`, `GetKnownVehicles`). Clients read their snapshot's list instead.
@@ -486,6 +489,7 @@ impl Default for BridgeState {
             player_federated_identities: HashMap::new(),
             player_headings: HashMap::new(),
             player_healths: HashMap::new(),
+            local_armour: None,
             player_in_vehicle: HashSet::new(),
             world_vehicles: Vec::new(),
             player_buckets: HashMap::new(),
@@ -991,6 +995,9 @@ impl BridgeState {
                 }
                 ClientWorldOp::SelectWeapon { item } => {
                     let _ = host.select_weapon(&res, item)?;
+                }
+                ClientWorldOp::SetArmour { value } => {
+                    let _ = host.set_armour(&res, value)?;
                 }
                 ClientWorldOp::DiscordPresence(op) => {
                     host.set_discord_presence(&res, op)?;
@@ -2109,6 +2116,12 @@ impl LuaScriptRuntime {
     /// Number of distinct [`BagTarget`] entries currently held in `BridgeState::bag_cache`.
     pub fn bag_cache_target_count(&self) -> usize {
         self.bridge.lock_recover().bag_cache.len()
+    }
+
+    /// Updates the local player's armor read by client `GetPlayerArmour()`: `0..=100`, `None`
+    /// when no armor is worn.
+    pub fn sync_local_armour(&self, armour: Option<f32>) {
+        self.bridge.lock_recover().local_armour = armour.filter(|a| a.is_finite());
     }
 
     /// Updates the cached server-authoritative player health read by `GetPlayerHealth(id)`.
@@ -4570,6 +4583,45 @@ impl LuaScriptRuntime {
                         None => br.local_player.as_ref().map(|l| l.health),
                     };
                     Ok(hp.map(f64::from))
+                })?,
+            )?;
+        }
+        // Armor of the local player's worn armor pieces, `0..=100` (0 without armor). Other
+        // players' armor is their `player:<id>` state bag `ped:armor`. Client only.
+        if self.side == ScriptSide::Client {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetPlayerArmour",
+                lua.create_function(move |_, ()| {
+                    let br = bridge.lock_recover();
+                    Ok(f64::from(br.local_armour.unwrap_or(0.0)))
+                })?,
+            )?;
+        }
+        if self.side == ScriptSide::Client {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "SetPlayerArmour",
+                lua.create_function(move |_, raw: Value| {
+                    let value = match raw {
+                        Value::Integer(i) => i as f64,
+                        Value::Number(n) => n,
+                        _ => return Ok(false),
+                    };
+                    if !value.is_finite() {
+                        return Ok(false);
+                    }
+                    let mut br = bridge.lock_recover();
+                    // Only worn armor holds a value: without it there is nothing to fill.
+                    if br.local_armour.is_none() || br.client_world_ops.len() >= MAX_PENDING_OPS {
+                        return Ok(false);
+                    }
+                    let value = value.clamp(0.0, 100.0) as f32;
+                    br.local_armour = Some(value);
+                    br.client_world_ops
+                        .push((Arc::clone(&res), ClientWorldOp::SetArmour { value }));
+                    Ok(true)
                 })?,
             )?;
         }

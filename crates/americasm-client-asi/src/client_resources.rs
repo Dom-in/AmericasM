@@ -80,6 +80,8 @@ pub struct LocalPlayerNativeState {
     pub game_paused: bool,
     /// The game's radio for the player (`GetPlayerRadioState`).
     pub radio: americasm_scripting::GameRadioState,
+    /// The player's armor bar `0..=100`, `None` without worn armor (`GetPlayerArmour`).
+    pub armor: Option<f32>,
 }
 
 impl Default for LocalPlayerNativeState {
@@ -97,6 +99,7 @@ impl Default for LocalPlayerNativeState {
             world_env: None,
             game_paused: false,
             radio: americasm_scripting::GameRadioState::default(),
+            armor: None,
         }
     }
 }
@@ -2258,6 +2261,7 @@ impl ClientResourceManager {
             }
             self.host.set_local_player_snapshot(snap.clone());
             self.runtime.sync_local_player_snapshot(snap);
+            self.runtime.sync_local_armour(lp.armor);
         }
 
         // SYNC-QA-02: replace the full replicated bag cache when the store epoch changes so
