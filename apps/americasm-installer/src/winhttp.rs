@@ -562,7 +562,9 @@ pub fn https_post_json(
             WINHTTP_FLAG_SECURE,
         ));
         if request.0.is_null() {
-            return Err(InstallerError::Manifest("WinHttpOpenRequest failed".to_owned()));
+            return Err(InstallerError::Manifest(
+                "WinHttpOpenRequest failed".to_owned(),
+            ));
         }
         let never: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         let _ = WinHttpSetOption(

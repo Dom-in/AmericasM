@@ -363,9 +363,9 @@ fn redact_all_ipv4(s: &str) -> String {
             let end = i + cand.len();
             let parts: Vec<&str> = cand.split('.').collect();
             let is_ip = parts.len() == 4
-                && parts
-                    .iter()
-                    .all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u16>().is_ok_and(|v| v <= 255));
+                && parts.iter().all(|p| {
+                    !p.is_empty() && p.len() <= 3 && p.parse::<u16>().is_ok_and(|v| v <= 255)
+                });
             let after_ok = end >= b.len() || !b[end].is_ascii_alphanumeric();
             if is_ip && after_ok {
                 if cand.starts_with("127.") || cand == "0.0.0.0" {
@@ -389,10 +389,30 @@ fn redact_all_ipv4(s: &str) -> String {
 
 /// Keys whose value names or identifies the player.
 const IDENTITY_KEYS: [&str; 23] = [
-    "name", "player", "player_name", "display_name", "character", "char", "identity",
-    "identity_id", "license", "steam", "discord", "user", "username", "email", "nick", "nickname",
+    "name",
+    "player",
+    "player_name",
+    "display_name",
+    "character",
+    "char",
+    "identity",
+    "identity_id",
+    "license",
+    "steam",
+    "discord",
+    "user",
+    "username",
+    "email",
+    "nick",
+    "nickname",
     // Server addresses (the report carries a hash of the address instead).
-    "endpoint", "addr", "address", "host", "server_addr", "asset_http", "target",
+    "endpoint",
+    "addr",
+    "address",
+    "host",
+    "server_addr",
+    "asset_http",
+    "target",
 ];
 
 /// Word-level pass: `key=value` identity values, long hex ids, long digit ids, e-mails.
@@ -457,12 +477,20 @@ fn redact_runs(s: &str, min: usize, f: impl Fn(char) -> bool, with: &str) -> Str
         if f(c) {
             run.push(c);
         } else {
-            out.push_str(if run.chars().count() >= min { with } else { &run });
+            out.push_str(if run.chars().count() >= min {
+                with
+            } else {
+                &run
+            });
             run.clear();
             out.push(c);
         }
     }
-    out.push_str(if run.chars().count() >= min { with } else { &run });
+    out.push_str(if run.chars().count() >= min {
+        with
+    } else {
+        &run
+    });
     out
 }
 
@@ -756,7 +784,12 @@ mod win_info {
                 product
             };
             let ubr = ubr.map(|u| format!(".{u}")).unwrap_or_default();
-            v.push(("windows".to_owned(), format!("{name} {display} build {build}{ubr}").trim().to_owned()));
+            v.push((
+                "windows".to_owned(),
+                format!("{name} {display} build {build}{ubr}")
+                    .trim()
+                    .to_owned(),
+            ));
         }
         let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
@@ -775,7 +808,11 @@ mod win_info {
                 continue;
             };
             let drv = reg_str(HKEY_LOCAL_MACHINE, &sub, "DriverVersion").unwrap_or_default();
-            let key = if n == 0 { "gpu".to_owned() } else { format!("gpu{}", n + 1) };
+            let key = if n == 0 {
+                "gpu".to_owned()
+            } else {
+                format!("gpu{}", n + 1)
+            };
             v.push((key, format!("{desc} (driver {drv})")));
             n += 1;
             if n >= 3 {
@@ -845,7 +882,12 @@ pub fn new_report_id() -> String {
 }
 
 /// Builds the JSON report for `scan`, or `None` when there's nothing to report.
-pub fn build_report(scan: &Scan, report_id: &str, launcher_version: &str, now: &str) -> Option<String> {
+pub fn build_report(
+    scan: &Scan,
+    report_id: &str,
+    launcher_version: &str,
+    now: &str,
+) -> Option<String> {
     if scan.problems.is_empty() {
         return None;
     }
@@ -857,7 +899,10 @@ pub fn build_report(scan: &Scan, report_id: &str, launcher_version: &str, now: &
     j.push_str(&format!("\"schema\":{},", json_str(SCHEMA)));
     j.push_str(&format!("\"report_id\":{},", json_str(report_id)));
     j.push_str(&format!("\"created_utc\":{},", json_str(now)));
-    j.push_str(&format!("\"launcher_version\":{},", json_str(launcher_version)));
+    j.push_str(&format!(
+        "\"launcher_version\":{},",
+        json_str(launcher_version)
+    ));
     j.push_str(&format!(
         "\"client_version\":{},",
         json_str(scan.client_version.as_deref().unwrap_or(""))
@@ -869,7 +914,11 @@ pub fn build_report(scan: &Scan, report_id: &str, launcher_version: &str, now: &
     ));
     j.push_str(&format!(
         "\"resources\":[{}],",
-        scan.resources.iter().map(|r| json_str(r)).collect::<Vec<_>>().join(",")
+        scan.resources
+            .iter()
+            .map(|r| json_str(r))
+            .collect::<Vec<_>>()
+            .join(",")
     ));
     j.push_str("\"system\":{");
     for (i, (k, v)) in system_info().iter().enumerate() {
@@ -903,7 +952,10 @@ pub fn build_report(scan: &Scan, report_id: &str, launcher_version: &str, now: &
         ));
     }
     j.push_str("],");
-    j.push_str(&format!("\"log_tail\":{},", json_str(&scan.context.join("\n"))));
+    j.push_str(&format!(
+        "\"log_tail\":{},",
+        json_str(&scan.context.join("\n"))
+    ));
     match &scan.crash_log {
         Some(c) => j.push_str(&format!("\"crash_log\":{}", json_str(c))),
         None => j.push_str("\"crash_log\":null"),
@@ -1049,7 +1101,11 @@ pub fn send_report(json: &str) -> Result<(), String> {
 
 /// The newest crash log's modified time (so turning reports on doesn't send an old crash).
 pub fn newest_mtime(paths: &[PathBuf]) -> u64 {
-    paths.iter().filter_map(|p| mtime_secs(p)).max().unwrap_or(0)
+    paths
+        .iter()
+        .filter_map(|p| mtime_secs(p))
+        .max()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1077,21 +1133,45 @@ mod tests {
     #[test]
     fn classifies_script_native_nui_and_crash_lines() {
         assert_eq!(
-            classify("script", "[shop] SCRIPT ERROR: @shop/client.lua:12: attempt to index a nil value"),
+            classify(
+                "script",
+                "[shop] SCRIPT ERROR: @shop/client.lua:12: attempt to index a nil value"
+            ),
             Some(ProblemKind::Script)
         );
-        assert_eq!(classify("script", "[shop] ERROR: boom"), Some(ProblemKind::Script));
-        assert_eq!(classify("script", "[shop] stopped: watchdog"), Some(ProblemKind::Script));
+        assert_eq!(
+            classify("script", "[shop] ERROR: boom"),
+            Some(ProblemKind::Script)
+        );
+        assert_eq!(
+            classify("script", "[shop] stopped: watchdog"),
+            Some(ProblemKind::Script)
+        );
         assert_eq!(classify("script", "[shop] payment error happened"), None);
         assert_eq!(classify("script", "[shop] hello"), None);
-        assert_eq!(classify("native_call_refused", "0x1234"), Some(ProblemKind::Native));
-        assert_eq!(classify("native_notify_unresolved", "a,b"), Some(ProblemKind::Native));
+        assert_eq!(
+            classify("native_call_refused", "0x1234"),
+            Some(ProblemKind::Native)
+        );
+        assert_eq!(
+            classify("native_notify_unresolved", "a,b"),
+            Some(ProblemKind::Native)
+        );
         assert_eq!(classify("native_notify", "route=x"), None);
-        assert_eq!(classify("nui_mount_err", "resource=x"), Some(ProblemKind::Nui));
-        assert_eq!(classify("nui_asset_refused", "url=x"), Some(ProblemKind::Nui));
+        assert_eq!(
+            classify("nui_mount_err", "resource=x"),
+            Some(ProblemKind::Nui)
+        );
+        assert_eq!(
+            classify("nui_asset_refused", "url=x"),
+            Some(ProblemKind::Nui)
+        );
         assert_eq!(classify("nui_attach", "ok"), None);
         assert_eq!(
-            classify("boot", "[americasm-panic] sha=abc thread=main at x.rs:1:2: oops"),
+            classify(
+                "boot",
+                "[americasm-panic] sha=abc thread=main at x.rs:1:2: oops"
+            ),
             Some(ProblemKind::Crash)
         );
         assert_eq!(classify("connect_error", "endpoint=x err=y"), None);
@@ -1102,7 +1182,17 @@ mod tests {
         let own = vec!["LucasPC".to_owned(), "lucas".to_owned()];
         let line = r"C:\Users\Lucas\AppData endpoint=192.168.1.20:30120 peer=8.8.8.8 name=Bob token=abc key=7f3a9c2e7f3a9c2e7f3a9c2e7f3a9c2e7f3a host LucasPC discord=123456789012345678 mail a.b@c.se ok 127.0.0.1";
         let out = anonymise(line, &own);
-        for bad in ["Lucas", "lucas", "192.168", "8.8.8.8", "Bob", "abc", "7f3a9c2e7f3a9c2e7f3a", "123456789012345678", "a.b@c.se"] {
+        for bad in [
+            "Lucas",
+            "lucas",
+            "192.168",
+            "8.8.8.8",
+            "Bob",
+            "abc",
+            "7f3a9c2e7f3a9c2e7f3a",
+            "123456789012345678",
+            "a.b@c.se",
+        ] {
             assert!(!out.contains(bad), "{bad} left in {out}");
         }
         assert!(out.contains("127.0.0.1"));
@@ -1154,7 +1244,11 @@ mod tests {
     fn new_crash_log_is_a_crash_problem_once() {
         let d = tmp("crash");
         let c = d.join("asi-crash.log");
-        fs::write(&c, "[americasm-veh] unhandled process terminating exception=0xC0000005\n").unwrap();
+        fs::write(
+            &c,
+            "[americasm-veh] unhandled process terminating exception=0xC0000005\n",
+        )
+        .unwrap();
         let st = BugReportSettings {
             consent: Consent::Yes,
             ..BugReportSettings::default()
@@ -1219,7 +1313,10 @@ mod tests {
         let s = scan(&st, &[log], &[], &[]);
         assert_eq!(s.problems.len(), 1);
         assert_eq!(s.problems[0].kind, ProblemKind::Nui);
-        assert_eq!(s.server_hash.as_deref(), Some(server_hash("play.example.com:30120").as_str()));
+        assert_eq!(
+            s.server_hash.as_deref(),
+            Some(server_hash("play.example.com:30120").as_str())
+        );
         assert_eq!(s.resources, vec!["shop@1.2.0".to_owned()]);
         assert!(!s.context.iter().any(|l| l.contains("far away")));
         assert!(s.context.iter().any(|l| l.contains("connect_started")));
@@ -1229,7 +1326,10 @@ mod tests {
         assert!(json.contains("\"system\":{\"cpu_threads\""));
         assert!(!json.contains("play.example.com"));
         assert_eq!(ts_ms("1970-01-01T00:00:01.500Z"), Some(1500));
-        assert_eq!(ts_ms("2026-12-17T00:00:00.000Z").map(|m| m / 86_400_000), Some(20_804));
+        assert_eq!(
+            ts_ms("2026-12-17T00:00:00.000Z").map(|m| m / 86_400_000),
+            Some(20_804)
+        );
         let _ = fs::remove_dir_all(d);
     }
 
