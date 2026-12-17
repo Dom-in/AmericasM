@@ -456,6 +456,10 @@ Everything in "Use PostgreSQL" above applies, with these differences:
   | `required` | TLS or no connection, without checking the certificate |
   | `verify_identity` | TLS, and the certificate must be valid for the host name (public certificates only) |
 
+  With `preferred`, a database server that does not offer TLS gets an unencrypted connection. The
+  server logs a warning once when that happens with a database on another machine. Use `required`
+  or `verify_identity` to refuse an unencrypted connection.
+
 - Text keys (player IDs, ACE names, script table names) can be up to 255 characters. Tables are
   created with InnoDB and `utf8mb4` with a binary collation, so `cta:AB` and `cta:ab` stay two
   different keys.
